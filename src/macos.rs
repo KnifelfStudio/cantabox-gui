@@ -106,13 +106,19 @@ pub fn launchd_plist(uid: u32) -> String {
 
 /// 以 root 执行的安装脚本（POSIX sh）。重复执行 = 升级/重装。
 /// 凡是插进脚本的路径与内容都过 `sh_quote`，用户目录里有空格、引号也不会破。
+// ponytail: 这段 root 脚本的复制来源都在用户可写路径上，信任边界本来就是“同用户”（设计 §4.1、§8），有两处缺口：
+// (a) 三个可执行文件与用户的 mihomo 家目录在授权之后、复制之前都能被同用户进程替换；
+// (b) 家目录本身若被换成符号链接，rsync 会跟进去，把任意 root 可读的目录复制进服务家目录
+//     （`--no-links` 只丢掉目录“里面”的符号链接，管不到源目录自己）。
+// 升级路径：安装前先校验摘要；第六阶段随包附带后，只从签名过的包里复制。
 pub fn install_script(a: &InstallArgs) -> String {
     let p = |s: &str| sh_quote(&format!("{SERVICE_DIR}/{s}"));
     let (dir, bin, mihomo_home, singbox_home) =
         (sh_quote(SERVICE_DIR), p("bin"), p("mihomo"), p("singbox"));
     let plist = sh_quote(SERVICE_PLIST);
     let q = |path: &std::path::Path| sh_quote(&path.to_string_lossy());
-    // rsync 源要带尾部斜杠才是“目录里的内容”
+    // rsync 源要带尾部斜杠才是“目录里的内容”。注意 `--no-links` 只丢目录内部的符号链接，
+    // 家目录自己是链接时仍会被跟进去（见上面的 ponytail）
     let user_home = sh_quote(&format!("{}/", a.user_mihomo_home.to_string_lossy()));
     format!(
         r#"set -e
