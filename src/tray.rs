@@ -25,21 +25,23 @@ pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// 菜单第一行的状态文字。错误只取首行并截断，菜单放不下长文本。
+/// 错误只取首行并截断，菜单放不下长文本。
+fn brief(e: &str) -> String {
+    e.lines().next().unwrap_or("").chars().take(40).collect()
+}
+
+/// 菜单第一行的状态文字。
 pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
     if s.running {
-        return format!("运行中 · {}", active_name.unwrap_or(""));
+        let base = format!("运行中 · {}", active_name.unwrap_or(""));
+        // 内核在跑但上一次应用失败（如后台重启中转失败）：不能只显示“运行中”
+        return match &s.error {
+            Some(e) => format!("{base} · 有错误：{}", brief(e)),
+            None => base,
+        };
     }
     match (&s.error, &s.active) {
-        (Some(e), _) => format!(
-            "未运行：{}",
-            e.lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(40)
-                .collect::<String>()
-        ),
+        (Some(e), _) => format!("未运行：{}", brief(e)),
         (None, None) => "未运行 · 请先在窗口里添加订阅".into(),
         (None, Some(_)) => "未运行".into(),
     }
@@ -206,6 +208,14 @@ mod tests {
                 Some("机场")
             ),
             "未运行：配置自检失败：x"
+        );
+        // 内核在跑但上一次应用失败（如中转起不来）：不能只显示“运行中”
+        assert_eq!(
+            status_text(
+                &st(true, Some("sing-box 启动失败\n第二行"), Some("a")),
+                Some("机场")
+            ),
+            "运行中 · 机场 · 有错误：sing-box 启动失败"
         );
         assert_eq!(
             status_text(&st(false, None, None), None),

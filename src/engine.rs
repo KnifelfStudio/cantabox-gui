@@ -30,6 +30,8 @@ struct Inner {
     kernel: Option<Kernel>,
     /// 兼容模式下 sing-box 中转进程（设计 §6）
     relay: Option<Kernel>,
+    /// 换 sing-box 的过程中另一个（新起的或待停的）；见 `RunInfo.relay_spare`
+    relay_spare: Option<crate::store::ProcRef>,
     compat: Option<String>,
     params: Option<RunParams>,
     error: Option<String>,
@@ -68,6 +70,31 @@ fn relay_run_params(path: &Path) -> Option<RunParams> {
             .ok()?,
         secret: api["secret"].as_str()?.to_string(),
     })
+}
+
+/// 从 good.json 读回当前中转的全部参数（端口、密码、控制接口），用来判断内容没变时沿用它
+fn relay_params_of(path: &Path) -> Option<RelayParams> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let inb = &v["inbounds"][0];
+    let ctl = relay_run_params(path)?;
+    Some(RelayParams {
+        port: u16::try_from(inb["listen_port"].as_u64()?).ok()?,
+        password: inb["users"][0]["password"].as_str()?.to_string(),
+        controller_port: ctl.controller_port,
+        secret: ctl.secret,
+    })
+}
+
+fn same_json(new: &str, path: &Path) -> bool {
+    let (Ok(a), Some(b)) = (
+        serde_json::from_str::<serde_json::Value>(new),
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()),
+    ) else {
+        return false;
+    };
+    a == b
 }
 
 /// 从 good.yaml 读回 mihomo 的控制接口与密钥
@@ -129,6 +156,7 @@ impl Engine {
         let inner = Inner {
             kernel: None,
             relay: None,
+            relay_spare: None,
             compat: None,
             params: None,
             error: None,
@@ -193,14 +221,16 @@ impl Engine {
                 proxy_applied: g.proxy_applied,
                 relay: g.relay.as_ref().map(Kernel::proc_ref),
                 compat: g.compat.clone(),
+                relay_spare: g.relay_spare.clone(),
             },
-            _ if g.proxy_applied => RunInfo {
+            _ if g.proxy_applied || g.relay_spare.is_some() => RunInfo {
                 pid: 0,
                 port: 0,
                 secret: String::new(),
-                proxy_applied: true,
+                proxy_applied: g.proxy_applied,
                 relay: None,
                 compat: None,
+                relay_spare: g.relay_spare.clone(),
             },
             _ => return self.store.clear_run(),
         };
@@ -239,25 +269,30 @@ impl Engine {
         let s = self.store.load_settings();
         if let Some(info) = self.store.load_run() {
             g.proxy_applied = info.proxy_applied;
+            // 上次在换 sing-box 的过程中被杀：无法判断 mihomo 指向哪个，停掉换到一半的，整体重来
+            let in_flight = info.relay_spare.is_some();
+            if let Some(mut sp) = info.relay_spare.as_ref().and_then(Kernel::adopt) {
+                sp.stop();
+            }
             if let Some(mut k) = Kernel::adopt(&crate::store::ProcRef {
                 pid: info.pid,
                 port: info.port,
                 secret: info.secret.clone(),
             }) {
-                match info.relay.as_ref().map(Kernel::adopt) {
-                    // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来
-                    Some(None) => k.stop(),
-                    relay => {
-                        g.params = Some(RunParams {
-                            controller_port: info.port,
-                            secret: info.secret,
-                        });
-                        g.kernel = Some(k);
-                        g.relay = relay.flatten();
-                        g.compat = info.compat;
-                        self.after_start(&mut g, &s);
-                        return Ok(());
-                    }
+                let relay = info.relay.as_ref().map(Kernel::adopt);
+                // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来
+                if in_flight || matches!(relay, Some(None)) {
+                    k.stop();
+                } else {
+                    g.params = Some(RunParams {
+                        controller_port: info.port,
+                        secret: info.secret,
+                    });
+                    g.kernel = Some(k);
+                    g.relay = relay.flatten();
+                    g.compat = info.compat;
+                    self.after_start(&mut g, &s);
+                    return Ok(());
                 }
             }
             // mihomo 没接管上而 sing-box 还活着：别留着孤儿进程
@@ -332,24 +367,6 @@ impl Engine {
                 secret: random_hex(16),
             },
         };
-        let rp = RelayParams::fresh();
-        let (yaml, relay) = match sub.kind.as_str() {
-            "mihomo" => (config::build(&body, &s, &params)?, None),
-            "cantabox" => {
-                let b = config::build_cantabox(&body, &s, &params, &rp)?;
-                (b.mihomo, b.relay)
-            }
-            k => return Err(format!("未知订阅类型：{k}")),
-        };
-        // 需要中转却没有 sing-box：在动任何东西之前报错，旧配置原样继续
-        let sb_bin = match &relay {
-            Some(_) => Some(
-                self.singbox
-                    .clone()
-                    .map_err(|e| format!("订阅含 naive/snell 节点，需要 sing-box：{e}"))?,
-            ),
-            None => None,
-        };
         let (cand, good, log) = (
             home.join("candidate.yaml"),
             home.join("good.yaml"),
@@ -360,6 +377,44 @@ impl Engine {
             sdir.join("good.json"),
             sdir.join("singbox.log"),
         );
+        let build = |rp: &RelayParams| -> Result<(String, Option<crate::relay::Relay>), String> {
+            match sub.kind.as_str() {
+                "mihomo" => Ok((config::build(&body, &s, &params)?, None)),
+                "cantabox" => {
+                    let b = config::build_cantabox(&body, &s, &params, rp)?;
+                    Ok((b.mihomo, b.relay))
+                }
+                k => Err(format!("未知订阅类型：{k}")),
+            }
+        };
+        // 中转还活着：先按它现有的端口与密码生成，内容没变就继续用它（换掉会断长连接，如每天一次的自动更新）
+        let live = if running && g.relay.as_mut().is_some_and(|r| !r.exited()) {
+            relay_params_of(&sgood)
+        } else {
+            None
+        };
+        let mut rp = live.clone().unwrap_or_else(RelayParams::fresh);
+        let (mut yaml, mut relay) = build(&rp)?;
+        let mut reuse = false;
+        if live.is_some()
+            && let Some(r) = &relay
+        {
+            if same_json(&r.singbox_json, &sgood) {
+                reuse = true;
+            } else {
+                rp = RelayParams::fresh();
+                (yaml, relay) = build(&rp)?;
+            }
+        }
+        // 需要新的中转却没有 sing-box：在动任何东西之前报错，旧配置原样继续
+        let sb_bin = match &relay {
+            Some(_) if !reuse => Some(
+                self.singbox
+                    .clone()
+                    .map_err(|e| format!("订阅含 naive/snell 节点，需要 sing-box：{e}"))?,
+            ),
+            _ => None,
+        };
         std::fs::write(&cand, yaml).map_err(|e| format!("写候选配置失败：{e}"))?;
         kernel::check(Flavor::Mihomo, &bin, &home, &cand)?;
         // 先起新 sing-box，再重载/启动 mihomo，最后停旧的：中间不会有指向空端口的节点（设计 §4）
@@ -374,7 +429,11 @@ impl Engine {
                     controller_port: rp.controller_port,
                     secret: rp.secret.clone(),
                 };
-                Some(Kernel::spawn(Flavor::SingBox, b, &sdir, &scand, &p, &slog)?)
+                let k = Kernel::spawn(Flavor::SingBox, b, &sdir, &scand, &p, &slog)?;
+                // 记下新起的：此刻被杀，重启时才不会留下没人管的 sing-box
+                g.relay_spare = Some(k.proc_ref());
+                self.persist_run(g);
+                Some(k)
             }
             _ => None,
         };
@@ -386,6 +445,8 @@ impl Engine {
         if running {
             if let Err(e) = g.kernel.as_ref().unwrap().api.reload(&cand) {
                 stop(new_relay);
+                g.relay_spare = None;
+                self.persist_run(g);
                 return Err(e);
             }
         } else {
@@ -397,19 +458,30 @@ impl Engine {
                 }
                 Err(e) => {
                     stop(new_relay);
+                    g.relay_spare = None;
+                    self.persist_run(g);
                     return Err(e);
                 }
             }
         }
-        stop(g.relay.take());
-        g.relay = new_relay;
-        g.compat = relay.as_ref().map(|r| r.summary.clone());
+        if !reuse {
+            let old = g.relay.take();
+            g.relay = new_relay;
+            g.compat = relay.as_ref().map(|r| r.summary.clone());
+            // 旧的先记作“换到一半”再停：这中间被杀，重启时整体重来而不是留下孤儿
+            g.relay_spare = old.as_ref().map(Kernel::proc_ref);
+            self.persist_run(g);
+            stop(old);
+        }
+        g.relay_spare = None;
         std::fs::rename(&cand, &good).map_err(|e| format!("保存可用配置失败：{e}"))?;
         // 可用配置是一对：good.yaml 与 good.json，回退时要一起恢复
-        if relay.is_some() {
-            std::fs::rename(&scand, &sgood).map_err(|e| format!("保存可用配置失败：{e}"))?;
-        } else {
-            let _ = std::fs::remove_file(&sgood);
+        if !reuse {
+            if relay.is_some() {
+                std::fs::rename(&scand, &sgood).map_err(|e| format!("保存可用配置失败：{e}"))?;
+            } else {
+                let _ = std::fs::remove_file(&sgood);
+            }
         }
         self.after_start(g, &s);
         Ok(())
@@ -858,6 +930,16 @@ mod tests {
         s.read_exact(&mut r).is_ok() && r == [1, 0]
     }
 
+    /// 只提供“无认证”方法：中转必须回 05 FF（无可接受的方法）
+    fn socks_no_auth_refused(port: u16) -> bool {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut b = [0u8; 2];
+        s.read_exact(&mut b).is_ok() && b == [5, 0xff]
+    }
+
     /// 从 good.json 读出中转的端口与密码
     fn relay_creds(t: &T) -> (u16, String) {
         let v: serde_json::Value = serde_json::from_str(
@@ -908,6 +990,10 @@ mod tests {
         assert!(socks_auth(port, "n0", &pw), "正确的用户名密码应通过");
         assert!(!socks_auth(port, "n9", &pw), "未知用户名必须被拒");
         assert!(!socks_auth(port, "n0", "wrong"), "错误密码必须被拒");
+        assert!(
+            socks_no_auth_refused(port),
+            "无认证必须被拒（05 01 00 → 05 FF）"
+        );
     }
 
     fn kill9(pid: u32) {
@@ -1115,8 +1201,10 @@ mod tests {
     #[test]
     fn relay_swapped_on_update_and_stopped_on_switch() {
         let Some(t) = t2() else { return };
-        let (url, _) = serve(SUPERSET);
+        let (url, body) = serve(SUPERSET);
         let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        // 节点内容变了才会换 sing-box
+        *body.lock().unwrap() = SUPERSET.replace("password: p}", "password: p2}");
         let (old_sb, old_mh) = (
             relay_pid(&t).unwrap(),
             t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid(),
@@ -1147,6 +1235,70 @@ mod tests {
         assert!(relay_pid(&t).is_none());
         assert_eq!(t.eng.status().compat, None);
         assert!(!t.store.singbox_dir().join("good.json").exists());
+    }
+
+    #[test]
+    fn unchanged_relay_is_kept_on_update() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (sb, mh) = (relay_pid(&t).unwrap(), mihomo_pid(&t.eng));
+        let (port, pw) = relay_creds(&t);
+        t.eng.update_sub(&id).unwrap();
+        assert_eq!(
+            relay_pid(&t).unwrap(),
+            sb,
+            "内容没变就不该换 sing-box（会断长连接）"
+        );
+        assert_eq!(mihomo_pid(&t.eng), mh);
+        assert_eq!(relay_creds(&t), (port, pw.clone()));
+        assert!(socks_auth(port, "n0", &pw));
+        assert_eq!(t.eng.status().compat.as_deref(), Some("naive ×1"));
+        assert!(t.store.singbox_dir().join("good.json").exists());
+    }
+
+    #[test]
+    fn restart_during_swap_cleans_everything() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (mh, sb) = (mihomo_pid(&t.eng), relay_pid(&t).unwrap());
+        // 模拟托盘在“新 sing-box 已起、mihomo 还没切过去”时被杀：run.json 里记着换到一半的那个
+        let r = crate::relay::RelayParams::fresh();
+        let mut root = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(SUPERSET).unwrap();
+        let relay = crate::relay::split(root.as_mapping_mut().unwrap(), &r)
+            .unwrap()
+            .unwrap();
+        let dir = t.store.singbox_dir();
+        let cfg = dir.join("spare.json");
+        std::fs::write(&cfg, relay.singbox_json).unwrap();
+        let spare = Kernel::spawn(
+            Flavor::SingBox,
+            &test_singbox().unwrap(),
+            &dir,
+            &cfg,
+            &RunParams {
+                controller_port: r.controller_port,
+                secret: r.secret.clone(),
+            },
+            &dir.join("spare.log"),
+        )
+        .unwrap();
+        let mut info = t.store.load_run().unwrap();
+        info.relay_spare = Some(spare.proc_ref());
+        t.store.save_run(&info).unwrap();
+        let spare_ref = spare.proc_ref();
+        std::mem::forget(spare);
+        let e2 = engine_on(&t.store, &t.bin, &t.calls);
+        e2.start().unwrap();
+        assert!(
+            Kernel::adopt(&spare_ref).is_none(),
+            "换到一半的 sing-box 应被停掉"
+        );
+        assert_ne!(mihomo_pid(&e2), mh, "状态不明时不接管，整体重来");
+        assert_ne!(e2.inner.lock().unwrap().relay.as_ref().unwrap().pid(), sb);
+        assert!(e2.status().running);
+        e2.shutdown();
     }
 
     #[test]
@@ -1323,6 +1475,7 @@ mod tests {
                 proxy_applied: true,
                 relay: None,
                 compat: None,
+                relay_spare: None,
             })
             .unwrap();
         t.eng.start().unwrap();

@@ -5,6 +5,7 @@ use serde_json::{Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
 
 /// 每次应用配置时重新生成：端口与密码每次启动随机，本机其他程序用不了（§6）
+#[derive(Clone)]
 pub struct RelayParams {
     pub port: u16,
     pub password: String,

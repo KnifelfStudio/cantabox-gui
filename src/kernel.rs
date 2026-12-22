@@ -95,7 +95,14 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
     let mut cmd = Command::new(bin);
     match f {
         Flavor::Mihomo => cmd.arg("-t").arg("-d").arg(home).arg("-f").arg(config),
-        Flavor::SingBox => cmd.arg("check").arg("-c").arg(config).arg("-D").arg(home),
+        // --disable-color：sing-box 即使输出被管道接走也带 ANSI 颜色码，会混进窗口里的错误文案与日志
+        Flavor::SingBox => cmd
+            .arg("--disable-color")
+            .arg("check")
+            .arg("-c")
+            .arg(config)
+            .arg("-D")
+            .arg(home),
     };
     let out = quiet(&mut cmd)
         .output()
@@ -111,6 +118,8 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
     Err(format!("{} 配置自检失败：{}", f.label(), tail(&text, 3)))
 }
 
+/// ponytail: 先绑 0 端口再释放，到真正监听之间可能被别的程序（或本次 apply 里另一个 free_port）占走；
+/// 后果只是这次 apply 报错、60 秒后重试。要根治就让内核自己选端口并回读，或失败时换端口重试一次。
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -230,7 +239,13 @@ impl Kernel {
         let mut cmd = Command::new(bin);
         match f {
             Flavor::Mihomo => cmd.arg("-d").arg(home).arg("-f").arg(config),
-            Flavor::SingBox => cmd.arg("run").arg("-c").arg(config).arg("-D").arg(home),
+            Flavor::SingBox => cmd
+                .arg("--disable-color")
+                .arg("run")
+                .arg("-c")
+                .arg(config)
+                .arg("-D")
+                .arg(home),
         };
         cmd.stdin(Stdio::null()).stdout(logf()?).stderr(logf()?);
         let child = quiet(&mut cmd)
@@ -498,7 +513,8 @@ mod tests {
         assert!(!k.api.alive());
         let bad = home.join("bad.json");
         std::fs::write(&bad, r#"{"outbounds":[{"type":"nope"}]}"#).unwrap();
-        assert!(check(Flavor::SingBox, &b, home, &bad).is_err());
+        let e = check(Flavor::SingBox, &b, home, &bad).unwrap_err();
+        assert!(!e.contains('\x1b'), "报错里不能带 ANSI 颜色码：{e:?}");
     }
 
     #[test]

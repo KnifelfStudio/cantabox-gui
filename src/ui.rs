@@ -109,7 +109,11 @@ fn status_text(st: &crate::engine::Status) -> String {
                 .compat
                 .as_ref()
                 .map_or(String::new(), |c| format!(" · 兼容模式（{c}）"));
-            format!("内核运行中 · 混合端口 {}{compat}", st.mixed_port)
+            // 内核在跑但上一次应用失败（如后台重启中转失败）：别让界面看起来一切正常
+            let err = st.error.as_ref().map_or(String::new(), |e| {
+                format!(" · 上次应用失败：{}", e.lines().next().unwrap_or(""))
+            });
+            format!("内核运行中 · 混合端口 {}{compat}{err}", st.mixed_port)
         }
         (false, Some(e)) => format!("内核未运行：{e}"),
         (false, None) => "内核未运行".into(),
@@ -338,6 +342,11 @@ mod tests {
         assert!(status_text(&st).contains("兼容模式（naive ×1）"));
         st.compat = None;
         assert!(!status_text(&st).contains("兼容模式"));
+        st.error = Some("sing-box 启动失败".into());
+        assert!(
+            status_text(&st).contains("上次应用失败：sing-box 启动失败"),
+            "内核在跑时后台出的错也要看得到"
+        );
     }
 
     #[test]

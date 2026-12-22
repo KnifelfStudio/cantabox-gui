@@ -99,6 +99,10 @@ pub struct RunInfo {
     /// 兼容模式汇总文本，接管后还原界面标记用
     #[serde(default)]
     pub compat: Option<String>,
+    /// 换 sing-box 的过程中（新的已起、mihomo 还没切过去）记下新起的那个。托盘此时被杀，
+    /// 重启时无法判断 mihomo 到底指向哪个，所以不接管、停掉它、整体重来
+    #[serde(default)]
+    pub relay_spare: Option<ProcRef>,
 }
 
 #[derive(Clone)]
@@ -298,6 +302,7 @@ mod tests {
             proxy_applied: true,
             relay: None,
             compat: None,
+            relay_spare: None,
         })
         .unwrap();
         assert_eq!(s.load_run().unwrap().port, 9);

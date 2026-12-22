@@ -11,7 +11,7 @@
 
 ## 已验证（macOS）
 
-- `cargo test`：79 个通过，另有 1 个 `#[ignore]`；`cargo clippy --all-targets` 无警告；`cargo fmt --check` 通过。需要内核的测试找不到二进制就跳过。
+- `cargo test`：81 个通过，另有 1 个 `#[ignore]`；`cargo clippy --all-targets` 无警告；`cargo fmt --check` 通过。需要内核的测试找不到二进制就跳过。
 - 单测覆盖：中转表每一行、naive/snell 字段对应、`udp: true`、`dialer-proxy` 报错、DNS 选择、版本检查；引擎里 sing-box 缺失/自检失败时旧配置继续、中转端口上正确用户名通过而未知用户名与错误密码被拒、更新时换 sing-box 而 mihomo 不重启、切到普通订阅后 sing-box 停掉、托盘被杀后双接管、中转已死时不接管、看护只重起中转、`shutdown` 停两个、`good.json` 0600、`Status` 不含中转密码、窗口拿不到本地路径。
 - 真实服务器端到端（发布版，隔离 HOME，本地文件订阅，`local.env` 里的 naive 与 snell 服务器）：
   - 状态汇总为 `naive ×1`（snell 服务器是 v6，带 `userkey` 留在 mihomo，符合表）；
@@ -42,11 +42,13 @@
 - `Relay.count` 目前只有测试读。
 - 非 TUN 下不加 `PROCESS-NAME,sing-box,DIRECT` 兜底规则，第三阶段开 TUN 时再加。
 
-## 审查遗留的小问题（未处理）
+## 审查遗留的小问题（已处理）
 
-- 后台中转重启失败时，窗口仍显示“内核运行中 · 兼容模式”，错误只在内核没在跑时显示。
-- sing-box 的 `check`/`run` 输出带 ANSI 颜色码，会进入窗口错误文案与 `singbox.log`（加 `--disable-color`）。
-- 缺“无密码”这一条中转鉴权测试（手工验证过）。
-- `free_port` 先绑再放，存在端口竞态；失败只是一次 apply 报错、60 秒后重试。
-- 托盘恰在“起了新 sing-box”与“写 `run.json`”之间被杀，新 sing-box 会成为孤儿。
-- 每次 apply（含每 24 小时的自动更新）都会换掉 sing-box，长连接会断；内容不变时可以保留旧的。
+- 内核在跑但上一次应用失败（如后台重启中转失败）时，窗口与托盘菜单都会显示错误，不再只显示“运行中”。
+- sing-box 的 `check`/`run` 加了 `--disable-color`，错误文案与 `singbox.log` 里不再有 ANSI 颜色码。
+- 补了“无认证（`05 01 00` → `05 FF`）被拒”的中转鉴权测试。
+- `free_port` 的端口竞态没有根治，留了 `// ponytail:` 注释，写明后果（一次 apply 报错、60 秒后重试）与升级路径（让内核自己选端口并回读，或失败时换端口重试一次）。
+- 换 sing-box 的过程中托盘被杀：`run.json` 增加 `relay_spare`，记录换到一半的那个；重启时看到它就停掉它、不接管、整体重来，不再留下没人管的 sing-box。
+- 订阅内容没变时（含每 24 小时的自动更新）沿用现有的 sing-box：按它现有的端口与密码生成配置，与 `good.json` 比较，相同就只重载 mihomo，长连接不断。
+
+这几处改动之后没有重跑真实服务器的端到端，由带真实内核的单测覆盖。
