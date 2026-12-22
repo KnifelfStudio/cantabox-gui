@@ -9,14 +9,15 @@
 - **Slint 可以继续用（macOS 上）**：关窗后托盘进程 14 MB（目标 ≤ 50），开窗后窗口进程 38 MB（目标 ≤ 150）；用软件渲染，GPU 渲染要 108 MB。
 - 托盘 + 窗口双进程、单实例、关窗即退出、窗口被杀后能重开、macOS 托盘不占 Dock 都已实现并实测。
 - 兼容模式的链路本身是通的：sing-box 本地 socks + 用户名选出站 → naive / snell（按 §4 映射成 `version: 4`）都能连上真实服务器，错误密码和无认证被拒；mihomo 对 snell v5 + `userkey` 确实报错，与 §6 表一致。
-- §6 第 1 点（回环）、Snell v6、naive 的鉴权都已用真实服务器验证；第 3 点（fake-ip 下的 DNS）对 naive 没有复现；第 2 点（UDP）待重跑。
+- §6 第 1 点（回环）、Snell v6、naive 的鉴权都已用真实服务器验证；第 3 点（fake-ip 下的 DNS）对 naive 没有复现；第 2 点（UDP）也已验证，但要把中转节点改成 `udp: true`，旧的 `udp: false` 设计在规则模式下会泄漏。
 
 **待办（已按此更新 §2、§6，其余设计不变）**
 
 1. TUN 相关三点（回环、UDP 不泄漏、fake-ip 下的 DNS）：需要你退出 Clash Verge 后运行 `sudo spikes/relay/run.py <case>`，六个 case 见 §4。
 2. Snell v6：现有服务器是 v5，需要一个 v6 服务器。
 3. 拼音输入法与粘贴：需要人手在窗口输入框里试（§3 清单）。
-3. Windows、Linux 的内存与中文显示。
+2. Windows、Linux 的内存与中文显示。
+3. 本报告只在 macOS 上验证；Windows 与 Linux 上的回环、UDP、TUN 行为要在第三阶段随服务一起验证。
 
 ## 1. 内存（macOS，footprint，单位 MB）
 
@@ -74,10 +75,10 @@
 | `loop-global` | PASS | 全局模式、不带 PROCESS-NAME 规则：同上。说明仅靠 sing-box 的 `auto_detect_interface` 就足以避免回环（§6 第 1 点成立），PROCESS-NAME 兜底不是必须的，可保留 |
 | `tun-dns-system` | PASS | TUN + fake-ip，sing-box 不配显式 DNS，**naive 照样连得上**。所以 §6 第 3 点对 naive 出站没有复现（naive 内置 Chromium 网络栈，域名可能是它自己解析的）；snell 出站由 sing-box 自己解析，没测。结论：中转配置仍写显式 DNS（成本低，且覆盖 snell/其他由 sing-box 解析的出站），但不再把它当成"没有就连不上"的硬依赖 |
 | `udp-off-rule`（旧设计：mihomo 节点 `udp: false`，规则模式） | **FAIL：真实 IP 泄漏** | 物理网卡 `en1` 上抓到发往 223.5.5.5 的 UDP，即 mihomo 在规则模式下跳过不支持 UDP 的节点、落到 DIRECT。§2 的"失败"条件被触发，**这个设计不能用** |
-| `udp-off`、`udp-off-rule`（新设计：mihomo `udp: true`，sing-box 不开 UoT） | **不泄漏**；"应答"判断待重跑 | 两种模式下日志都显示该 UDP 流到了 sing-box 并被拒：`router: UDP is not supported by outbound: n3`，物理网卡上 0 个发往 223.5.5.5 的包（抓包器确实在收包：4377、172 个）。脚本当时把 macOS `dig` 超时时打印的提示行（退出码 9）误判成"有应答"，所以 case 被判 FAIL，实为脚本错误，已改成看退出码 |
-| `udp-on` | **待重跑** | 之前的 PASS 同样用了错误的应答判断，不作数；日志里只能确认该 UDP 流经 sing-box，无直连包 |
+| `udp-off`、`udp-off-rule`（新设计：mihomo `udp: true`，sing-box 不开 UoT） | PASS（重跑，2026-12-22） | 两种模式下日志都显示该 UDP 流到了 sing-box 并被拒：`router: UDP is not supported by outbound: n3`，物理网卡上 0 个发往 223.5.5.5 的包（抓包器确实在收包：4377、172 个）。脚本当时把 macOS `dig` 超时时打印的提示行（退出码 9）误判成"有应答"，所以 case 被判 FAIL，实为脚本错误，已改成看退出码 |
+| `udp-on`（mihomo `udp: true` + naive `udp_over_tcp`） | PASS（重跑，2026-12-22） | dig 有应答，物理网卡无直连包。UDP-over-TCP 可用（服务端需是 sing-box）。注：首次运行的 PASS 用了错误的应答判断，不作数，此为修正后重跑 |
 
-**设计结论**：mihomo 侧的中转节点**一律写 `udp: true`**，让 UDP 一律送到 sing-box；naive 没开 `udp-over-tcp` 时由 sing-box 拒绝（`router: UDP is not supported by outbound`，全局模式下已有 118 条这样的日志为证），应用拿到的是失败而不是直连。§6 第 2 点与 §6 工作方式里的"`udp: false`"据此改写。**还需重跑**（应答判断已修）：`sudo ./run.py udp-on`、`udp-off`、`udp-off-rule`。
+**设计结论**：mihomo 侧的中转节点**一律写 `udp: true`**，让 UDP 一律送到 sing-box；naive 没开 `udp-over-tcp` 时由 sing-box 拒绝（`router: UDP is not supported by outbound`，全局模式下已有 118 条这样的日志为证），应用拿到的是失败而不是直连。§6 第 2 点与 §6 工作方式里的"`udp: false`"据此改写。**已重跑验证**（2026-12-22）：`udp-on` 有应答、`udp-off` 与 `udp-off-rule` 无应答，三者物理网卡上都没有直连的 UDP。
 
 顺带的证据：`tun-dns-system` 那次 sing-box 日志里有 118 条 `router: UDP is not supported by outbound: n3`，即全局模式下 mihomo 即使写了 `udp: false` 也把应用的 UDP 送到了中转节点，是 sing-box 拒掉的。也就是说"naive 出站不开 UDP-over-TCP 时 UDP 在 sing-box 这一层失败"成立，全局模式失败时是关闭的、不会直连。规则模式（`udp-off-rule`）仍要验证。
 

@@ -160,7 +160,7 @@ proxies:
 **必须验证的三点 [验]**
 
 1. **回环**：mihomo 开着 TUN 时，sing-box 发往服务器的流量不能又被 TUN 抓回来。主要手段是 sing-box 的 `auto_detect_interface`（出站绑定物理网卡）。另在 mihomo 规则最前面加 `PROCESS-NAME,sing-box,DIRECT` 兜底，但全局模式不看规则，不能只靠它。**已验证**（2026-12-22，macOS）：规则模式与全局模式下，只靠 `auto_detect_interface` 就没有回环。
-2. **UDP**：naive 默认不转发 UDP。**实测**（2026-12-22，macOS）：mihomo 规则模式下，`udp: false` 的节点会被 UDP 流量跳过、落到 DIRECT，真实 IP 泄漏，所以不能用 `udp: false`。改为中转节点一律写 `udp: true`，让 UDP 一律交给 sing-box：没开 `udp-over-tcp` 的 naive 出站会拒绝它（失败而非直连），开了的可以转发（已验证能通且不直连）。「失败而非直连」在新设计下的两种模式仍待重跑确认。
+2. **UDP**：naive 默认不转发 UDP。**实测**（2026-12-22，macOS）：mihomo 规则模式下，`udp: false` 的节点会被 UDP 流量跳过、落到 DIRECT，真实 IP 泄漏，所以不能用 `udp: false`。改为中转节点一律写 `udp: true`，让 UDP 一律交给 sing-box：没开 `udp-over-tcp` 的 naive 出站会拒绝它（失败而非直连），开了的可以转发（已验证能通且不直连）。新设计在规则与全局两种模式下均已验证：UDP 失败而不直连，开了 `udp-over-tcp` 的能通。
 3. **域名解析**：开 TUN 且用 fake-ip 时（CantaBox 的 Clash 订阅就是），sing-box 如果用系统 DNS 解析服务器域名，会拿到 mihomo 的假地址，再绑到物理网卡就连不上。所以中转配置要显式指定 DNS 服务器（取配置里 `proxy-server-nameserver`、`default-nameserver` 中第一个 IP 形式的，都没有就用 `223.5.5.5`），并设为 `route.default_domain_resolver`，查询同样走物理网卡。**实测**（2026-12-22，macOS）：naive 出站在没有显式 DNS 时也连得上（它内置的网络栈自己解析），所以这条对 naive 没有复现；对由 sing-box 解析域名的出站（如 snell）未测，保留显式 DNS。
 
 **内核看护**：定时器发现时间跳变（说明系统刚唤醒）或进程退出时，检查控制接口是否响应，不响应就重启内核。
