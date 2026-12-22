@@ -10,7 +10,7 @@ pub struct RunParams {
     pub secret: String,
 }
 
-/// 订阅不得带进来的字段：额外监听端口、外部界面目录、Unix 控制套接字、本机代理认证等
+/// 订阅不得带进来的字段：额外监听端口与入站、外部界面目录、Unix 控制套接字、本机代理认证等
 pub(crate) const STRIPPED: &[&str] = &[
     "port",
     "socks-port",
@@ -24,6 +24,11 @@ pub(crate) const STRIPPED: &[&str] = &[
     "external-controller-cors",
     "secret",
     "authentication",
+    // 通用入站监听：监听地址由订阅自己定，远程订阅方能在用户态开出无认证的 0.0.0.0 监听；
+    // 本机入口只有客户端自己的 mixed-port（设计 §4：监听面归客户端，订阅不可信）。
+    // 代价：靠订阅自带 listeners 的人会失去它们，桌面客户端可以接受
+    "listeners",
+    "tunnels",
     // mihomo 1.19.35 仍有的内置服务端：按配置里的地址开监听，不受 `bind-address`/`allow-lan` 约束，
     // root 下还能绑特权端口（3a 设计 §5 实测）
     "ss-config",
@@ -434,29 +439,36 @@ mod tests {
         assert_eq!(out["log-level"], "warning");
     }
 
-    /// mihomo 1.19.35 的 `ss-config`、`vmess-config`、`tuic-server` 按配置里的地址开监听，不受 `bind-address` 约束
+    /// 这些字段都按订阅选的地址开监听，不受 `bind-address`/`allow-lan` 约束：
+    /// `ss-config`、`vmess-config`、`tuic-server`（mihomo 1.19.35 实测）与通用的 `listeners`、`tunnels`
     #[test]
     fn drops_extra_listener_keys() {
-        let input = "ss-config: ss://aes-128-gcm:p@0.0.0.0:80\nvmess-config: x\ntuic-server: {enable: true, listen: '0.0.0.0:443'}\nproxies: []\n";
+        let input = "ss-config: ss://aes-128-gcm:p@0.0.0.0:80\nvmess-config: x\ntuic-server: {enable: true, listen: '0.0.0.0:443'}\nlisteners: [{name: l, type: mixed, listen: 0.0.0.0, port: 7000}]\ntunnels: ['tcp,0.0.0.0:7001,1.1.1.1:53,DIRECT']\nproxies: []\n";
         let out = built(input, &Settings::default());
-        for k in ["ss-config", "vmess-config", "tuic-server"] {
+        for k in [
+            "ss-config",
+            "vmess-config",
+            "tuic-server",
+            "listeners",
+            "tunnels",
+        ] {
             assert!(out.get(k).is_none(), "{k} 应被删除");
         }
+        assert!(out.get("proxies").is_some(), "其他键不受影响");
     }
 
     /// 合并键 `<<` 不展开的话，被删掉的字段会由内核（Go 的 YAML 解析）从合并块里带回来
     #[test]
     fn merge_keys_cannot_bring_back_stripped_fields() {
-        let input = "a: &a {socks-port: 9, listeners: [{name: l, type: mixed, port: 80}], ss-config: 'ss://x@0.0.0.0:80'}\n<<: *a\nproxies: []\n";
+        let input = "a: &a {x-keep: 1, socks-port: 9, listeners: [{name: l, type: mixed, port: 80}], tunnels: ['tcp,0.0.0.0:7001,1.1.1.1:53,DIRECT'], ss-config: 'ss://x@0.0.0.0:80'}\n<<: *a\nproxies: []\n";
         let text = build(input, &Settings::default(), &params()).unwrap();
         assert!(!text.contains("<<"), "{text}");
         let out: Value = serde_yaml_ng::from_str(&text).unwrap();
-        for k in ["socks-port", "ss-config"] {
+        for k in ["socks-port", "listeners", "tunnels", "ss-config"] {
             assert!(out.get(k).is_none(), "{k}");
         }
-        // `listeners` 不在 STRIPPED 里（用户态下是用户自己的监听，只有服务 `harden` 才删）：
-        // 它出现在顶层而不是 `<<` 块里，说明合并确实展开了
-        assert!(out["listeners"].is_sequence());
+        // 合并确实展开了：合并块里无害的键现在在顶层
+        assert_eq!(out["x-keep"], 1);
         // 嵌套合并展开后会剩下 `<<`，拒绝而不是放过
         let e = build(
             "a: &a {<<: {socks-port: 9}}\n<<: *a\nproxies: []",

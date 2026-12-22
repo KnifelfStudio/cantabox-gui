@@ -51,7 +51,7 @@ fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
     expand_merge(&mut v)?;
     let m = v.as_mapping_mut().ok_or("配置顶层不是映射")?;
 
-    for k in STRIPPED.iter().chain(&["listeners", "tunnels"]) {
+    for k in STRIPPED {
         m.remove(*k);
     }
     if let Some(p) = m.get("mixed-port") {
@@ -397,9 +397,12 @@ proxies: []
         assert!(!text.contains("<<"), "{text}");
 
         // 顶层合并键带 listeners
-        let out =
-            hm("a: &a {listeners: [{name: l, type: mixed, port: 80}], socks-port: 2}\n<<: *a\n");
-        assert!(out.get("listeners").is_none() && out.get("socks-port").is_none());
+        let out = hm(
+            "a: &a {listeners: [{name: l, type: mixed, port: 80}], tunnels: [x], socks-port: 2}\n<<: *a\n",
+        );
+        for k in ["listeners", "tunnels", "socks-port"] {
+            assert!(out.get(k).is_none(), "{k}");
+        }
         // 合并源里再套一层合并键：apply_merge 不会递归展开，必须拒绝而不是放过
         let e = hm_err("a: &a {<<: {listeners: [1]}}\n<<: *a\n");
         assert!(e.contains("<<") || e.contains("合并"), "{e}");
