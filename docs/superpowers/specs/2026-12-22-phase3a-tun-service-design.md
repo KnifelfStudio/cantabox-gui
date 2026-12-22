@@ -22,7 +22,7 @@
 **非目标**
 
 - Linux、Windows（3b）。签名与公证（第六阶段）。
-- 多用户机器：服务、套接字、plist 全机唯一，只属于安装它的那个用户。`Hello` 返回安装者 uid，与当前用户不符时托盘显示“服务属于其他用户”，不提供接管，也不允许重装抢走。
+- 多用户机器：服务、套接字、plist 全机唯一，只属于安装它的那个用户。套接字属于安装者且 0600，其他用户连接时被系统拒绝（`PermissionDenied`），托盘据此显示“服务属于其他用户”，不提供接管，也不允许重装抢走。
 - 完整设置页（第四阶段）。本阶段入口只有托盘菜单。
 - 服务端代理控制接口、过滤写操作（见 §6 残余风险；第四阶段随窗口一起评估）。
 - 内核更新流程（第五阶段）。现在换内核 = 重新安装服务。
@@ -59,8 +59,8 @@
 
 | 项 | 值 |
 |---|---|
-| 服务目录 | `/Library/Application Support/CantaBox/`，root:wheel 0755，里面 `cantabox-gui`、`mihomo`、`sing-box`（0755）；`mihomo/`、`singbox/` 是内核家目录（0700，放配置、缓存、日志） |
-| plist | `/Library/LaunchDaemons/io.cantabox.gui.service.plist`，`ProgramArguments` 为 `<目录>/cantabox-gui service --owner-uid <uid>`，`RunAtLoad` + `KeepAlive`，stderr 写 `/var/log/cantabox-gui-service.log` |
+| 服务目录 | `/Library/Application Support/CantaBox/`，root:wheel 0755，`bin/` 下放 `cantabox-gui`、`mihomo`、`sing-box`（0755）；`mihomo/`、`singbox/` 是内核家目录（0700，放配置、缓存、日志；与同名二进制分开放） |
+| plist | `/Library/LaunchDaemons/io.cantabox.gui.service.plist`，`ProgramArguments` 为 `<目录>/bin/cantabox-gui service --owner-uid <uid>`，`RunAtLoad` + `KeepAlive`，stderr 写 `/var/log/cantabox-gui-service.log` |
 | 套接字 | `/var/run/cantabox-gui.sock`，服务创建后 chown 给安装者、0600；连接后再用 `peer_creds().euid()` 核对（interprocess 已有，不加依赖） |
 | 常驻 | 空闲时只占几 MB；不做 launchd 按需启动（要额外 FFI） |
 
@@ -82,6 +82,7 @@
 | `Stop` | 停内核 |
 | `Status` | 在跑与否、种类、pid、控制端口（不含密钥） |
 
+- 请求行超过 64 MiB 直接断开 **[提]**（root 进程不能被同用户程序灌爆内存）；同一时刻只处理一个请求。
 - 内核只会是服务目录里的二进制，由服务自己 `spawn`，`env_clear` 后只设 `HOME`。
 - 控制端口与混合端口必须 ≥ 1024（root 能绑特权端口）。
 - 服务只管一个内核；`Start` 先停旧再起新。服务崩溃时 launchd 会连子进程一起清掉，托盘的看护发现内核没了就重新 `Start`，服务本身不拉起内核。
