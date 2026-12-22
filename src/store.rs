@@ -78,6 +78,14 @@ pub struct SubMeta {
     pub selected: BTreeMap<String, String>,
 }
 
+/// 一个由我们起的内核进程：pid 与控制接口（接管时凭随机密钥确认就是它）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ProcRef {
+    pub pid: u32,
+    pub port: u16,
+    pub secret: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RunInfo {
     pub pid: u32,
@@ -85,6 +93,12 @@ pub struct RunInfo {
     pub secret: String,
     /// 我们是否设置过系统代理：托盘崩溃后下次启动据此恢复
     pub proxy_applied: bool,
+    /// 兼容模式下的 sing-box 中转进程（设计 §6）
+    #[serde(default)]
+    pub relay: Option<ProcRef>,
+    /// 兼容模式汇总文本，接管后还原界面标记用
+    #[serde(default)]
+    pub compat: Option<String>,
 }
 
 #[derive(Clone)]
@@ -93,7 +107,7 @@ pub struct Store {
 }
 
 /// 原子写：先写临时文件再改名；含订阅地址或密钥的文件 Unix 下 0600。
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
@@ -162,6 +176,12 @@ impl Store {
 
     pub fn mihomo_dir(&self) -> PathBuf {
         let d = self.dir.join("mihomo");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    pub fn singbox_dir(&self) -> PathBuf {
+        let d = self.dir.join("singbox");
         let _ = std::fs::create_dir_all(&d);
         d
     }
@@ -276,9 +296,18 @@ mod tests {
             port: 9,
             secret: "s".into(),
             proxy_applied: true,
+            relay: None,
+            compat: None,
         })
         .unwrap();
         assert_eq!(s.load_run().unwrap().port, 9);
+        // 旧 run.json 没有 relay/compat 字段也能读
+        std::fs::write(
+            s.dir().join("run.json"),
+            r#"{"pid":1,"port":2,"secret":"x","proxy_applied":false}"#,
+        )
+        .unwrap();
+        assert!(s.load_run().unwrap().relay.is_none());
         s.clear_run();
         assert!(s.load_run().is_none());
     }

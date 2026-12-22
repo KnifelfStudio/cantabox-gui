@@ -1,7 +1,7 @@
 //! 托盘进程的核心：订阅库、内核进程、系统代理的唯一所有者（设计 §4 处理流程、§7）。
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为 good.yaml。
 use crate::config::{self, RunParams};
-use crate::kernel::{self, Kernel};
+use crate::kernel::{self, Flavor, Kernel};
 use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex};
 use crate::subscription;
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ fn now() -> u64 {
 
 impl Engine {
     pub fn new(store: Store) -> Arc<Engine> {
-        let bin = kernel::find_binary(&store);
+        let bin = kernel::find_binary(Flavor::Mihomo, &store);
         Self::with(store, bin, Box::new(crate::sysproxy::set))
     }
 
@@ -114,12 +114,16 @@ impl Engine {
                 port: p.controller_port,
                 secret: p.secret.clone(),
                 proxy_applied: g.proxy_applied,
+                relay: None,
+                compat: None,
             },
             _ if g.proxy_applied => RunInfo {
                 pid: 0,
                 port: 0,
                 secret: String::new(),
                 proxy_applied: true,
+                relay: None,
+                compat: None,
             },
             _ => return self.store.clear_run(),
         };
@@ -158,7 +162,11 @@ impl Engine {
         let s = self.store.load_settings();
         if let Some(info) = self.store.load_run() {
             g.proxy_applied = info.proxy_applied;
-            if let Some(k) = Kernel::adopt(&info) {
+            if let Some(k) = Kernel::adopt(&crate::store::ProcRef {
+                pid: info.pid,
+                port: info.port,
+                secret: info.secret.clone(),
+            }) {
                 g.params = Some(RunParams {
                     controller_port: info.port,
                     secret: info.secret,
@@ -228,12 +236,12 @@ impl Engine {
         );
         std::fs::write(&cand, config::build(&body, &s, &params)?)
             .map_err(|e| format!("写候选配置失败：{e}"))?;
-        kernel::check(&bin, &home, &cand)?;
+        kernel::check(Flavor::Mihomo, &bin, &home, &cand)?;
         if running {
             g.kernel.as_ref().unwrap().api.reload(&cand)?;
         } else {
             let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断；日志页（第四阶段）再做轮转
-            match Kernel::spawn(&bin, &home, &cand, &params, &log) {
+            match Kernel::spawn(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
                 Ok(k) => {
                     g.kernel = Some(k);
                     g.params = Some(params);
@@ -241,7 +249,8 @@ impl Engine {
                 Err(e) => {
                     // 新配置起不来：换回上一份能用的
                     if good.exists()
-                        && let Ok(k) = Kernel::spawn(&bin, &home, &good, &params, &log)
+                        && let Ok(k) =
+                            Kernel::spawn(Flavor::Mihomo, &bin, &home, &good, &params, &log)
                     {
                         g.kernel = Some(k);
                         g.params = Some(params);
@@ -702,6 +711,8 @@ mod tests {
                 port: 0,
                 secret: String::new(),
                 proxy_applied: true,
+                relay: None,
+                compat: None,
             })
             .unwrap();
         t.eng.start().unwrap();

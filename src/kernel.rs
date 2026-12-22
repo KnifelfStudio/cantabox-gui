@@ -1,37 +1,63 @@
 //! mihomo 进程与 Clash API（设计 §4、§7）。
 use crate::config::RunParams;
-use crate::store::{RunInfo, Store};
+use crate::store::{ProcRef, Store};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const EXE: &str = if cfg!(windows) {
-    "mihomo.exe"
-} else {
-    "mihomo"
-};
+/// 内核种类：mihomo 是主内核，sing-box 只做中转（设计 §6）；二者的二进制名、自检与启动参数不同。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flavor {
+    Mihomo,
+    SingBox,
+}
+
+impl Flavor {
+    pub fn exe(self) -> &'static str {
+        match (self, cfg!(windows)) {
+            (Flavor::Mihomo, false) => "mihomo",
+            (Flavor::Mihomo, true) => "mihomo.exe",
+            (Flavor::SingBox, false) => "sing-box",
+            (Flavor::SingBox, true) => "sing-box.exe",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Flavor::Mihomo => "mihomo",
+            Flavor::SingBox => "sing-box",
+        }
+    }
+    fn env_var(self) -> &'static str {
+        match self {
+            Flavor::Mihomo => "CANTABOX_MIHOMO",
+            Flavor::SingBox => "CANTABOX_SINGBOX",
+        }
+    }
+}
 
 /// ponytail: 随包附带在第六阶段，现在只靠这三处找内核
-pub fn find_binary(store: &Store) -> Result<PathBuf, String> {
+pub fn find_binary(f: Flavor, store: &Store) -> Result<PathBuf, String> {
     let mut tried = Vec::new();
-    if let Some(p) = std::env::var_os("CANTABOX_MIHOMO") {
+    if let Some(p) = std::env::var_os(f.env_var()) {
         tried.push(PathBuf::from(p));
     }
     if let Some(d) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf))
     {
-        tried.push(d.join(EXE));
+        tried.push(d.join(f.exe()));
     }
-    tried.push(store.dir().join("bin").join(EXE));
+    tried.push(store.dir().join("bin").join(f.exe()));
     tried.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
         format!(
-            "找不到 mihomo。已查找：{}（可用环境变量 CANTABOX_MIHOMO 指定）",
+            "找不到 {}。已查找：{}（可用环境变量 {} 指定）",
+            f.label(),
             tried
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
-                .join("、")
+                .join("、"),
+            f.env_var()
         )
     })
 }
@@ -64,16 +90,16 @@ fn tail(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-/// `mihomo -t`：自检失败返回输出末尾几行。
-pub fn check(bin: &Path, home: &Path, config: &Path) -> Result<(), String> {
-    let out = quiet(&mut Command::new(bin))
-        .arg("-t")
-        .arg("-d")
-        .arg(home)
-        .arg("-f")
-        .arg(config)
+/// `mihomo -t` / `sing-box check`：自检失败返回输出末尾几行。
+pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(bin);
+    match f {
+        Flavor::Mihomo => cmd.arg("-t").arg("-d").arg(home).arg("-f").arg(config),
+        Flavor::SingBox => cmd.arg("check").arg("-c").arg(config).arg("-D").arg(home),
+    };
+    let out = quiet(&mut cmd)
         .output()
-        .map_err(|e| format!("无法运行 mihomo：{e}"))?;
+        .map_err(|e| format!("无法运行 {}：{e}", f.label()))?;
     if out.status.success() {
         return Ok(());
     }
@@ -82,7 +108,7 @@ pub fn check(bin: &Path, home: &Path, config: &Path) -> Result<(), String> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    Err(format!("配置自检失败：{}", tail(&text, 3)))
+    Err(format!("{} 配置自检失败：{}", f.label(), tail(&text, 3)))
 }
 
 pub fn free_port() -> u16 {
@@ -187,6 +213,7 @@ pub struct Kernel {
 
 impl Kernel {
     pub fn spawn(
+        f: Flavor,
         bin: &Path,
         home: &Path,
         config: &Path,
@@ -201,16 +228,14 @@ impl Kernel {
                 .map_err(|e| format!("无法写内核日志：{e}"))
         };
         let mut cmd = Command::new(bin);
-        cmd.arg("-d")
-            .arg(home)
-            .arg("-f")
-            .arg(config)
-            .stdin(Stdio::null())
-            .stdout(logf()?)
-            .stderr(logf()?);
+        match f {
+            Flavor::Mihomo => cmd.arg("-d").arg(home).arg("-f").arg(config),
+            Flavor::SingBox => cmd.arg("run").arg("-c").arg(config).arg("-D").arg(home),
+        };
+        cmd.stdin(Stdio::null()).stdout(logf()?).stderr(logf()?);
         let child = quiet(&mut cmd)
             .spawn()
-            .map_err(|e| format!("无法启动 mihomo：{e}"))?;
+            .map_err(|e| format!("无法启动 {}：{e}", f.label()))?;
         let mut k = Kernel {
             api: Api {
                 port: p.controller_port,
@@ -232,22 +257,31 @@ impl Kernel {
         k.stop();
         let text = std::fs::read_to_string(log).unwrap_or_default();
         Err(format!(
-            "mihomo 启动失败（控制接口无响应）：{}",
+            "{} 启动失败（控制接口无响应）：{}",
+            f.label(),
             tail(&text, 3)
         ))
     }
 
     /// 接管上一个托盘留下的内核。密钥是随机的，API 用它应答就说明确实是我们起的那个，不必再比对路径。
-    pub fn adopt(info: &RunInfo) -> Option<Kernel> {
+    pub fn adopt(r: &ProcRef) -> Option<Kernel> {
         let api = Api {
-            port: info.port,
-            secret: info.secret.clone(),
+            port: r.port,
+            secret: r.secret.clone(),
         };
         api.alive().then_some(Kernel {
             api,
-            pid: info.pid,
+            pid: r.pid,
             child: None,
         })
+    }
+
+    pub fn proc_ref(&self) -> ProcRef {
+        ProcRef {
+            pid: self.pid,
+            port: self.api.port,
+            secret: self.api.secret.clone(),
+        }
     }
 
     pub fn pid(&self) -> u32 {
@@ -353,8 +387,8 @@ mod tests {
         let e = env();
         let bad = e.home.join("bad.yaml");
         std::fs::write(&bad, "proxies:\n  - {name: a, type: naive}\n").unwrap();
-        assert!(check(&b, &e.home, &bad).is_err());
-        assert!(check(&b, &e.home, &e.cfg).is_ok());
+        assert!(check(Flavor::Mihomo, &b, &e.home, &bad).is_err());
+        assert!(check(Flavor::Mihomo, &b, &e.home, &e.cfg).is_ok());
         assert!(version(&b).unwrap().starts_with("1."));
     }
 
@@ -362,7 +396,15 @@ mod tests {
     fn spawn_reload_stop() {
         let Some(b) = bin() else { return };
         let e = env();
-        let mut k = Kernel::spawn(&b, &e.home, &e.cfg, &e.params, &e.home.join("k.log")).unwrap();
+        let mut k = Kernel::spawn(
+            Flavor::Mihomo,
+            &b,
+            &e.home,
+            &e.cfg,
+            &e.params,
+            &e.home.join("k.log"),
+        )
+        .unwrap();
         assert!(k.api.alive());
         assert!(!k.exited());
         let cfg2 = e.home.join("c2.yaml");
@@ -384,15 +426,19 @@ mod tests {
     fn adopt_after_owner_dropped() {
         let Some(b) = bin() else { return };
         let e = env();
-        let k = Kernel::spawn(&b, &e.home, &e.cfg, &e.params, &e.home.join("k.log")).unwrap();
-        let info = crate::store::RunInfo {
-            pid: k.pid(),
-            port: e.params.controller_port,
-            secret: "sek".into(),
-            proxy_applied: false,
-        };
+        let k = Kernel::spawn(
+            Flavor::Mihomo,
+            &b,
+            &e.home,
+            &e.cfg,
+            &e.params,
+            &e.home.join("k.log"),
+        )
+        .unwrap();
+        let info = k.proc_ref();
+        assert_eq!(info.port, e.params.controller_port);
         std::mem::forget(k); // 模拟托盘被杀：内核仍在跑
-        let wrong = crate::store::RunInfo {
+        let wrong = crate::store::ProcRef {
             secret: "bad".into(),
             ..info.clone()
         };
@@ -402,5 +448,66 @@ mod tests {
         k2.stop();
         assert!(!k2.api.alive());
         assert!(k2.exited());
+    }
+
+    fn singbox() -> Option<PathBuf> {
+        let p = std::env::var_os("CANTABOX_SINGBOX")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/sing-box")
+            });
+        if p.exists() {
+            Some(p)
+        } else {
+            eprintln!("跳过：找不到 sing-box（设置 CANTABOX_SINGBOX）");
+            None
+        }
+    }
+
+    #[test]
+    fn singbox_check_and_spawn() {
+        let Some(b) = singbox() else { return };
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let params = RunParams {
+            controller_port: free_port(),
+            secret: "sek".into(),
+        };
+        let cfg = home.join("sb.json");
+        let good = format!(
+            r#"{{"log":{{"level":"warn"}},"outbounds":[{{"type":"direct","tag":"d"}}],"experimental":{{"clash_api":{{"external_controller":"127.0.0.1:{}","secret":"sek"}}}}}}"#,
+            params.controller_port
+        );
+        std::fs::write(&cfg, good).unwrap();
+        check(Flavor::SingBox, &b, home, &cfg).unwrap();
+        let mut k = Kernel::spawn(
+            Flavor::SingBox,
+            &b,
+            home,
+            &cfg,
+            &params,
+            &home.join("sb.log"),
+        )
+        .unwrap();
+        assert!(k.api.alive());
+        k.stop();
+        assert!(!k.api.alive());
+        let bad = home.join("bad.json");
+        std::fs::write(&bad, r#"{"outbounds":[{"type":"nope"}]}"#).unwrap();
+        assert!(check(Flavor::SingBox, &b, home, &bad).is_err());
+    }
+
+    #[test]
+    fn find_binary_reports_label() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        // 仅在没有任何真实 sing-box 可找时才有意义；env 指向不存在的路径，其余位置默认也没有
+        let e = find_binary(Flavor::SingBox, &store);
+        if let Err(msg) = e {
+            assert!(
+                msg.contains("sing-box") && msg.contains("CANTABOX_SINGBOX"),
+                "{msg}"
+            );
+        }
     }
 }
