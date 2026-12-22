@@ -14,6 +14,14 @@ if ENV.get("PHYS_IFACE", "auto") in ("", "auto"):  # 默认出口网卡（本机
                                        capture_output=True, text=True).stdout.strip()
 SB, MH, RUN = HERE / "bin/sing-box", HERE / "bin/mihomo", HERE / "run"
 RUN.mkdir(exist_ok=True)
+# 阶段 3a 验证：TUN 要 root 起 mihomo，但 sing-box 中转若能以普通用户跑，服务就不必托管中转。
+# RELAY_AS_USER=1 时只把 sing-box 降权成 sudo 前的用户，mihomo 仍是 root。
+RELAY_UID = RELAY_GID = None
+if os.environ.get("RELAY_AS_USER") == "1":
+    if os.geteuid() != 0 or not (os.environ.get("SUDO_UID") and os.environ.get("SUDO_GID")):
+        raise SystemExit("RELAY_AS_USER=1 需要 sudo 运行（要 root 才能降权，且需要 SUDO_UID/SUDO_GID）")
+    RELAY_UID, RELAY_GID = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    os.chown(RUN, RELAY_UID, RELAY_GID)  # run/ 可能是 root 新建的，降权后的 sing-box 要能进去
 procs = []
 CASE = "x"  # 日志文件按 case 命名，重跑别的 case 不会覆盖证据
 
@@ -29,10 +37,17 @@ def resolve(host):  # 绕开系统 DNS 与 53 端口劫持（Clash Verge 的 fak
     return json.loads(out)["Answer"][0]["data"]
 
 
-def spawn(name, argv):
-    p = subprocess.Popen(argv, stdout=open(RUN / f"{CASE}.{name}.log", "w"), stderr=subprocess.STDOUT)
+def spawn(name, argv, **kw):
+    # 日志由 root 父进程打开再交给子进程，所以降权后的 sing-box 不需要日志文件的写权限
+    p = subprocess.Popen(argv, stdout=open(RUN / f"{CASE}.{name}.log", "w"), stderr=subprocess.STDOUT, **kw)
     procs.append(p)
     return p
+
+
+def drop_to_user():  # 在子进程 exec 前执行；顺序不能换：setuid 之后就没权限改组了，附加组不清会残留 root 的 wheel/admin
+    os.setgroups([])
+    os.setgid(RELAY_GID)
+    os.setuid(RELAY_UID)
 
 
 def cleanup(*_):
@@ -101,10 +116,13 @@ def snell_out():  # §4 映射：snell 版本 4 或 5 都写成出站版本 4
 def start_sb(cfg):
     (RUN / "singbox.json").write_text(json.dumps(cfg, indent=1))
     (RUN / "singbox.json").chmod(0o600)  # 含服务器密码
+    if RELAY_UID is not None:  # 0600 的 root 文件，降权后的 sing-box 读不了
+        os.chown(RUN / "singbox.json", RELAY_UID, RELAY_GID)
     chk = subprocess.run([str(SB), "check", "-c", str(RUN / "singbox.json")], capture_output=True, text=True)
     if chk.returncode:
         raise SystemExit(f"FAIL sing-box check: {chk.stdout}{chk.stderr}")
-    spawn("singbox", [str(SB), "run", "-c", str(RUN / "singbox.json")])
+    spawn("singbox", [str(SB), "run", "-c", str(RUN / "singbox.json")],
+          preexec_fn=drop_to_user if RELAY_UID is not None else None)
     if not wait_port(cfg["inbounds"][0]["listen_port"]):
         raise SystemExit("FAIL sing-box did not listen; see run/<case>.singbox.log")
 
@@ -183,6 +201,8 @@ def tun_case(case):
         raise SystemExit(f"{case} 需要 root：sudo ./run.py {case}（并先退出 Clash Verge）")
     if subprocess.run(["pgrep", "-f", "verge-mihomo"], capture_output=True).stdout:
         raise SystemExit("检测到 Clash Verge 的 mihomo 在运行，会和 TUN 冲突：请先退出它")
+    if RELAY_UID is not None:
+        print(f"relay runs as uid {RELAY_UID}")
     udp_case = case.startswith("udp")
     baseline = curl()
     server_ip = resolve(ENV["NAIVE_HOST"])  # 必须在 TUN 起来之前解析
