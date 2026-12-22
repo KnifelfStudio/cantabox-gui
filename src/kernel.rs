@@ -803,13 +803,16 @@ mod tests {
     }
 
     /// 测试中途失败也不留下孤儿内核（服务那头的）
+    #[cfg(unix)]
     struct StopSvc(PathBuf);
+    #[cfg(unix)]
     impl Drop for StopSvc {
         fn drop(&mut self) {
             let _ = crate::service::call(&self.0, &crate::service::Req::Stop);
         }
     }
 
+    #[cfg(unix)]
     fn svc_running(socket: &Path) -> bool {
         match crate::service::call(socket, &crate::service::Req::Status).unwrap() {
             crate::service::Resp::Status { running, .. } => running,
@@ -817,6 +820,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn service_kernel_spawn_reload_stop() {
         let Some((_d, o)) = crate::service::testing::start() else {
@@ -846,6 +850,7 @@ mod tests {
         assert!(!svc_running(&o.socket));
     }
 
+    #[cfg(unix)]
     #[test]
     fn adopt_service_kernel_and_stop_via_service() {
         let Some((_d, o)) = crate::service::testing::start() else {
@@ -870,6 +875,7 @@ mod tests {
 
     /// 服务位置的内核在不在跑以服务的 Status 为准：本机控制接口一次没应答（负载高、换页）不能当成死了，
     /// 否则引擎会把好好的 root TUN 内核停掉
+    #[cfg(unix)]
     #[test]
     fn service_kernel_liveness_follows_service_status() {
         let Some((_d, o)) = crate::service::testing::start() else {
@@ -893,6 +899,7 @@ mod tests {
     }
 
     /// 服务一次只管一个内核：新内核起来后，旧句柄的 stop 不能把新的停掉
+    #[cfg(unix)]
     #[test]
     fn stale_service_handle_does_not_stop_newer_kernel() {
         let Some((_d, o)) = crate::service::testing::start() else {
@@ -913,6 +920,7 @@ mod tests {
         assert!(svc_running(&o.socket));
     }
 
+    #[cfg(unix)]
     #[test]
     fn spawn_in_service_without_service_reports_it() {
         let d = tempfile::tempdir().unwrap();
@@ -939,6 +947,7 @@ mod tests {
     }
 
     /// 协议版本不符、套接字属于别人这两种状态的文案（用假服务和 0 权限的套接字造出来）
+    #[cfg(unix)]
     #[test]
     fn spawn_in_service_reports_outdated_and_other_user() {
         use std::io::{BufRead, BufReader, Write};

@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// 协议版本：请求/应答的形状变了就加一，托盘发现不符就提示重装服务
+/// 协议版本：请求/应答的形状变了就加一，托盘发现不符就提示重装服务。
+/// `harden` 有任何改动也要加一：在跑的服务是安装时复制的那份程序，不提示重装的话修复永远到不了 root 那边。
+/// `Status`、`Stop` 的形状永远保持兼容：新托盘读不懂旧服务的 Status 会把它的 TUN 内核当成已退出，再也不去停它
 pub const PROTO: u32 = 1;
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
@@ -326,7 +328,8 @@ fn secure_socket(path: &Path, owner: u32) -> io::Result<()> {
 pub fn serve(o: Opts) -> io::Result<()> {
     let listener = ListenerOptions::new()
         .name(o.socket.as_path().to_fs_name::<GenericFilePath>()?)
-        // 服务崩溃或重装留下的套接字文件：没人监听就删掉重建
+        // 服务崩溃或重装留下的套接字文件：interprocess 遇到 EADDRINUSE 就删掉路径重建，不看还有没有活的监听者
+        // （活的会被悄悄顶掉）。无害：launchd 一个标签只跑一个实例，/var/run 下也只有 root 能建
         .try_overwrite(true)
         .create_sync()?;
     #[cfg(unix)]
@@ -386,7 +389,9 @@ fn exchange(conn: Stream, req: &Req) -> Result<Resp, String> {
 /// 托盘用。ponytail: 没有读超时：Start 可能要几十秒（自检、停旧、sing-box 首次下载规则集）。
 /// 引擎持着自己的锁调用它（起停、重载，以及 status()/tick 经 `Kernel::exited` 查 Status），
 /// 服务卡死时托盘的状态刷新、菜单、窗口 IPC 都会跟着无限期挂住（用户位置起内核最多等 30 秒）。
-/// 升级路径：按请求种类给读超时，如 Start、Reload（要自检）60 秒，Status、Stop 5 秒
+/// 升级路径：按请求种类给读超时，如 Start、Reload（要自检）60 秒，Status、Stop 5 秒。
+/// 加了超时的话，Status 超时不能当成“内核已退出”（否则又回到探一次慢就停掉 TUN 内核）。
+/// 服务卡死还会挡住 `uninstall_service`：卡住的那次调用持着引擎锁，卸载要先拿这把锁
 pub fn call(socket: &Path, req: &Req) -> Result<Resp, String> {
     let conn = connect(socket).map_err(|e| format!("连不上 TUN 服务：{e}"))?;
     exchange(conn, req)
@@ -416,7 +421,7 @@ pub fn state(socket: &Path) -> ServiceState {
     exchange(conn, &Req::Hello).map_or(ServiceState::Unavailable, |r| state_of(&r))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub mod testing {
     use super::*;
     use std::os::unix::fs::MetadataExt;
@@ -462,7 +467,7 @@ pub mod testing {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::config::{self, RunParams};
@@ -553,6 +558,8 @@ mod tests {
         let mut s = UnixStream::connect(&o.socket).unwrap();
         s.write_all(b"{\"Nope\":1}\n").unwrap();
         let mut out = String::new();
+        // ponytail: 等 EOF；同时起的子进程若继承了服务端这条连接（macOS 上 accept 与设 CLOEXEC 是两步），
+        // EOF 要等它退出，可能偶发变慢或失败（同 serve_overwrites_stale_socket，已接受）。要根治就改成按行读
         s.read_to_string(&mut out).unwrap();
         assert!(
             matches!(serde_json::from_str(&out).unwrap(), Resp::Err(_)),
@@ -782,6 +789,7 @@ mod tests {
         s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
         let mut out = Vec::new();
+        // ponytail: 等 EOF，同 hello_reports_proto：继承了这条连接的子进程会让它等到超时，可能偶发失败（已接受）
         let r = s.read_to_end(&mut out);
         assert!(
             !r.as_ref()
@@ -799,8 +807,9 @@ mod tests {
     fn serve_overwrites_stale_socket() {
         let (d, o) = bare();
         let p = d.path().join("stale.sock");
-        drop(UnixListener::bind(&p).unwrap()); // std 的监听关掉不删文件：模拟服务崩溃留下的
-        assert!(UnixStream::connect(&p).is_err());
+        // std 的监听关掉不删文件：模拟服务崩溃留下的。不断言“此时没人监听”：macOS 上设 CLOEXEC 是另一步，
+        // 别的测试恰好在这之间起的子进程会继承这个监听，连接就能成功（曾因此偶发失败）
+        drop(UnixListener::bind(&p).unwrap());
         serve(Opts {
             socket: p.clone(),
             ..o

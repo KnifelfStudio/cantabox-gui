@@ -64,10 +64,11 @@ fn osascript_source(script: &str, prompt: &str) -> String {
     )
 }
 
-/// osascript 失败时给托盘看的文字：用户点取消是 -128，其余取 stderr 第一行
+/// osascript 失败时给托盘看的文字：用户点取消时以 `(-128)` 结尾，其余取 stderr 第一行。
+/// 只认结尾：脚本报错的文字里（路径、rsync 输出）可能碰巧有 -128
 #[cfg(target_os = "macos")]
 fn osascript_error(stderr: &str) -> String {
-    if stderr.contains("-128") || stderr.contains("User canceled") {
+    if stderr.trim_end().ends_with("(-128)") || stderr.contains("User canceled") {
         return "用户取消了授权".into();
     }
     match stderr.lines().next().map(str::trim) {
@@ -106,11 +107,14 @@ pub fn launchd_plist(uid: u32) -> String {
 
 /// 以 root 执行的安装脚本（POSIX sh）。重复执行 = 升级/重装。
 /// 凡是插进脚本的路径与内容都过 `sh_quote`，用户目录里有空格、引号也不会破。
-// ponytail: 这段 root 脚本的复制来源都在用户可写路径上，信任边界本来就是“同用户”（设计 §4.1、§8），有两处缺口：
-// (a) 三个可执行文件与用户的 mihomo 家目录在授权之后、复制之前都能被同用户进程替换；
-// (b) 家目录本身若被换成符号链接，rsync 会跟进去，把任意 root 可读的目录复制进服务家目录
-//     （`--no-links` 只丢掉目录“里面”的符号链接，管不到源目录自己）。
-// 升级路径：安装前先校验摘要；第六阶段随包附带后，只从签名过的包里复制。
+// ponytail: 信任前提是“安装那一刻用户账户是干净的”（3a 设计 §4.1）。复制来源都在用户可写路径上：本程序
+// （current_exe）、内核（`CANTABOX_MIHOMO`/`CANTABOX_SINGBOX` 指的——同用户进程用 `launchctl setenv` 就能设——
+// 或数据目录的 `bin/`）、用户的 mihomo 家目录。用不着抢时间窗：用户点授权时这些路径上是什么，就以 root 装进去、
+// 以 root 运行，每次重装都重新打开这个口子。这与同用户恶意程序自己弹一个一模一样的管理员授权框等价，
+// 第六阶段代码签名之前什么也挡不住；装好之后由 root 所有的 `bin/` 守住边界（服务只运行那里的内核）。
+// 同一前提下：家目录本身若是符号链接，rsync 会跟进去，把任意 root 可读的目录复制进服务家目录
+// （`--no-links` 只丢掉目录“里面”的符号链接，管不到源目录自己）。
+// 升级路径：第六阶段随包附带并签名后，只从签名过的包里复制（或安装前校验摘要）。
 pub fn install_script(a: &InstallArgs) -> String {
     let p = |s: &str| sh_quote(&format!("{SERVICE_DIR}/{s}"));
     let (dir, bin, mihomo_home, singbox_home) =
@@ -181,7 +185,17 @@ fn run_privileged(_script: &str, _prompt: &str) -> Result<(), String> {
     Err("TUN 服务暂只支持 macOS".into())
 }
 
+/// 用户 mihomo 家目录必须是绝对路径且不是 `/`：脚本以 root 把它的内容 rsync 进服务目录
+fn check_user_home(p: &std::path::Path) -> Result<(), String> {
+    if p.is_absolute() && p.parent().is_some() {
+        Ok(())
+    } else {
+        Err(format!("用户 mihomo 目录不合法：{}", p.display()))
+    }
+}
+
 pub fn install_service(a: &InstallArgs) -> Result<(), String> {
+    check_user_home(&a.user_mihomo_home)?;
     run_privileged(&install_script(a), INSTALL_PROMPT)
 }
 
@@ -211,6 +225,7 @@ mod tests {
     }
 
     /// 真交给 sh 解析再回显：引号规则写错的话，这里比字符串比较先炸
+    #[cfg(unix)]
     #[test]
     fn sh_quote_survives_real_shell() {
         for s in ["a b'c", "''", "$HOME `id` \"x\" \\ ;", "中 文\n换行", "a'"] {
@@ -264,6 +279,7 @@ mod tests {
     }
 
     /// 生成的脚本整体能被 sh 解析（-n 只解析不执行）；路径里有引号时最容易破
+    #[cfg(unix)]
     #[test]
     fn scripts_parse_as_sh() {
         let dir = tempfile::tempdir().unwrap();
@@ -286,13 +302,25 @@ mod tests {
         }
     }
 
+    /// 以 root 跑 `rm -rf`：整段钉死，任何改动都要在这里显式改
     #[test]
-    fn uninstall_script_cases() {
-        let s = uninstall_script();
-        assert!(s.contains("launchctl bootout system/io.cantabox.gui.service"));
-        assert!(s.contains(&sh_quote(SERVICE_PLIST)));
-        assert!(s.contains(&sh_quote(SERVICE_SOCKET)));
-        assert!(s.contains(&sh_quote(SERVICE_DIR)));
+    fn uninstall_script_is_pinned() {
+        assert_eq!(
+            uninstall_script(),
+            "launchctl bootout system/io.cantabox.gui.service 2>/dev/null || true\n\
+             rm -f '/Library/LaunchDaemons/io.cantabox.gui.service.plist' '/var/run/cantabox-gui.sock'\n\
+             rm -rf '/Library/Application Support/CantaBox'\n"
+        );
+    }
+
+    /// 家目录是空串或 `/` 时 rsync 源成了 `/`，会把整个根目录以 root 复制进服务目录
+    #[test]
+    fn install_refuses_bad_user_home() {
+        for bad in ["", "/", "relative/mihomo"] {
+            let e = check_user_home(std::path::Path::new(bad)).unwrap_err();
+            assert!(e.contains("mihomo 目录"), "{bad:?}: {e}");
+        }
+        assert!(check_user_home(&args().user_mihomo_home).is_ok());
     }
 
     #[cfg(target_os = "macos")]
@@ -318,6 +346,11 @@ mod tests {
             "execution error: rsync: boom (1)"
         );
         assert_eq!(osascript_error(""), "osascript 失败");
+        // 只认结尾的 `(-128)`：rsync、路径等文字里碰巧带 -128 不是取消
+        assert_eq!(
+            osascript_error("execution error: install: /tmp/build-128/x: No such file (1)\n"),
+            "execution error: install: /tmp/build-128/x: No such file (1)"
+        );
     }
 
     /// 只编译、不执行：证明 `do shell script … with prompt … with administrator privileges`

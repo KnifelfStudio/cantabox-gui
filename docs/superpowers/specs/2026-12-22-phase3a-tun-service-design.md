@@ -30,6 +30,7 @@
 **失败条件（即使能跑）**
 
 - TUN 已开，但服务挂了、装失败或被卸载时，流量悄悄直连。必须显示错误，系统代理照旧关掉，不自动退回非 TUN。
+  注意这里没有断网保护（kill switch）：TUN 内核死掉后，`tick` 把它重启之前（≤10 秒）系统直接发流量；服务没了就一直直连。代码保证的是这件事可见（状态头）且系统代理被关掉，不保证期间不直连（真机环节实测）。
 - 服务运行了不在它自己目录里的程序，或其他用户能连上它。
 - 卸载或崩溃后留下 `utun` 网卡、路由、DNS 改动、LaunchDaemon、套接字或服务目录。
 - 日常使用中反复弹密码。
@@ -68,7 +69,7 @@
 - 安装 = 托盘用 `osascript … with administrator privileges` 执行一段内嵌的 shell（命令行内联，不落临时文件，避免被同用户进程在授权后替换）：建目录、复制本程序与两个内核（`CANTABOX_MIHOMO` / `CANTABOX_SINGBOX` / 同目录 / 数据目录 `bin` 三处找，同现有 `find_binary`）、复制用户 mihomo 目录里除 `candidate.yaml`、`good.yaml`、日志和 `cache.db` 之外的全部文件，即地理数据与 provider 缓存（第六阶段随包附带前，避免 root 内核首次启动要联网下载，也避免 GitHub 不通时规则集是空的）；`cache.db` 不复制（正在被运行中的内核写，节点选择由托盘按订阅重写）；sing-box 的远程规则集缓存在 `cache.db` 里，不复制，首次启动自己下载、写 plist、`launchctl bootout` 后 `bootstrap`。重复执行 = 升级/重装。
 - 卸载 = 同样方式执行：`bootout`、删 plist、删服务目录与套接字。服务退出时 launchd 会清掉它名下的子进程，所以内核随服务一起停。
 - 授权对话框的提示文字写明“安装 TUN 服务（常驻系统服务，仅用于启动内核）”。取消 = 设置不变、报错。
-- ponytail: 安装脚本从用户可写路径复制内核，授权到复制之间同用户进程可以换文件；信任边界本来就是“同用户”（§8），升级路径是安装前先校验摘要，第六阶段随包附带后改为只从签名过的包里复制。
+- ponytail: 信任前提是**安装那一刻用户账户是干净的**。安装脚本从用户可写路径复制本程序（`current_exe`）、内核（`CANTABOX_MIHOMO` / `CANTABOX_SINGBOX` 指的——同用户进程用 `launchctl setenv` 就能设——或数据目录 `bin/`）与用户 mihomo 家目录：用不着抢时间窗，用户授权时这些路径上是什么，就以 root 安装、以 root 运行什么，每次重装都重新打开这个口子。这与同用户恶意程序自己弹一个一模一样的管理员授权框等价，第六阶段代码签名之前挡不住；装好之后由 root 所有的 `bin/` 守住边界（服务只运行那里的内核）。升级路径：第六阶段随包附带并签名后只从签名过的包里复制（或安装前校验摘要）。
 
 ### 4.2 服务协议
 
@@ -122,7 +123,7 @@
 |---|---|
 | 删除 | 现有 `STRIPPED` 全部，加 `listeners`、`tunnels`、`dns.listen`（root 能绑 53）、`ss-config`、`vmess-config`、`tuic-server`（实测它们按配置里的地址开监听，不受 `bind-address` 约束）；`STRIPPED` 本身也补上这三项以及 `listeners`、`tunnels`，托盘与服务共用，所以不开 TUN 时托盘也不再放行订阅自带的这些监听（行为变化，订阅自定义的 `listeners` 不再生效） |
 | 强制 | `external-controller` = `127.0.0.1:<port>`、`secret`、`allow-lan: false`、`bind-address: 127.0.0.1`、`ntp.write-to-system: false`（实测它真的会改系统时间，见 §6） |
-| 校验，不合格整份拒绝 | `mixed-port`、控制端口 ≥ 1024；`proxy-providers` / `rule-providers` 的 `path` 必须是不含 `..` 的相对路径（键名按不区分大小写匹配：实测 mihomo 把 `Path`、`PATH` 也当作 `path`）；YAML 合并键 `<<` 先展开、展开后仍有的 `<<` 与任何 YAML 标签一律拒绝（内核的 Go 解析器会把它们重新展开，带回已删除的字段）。托盘生成配置时同样先做这一步 |
+| 校验，不合格整份拒绝 | `mixed-port`、控制端口 ≥ 1024；`proxy-providers` / `rule-providers` 的 `path` 必须是不含 `..` 的相对路径（键名按不区分大小写匹配：实测 mihomo 把 `Path`、`PATH` 也当作 `path`）；YAML 合并键 `<<` 先展开（嵌套的、链式模板逐层展开，最多 8 遍）、展开后仍有的 `<<` 与任何 YAML 标签一律拒绝（内核的 Go 解析器会把它们重新展开，带回已删除的字段）。托盘生成配置时同样先做这一步 |
 | 白名单 | `tun` 按 §4.4 |
 
 **sing-box（JSON）**：复用 `build_singbox` 的同一套检查，抽成一个共用函数让托盘与服务都调：顶层白名单、`tor` 出站与 wireguard 以外端点拒绝、`ntp.write_to_system`、`log.output`、`cache_file.path`、字段名大小写与非 ASCII 整份拒绝（2b-B 实测 sing-box 键名不区分大小写）。入站由服务重建：只允许 `tun`（白名单字段）与 `mixed`（强制 `127.0.0.1`、端口 ≥ 1024）；`clash_api` 强制为 `127.0.0.1:<port>` 与随机密钥。
@@ -135,7 +136,7 @@
 - `PUT /configs` 的 `path`、`proxy-providers.*.path` 指到家目录之外会被 mihomo 自己拒绝（`path is not subpath of home directory or SAFE_PATHS`），相对路径同样被拒。
 - **但 `PUT /configs` 的 `payload` 字段能塞进整份新配置，完全绕过上面的检查**：实测额外开了 `socks-port` 并监听 `*`，`ntp.write-to-system: true` 生效（日志 `sync system time is true`）。
 
-所以主设计文档 §8 的残余风险比写的大：同用户下任何能读到控制密钥的程序（密钥在 0600 的 `run.json`，也经套接字交给窗口），都能让 root 的 mihomo 加载任意配置（监听任意地址、改系统时间、改路由），但读写范围仍被 mihomo 限制在服务家目录内，不能执行任意程序或读写任意文件。sing-box 的控制接口没有这个入口（`PUT /configs` 是空操作，`PATCH` 只改模式）。
+所以主设计文档 §8 的残余风险比写的大：同用户下任何能读到控制密钥的程序（密钥在 0600 的 `run.json`，也经套接字交给窗口），都能让 root 的 mihomo 加载任意配置（监听任意地址、改系统时间、改路由），但读写范围仍被 mihomo 限制在服务家目录内，不能执行任意程序或读写任意文件（这句只在装好之后成立；安装时的前提见 §4.1）。sing-box 的控制接口没有这个入口（`PUT /configs` 是空操作，`PATCH` 只改模式）。
 
 **[提] 本阶段接受这个风险**：它的前提是同用户已有恶意程序，而该程序此时本来就能读用户的订阅与密钥；根治要让服务代理控制接口并过滤写操作（`/configs`、`/restart`、`/upgrade`、`/configs/geo`；WebSocket 要透传），工作量与窗口使用 API 的方式绑定，放到第四阶段评估。代码里留 `ponytail:` 并写进报告。
 

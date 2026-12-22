@@ -177,8 +177,10 @@ fn singbox(config: &str, port: u16, secret: &str) -> Result<String, String> {
         exp.insert("cache_file".into(), J::Object(c));
     }
     out.insert("experimental".into(), J::Object(exp));
-    // ponytail: dns/route/outbounds 里 `rule_set.path`、ssh 出站 `private_key_path` 等会让 root 内核读任意文件；
-    // 同用户已能读自己的订阅与密钥，边界与设计 §6 一致。要收紧就逐项审这些字段的路径，限制在服务目录内
+    // ponytail: dns/route/outbounds 经 sanitize_singbox 原样放行，其中 `rule_set.path`、`certificate_path`、
+    // ssh 出站 `private_key_path`、hosts 的 `path` 等会让 root 内核读任意文件，而这些路径来自远程订阅，不是同用户。
+    // 目前没找到把文件内容带出去的强通道：它们只被当作 CA、规则集、hosts、ssh 密钥材料使用。
+    // 收紧路径：在 sanitize_singbox 里要求 `path` 与 `*_path` 键是家目录内不含 `..` 的相对路径（同 mihomo 的 provider path）
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
@@ -401,9 +403,14 @@ proxies: []
         for k in ["listeners", "tunnels", "socks-port"] {
             assert!(out.get(k).is_none(), "{k}");
         }
-        // 合并源里再套一层合并键：apply_merge 不会递归展开，必须拒绝而不是放过
-        let e = hm_err("a: &a {<<: {listeners: [1]}}\n<<: *a\n");
-        assert!(e.contains("<<") || e.contains("合并"), "{e}");
+        // 合并源里再套一层合并键：逐层展开，带进来的字段照样删掉
+        let out = hm("a: &a {<<: {listeners: [1], socks-port: 2}}\n<<: *a\n");
+        for k in ["<<", "listeners", "socks-port"] {
+            assert!(out.get(k).is_none(), "{k}");
+        }
+        // 展不开的（映射的键里的 `<<`）拒绝而不是放过
+        let e = hm_err("? {<<: {listeners: [1]}}\n: v\n");
+        assert!(e.contains("<<"), "{e}");
         // 标签让 Go 的解析器照常按映射读
         assert!(hm_err("dns: !x {enable: true, listen: '0.0.0.0:53'}").contains("标签"));
         assert!(hm_err("a: !x {b: 1}").contains("标签"));

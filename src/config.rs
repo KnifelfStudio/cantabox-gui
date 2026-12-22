@@ -41,17 +41,16 @@ pub(crate) const STRIPPED: &[&str] = &[
 /// 展开 YAML 合并键 `<<`，展开后仍有的 `<<` 与任何 YAML 标签一律拒绝（设计 §5）。
 /// 不展开的话，内核（Go 的 YAML 解析）会把 `<<` 块再合并回来，带回我们刚删掉的 `socks-port`、`listeners` 等；
 /// 标签则让 `dns: !x {listen: ..}` 这类写法在我们眼里不是映射、躲过清洗，Go 解析器却照常按映射读。
-/// 合并键本身不能一刀切拒绝：订阅里常用 `<<: *anchor` 写代理组模板。
+/// 合并键本身不能一刀切拒绝：订阅里常用 `<<: *anchor` 写代理组模板，模板本身也常再 `<<: *base`（链式模板）。
 /// 托盘解析订阅（`parse`）与服务 `harden` 都调它，两边口径一致。
 pub(crate) fn expand_merge(v: &mut Value) -> Result<(), String> {
-    v.apply_merge()
-        .map_err(|e| format!("订阅的 YAML 合并键不合法：{e}"))?;
-    // `apply_merge` 不递归展开合并源里的嵌套 `<<`，会残留
+    const MERGE: &str = "展不开的合并键 <<";
+    // `apply_merge` 一遍展不完嵌套：合并源里的 `<<` 被并进来后留在原处，要再来一遍
     fn leftover(v: &Value) -> Option<&'static str> {
         match v {
             Value::Mapping(m) => m.iter().find_map(|(k, v)| {
                 if k.as_str() == Some("<<") {
-                    Some("嵌套的合并键 <<")
+                    Some(MERGE)
                 } else {
                     leftover(k).or_else(|| leftover(v))
                 }
@@ -59,6 +58,16 @@ pub(crate) fn expand_merge(v: &mut Value) -> Result<(), String> {
             Value::Sequence(s) => s.iter().find_map(leftover),
             Value::Tagged(_) => Some("YAML 标签"),
             _ => None,
+        }
+    }
+    // 最多 8 遍，剩下的照旧拒绝：不可信输入（服务里是 root）上的工作量要有上限。
+    // 一遍约把合并链的深度减半（并进来的 `<<` 的值在同一遍里也会被访问），解析器的嵌套上限 128 层之内都够；
+    // 实际剩下的是 apply_merge 不进去的地方，如映射的键里的 `<<`
+    for _ in 0..8 {
+        v.apply_merge()
+            .map_err(|e| format!("订阅的 YAML 合并键不合法：{e}"))?;
+        if leftover(v) != Some(MERGE) {
+            break;
         }
     }
     match leftover(v) {
@@ -326,6 +335,8 @@ pub fn wants_tun(f: crate::kernel::Flavor, body: &str) -> bool {
 /// mihomo `tun` 块的白名单（设计 §4.4、§5）：订阅是不可信内容，`device`、`file-descriptor`、
 /// `auto-redirect` 等会改网卡名、接管别人的描述符或装 nftables 规则，一律丢掉。
 /// 托盘生成配置与服务 `harden` 都调它，两边口径一致。
+/// 不变式（这里与 `clean_tun_inbound` 都是）：永远不放行“接管继承来的描述符”的字段（mihomo `tun.file-descriptor`）。
+/// macOS 上 accept 与设 CLOEXEC 是两步，服务起的内核可能继承到别的客户端连接的描述符，放行就等于让配置去接管它们。
 /// `stack` 缺省 `system`、`dns-hijack` 缺省 `["any:53"]`：都是第一阶段实测用的（phase1 报告）；
 /// 没有 dns-hijack，缺省的 fake-ip DNS 收不到应用的查询。订阅明确写了（含空列表 = 不劫持）就照用。
 pub(crate) fn clean_tun(t: &Mapping) -> Mapping {
@@ -467,9 +478,42 @@ mod tests {
         }
         // 合并确实展开了：合并块里无害的键现在在顶层
         assert_eq!(out["x-keep"], 1);
-        // 嵌套合并展开后会剩下 `<<`，拒绝而不是放过
+        // 嵌套合并逐层展开：带进来的字段照样被删掉
+        let text = build(
+            "a: &a {<<: {socks-port: 9, x-deep: 1}}\n<<: *a\nproxies: []",
+            &Settings::default(),
+            &params(),
+        )
+        .unwrap();
+        assert!(!text.contains("<<"), "{text}");
+        let out: Value = serde_yaml_ng::from_str(&text).unwrap();
+        assert!(out.get("socks-port").is_none(), "{text}");
+        assert_eq!(out["x-deep"], 1);
+    }
+
+    /// 链式模板（模板本身又 `<<: *base`）：main 上能用，逐层展开
+    #[test]
+    fn chained_merge_templates_expand() {
+        let input = "base: &b {type: select, proxies: [a]}\ntpl: &t {<<: *b, url: u}\nproxy-groups:\n  - {<<: *t, name: PROXY}\nproxies: []\n";
+        let text = build(input, &Settings::default(), &params()).unwrap();
+        assert!(!text.contains("<<"), "{text}");
+        let out: Value = serde_yaml_ng::from_str(&text).unwrap();
+        let want: Value =
+            serde_yaml_ng::from_str("[{type: select, proxies: [a], url: u, name: PROXY}]").unwrap();
+        assert_eq!(out["proxy-groups"], want);
+        // 解析器允许的最深的链（嵌套上限 128 层）也在 8 遍之内展开
+        let mut deep = "t0: &t0 {x-deep: 1}\n".to_string();
+        for i in 1..127 {
+            deep += &format!("t{i}: &t{i} {{<<: *t{}}}\n", i - 1);
+        }
+        deep += "<<: *t126\nproxies: []\n";
+        let out: Value =
+            serde_yaml_ng::from_str(&build(&deep, &Settings::default(), &params()).unwrap())
+                .unwrap();
+        assert_eq!(out["x-deep"], 1);
+        // apply_merge 不进映射的键：展不开的 `<<` 照旧拒绝
         let e = build(
-            "a: &a {<<: {socks-port: 9}}\n<<: *a\nproxies: []",
+            "? {<<: {socks-port: 9}}\n: v\nproxies: []\n",
             &Settings::default(),
             &params(),
         )
