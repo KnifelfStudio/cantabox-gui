@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 设计文档是唯一的需求来源：`docs/superpowers/specs/2026-12-21-cantabox-gui-design.md`（标记：**[定]** 用户定的、**[提]** 提议可改、**[验]** 待验证）。动手前先读对应章节；实现与设计冲突时改文档并说明，不要悄悄偏离。阶段计划在 `docs/superpowers/plans/`，实测结论在 `docs/superpowers/phase1/report.md`（里面有会推翻设计的实测，如 `udp: false` 会泄漏真实 IP）。
 
-当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。下一步 2b：sing-box / CantaBox 订阅类型与兼容模式。后续阶段见设计文档 §12。
+当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。下一步 2b-B：sing-box 作为主内核的订阅类型（要把 `Kernel`/`Api` 做成能跑两种主内核）。后续阶段见设计文档 §12。
 
 ## 命令
 
