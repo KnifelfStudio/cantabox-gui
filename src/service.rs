@@ -146,8 +146,9 @@ impl Server {
             };
         }
         let mut k = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
-        // 内核自己退出了（崩溃、被杀）就清掉：Status 报真实情况，Reload 不对着死进程
-        // 已经死了，stop 只是收尾（回收子进程）；不能直接丢弃
+        // 内核自己退出了（崩溃、被杀）就清掉：Status 报真实情况，Reload 不对着死进程。
+        // exited() 已经回收了子进程，此时 stop 是安全的空操作（不会再按可能被复用的 pid 发信号）；
+        // 仍走 stop 而不是直接丢弃，让内核的收尾只有 Kernel::stop 这一条路
         if k.as_mut().is_some_and(Kernel::exited)
             && let Some(mut old) = k.take()
         {

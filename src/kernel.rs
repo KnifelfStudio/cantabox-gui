@@ -445,6 +445,11 @@ impl Kernel {
             // 先请它自己退出：TUN 内核被 SIGKILL 可能留下路由和 DNS 设置。Windows 没有等价物，直接杀
             #[cfg(unix)]
             {
+                // 已被 exited() 回收：pid 可能已被别的进程复用，不能再发信号（设计 §7）。
+                // try_wait 对回收过的子进程返回缓存的退出状态；出错也按已退出处理，同 exited()
+                if !matches!(c.try_wait(), Ok(None)) {
+                    return;
+                }
                 terminate(c.id());
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while Instant::now() < deadline {
@@ -477,6 +482,8 @@ impl Kernel {
 
 /// 请进程退出：Unix 发 SIGTERM（不引入 libc，用 `kill` 命令），Windows 只有 `taskkill /F`
 fn terminate(pid: u32) {
+    #[cfg(test)]
+    tests::SIGNALLED.with(|s| s.borrow_mut().push(pid));
     let pid = pid.to_string();
     let _ = if cfg!(windows) {
         quiet(&mut Command::new("taskkill"))
@@ -492,6 +499,12 @@ mod tests {
     use super::*;
     use crate::config::{RunParams, build};
     use crate::store::Settings;
+
+    thread_local! {
+        /// `terminate` 收到过的 pid。stop 都在测试自己的线程里跑，按线程记录就不会和别的测试串；
+        /// 不能靠替换 PATH 里的 `kill`：多线程下改环境变量会互相干扰
+        pub(super) static SIGNALLED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     /// 没有真实内核的环境（如 CI）直接跳过，不失败
     fn bin() -> Option<PathBuf> {
@@ -749,6 +762,34 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none(), "无关进程被误杀");
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    /// 子进程已被 `exited()` 回收：pid 可能已被别的进程复用，`stop` 不能再按 pid 发信号（设计 §7）
+    #[cfg(unix)]
+    #[test]
+    fn stop_does_not_signal_a_reaped_owned_child() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut k = Kernel {
+            flavor: Flavor::Mihomo,
+            api: Api {
+                port: free_port(),
+                secret: "sek".into(),
+            },
+            pid,
+            child: Some(child),
+            svc: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !k.exited() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(k.exited(), "子进程应已退出并被回收");
+        k.stop();
+        SIGNALLED.with(|s| assert!(!s.borrow().contains(&pid), "对已回收的 pid 发了信号"));
     }
 
     /// 测试中途失败也不留下孤儿内核（服务那头的）
