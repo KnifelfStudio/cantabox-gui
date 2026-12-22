@@ -165,10 +165,12 @@ def udp_probe(iface):
     time.sleep(1.5)
     if dump.poll() is not None:
         raise SystemExit(f"FAIL tcpdump 起不来（网卡 {iface!r}）：{log.read_text()[-200:]}")
-    dig = subprocess.run(["dig", f"@{PROBE}", "example.com", "+udp", "+time=3", "+tries=1", "+short"], capture_output=True, text=True)
+    dig = subprocess.run(["dig", f"@{PROBE}", "example.com", "+time=3", "+tries=1", "+short"], capture_output=True, text=True)
     time.sleep(1)
     dump.terminate()
     dump.wait(5)
+    if dig.returncode == 1 and "Invalid option" in dig.stdout + dig.stderr:
+        raise SystemExit(f"FAIL dig 参数错误：{dig.stdout}{dig.stderr}")
     return bool(dig.stdout.strip()), PROBE in log.read_text()
 
 
