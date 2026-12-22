@@ -5,7 +5,7 @@
 //! 只返回 `Ok`/`Err`，不 `unwrap`、不对可能不是对象的值做 `[]` 赋值。
 //! 输出一律是“解析后重新序列化”的结果：我们检查的就是内核读到的，数字写法（`010` 之类）、
 //! 重复键这类解析器差异在重新序列化后不复存在。
-use crate::config::{STRIPPED, clean_tun, clean_tun_inbound, sanitize_singbox};
+use crate::config::{STRIPPED, clean_tun, clean_tun_inbound, expand_merge, sanitize_singbox};
 use crate::kernel::Flavor;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::Value;
@@ -35,23 +35,6 @@ pub fn harden(f: Flavor, config: &str, port: u16, secret: &str) -> Result<String
     }
 }
 
-/// 合并键 `<<` 与标签：交给内核（Go 的 YAML 解析）后会被再展开，能把已删的字段带回来
-/// （`<<: *a` 带 `listeners`、`dns: !x {listen: ..}` 躲过按映射形状做的检查）。
-fn has_merge_or_tag(v: &Value) -> Option<&'static str> {
-    match v {
-        Value::Mapping(m) => m.iter().find_map(|(k, v)| {
-            if k.as_str() == Some("<<") {
-                Some("合并键 <<")
-            } else {
-                has_merge_or_tag(k).or_else(|| has_merge_or_tag(v))
-            }
-        }),
-        Value::Sequence(s) => s.iter().find_map(has_merge_or_tag),
-        Value::Tagged(_) => Some("标签"),
-        _ => None,
-    }
-}
-
 /// provider 的 `path` 只能是服务目录里的相对路径：绝对路径、`~`、`..` 都能指到目录外
 fn path_inside(p: &str) -> bool {
     !p.starts_with('~')
@@ -64,12 +47,8 @@ fn path_inside(p: &str) -> bool {
 fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
     let mut v: Value =
         serde_yaml_ng::from_str(config).map_err(|e| format!("配置不是合法 YAML：{e}"))?;
-    // 先展开合并键（订阅常用 `<<: *anchor`），展开后还剩的（嵌套合并）与标签一律拒绝
-    v.apply_merge()
-        .map_err(|e| format!("YAML 合并键不合法：{e}"))?;
-    if let Some(what) = has_merge_or_tag(&v) {
-        return Err(format!("配置含{what}，服务端不接受这种写法"));
-    }
+    // 托盘生成配置时已做过这一步；服务不信调用方，再做一遍
+    expand_merge(&mut v)?;
     let m = v.as_mapping_mut().ok_or("配置顶层不是映射")?;
 
     for k in STRIPPED.iter().chain(&["listeners", "tunnels"]) {
@@ -95,12 +74,16 @@ fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
     for k in ["proxy-providers", "rule-providers"] {
         let providers = m.get(k).and_then(Value::as_mapping).into_iter().flatten();
         for (name, p) in providers {
-            let Some(path) = p.as_mapping().and_then(|p| p.get("path")) else {
-                continue;
-            };
-            if !path.as_str().is_some_and(path_inside) {
-                let name = name.as_str().unwrap_or("?");
-                return Err(format!("{k} 里 {name} 的 path 必须是不含 .. 的相对路径"));
+            // mihomo 按不区分大小写匹配 provider 的键名（实测 `Path`、`PATH` 都当 path 读），
+            // 每个写法都查，不能让合格的那个掩护不合格的；ASCII 折叠就够（`path` 四个字母没有非 ASCII 的折叠对象）
+            let paths = p.as_mapping().into_iter().flatten();
+            for (key, path) in paths {
+                if key.as_str().is_some_and(|s| s.eq_ignore_ascii_case("path"))
+                    && !path.as_str().is_some_and(path_inside)
+                {
+                    let name = name.as_str().unwrap_or("?");
+                    return Err(format!("{k} 里 {name} 的 path 必须是不含 .. 的相对路径"));
+                }
             }
         }
     }
@@ -204,7 +187,7 @@ fn singbox(config: &str, port: u16, secret: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, RunParams};
+    use crate::config::{self, RunParams, STRIPPED};
     use crate::kernel::Flavor::{Mihomo, SingBox};
     use crate::store::Settings;
     use serde_json::{Value as J, json};
@@ -235,46 +218,40 @@ mod tests {
 
     #[test]
     fn mihomo_forces_listeners() {
-        let out = hm(r#"
+        // STRIPPED 的每一项都塞进输入（迭代常量，清单加项时测试自动跟上），再加上 harden 自己多删的
+        const EXTRA: &[&str] = &[
+            "listeners",
+            "tunnels",
+            "ss-config",
+            "vmess-config",
+            "tuic-server",
+        ];
+        let mut keys: Vec<&str> = STRIPPED.iter().chain(EXTRA).copied().collect();
+        keys.sort_unstable();
+        keys.dedup(); // YAML 不允许重复键
+        let junk: String = keys.iter().map(|k| format!("{k}: x\n")).collect();
+        let out = hm(&format!(
+            r#"
+{junk}
 external-controller: 0.0.0.0:9090
-secret: x
 allow-lan: true
 bind-address: "*"
 mixed-port: 7890
-port: 1
-socks-port: 2
-redir-port: 3
-tproxy-port: 4
-authentication: ["a:b"]
-external-controller-unix: /tmp/s
-cantabox: 1
-external-ui: /tmp
-listeners:
-  - {name: l, type: mixed, port: 80}
-tunnels:
-  - tcp,127.0.0.1:53,8.8.8.8:53,PROXY
-dns: {enable: true, listen: 0.0.0.0:53, enhanced-mode: fake-ip}
-ntp: {enable: true, write-to-system: true, server: time.apple.com}
+dns: {{enable: true, listen: 0.0.0.0:53, enhanced-mode: fake-ip}}
+ntp: {{enable: true, write-to-system: true, server: time.apple.com}}
 proxies: []
-"#);
+"#
+        ));
         assert_eq!(out["external-controller"], "127.0.0.1:12345");
         assert_eq!(out["secret"], "sek");
         assert_eq!(out["allow-lan"], false);
         assert_eq!(out["bind-address"], "127.0.0.1");
         assert_eq!(out["mixed-port"], 7890);
-        for k in [
-            "listeners",
-            "tunnels",
-            "external-ui",
-            "port",
-            "socks-port",
-            "redir-port",
-            "tproxy-port",
-            "authentication",
-            "external-controller-unix",
-            "cantabox",
-        ] {
-            assert!(out.get(k).is_none(), "{k} 应被删除");
+        for k in &keys {
+            // secret 在 STRIPPED 里但随后被强制写成参数值
+            if *k != "secret" {
+                assert!(out.get(*k).is_none(), "{k} 应被删除");
+            }
         }
         assert!(out["dns"].get("listen").is_none());
         assert_eq!(out["dns"]["enable"], true);
@@ -310,6 +287,28 @@ proxies: []
                 let e = hm_err(&format!("{kind}:\n  p: {{type: file, path: '{bad}'}}"));
                 assert!(e.contains(kind) && e.contains("path"), "{kind} {bad}: {e}");
             }
+            // mihomo 的 provider 解码按不区分大小写匹配键名（实测 `Path`、`PATH` 都当 path 读）
+            for key in ["Path", "PATH", "pAtH"] {
+                let e = hm_err(&format!("{kind}:\n  p: {{type: file, {key}: /etc/x}}"));
+                assert!(e.contains(kind) && e.contains("path"), "{kind} {key}: {e}");
+                assert!(hm_err(&format!("{kind}:\n  p: {{{key}: ../x}}")).contains("path"));
+                assert!(hm_err(&format!("{kind}:\n  p: {{{key}: 5}}")).contains("path"));
+            }
+            // 同时写两个写法：每个都要查，合格的那个不能掩护不合格的
+            for pair in [
+                "{path: ./ok.yaml, Path: /etc/x}",
+                "{Path: /etc/x, path: ./ok.yaml}",
+                "{path: /etc/x, PATH: ./ok.yaml}",
+            ] {
+                assert!(
+                    hm_err(&format!("{kind}:\n  p: {pair}")).contains("path"),
+                    "{pair}"
+                );
+            }
+            assert_eq!(
+                hm(&format!("{kind}:\n  p: {{Path: ./ok.yaml}}"))[kind]["p"]["Path"],
+                "./ok.yaml"
+            );
             // path 不是字符串
             assert!(hm_err(&format!("{kind}:\n  p: {{path: 5}}")).contains("path"));
             assert!(hm_err(&format!("{kind}:\n  p: {{path: [a]}}")).contains("path"));

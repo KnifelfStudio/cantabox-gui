@@ -24,16 +24,51 @@ pub(crate) const STRIPPED: &[&str] = &[
     "external-controller-cors",
     "secret",
     "authentication",
+    // mihomo 1.19.35 仍有的内置服务端：按配置里的地址开监听，不受 `bind-address`/`allow-lan` 约束，
+    // root 下还能绑特权端口（3a 设计 §5 实测）
+    "ss-config",
+    "vmess-config",
+    "tuic-server",
     // 超集标记在交给 mihomo 前要去掉（设计 §5）
     "cantabox",
 ];
 
+/// 展开 YAML 合并键 `<<`，展开后仍有的 `<<` 与任何 YAML 标签一律拒绝（设计 §5）。
+/// 不展开的话，内核（Go 的 YAML 解析）会把 `<<` 块再合并回来，带回我们刚删掉的 `socks-port`、`listeners` 等；
+/// 标签则让 `dns: !x {listen: ..}` 这类写法在我们眼里不是映射、躲过清洗，Go 解析器却照常按映射读。
+/// 合并键本身不能一刀切拒绝：订阅里常用 `<<: *anchor` 写代理组模板。
+/// 托盘解析订阅（`parse`）与服务 `harden` 都调它，两边口径一致。
+pub(crate) fn expand_merge(v: &mut Value) -> Result<(), String> {
+    v.apply_merge()
+        .map_err(|e| format!("订阅的 YAML 合并键不合法：{e}"))?;
+    // `apply_merge` 不递归展开合并源里的嵌套 `<<`，会残留
+    fn leftover(v: &Value) -> Option<&'static str> {
+        match v {
+            Value::Mapping(m) => m.iter().find_map(|(k, v)| {
+                if k.as_str() == Some("<<") {
+                    Some("嵌套的合并键 <<")
+                } else {
+                    leftover(k).or_else(|| leftover(v))
+                }
+            }),
+            Value::Sequence(s) => s.iter().find_map(leftover),
+            Value::Tagged(_) => Some("YAML 标签"),
+            _ => None,
+        }
+    }
+    match leftover(v) {
+        Some(what) => Err(format!("订阅含 {what}，不支持")),
+        None => Ok(()),
+    }
+}
+
 fn parse(sub_yaml: &str) -> Result<Value, String> {
-    let v: Value =
+    let mut v: Value =
         serde_yaml_ng::from_str(sub_yaml).map_err(|e| format!("订阅不是合法 YAML：{e}"))?;
     if !v.is_mapping() {
         return Err("订阅顶层不是映射，不是 Clash 配置".into());
     }
+    expand_merge(&mut v)?;
     Ok(v)
 }
 
@@ -397,6 +432,71 @@ mod tests {
         assert_eq!(out["tun"]["enable"], false);
         assert_eq!(out["tun"]["stack"], "gvisor");
         assert_eq!(out["log-level"], "warning");
+    }
+
+    /// mihomo 1.19.35 的 `ss-config`、`vmess-config`、`tuic-server` 按配置里的地址开监听，不受 `bind-address` 约束
+    #[test]
+    fn drops_extra_listener_keys() {
+        let input = "ss-config: ss://aes-128-gcm:p@0.0.0.0:80\nvmess-config: x\ntuic-server: {enable: true, listen: '0.0.0.0:443'}\nproxies: []\n";
+        let out = built(input, &Settings::default());
+        for k in ["ss-config", "vmess-config", "tuic-server"] {
+            assert!(out.get(k).is_none(), "{k} 应被删除");
+        }
+    }
+
+    /// 合并键 `<<` 不展开的话，被删掉的字段会由内核（Go 的 YAML 解析）从合并块里带回来
+    #[test]
+    fn merge_keys_cannot_bring_back_stripped_fields() {
+        let input = "a: &a {socks-port: 9, listeners: [{name: l, type: mixed, port: 80}], ss-config: 'ss://x@0.0.0.0:80'}\n<<: *a\nproxies: []\n";
+        let text = build(input, &Settings::default(), &params()).unwrap();
+        assert!(!text.contains("<<"), "{text}");
+        let out: Value = serde_yaml_ng::from_str(&text).unwrap();
+        for k in ["socks-port", "ss-config"] {
+            assert!(out.get(k).is_none(), "{k}");
+        }
+        // `listeners` 不在 STRIPPED 里（用户态下是用户自己的监听，只有服务 `harden` 才删）：
+        // 它出现在顶层而不是 `<<` 块里，说明合并确实展开了
+        assert!(out["listeners"].is_sequence());
+        // 嵌套合并展开后会剩下 `<<`，拒绝而不是放过
+        let e = build(
+            "a: &a {<<: {socks-port: 9}}\n<<: *a\nproxies: []",
+            &Settings::default(),
+            &params(),
+        )
+        .unwrap_err();
+        assert!(e.contains("<<"), "{e}");
+    }
+
+    /// 订阅里最常见的合并键用法（代理组模板）要照常展开
+    #[test]
+    fn merge_key_templates_still_expand() {
+        let input = "tpl: &t {type: select, proxies: [a]}\nproxy-groups:\n  - {<<: *t, name: PROXY}\n  - {<<: *t, name: OTHER, proxies: [b]}\nproxies: []\n";
+        let text = build(input, &Settings::default(), &params()).unwrap();
+        assert!(!text.contains("<<"), "{text}");
+        let out: Value = serde_yaml_ng::from_str(&text).unwrap();
+        let want: Value =
+            serde_yaml_ng::from_str("[{type: select, proxies: [a], name: PROXY}, {type: select, proxies: [b], name: OTHER}]").unwrap();
+        assert_eq!(out["proxy-groups"], want);
+    }
+
+    /// 标签：Go 的 YAML 解析对未知标签照常按映射读，`dns: !x {listen: ..}` 能躲过按映射形状做的清洗
+    #[test]
+    fn yaml_tags_rejected() {
+        for input in [
+            "dns: !x {listen: \"0.0.0.0:53\"}\nproxies: []",
+            "proxies: [!x {name: a}]",
+            "!x {proxies: []}",
+        ] {
+            let e = build(input, &Settings::default(), &params()).unwrap_err();
+            assert!(e.contains("标签"), "{input}: {e}");
+            let e = build_cantabox(
+                &format!("cantabox: 1\n{input}"),
+                &Settings::default(),
+                &params(),
+                &rp(),
+            );
+            assert!(e.is_err(), "{input}");
+        }
     }
 
     #[test]
