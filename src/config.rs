@@ -27,12 +27,47 @@ const STRIPPED: &[&str] = &[
     "cantabox",
 ];
 
-pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
-    let mut v: Value =
+fn parse(sub_yaml: &str) -> Result<Value, String> {
+    let v: Value =
         serde_yaml_ng::from_str(sub_yaml).map_err(|e| format!("订阅不是合法 YAML：{e}"))?;
-    let m: &mut Mapping = v
-        .as_mapping_mut()
-        .ok_or("订阅顶层不是映射，不是 Clash 配置")?;
+    if !v.is_mapping() {
+        return Err("订阅顶层不是映射，不是 Clash 配置".into());
+    }
+    Ok(v)
+}
+
+pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
+    let mut v = parse(sub_yaml)?;
+    apply_settings(v.as_mapping_mut().expect("parse 已确认是映射"), s, r);
+    serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
+}
+
+#[derive(Debug)]
+pub struct Built {
+    pub mihomo: String,
+    pub relay: Option<crate::relay::Relay>,
+}
+
+/// CantaBox 类型（设计 §5、§6）：先检查格式版本，把 mihomo 不认的节点拆给 sing-box，再写入客户端设置。
+pub fn build_cantabox(
+    sub_yaml: &str,
+    s: &Settings,
+    r: &RunParams,
+    rp: &crate::relay::RelayParams,
+) -> Result<Built, String> {
+    let mut v = parse(sub_yaml)?;
+    crate::subscription::check_version(&v)?;
+    let m = v.as_mapping_mut().expect("parse 已确认是映射");
+    let relay = crate::relay::split(m, rp)?;
+    apply_settings(m, s, r);
+    Ok(Built {
+        mihomo: serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())?,
+        relay,
+    })
+}
+
+/// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
+fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
     for k in STRIPPED {
         m.remove(*k);
     }
@@ -55,7 +90,6 @@ pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, Stri
     if let Some(t) = m.get_mut("tun").and_then(Value::as_mapping_mut) {
         t.insert("enable".into(), false.into());
     }
-    serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -124,6 +158,53 @@ mod tests {
         for k in ["proxies", "proxy-groups", "rules"] {
             assert_eq!(a[k], b[k]);
         }
+    }
+
+    fn rp() -> crate::relay::RelayParams {
+        crate::relay::RelayParams {
+            port: 4567,
+            password: "pw".into(),
+            controller_port: 4568,
+            secret: "rs".into(),
+        }
+    }
+
+    #[test]
+    fn cantabox_version_gate_and_key_removed() {
+        let e = build_cantabox(
+            "cantabox: 2\nproxies: []",
+            &Settings::default(),
+            &params(),
+            &rp(),
+        )
+        .unwrap_err();
+        assert!(e.contains("请升级客户端"), "{e}");
+        let b = build_cantabox(
+            "cantabox: 1\nproxies: []",
+            &Settings::default(),
+            &params(),
+            &rp(),
+        )
+        .unwrap();
+        assert!(b.relay.is_none());
+        let out: Value = serde_yaml_ng::from_str(&b.mihomo).unwrap();
+        assert!(out.get("cantabox").is_none());
+    }
+
+    #[test]
+    fn cantabox_splits_relay_and_still_overrides_listeners() {
+        let input = "cantabox: 1\nmixed-port: 1\nsecret: x\nproxies:\n  - {name: n, type: naive, server: a, port: 1, username: u, password: p}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [n]}\n";
+        let b = build_cantabox(input, &Settings::default(), &params(), &rp()).unwrap();
+        let out: Value = serde_yaml_ng::from_str(&b.mihomo).unwrap();
+        assert_eq!(out["proxies"][0]["type"], "socks5");
+        assert_eq!(out["proxies"][0]["name"], "n");
+        assert_eq!(out["mixed-port"], 7890);
+        assert_eq!(out["secret"], "sek");
+        assert_eq!(b.relay.unwrap().count, 1);
+        assert!(
+            !b.mihomo.contains("naive"),
+            "mihomo 配置里不能再有 naive 节点"
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod engine;
 mod ipc;
 mod kernel;
 mod macos;
+mod relay;
 mod store;
 mod subscription;
 mod sysproxy;

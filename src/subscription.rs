@@ -236,7 +236,7 @@ pub fn check_superset(body: &str) -> Result<(), String> {
     check_version(&v)
 }
 
-fn check_version(v: &serde_yaml_ng::Value) -> Result<(), String> {
+pub fn check_version(v: &serde_yaml_ng::Value) -> Result<(), String> {
     match v.get("cantabox") {
         None => Ok(()),
         Some(n) => match n.as_u64() {
