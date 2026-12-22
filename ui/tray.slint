@@ -1,0 +1,10 @@
+export component TrayApp inherits SystemTrayIcon {
+    icon: @image-url("../assets/icon.png");
+    tooltip: "CantaBox";
+    callback open-window();
+    callback quit();
+    Menu {
+        MenuItem { title: "打开窗口"; activated => { root.open-window(); } }
+        MenuItem { title: "退出"; activated => { root.quit(); } }
+    }
+}
