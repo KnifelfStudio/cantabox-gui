@@ -109,16 +109,11 @@ const SINGBOX_KEPT: &[&str] = &[
     "route",
 ];
 
-/// sing-box 类型（设计 §4、§8）。订阅是不可信内容，所以顶层按白名单取：监听面由客户端写，
-/// 能执行程序、开远程访问或写任意路径的部分删掉或拒绝。全局脚本不作用于这里。
-pub fn build_singbox(
-    body: &str,
-    s: &Settings,
-    r: &RunParams,
-    cache_id: &str,
-) -> Result<String, String> {
-    let v: J = serde_json::from_str(body).map_err(|e| format!("订阅不是合法 JSON：{e}"))?;
-    check_keys(&v)?;
+/// sing-box 订阅的共用清洗（设计 §4、§8）：整份拒绝大小写写法、顶层按白名单取、拒绝能执行程序的 `tor`
+/// 出站与 wireguard 以外的端点、去掉 `ntp.write_to_system`。托盘生成配置与服务 `harden` 都调它，
+/// 两边口径一致。入站、`log`、`experimental` 不在这里处理，由调用方按各自的权限重写。
+pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
+    check_keys(v)?;
     let src = v
         .as_object()
         .ok_or("订阅顶层不是对象，不是 sing-box 配置")?;
@@ -156,17 +151,93 @@ pub fn build_singbox(
     if let Some(n) = out.get_mut("ntp").and_then(J::as_object_mut) {
         n.remove("write_to_system"); // 改系统时钟
     }
+    Ok(out)
+}
+
+/// sing-box `tun` 入站的白名单（设计 §4.4、§5）：订阅是不可信内容，`auto_redirect` 会装 nftables 规则、
+/// `platform`、`set_system_proxy`、`interface_name` 等会改系统设置或网卡名，一律丢掉。
+/// 托盘生成配置与服务 `harden` 都调它。`tag` 由调用方定（要沿用订阅里的，让按 `inbound` 匹配的规则继续生效）。
+/// `address` 缺省 `172.19.0.1/30`、`stack` 缺省 `system`：与 mihomo 一侧的取值一致（phase1 报告）。
+pub(crate) fn clean_tun_inbound(i: &J) -> J {
+    const KEPT: &[&str] = &[
+        "address",
+        "mtu",
+        "stack",
+        "route_address",
+        "route_exclude_address",
+        "strict_route",
+    ];
+    let mut out = Map::new();
+    for k in KEPT {
+        if let Some(v) = i.get(*k) {
+            out.insert((*k).into(), v.clone());
+        }
+    }
+    out.entry("address")
+        .or_insert_with(|| json!(["172.19.0.1/30"]));
+    out.entry("stack").or_insert_with(|| "system".into());
+    out.insert("type".into(), "tun".into());
+    out.insert("auto_route".into(), true.into());
+    J::Object(out)
+}
+
+/// sing-box 类型（设计 §4、§8）。订阅是不可信内容，所以顶层按白名单取：监听面由客户端写，
+/// 能执行程序、开远程访问或写任意路径的部分删掉或拒绝。全局脚本不作用于这里。
+pub fn build_singbox(
+    body: &str,
+    s: &Settings,
+    r: &RunParams,
+    cache_id: &str,
+) -> Result<String, String> {
+    let v: J = serde_json::from_str(body).map_err(|e| format!("订阅不是合法 JSON：{e}"))?;
+    let mut out = sanitize_singbox(&v)?;
 
     // 沿用订阅里的入站 tag，让按 `inbound` 匹配的路由与 DNS 规则继续生效
-    let inbounds = src.get("inbounds").and_then(J::as_array);
-    let tag = ["mixed", "http", "socks", "tun"]
-        .iter()
-        .find_map(|t| inbounds?.iter().find(|i| i["type"].as_str() == Some(t))?["tag"].as_str())
-        .unwrap_or("mixed-in");
-    out.insert(
-        "inbounds".into(),
-        json!([{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": s.mixed_port}]),
-    );
+    let inbounds = v.get("inbounds").and_then(J::as_array);
+    let tag_of = |kinds: &[&str]| {
+        kinds
+            .iter()
+            .find_map(|t| inbounds?.iter().find(|i| i["type"].as_str() == Some(t))?["tag"].as_str())
+    };
+    if s.tun {
+        // 开 TUN 时订阅的 tun 入站只沿用白名单字段，mixed 的 tag 不能再借 tun 的
+        let tun_tag = tag_of(&["tun"]).unwrap_or("tun-in");
+        let mut mixed_tag = tag_of(&["mixed", "http", "socks"])
+            .unwrap_or("mixed-in")
+            .to_string();
+        if mixed_tag == tun_tag {
+            mixed_tag.push_str("-local"); // sing-box 要求 tag 唯一
+        }
+        let sub_tun = inbounds.and_then(|a| a.iter().find(|i| i["type"] == "tun"));
+        let mut tun = clean_tun_inbound(sub_tun.unwrap_or(&J::Null));
+        tun["tag"] = tun_tag.into();
+        out.insert(
+            "inbounds".into(),
+            json!([
+                {"type": "mixed", "tag": mixed_tag, "listen": "127.0.0.1", "listen_port": s.mixed_port},
+                tun
+            ]),
+        );
+        // 绑物理网卡出站，sing-box 自己的流量才不会回环进 TUN（phase1 报告）
+        let route = out.entry("route").or_insert_with(|| json!({}));
+        if let Some(r) = route.as_object_mut() {
+            r.insert("auto_detect_interface".into(), true.into());
+            // 没有它，进 TUN 的 DNS 查询没人接。
+            // ponytail: `protocol: dns` 要前面有 sniff 才匹配；订阅没写 sniff 时这条可能不生效，
+            // 要换 `{"port":53}` 或补 sniff 规则就在真实订阅上验过再改（设计 §4.4 [验]）
+            if let Some(rules) = r.entry("rules").or_insert_with(|| json!([])).as_array_mut()
+                && !rules.iter().any(|x| x["action"] == "hijack-dns")
+            {
+                rules.insert(0, json!({"protocol": "dns", "action": "hijack-dns"}));
+            }
+        }
+    } else {
+        let tag = tag_of(&["mixed", "http", "socks", "tun"]).unwrap_or("mixed-in");
+        out.insert(
+            "inbounds".into(),
+            json!([{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": s.mixed_port}]),
+        );
+    }
     // log.output 会写任意文件，只留级别
     let level = v["log"]["level"].as_str().unwrap_or("warn");
     out.insert("log".into(), json!({"level": level, "timestamp": true}));
@@ -625,6 +696,157 @@ mod tests {
         assert!(!wants_tun(SingBox, r#"{"outbounds":[]}"#));
         assert!(!wants_tun(SingBox, "not json"));
         assert!(!wants_tun(SingBox, "[1]"));
+    }
+
+    fn sb_tun(body: &str) -> serde_json::Value {
+        let out = build_singbox(body, &tun_on(), &params(), "sub1").unwrap();
+        serde_json::from_str(&out).unwrap()
+    }
+
+    #[test]
+    fn singbox_tun_adds_tun_inbound_and_route_flags() {
+        let out = sb_tun(r#"{"outbounds": [{"type": "direct", "tag": "d"}]}"#);
+        assert_eq!(
+            out["inbounds"],
+            json!([
+                {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+                {"type": "tun", "tag": "tun-in", "auto_route": true,
+                 "address": ["172.19.0.1/30"], "stack": "system"}
+            ])
+        );
+        assert_eq!(out["route"]["auto_detect_interface"], true);
+        assert_eq!(
+            out["route"]["rules"],
+            json!([{"protocol": "dns", "action": "hijack-dns"}])
+        );
+    }
+
+    #[test]
+    fn singbox_tun_keeps_sub_tag_and_existing_hijack_rule() {
+        let out = sb_tun(
+            r#"{
+              "inbounds": [{"type": "tun", "tag": "t", "stack": "gvisor", "mtu": 1400, "auto_redirect": true}],
+              "outbounds": [],
+              "route": {"rules": [{"port": 53, "action": "hijack-dns"}, {"outbound": "d"}]}
+            }"#,
+        );
+        let tun = &out["inbounds"][1];
+        assert_eq!(tun["tag"], "t");
+        assert_eq!(tun["stack"], "gvisor");
+        assert_eq!(tun["mtu"], 1400);
+        assert!(tun.get("auto_redirect").is_none());
+        assert_ne!(
+            out["inbounds"][0]["tag"], "t",
+            "mixed 与 tun 的 tag 不能相同"
+        );
+        let rules = out["route"]["rules"].as_array().unwrap();
+        assert_eq!(
+            rules.iter().filter(|r| r["action"] == "hijack-dns").count(),
+            1,
+            "订阅已有 hijack-dns 就不再补"
+        );
+        assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn singbox_tun_mixed_tag_never_collides_with_tun_tag() {
+        // 订阅里 mixed 与 tun 用了同一个 tag（或 tun 恰好叫默认的 mixed-in）：sing-box 要求 tag 唯一
+        for body in [
+            r#"{"inbounds": [{"type": "mixed", "tag": "x"}, {"type": "tun", "tag": "x"}], "outbounds": []}"#,
+            r#"{"inbounds": [{"type": "tun", "tag": "mixed-in"}], "outbounds": []}"#,
+        ] {
+            let out = sb_tun(body);
+            assert_ne!(
+                out["inbounds"][0]["tag"], out["inbounds"][1]["tag"],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn singbox_tun_off_has_no_tun_inbound() {
+        let out = sb(
+            r#"{"inbounds": [{"type": "tun", "tag": "t", "stack": "gvisor"}], "outbounds": [], "route": {"rules": []}}"#,
+        );
+        let ins = out["inbounds"].as_array().unwrap();
+        assert!(ins.iter().all(|i| i["type"] != "tun"));
+        assert!(out["route"].get("auto_detect_interface").is_none());
+        assert_eq!(out["route"]["rules"], json!([]), "关 TUN 不动路由");
+    }
+
+    #[test]
+    fn clean_tun_inbound_whitelist_and_idempotent() {
+        let dirty = json!({
+            "type": "mixed", "tag": "evil", "auto_route": false,
+            "auto_redirect": true, "platform": {"http_proxy": {"enabled": true}},
+            "set_system_proxy": true, "interface_name": "utun9",
+            "address": ["10.0.0.1/30"], "mtu": 1400, "stack": "gvisor",
+            "route_address": ["1.0.0.0/8"], "route_exclude_address": ["2.0.0.0/8"],
+            "strict_route": true
+        });
+        let c = clean_tun_inbound(&dirty);
+        assert_eq!(
+            c,
+            json!({
+                "type": "tun", "auto_route": true,
+                "address": ["10.0.0.1/30"], "mtu": 1400, "stack": "gvisor",
+                "route_address": ["1.0.0.0/8"], "route_exclude_address": ["2.0.0.0/8"],
+                "strict_route": true
+            }),
+            "只留白名单键，强制 type 与 auto_route，不带 tag"
+        );
+        // 缺省值；非对象输入也不 panic
+        for empty in [json!({}), J::Null, json!("x")] {
+            assert_eq!(
+                clean_tun_inbound(&empty),
+                json!({"type": "tun", "auto_route": true, "address": ["172.19.0.1/30"], "stack": "system"})
+            );
+        }
+        // 服务端 harden 会对已清洗过的配置再调一次
+        for x in [dirty, json!({}), json!({"stack": "mixed"})] {
+            let once = clean_tun_inbound(&x);
+            assert_eq!(clean_tun_inbound(&once), once);
+        }
+    }
+
+    /// 两种内核的 TUN 配置都要能在普通用户下过自检，托盘才能先于服务端 `Start` 自检（3a 设计 §6）
+    #[test]
+    fn tun_configs_pass_user_side_check() {
+        use crate::kernel::{Flavor, check};
+        let find = |var: &str, name: &str| {
+            let p = std::env::var_os(var)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("spikes/relay/bin")
+                        .join(name)
+                });
+            p.exists().then_some(p)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(b) = find("CANTABOX_MIHOMO", "mihomo") {
+            let cfg = dir.path().join("m.yaml");
+            std::fs::write(
+                &cfg,
+                build("proxies: []\nrules: []\n", &tun_on(), &params()).unwrap(),
+            )
+            .unwrap();
+            check(Flavor::Mihomo, &b, dir.path(), &cfg).unwrap();
+        } else {
+            eprintln!("跳过 mihomo：找不到内核（设置 CANTABOX_MIHOMO）");
+        }
+        if let Some(b) = find("CANTABOX_SINGBOX", "sing-box") {
+            let cfg = dir.path().join("s.json");
+            let body = r#"{"outbounds": [{"type": "direct", "tag": "d"}]}"#;
+            std::fs::write(
+                &cfg,
+                build_singbox(body, &tun_on(), &params(), "sub1").unwrap(),
+            )
+            .unwrap();
+            check(Flavor::SingBox, &b, dir.path(), &cfg).unwrap();
+        } else {
+            eprintln!("跳过 sing-box：找不到内核（设置 CANTABOX_SINGBOX）");
+        }
     }
 
     #[test]
