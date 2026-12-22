@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """兼容模式验证（设计文档 §6 三点 + Snell）。用法: run.py <case>；TUN 类需 sudo 且先退出 Clash Verge。
 case: relay-ok relay-auth dns-system dns-explicit snell snell-mihomo-v5   （不需要 root）
-      loop-rule loop-global udp-off udp-on tun-dns-system                （需要 sudo，会接管本机网络约 20 秒）
+      loop-rule loop-global udp-off udp-off-rule udp-on tun-dns-system                （需要 sudo，会接管本机网络约 20 秒）
 """
 import json, os, pathlib, secrets, signal, socket, subprocess, sys, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
-ENV = dict(l.strip().split("=", 1) for l in open(HERE / "local.env") if "=" in l and not l.startswith("#"))
+ENV = dict((k.strip(), v.split("#")[0].strip()) for k, v in
+           (l.split("=", 1) for l in open(HERE / "local.env") if "=" in l and not l.startswith("#")))
+if ENV.get("PHYS_IFACE", "auto") in ("", "auto"):  # 默认出口网卡（本机是 en1，不能写死）
+    ENV["PHYS_IFACE"] = subprocess.run("route -n get default | awk '/interface:/{print $2}'", shell=True,
+                                       capture_output=True, text=True).stdout.strip()
 SB, MH, RUN = HERE / "bin/sing-box", HERE / "bin/mihomo", HERE / "run"
 RUN.mkdir(exist_ok=True)
 procs = []
@@ -38,6 +42,8 @@ def cleanup(*_):
             p.wait(5)
         except subprocess.TimeoutExpired:
             p.kill()
+    if os.geteuid() == 0 and os.environ.get("SUDO_UID"):  # 别留下 root 属主的文件，否则普通 case 写不了 run/
+        subprocess.run(["chown", "-R", f"{os.environ['SUDO_UID']}:{os.environ['SUDO_GID']}", str(RUN)])
 
 
 def wait_port(port, t=10):
@@ -92,6 +98,7 @@ def snell_out():  # §4 映射：snell 版本 4 或 5 都写成出站版本 4
 
 def start_sb(cfg):
     (RUN / "singbox.json").write_text(json.dumps(cfg, indent=1))
+    (RUN / "singbox.json").chmod(0o600)  # 含服务器密码
     chk = subprocess.run([str(SB), "check", "-c", str(RUN / "singbox.json")], capture_output=True, text=True)
     if chk.returncode:
         raise SystemExit(f"FAIL sing-box check: {chk.stdout}{chk.stderr}")
@@ -141,6 +148,22 @@ def api(ctl, secret, path, method="GET", body=None):
         return json.loads(d) if d else None
 
 
+def udp_probe():
+    """向 8.8.8.8:53 发一次 UDP 查询，同时在物理网卡上抓包。返回 (有应答, 物理网卡上抓到了包)。"""
+    log = RUN / "tcpdump.log"
+    dump = subprocess.Popen(["tcpdump", "-n", "-l", "-i", ENV["PHYS_IFACE"], "udp and dst host 8.8.8.8 and dst port 53"],
+                            stdout=open(log, "w"), stderr=subprocess.STDOUT)
+    procs.append(dump)
+    time.sleep(1.5)
+    if dump.poll() is not None:
+        raise SystemExit(f"FAIL tcpdump 起不来（网卡 {ENV['PHYS_IFACE']!r}）：{log.read_text()[-200:]}")
+    dig = subprocess.run(["dig", "@8.8.8.8", "example.com", "+udp", "+time=3", "+tries=1", "+short"], capture_output=True, text=True)
+    time.sleep(1)
+    dump.terminate()
+    dump.wait(5)
+    return bool(dig.stdout.strip()), "8.8.8.8" in log.read_text()
+
+
 def tun_case(case):
     if os.geteuid() != 0:
         raise SystemExit(f"{case} 需要 root：sudo ./run.py {case}（并先退出 Clash Verge）")
@@ -148,34 +171,32 @@ def tun_case(case):
         raise SystemExit("检测到 Clash Verge 的 mihomo 在运行，会和 TUN 冲突：请先退出它")
     udp_case = case.startswith("udp")
     baseline = curl()
+    server_ip = resolve(ENV["NAIVE_HOST"])  # 必须在 TUN 起来之前解析
+    if udp_case:  # 正对照：没有 TUN 时 dig 应该有应答，且抓包器必须能看到发往 8.8.8.8 的包，否则后面的"没抓到"不算数
+        answered, seen = udp_probe()
+        if not (answered and seen):
+            raise SystemExit(f"FAIL 抓包对照失败（应答={answered}，抓到={seen}）：检查 PHYS_IFACE={ENV['PHYS_IFACE']}")
     port, pw, ctl, secret = free_port(), secrets.token_hex(8), free_port(), secrets.token_hex(8)
     start_sb(sb_config(port, pw, outbound=naive_out(udp_over_tcp=(case == "udp-on")),
                        dns="system" if case == "tun-dns-system" else "explicit"))
     (RUN / "mh").mkdir(exist_ok=True)
     (RUN / "mihomo.yaml").write_text(mihomo_yaml(
-        port, pw, mode="rule" if case == "loop-rule" else "global", udp=(case == "udp-on"), secret=secret, ctl=ctl,
-        loop_rule=(case == "loop-rule"), hijack=not udp_case))
+        port, pw, mode="rule" if case in ("loop-rule", "udp-off-rule") else "global", udp=(case == "udp-on"),
+        secret=secret, ctl=ctl, loop_rule=(case == "loop-rule"), hijack=not udp_case))
     spawn("mihomo", [str(MH), "-d", str(RUN / "mh"), "-f", str(RUN / "mihomo.yaml")])
-    time.sleep(3)
-    if case != "loop-rule":
+    if not wait_port(ctl):
+        raise SystemExit("FAIL mihomo controller did not come up; see run/mihomo.log")
+    if case not in ("loop-rule", "udp-off-rule"):
         api(ctl, secret, "/proxies/GLOBAL", "PUT", {"name": "n3"})
-    time.sleep(1)
-    server_ip = resolve(ENV["NAIVE_HOST"])
+    time.sleep(2)
     if udp_case:
-        dump = subprocess.Popen(["tcpdump", "-n", "-i", ENV["PHYS_IFACE"], "-c", "1", "udp and dst host 8.8.8.8 and dst port 53"],
-                                stdout=open(RUN / "tcpdump.log", "w"), stderr=subprocess.STDOUT)
-        time.sleep(1)
-        dig = subprocess.run(["dig", "@8.8.8.8", "example.com", "+udp", "+time=3", "+tries=1", "+short"], capture_output=True, text=True)
-        time.sleep(2)
-        leaked = dump.poll() is not None and "8.8.8.8" in (RUN / "tcpdump.log").read_text()
-        dump.kill()
-        answered = bool(dig.stdout.strip())
+        answered, leaked = udp_probe()
         want = case == "udp-on"
         return result(case, (answered == want) and not leaked,
                       f"dig {'有应答' if answered else '无应答'}（期望{'有' if want else '无'}），物理网卡上{'抓到' if leaked else '没有'}发往 8.8.8.8 的 UDP"
                       + ("  ← 真实 IP 泄漏" if leaked else ""))
     ip = curl()
-    conns = api(ctl, secret, "/connections")["connections"]
+    conns = api(ctl, secret, "/connections")["connections"] or []  # 没有连接时是 null
     to_server = [c for c in conns if c["metadata"].get("destinationIP") == server_ip]
     looped = [c for c in to_server if "n3" in c.get("chains", [])]
     info = f"基线 IP {baseline}，TUN 下出口 {ip}，服务器 {server_ip}，发往服务器的连接 {len(to_server)} 条（规则/链: {[(c['rule'], c['chains']) for c in to_server][:3]}）"
@@ -193,7 +214,7 @@ rules:
         r = subprocess.run([str(MH), "-t", "-d", str(RUN / "mh"), "-f", str(RUN / "m.yaml")], capture_output=True, text=True)
         err = [l for l in (r.stdout + r.stderr).splitlines() if "userkey" in l]
         return result(case, r.returncode != 0 and bool(err), f"退出码 {r.returncode}: {err[:1]}")
-    if case in ("loop-rule", "loop-global", "udp-off", "udp-on", "tun-dns-system"):
+    if case in ("loop-rule", "loop-global", "udp-off", "udp-off-rule", "udp-on", "tun-dns-system"):
         return tun_case(case)
     port, pw = free_port(), secrets.token_hex(8)
     if case == "relay-auth":
@@ -215,7 +236,8 @@ rules:
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(1))
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # 关终端发 SIGHUP；mihomo/sing-box 会把它当 reload，TUN 会一直留着
+        signal.signal(sig, lambda *a: sys.exit(1))
     try:
         sys.exit(main(sys.argv[1]))
     finally:

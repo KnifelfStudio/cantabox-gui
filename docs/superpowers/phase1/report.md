@@ -13,7 +13,7 @@
 
 **待办（已按此更新 §2、§6，其余设计不变）**
 
-1. TUN 相关三点（回环、UDP 不泄漏、fake-ip 下的 DNS）：需要你退出 Clash Verge 后运行 `sudo spikes/relay/run.py <case>`，五个 case 见 §4。
+1. TUN 相关三点（回环、UDP 不泄漏、fake-ip 下的 DNS）：需要你退出 Clash Verge 后运行 `sudo spikes/relay/run.py <case>`，六个 case 见 §4。
 2. Snell v6：现有服务器是 v5，需要一个 v6 服务器。
 3. 拼音输入法与粘贴：需要人手在窗口输入框里试（§3 清单）。
 4. Windows、Linux 的内存与中文显示。
@@ -58,7 +58,7 @@
 | case | 结果 | 说明 |
 |---|---|---|
 | `relay-ok` | PASS | sing-box 本地 socks（用户名 n3）→ naive 出站，出口 203.0.113.1 = 服务器 |
-| `relay-auth` | PASS | 错误密码、无认证都被拒；正确密码通。对应 §11"未知用户名和无密码被拒" |
+| `relay-auth` | PASS | 错误密码、无认证都被拒；正确密码通。§11 的"未知用户名被拒"（`auth_user` 后的 reject 规则）没有单独测，留到第二阶段写中转配置时补 |
 | `dns-explicit` | PASS | 显式 DNS + `default_domain_resolver` 可连 |
 | `dns-system` | 无结论 | 本机正开着 Clash Verge 的 TUN（fake-ip），系统 DNS 给出 198.18.x，但连接又被 Verge 的 TUN 接走，结果可连不能说明什么；要在 mihomo TUN 单独运行时测（`tun-dns-system`）。另外 naive 出站内置 Chromium 网络栈，服务器域名可能是它自己解析的，这点也留给 `tun-dns-system` 判断 |
 | `snell` | PASS | 按 §4 映射写成 sing-box snell 出站 `version: 4` + `userkey`，服务器是 v5，能通 |
@@ -72,10 +72,10 @@
 |---|---|---|
 | `loop-rule` | §6 第 1 点：规则模式 + `PROCESS-NAME,sing-box,DIRECT` | 出口 = 服务器 IP；没有发往服务器、链路经过 n3 的连接 |
 | `loop-global` | §6 第 1 点：全局模式不看规则，只靠 `auto_detect_interface` | 同上 |
-| `udp-off` | §6 第 2 点：节点 `udp: false` 时 UDP 必须失败而不是直连 | `dig @8.8.8.8` 无应答，物理网卡上抓不到发往 8.8.8.8:53 的 UDP |
+| `udp-off`、`udp-off-rule` | §6 第 2 点：节点 `udp: false` 时 UDP 必须失败而不是直连；全局模式与规则模式各测一次（审查指出：mihomo 在规则模式下遇到不支持 UDP 的节点可能跳过该规则、落到 DIRECT，全局模式不会）。若 `udp-off-rule` 泄漏，设计改为：mihomo 侧中转节点一律写 `udp: true`，由 sing-box 的 naive 出站（无 UDP-over-TCP）让 UDP 失败，即失败时不通而不是直连 | `dig @8.8.8.8` 无应答，物理网卡上抓不到发往 8.8.8.8:53 的 UDP |
 | `udp-on` | `udp: true` + naive `udp_over_tcp` | `dig` 有应答，物理网卡上抓不到 |
 | `tun-dns-system` | §6 第 3 点：TUN + fake-ip，sing-box 不配显式 DNS | 记录通/不通；不通则印证该点 |
 
-运行：退出 Clash Verge 后，在仓库里 `cd spikes/relay && sudo ./run.py loop-rule`（其余同理）。脚本约 20 秒后自动恢复网络；万一中断，`sudo pkill mihomo` 即可。
+运行：退出 Clash Verge 后，在仓库里 `cd spikes/relay && sudo ./run.py loop-rule`（其余同理）。脚本约 20 秒后自动恢复网络；万一中断，`sudo pkill -f spikes/relay/bin/` 可同时停掉脚本启动的 mihomo 和 sing-box（不会动 Clash Verge）；之后 `run/` 目录属主若变成 root，`sudo chown -R $USER spikes/relay/run`。
 
 **Snell v6**：你给的 Snell 服务器是 `version=5`，所以 v6（`userkey` 在 mihomo 里能否实际连接）**未验证**，§6 表里那一行保持 [验]。

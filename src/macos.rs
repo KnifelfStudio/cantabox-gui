@@ -1,4 +1,4 @@
-/// 托盘进程不占 Dock：必须在创建任何 Slint 组件之前调用。
+/// 托盘进程不占 Dock。必须在事件循环启动之后调用（winit 在 didFinishLaunching 里会设回 Regular）。
 #[cfg(target_os = "macos")]
 pub fn set_accessory() {
     use objc2::MainThreadMarker;

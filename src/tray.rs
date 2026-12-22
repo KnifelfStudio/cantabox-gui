@@ -97,6 +97,17 @@ mod tests {
     }
 
     #[test]
+    fn ensure_open_respawns_after_child_killed_externally() {
+        let mut h = WindowHandle::new(vec!["/bin/sleep".into(), "30".into()]);
+        assert!(h.ensure_open().unwrap());
+        let pid = h.child.as_ref().unwrap().id();
+        Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300)); // 句柄仍持有已死的子进程
+        assert!(h.ensure_open().unwrap());
+        h.kill();
+    }
+
+    #[test]
     fn lock_is_exclusive_and_released_on_drop() {
         let d = tempfile::tempdir().unwrap();
         let a = acquire_lock(d.path()).unwrap();
