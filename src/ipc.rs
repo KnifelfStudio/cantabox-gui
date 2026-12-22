@@ -69,9 +69,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
                 })
                 .collect(),
         ),
-        Req::AddSub { name, url, ua } => {
-            e.add_sub(&name, &url, ua).map_or_else(Resp::Err, Resp::Id)
-        }
+        Req::AddSub { name, url, ua } => e
+            .add_sub(&name, &url, "mihomo", ua)
+            .map_or_else(Resp::Err, Resp::Id),
         Req::UpdateSub(id) => unit(e.update_sub(&id)),
         Req::Activate(id) => unit(e.activate(&id)),
         Req::RemoveSub(id) => unit(e.remove_sub(&id)),
@@ -146,6 +146,7 @@ mod tests {
         let eng = Engine::with(
             store.clone(),
             Err("测试里没有内核".into()),
+            Err("测试里没有 sing-box".into()),
             Box::new(|_, _| Ok(())),
         );
         let token = store.token().unwrap();

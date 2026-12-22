@@ -2,7 +2,8 @@
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为 good.yaml。
 use crate::config::{self, RunParams};
 use crate::kernel::{self, Flavor, Kernel};
-use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex};
+use crate::relay::RelayParams;
+use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private};
 use crate::subscription;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -21,10 +22,15 @@ pub struct Status {
     pub system_proxy: bool,
     pub active: Option<String>,
     pub mixed_port: u16,
+    /// 兼容模式的原因（如 `naive ×1`）；没有中转节点时为 None（设计 §6）
+    pub compat: Option<String>,
 }
 
 struct Inner {
     kernel: Option<Kernel>,
+    /// 兼容模式下 sing-box 中转进程（设计 §6）
+    relay: Option<Kernel>,
+    compat: Option<String>,
     params: Option<RunParams>,
     error: Option<String>,
     /// 我们是否已设置系统代理（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）
@@ -37,6 +43,7 @@ struct Inner {
 pub struct Engine {
     store: Store,
     bin: Result<PathBuf, String>,
+    singbox: Result<PathBuf, String>,
     proxy: ProxyFn,
     version: OnceLock<String>,
     inner: Mutex<Inner>,
@@ -48,15 +55,46 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// 从 good.json 读回 sing-box 的控制接口，回退时按原样重起
+fn relay_run_params(path: &Path) -> Option<RunParams> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let api = &v["experimental"]["clash_api"];
+    Some(RunParams {
+        controller_port: api["external_controller"]
+            .as_str()?
+            .rsplit(':')
+            .next()?
+            .parse()
+            .ok()?,
+        secret: api["secret"].as_str()?.to_string(),
+    })
+}
+
+fn check_body(kind: &str, body: &str) -> Result<(), String> {
+    match kind {
+        "cantabox" => subscription::check_superset(body),
+        _ => subscription::check_clash(body),
+    }
+}
+
 impl Engine {
     pub fn new(store: Store) -> Arc<Engine> {
         let bin = kernel::find_binary(Flavor::Mihomo, &store);
-        Self::with(store, bin, Box::new(crate::sysproxy::set))
+        // 找不到 sing-box 不算错：只有订阅里真有中转节点时才需要它
+        let singbox = kernel::find_binary(Flavor::SingBox, &store);
+        Self::with(store, bin, singbox, Box::new(crate::sysproxy::set))
     }
 
-    pub fn with(store: Store, bin: Result<PathBuf, String>, proxy: ProxyFn) -> Arc<Engine> {
+    pub fn with(
+        store: Store,
+        bin: Result<PathBuf, String>,
+        singbox: Result<PathBuf, String>,
+        proxy: ProxyFn,
+    ) -> Arc<Engine> {
         let inner = Inner {
             kernel: None,
+            relay: None,
+            compat: None,
             params: None,
             error: None,
             proxy_applied: false,
@@ -67,6 +105,7 @@ impl Engine {
         Arc::new(Engine {
             store,
             bin,
+            singbox,
             proxy,
             version: OnceLock::new(),
             inner: Mutex::new(inner),
@@ -83,6 +122,9 @@ impl Engine {
 
     fn ua(&self, sub: &SubMeta) -> String {
         sub.ua.clone().unwrap_or_else(|| {
+            if sub.kind == "cantabox" {
+                return subscription::cantabox_ua();
+            }
             let v = self.version.get_or_init(|| {
                 self.bin()
                     .ok()
@@ -114,8 +156,8 @@ impl Engine {
                 port: p.controller_port,
                 secret: p.secret.clone(),
                 proxy_applied: g.proxy_applied,
-                relay: None,
-                compat: None,
+                relay: g.relay.as_ref().map(Kernel::proc_ref),
+                compat: g.compat.clone(),
             },
             _ if g.proxy_applied => RunInfo {
                 pid: 0,
@@ -214,12 +256,14 @@ impl Engine {
     fn try_apply(&self, g: &mut Inner) -> Result<(), String> {
         let s = self.store.load_settings();
         let id = s.active.clone().ok_or("没有激活的订阅")?;
+        let sub = self.find_sub(&id).ok_or("订阅不存在")?;
         let body = self
             .store
             .read_body(&id)
             .map_err(|e| format!("读取订阅失败：{e}"))?;
         let bin = self.bin()?.to_path_buf();
         let home = self.store.mihomo_dir();
+        let sdir = self.store.singbox_dir();
         let running = Self::running(g);
         // 内核在跑就沿用它的控制接口与密钥，重载时不改监听
         let params = match (&g.params, running) {
@@ -229,16 +273,62 @@ impl Engine {
                 secret: random_hex(16),
             },
         };
+        let rp = RelayParams::fresh();
+        let (yaml, relay) = match sub.kind.as_str() {
+            "mihomo" => (config::build(&body, &s, &params)?, None),
+            "cantabox" => {
+                let b = config::build_cantabox(&body, &s, &params, &rp)?;
+                (b.mihomo, b.relay)
+            }
+            k => return Err(format!("未知订阅类型：{k}")),
+        };
+        // 需要中转却没有 sing-box：在动任何东西之前报错，旧配置原样继续
+        let sb_bin = match &relay {
+            Some(_) => Some(
+                self.singbox
+                    .clone()
+                    .map_err(|e| format!("订阅含 naive/snell 节点，需要 sing-box：{e}"))?,
+            ),
+            None => None,
+        };
         let (cand, good, log) = (
             home.join("candidate.yaml"),
             home.join("good.yaml"),
             home.join("mihomo.log"),
         );
-        std::fs::write(&cand, config::build(&body, &s, &params)?)
-            .map_err(|e| format!("写候选配置失败：{e}"))?;
+        let (scand, sgood, slog) = (
+            sdir.join("candidate.json"),
+            sdir.join("good.json"),
+            sdir.join("singbox.log"),
+        );
+        std::fs::write(&cand, yaml).map_err(|e| format!("写候选配置失败：{e}"))?;
         kernel::check(Flavor::Mihomo, &bin, &home, &cand)?;
+        // 先起新 sing-box，再重载/启动 mihomo，最后停旧的：中间不会有指向空端口的节点（设计 §4）
+        let new_relay = match (&relay, &sb_bin) {
+            (Some(r), Some(b)) => {
+                // 含服务器密码，0600
+                write_private(&scand, r.singbox_json.as_bytes())
+                    .map_err(|e| format!("写 sing-box 配置失败：{e}"))?;
+                kernel::check(Flavor::SingBox, b, &sdir, &scand)?;
+                let _ = std::fs::write(&slog, "");
+                let p = RunParams {
+                    controller_port: rp.controller_port,
+                    secret: rp.secret.clone(),
+                };
+                Some(Kernel::spawn(Flavor::SingBox, b, &sdir, &scand, &p, &slog)?)
+            }
+            _ => None,
+        };
+        let stop = |k: Option<Kernel>| {
+            if let Some(mut k) = k {
+                k.stop();
+            }
+        };
         if running {
-            g.kernel.as_ref().unwrap().api.reload(&cand)?;
+            if let Err(e) = g.kernel.as_ref().unwrap().api.reload(&cand) {
+                stop(new_relay);
+                return Err(e);
+            }
         } else {
             let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断；日志页（第四阶段）再做轮转
             match Kernel::spawn(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
@@ -247,34 +337,96 @@ impl Engine {
                     g.params = Some(params);
                 }
                 Err(e) => {
-                    // 新配置起不来：换回上一份能用的
-                    if good.exists()
-                        && let Ok(k) =
-                            Kernel::spawn(Flavor::Mihomo, &bin, &home, &good, &params, &log)
-                    {
-                        g.kernel = Some(k);
-                        g.params = Some(params);
-                        self.after_start(g, &s);
-                    }
+                    stop(new_relay);
+                    self.restore_good(g, &s, &bin, &params);
                     return Err(e);
                 }
             }
         }
+        stop(g.relay.take());
+        g.relay = new_relay;
+        g.compat = relay.as_ref().map(|r| r.summary.clone());
         std::fs::rename(&cand, &good).map_err(|e| format!("保存可用配置失败：{e}"))?;
+        // 可用配置是一对：good.yaml 与 good.json，回退时要一起恢复
+        if relay.is_some() {
+            std::fs::rename(&scand, &sgood).map_err(|e| format!("保存可用配置失败：{e}"))?;
+        } else {
+            let _ = std::fs::remove_file(&sgood);
+        }
         self.after_start(g, &s);
         Ok(())
+    }
+
+    /// 新配置起不来（内核当时没在跑）：换回上一份能用的那一对。
+    fn restore_good(&self, g: &mut Inner, s: &Settings, bin: &Path, params: &RunParams) {
+        let (home, sdir) = (self.store.mihomo_dir(), self.store.singbox_dir());
+        let (good, sgood) = (home.join("good.yaml"), sdir.join("good.json"));
+        if !good.exists() {
+            return;
+        }
+        // 旧中转的端口与 good.yaml 里写的不一定一致，按 good.json 重起
+        if let Some(mut r) = g.relay.take() {
+            r.stop();
+        }
+        let mut relay = None;
+        if sgood.exists() {
+            let (Ok(sb), Some(p)) = (&self.singbox, relay_run_params(&sgood)) else {
+                return;
+            };
+            match Kernel::spawn(
+                Flavor::SingBox,
+                sb,
+                &sdir,
+                &sgood,
+                &p,
+                &sdir.join("singbox.log"),
+            ) {
+                Ok(k) => relay = Some(k),
+                Err(_) => return,
+            }
+        }
+        match Kernel::spawn(
+            Flavor::Mihomo,
+            bin,
+            &home,
+            &good,
+            params,
+            &home.join("mihomo.log"),
+        ) {
+            Ok(k) => {
+                g.kernel = Some(k);
+                g.params = Some(params.clone());
+                g.relay = relay;
+                self.after_start(g, s);
+            }
+            Err(_) => {
+                if let Some(mut r) = relay {
+                    r.stop();
+                }
+                g.compat = None;
+            }
+        }
     }
 
     fn proxy_port(&self) -> Option<u16> {
         Self::running(&mut self.g()).then(|| self.store.load_settings().mixed_port)
     }
 
-    pub fn add_sub(&self, name: &str, url: &str, ua: Option<String>) -> Result<String, String> {
+    pub fn add_sub(
+        &self,
+        name: &str,
+        url: &str,
+        kind: &str,
+        ua: Option<String>,
+    ) -> Result<String, String> {
+        if !["mihomo", "cantabox"].contains(&kind) {
+            return Err(format!("未知订阅类型：{kind}"));
+        }
         let mut m = SubMeta {
             id: random_hex(4),
             name: name.trim().to_string(),
             url: url.trim().to_string(),
-            kind: "mihomo".into(),
+            kind: kind.into(),
             ua,
             updated_at: now(),
             interval_h: 24,
@@ -284,7 +436,7 @@ impl Engine {
             selected: Default::default(),
         };
         let f = subscription::fetch(&m.url, &self.ua(&m), self.proxy_port())?;
-        subscription::check_clash(&f.body)?;
+        check_body(&m.kind, &f.body)?;
         if m.name.is_empty() {
             m.name = f
                 .title
@@ -307,7 +459,7 @@ impl Engine {
         let old = self.find_sub(id).ok_or("订阅不存在")?;
         let old_body = self.store.read_body(id).ok();
         let f = subscription::fetch(&old.url, &self.ua(&old), self.proxy_port())?;
-        subscription::check_clash(&f.body)?;
+        check_body(&old.kind, &f.body)?;
         let mut m = old.clone();
         m.updated_at = now();
         m.interval_h = f.interval_h.unwrap_or(m.interval_h);
@@ -422,6 +574,7 @@ impl Engine {
             system_proxy: s.system_proxy,
             active: s.active,
             mixed_port: s.mixed_port,
+            compat: g.compat.clone().filter(|_| running),
         }
     }
 
@@ -470,6 +623,10 @@ impl Engine {
         if let Some(mut k) = g.kernel.take() {
             k.stop();
         }
+        if let Some(mut r) = g.relay.take() {
+            r.stop();
+        }
+        g.compat = None;
         if g.proxy_applied {
             let _ = self.set_proxy(&mut g, false);
         }
@@ -542,11 +699,35 @@ mod tests {
         }
     }
 
+    fn test_singbox() -> Option<PathBuf> {
+        let p = std::env::var_os("CANTABOX_SINGBOX")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/sing-box")
+            });
+        p.exists().then_some(p)
+    }
+
     fn engine_on(store: &Store, bin: &Path, calls: &Calls) -> Arc<Engine> {
+        engine_with_sb(
+            store,
+            bin,
+            test_singbox().ok_or_else(|| "测试里没有 sing-box".to_string()),
+            calls,
+        )
+    }
+
+    fn engine_with_sb(
+        store: &Store,
+        bin: &Path,
+        sb: Result<PathBuf, String>,
+        calls: &Calls,
+    ) -> Arc<Engine> {
         let c = calls.clone();
         Engine::with(
             store.clone(),
             Ok(bin.to_path_buf()),
+            sb,
             Box::new(move |p, on| {
                 c.lock().unwrap().push((p, on));
                 Ok(())
@@ -583,11 +764,222 @@ mod tests {
             .to_string()
     }
 
+    const SUPERSET: &str = "cantabox: 1\nproxies:\n  - {name: 香港 naive, type: naive, server: 127.0.0.1, port: 1, username: u, password: p}\n  - {name: d, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [香港 naive, d]}\nrules:\n  - MATCH,PROXY\n";
+
+    /// 需要两个内核的测试：任一找不到就跳过
+    fn t2() -> Option<T> {
+        test_singbox()?;
+        t()
+    }
+
+    /// 手写 SOCKS5 用户名密码握手：只验证鉴权，不发起连接
+    fn socks_auth(port: u16, user: &str, pass: &str) -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[5, 1, 2]).unwrap();
+        let mut b = [0u8; 2];
+        if s.read_exact(&mut b).is_err() || b != [5, 2] {
+            return false;
+        }
+        let mut m = vec![1, user.len() as u8];
+        m.extend(user.as_bytes());
+        m.push(pass.len() as u8);
+        m.extend(pass.as_bytes());
+        s.write_all(&m).unwrap();
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r).is_ok() && r == [1, 0]
+    }
+
+    /// 从 good.json 读出中转的端口与密码
+    fn relay_creds(t: &T) -> (u16, String) {
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(t.store.singbox_dir().join("good.json")).unwrap(),
+        )
+        .unwrap();
+        (
+            v["inbounds"][0]["listen_port"].as_u64().unwrap() as u16,
+            v["inbounds"][0]["users"][0]["password"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    }
+
+    fn relay_pid(t: &T) -> Option<u32> {
+        t.eng.inner.lock().unwrap().relay.as_ref().map(|k| k.pid())
+    }
+
+    #[test]
+    fn cantabox_naive_enters_compat_mode() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let st = t.eng.status();
+        assert!(st.running);
+        assert_eq!(st.compat.as_deref(), Some("naive ×1"));
+        let px = t
+            .eng
+            .inner
+            .lock()
+            .unwrap()
+            .kernel
+            .as_ref()
+            .unwrap()
+            .api
+            .proxies()
+            .unwrap();
+        assert!(px["proxies"]["香港 naive"].is_object());
+        assert!(
+            px["proxies"]["PROXY"]["all"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "香港 naive")
+        );
+        let (port, pw) = relay_creds(&t);
+        assert!(socks_auth(port, "n0", &pw), "正确的用户名密码应通过");
+        assert!(!socks_auth(port, "n9", &pw), "未知用户名必须被拒");
+        assert!(!socks_auth(port, "n0", "wrong"), "错误密码必须被拒");
+    }
+
+    #[test]
+    fn cantabox_plain_clash_has_no_relay() {
+        let Some(t) = t() else { return };
+        let e = engine_with_sb(&t.store, &t.bin, Err("没有 sing-box".into()), &t.calls);
+        let (url, _) = serve(GOOD);
+        e.add_sub("x", &url, "cantabox", None).unwrap();
+        assert!(e.status().running);
+        assert_eq!(e.status().compat, None);
+        assert!(e.inner.lock().unwrap().relay.is_none());
+        e.shutdown();
+    }
+
+    #[test]
+    fn missing_singbox_keeps_old_config() {
+        let Some(t) = t() else { return };
+        let e = engine_with_sb(&t.store, &t.bin, Err("找不到 sing-box".into()), &t.calls);
+        let (u1, _) = serve(GOOD);
+        let id1 = e.add_sub("old", &u1, "mihomo", None).unwrap();
+        let (u2, _) = serve(SUPERSET);
+        let id2 = e.add_sub("new", &u2, "cantabox", None).unwrap();
+        let err = e.activate(&id2).unwrap_err();
+        assert!(err.contains("sing-box"), "{err}");
+        assert!(e.status().running, "旧内核继续");
+        assert_eq!(e.status().active.as_deref(), Some(id1.as_str()));
+        assert!(e.inner.lock().unwrap().relay.is_none());
+        assert!(t.store.load_run().unwrap().relay.is_none());
+        e.shutdown();
+    }
+
+    #[test]
+    fn singbox_check_failure_keeps_old() {
+        let Some(t) = t2() else { return };
+        let (u1, _) = serve(GOOD);
+        let id1 = t.eng.add_sub("old", &u1, "mihomo", None).unwrap();
+        // quic 拥塞算法名非法：转换与 mihomo 自检都过，sing-box 自检不过
+        let bad = SUPERSET.replace(
+            "password: p}",
+            "password: p, quic: true, congestion-controller: nonsense}",
+        );
+        let (u2, _) = serve(&bad);
+        let id2 = t.eng.add_sub("new", &u2, "cantabox", None).unwrap();
+        let err = t.eng.activate(&id2).unwrap_err();
+        assert!(err.contains("sing-box"), "{err}");
+        assert!(t.eng.status().running);
+        assert_eq!(t.eng.status().active.as_deref(), Some(id1.as_str()));
+        assert!(t.eng.inner.lock().unwrap().relay.is_none());
+        assert!(t.store.load_run().unwrap().relay.is_none());
+    }
+
+    #[test]
+    fn relay_swapped_on_update_and_stopped_on_switch() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (old_sb, old_mh) = (
+            relay_pid(&t).unwrap(),
+            t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid(),
+        );
+        let old_ref = t
+            .eng
+            .inner
+            .lock()
+            .unwrap()
+            .relay
+            .as_ref()
+            .unwrap()
+            .proc_ref();
+        t.eng.update_sub(&id).unwrap();
+        assert_ne!(relay_pid(&t).unwrap(), old_sb);
+        assert_eq!(
+            t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid(),
+            old_mh,
+            "重载不重启 mihomo"
+        );
+        assert!(
+            crate::kernel::Kernel::adopt(&old_ref).is_none(),
+            "旧 sing-box 应已停"
+        );
+        let (u2, _) = serve(GOOD);
+        let id2 = t.eng.add_sub("plain", &u2, "mihomo", None).unwrap();
+        t.eng.activate(&id2).unwrap();
+        assert!(relay_pid(&t).is_none());
+        assert_eq!(t.eng.status().compat, None);
+        assert!(!t.store.singbox_dir().join("good.json").exists());
+    }
+
+    #[test]
+    fn wrong_superset_version_does_not_overwrite() {
+        let Some(t) = t() else { return };
+        let (url, body) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        *body.lock().unwrap() = "cantabox: 2\nproxies: []\n".into();
+        let e = t.eng.update_sub(&id).unwrap_err();
+        assert!(e.contains("请升级客户端"), "{e}");
+        assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
+    }
+
+    #[test]
+    fn unknown_kind_rejected() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let e = t.eng.add_sub("x", &url, "singbox", None).unwrap_err();
+        assert!(e.contains("未知订阅类型"), "{e}");
+        assert!(t.eng.subs().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn singbox_config_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let mode = std::fs::metadata(t.store.singbox_dir().join("good.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+
+    #[test]
+    fn status_has_no_secrets() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (_, pw) = relay_creds(&t);
+        let text = serde_json::to_string(&t.eng.status()).unwrap();
+        assert!(!text.contains(&pw), "{text}");
+    }
+
     #[test]
     fn first_sub_activates_and_runs() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("机场", &url, None).unwrap();
+        let id = t.eng.add_sub("机场", &url, "mihomo", None).unwrap();
         let s = t.eng.status();
         assert!(s.running, "{:?}", s.error);
         assert_eq!(s.active, Some(id));
@@ -598,12 +990,12 @@ mod tests {
     fn wrong_type_does_not_overwrite() {
         let Some(t) = t() else { return };
         let (url, body) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         *body.lock().unwrap() = "{\"outbounds\":[]}".into();
         assert!(t.eng.update_sub(&id).unwrap_err().contains("换订阅类型"));
         assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
         assert!(
-            t.eng.add_sub("y", &url, None).is_err(),
+            t.eng.add_sub("y", &url, "mihomo", None).is_err(),
             "类型不对时不应保存新订阅"
         );
         assert_eq!(t.eng.subs().len(), 1);
@@ -613,7 +1005,7 @@ mod tests {
     fn bad_candidate_keeps_old_config() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         let good_path = t.store.mihomo_dir().join("good.yaml");
         let before = std::fs::read(&good_path).unwrap();
         let mut m = t.store.list_subs().remove(0);
@@ -628,7 +1020,7 @@ mod tests {
     fn update_failure_restores_old_body() {
         let Some(t) = t() else { return };
         let (url, body) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         // 合法 Clash 但内核自检不过：策略组引用了不存在的节点
         *body.lock().unwrap() =
             "proxies: []\nproxy-groups:\n  - {name: P, type: select, proxies: [nope]}\n".into();
@@ -642,9 +1034,9 @@ mod tests {
         let Some(t) = t() else { return };
         let (u1, _) = serve(GOOD);
         let (u2, _) = serve(GOOD_BA);
-        let s1 = t.eng.add_sub("one", &u1, None).unwrap();
+        let s1 = t.eng.add_sub("one", &u1, "mihomo", None).unwrap();
         t.eng.select("PROXY", "b").unwrap();
-        let s2 = t.eng.add_sub("two", &u2, None).unwrap();
+        let s2 = t.eng.add_sub("two", &u2, "mihomo", None).unwrap();
         t.eng.activate(&s2).unwrap();
         assert_eq!(now_of(&t, "PROXY"), "b", "订阅二默认第一项是 b");
         t.eng.select("PROXY", "a").unwrap();
@@ -658,7 +1050,7 @@ mod tests {
     fn adopts_running_kernel_after_tray_killed() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        t.eng.add_sub("x", &url, None).unwrap();
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         let pid = t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid();
         // 模拟托盘被杀：Engine 不会有机会清理
         let e2 = engine_on(&t.store, &t.bin, &t.calls);
@@ -671,7 +1063,7 @@ mod tests {
     fn tick_restarts_dead_kernel() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        t.eng.add_sub("x", &url, None).unwrap();
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         let pid = t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid();
         std::process::Command::new("kill")
             .args(["-9", &pid.to_string()])
@@ -724,7 +1116,7 @@ mod tests {
     fn proxy_follows_setting_and_shutdown_turns_it_off() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        t.eng.add_sub("x", &url, None).unwrap();
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         t.eng.set_system_proxy(true).unwrap();
         assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(true));
         t.eng.shutdown();

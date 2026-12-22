@@ -29,6 +29,7 @@ pub struct Relay {
     pub singbox_json: String,
     /// 界面上的“兼容模式”原因，如 `naive ×2、snell ×1`
     pub summary: String,
+    #[allow(dead_code)] // 目前只有测试读；界面要显示节点数时用
     pub count: usize,
 }
 

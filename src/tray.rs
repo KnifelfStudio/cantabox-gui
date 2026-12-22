@@ -190,6 +190,7 @@ mod tests {
             system_proxy: false,
             active: active.map(Into::into),
             mixed_port: 7890,
+            compat: None,
         }
     }
 
