@@ -58,7 +58,7 @@ pub struct SubMeta {
     pub id: String,
     pub name: String,
     pub url: String,
-    /// 2b 起会出现 "singbox" / "cantabox"
+    /// "mihomo" | "singbox" | "cantabox"
     #[serde(default = "kind_default")]
     pub kind: String,
     #[serde(default)]
@@ -103,6 +103,9 @@ pub struct RunInfo {
     /// 重启时无法判断 mihomo 到底指向哪个，所以不接管、停掉它、整体重来
     #[serde(default)]
     pub relay_spare: Option<ProcRef>,
+    /// 主内核是 sing-box（接管时要知道是哪种）
+    #[serde(default)]
+    pub singbox: bool,
 }
 
 #[derive(Clone)]
@@ -303,6 +306,7 @@ mod tests {
             relay: None,
             compat: None,
             relay_spare: None,
+            singbox: false,
         })
         .unwrap();
         assert_eq!(s.load_run().unwrap().port, 9);

@@ -95,6 +95,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_status_text(text.into());
                 t.set_sysproxy(s.system_proxy);
                 t.set_mode(s.mode.into());
+                t.set_mode_switch(s.mode_switch);
             }
         });
     });
@@ -193,6 +194,7 @@ mod tests {
             active: active.map(Into::into),
             mixed_port: 7890,
             compat: None,
+            mode_switch: true,
         }
     }
 

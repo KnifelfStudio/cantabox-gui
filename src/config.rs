@@ -1,6 +1,7 @@
-//! 订阅 YAML + 客户端设置 → mihomo 配置（设计 §4）。纯函数。
+//! 订阅内容 + 客户端设置 → 内核配置（设计 §4）。纯函数。
 //! 监听面（端口、控制接口、密钥）在订阅内容之后写入，订阅改不了。
 use crate::store::Settings;
+use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
 
 #[derive(Clone)]
@@ -64,6 +65,120 @@ pub fn build_cantabox(
         mihomo: serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())?,
         relay,
     })
+}
+
+/// sing-box 解析键名不区分大小写（实测 1.14.10：`Type` 能盖掉 `type`），大写或非 ASCII 的写法能绕过
+/// 下面按字段名做的过滤，一律拒绝。`headers`、`predefined` 是映射，里面的键是数据不是字段名。
+fn check_keys(v: &J) -> Result<(), String> {
+    match v {
+        J::Object(m) => {
+            for (k, v) in m {
+                if !k.is_ascii() || k.bytes().any(|b| b.is_ascii_uppercase()) {
+                    return Err(format!("订阅里的字段名 {k} 不是小写，拒绝使用"));
+                }
+                if k != "headers" && k != "predefined" {
+                    check_keys(v)?;
+                }
+            }
+        }
+        J::Array(a) => a.iter().try_for_each(check_keys)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 订阅原样带进来的顶层键；其余丢掉（`inbounds`、`log`、`experimental` 由下面重写）
+const SINGBOX_KEPT: &[&str] = &[
+    "dns",
+    "ntp",
+    "certificate",
+    "http_clients",
+    "endpoints",
+    "outbounds",
+    "route",
+];
+
+/// sing-box 类型（设计 §4、§8）。订阅是不可信内容，所以顶层按白名单取：监听面由客户端写，
+/// 能执行程序、开远程访问或写任意路径的部分删掉或拒绝。全局脚本不作用于这里。
+pub fn build_singbox(
+    body: &str,
+    s: &Settings,
+    r: &RunParams,
+    cache_id: &str,
+) -> Result<String, String> {
+    let v: J = serde_json::from_str(body).map_err(|e| format!("订阅不是合法 JSON：{e}"))?;
+    check_keys(&v)?;
+    let src = v
+        .as_object()
+        .ok_or("订阅顶层不是对象，不是 sing-box 配置")?;
+    let mut out: Map<String, J> = src
+        .iter()
+        .filter(|(k, _)| SINGBOX_KEPT.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    // tor 出站能指定要运行的程序和参数
+    let tor = |o: &J| o["type"].as_str() == Some("tor");
+    if out
+        .get("outbounds")
+        .and_then(J::as_array)
+        .is_some_and(|a| a.iter().any(tor))
+    {
+        return Err("订阅含 tor 出站（能执行本机程序），不支持".into());
+    }
+    // ponytail: 端点只放行 wireguard；tailscale 能开 SSH、openconnect 能跑外部脚本。要支持别的就逐个审字段
+    for e in out
+        .get_mut("endpoints")
+        .and_then(J::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let t = e["type"].as_str().unwrap_or("?");
+        if t != "wireguard" {
+            return Err(format!("订阅含 {t} 端点，目前只支持 wireguard"));
+        }
+        if let Some(o) = e.as_object_mut() {
+            o.remove("system"); // 建系统网卡
+            o.remove("listen_port"); // 对外监听
+        }
+    }
+    if let Some(n) = out.get_mut("ntp").and_then(J::as_object_mut) {
+        n.remove("write_to_system"); // 改系统时钟
+    }
+
+    // 沿用订阅里的入站 tag，让按 `inbound` 匹配的路由与 DNS 规则继续生效
+    let inbounds = src.get("inbounds").and_then(J::as_array);
+    let tag = ["mixed", "http", "socks", "tun"]
+        .iter()
+        .find_map(|t| inbounds?.iter().find(|i| i["type"].as_str() == Some(t))?["tag"].as_str())
+        .unwrap_or("mixed-in");
+    out.insert(
+        "inbounds".into(),
+        json!([{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": s.mixed_port}]),
+    );
+    // log.output 会写任意文件，只留级别
+    let level = v["log"]["level"].as_str().unwrap_or("warn");
+    out.insert("log".into(), json!({"level": level, "timestamp": true}));
+
+    let mut cache = v["experimental"]["cache_file"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    cache.remove("path");
+    cache.insert("enabled".into(), true.into());
+    // 按订阅分开缓存：两个订阅的同名策略组不互相带选择（设计 §11）
+    cache.insert("cache_id".into(), cache_id.into());
+    out.insert(
+        "experimental".into(),
+        json!({
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{}", r.controller_port),
+                "secret": r.secret,
+            },
+            "cache_file": cache,
+        }),
+    );
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
@@ -205,6 +320,107 @@ mod tests {
             !b.mihomo.contains("naive"),
             "mihomo 配置里不能再有 naive 节点"
         );
+    }
+
+    fn sb(body: &str) -> serde_json::Value {
+        let out = build_singbox(body, &Settings::default(), &params(), "sub1").unwrap();
+        serde_json::from_str(&out).unwrap()
+    }
+
+    fn sb_err(body: &str) -> String {
+        build_singbox(body, &Settings::default(), &params(), "sub1").unwrap_err()
+    }
+
+    #[test]
+    fn singbox_replaces_listeners_and_drops_unsafe_parts() {
+        let out = sb(r#"{
+          "$schema": "x",
+          "log": {"level": "info", "output": "/tmp/x"},
+          "ntp": {"enabled": true, "server": "a", "write_to_system": true},
+          "inbounds": [{"type": "tun", "tag": "tun-in"}, {"type": "mixed", "tag": "m", "listen": "0.0.0.0", "set_system_proxy": true}],
+          "outbounds": [{"type": "direct", "tag": "d", "headers": {"Host": "h"}}],
+          "services": [{"type": "api", "listen": "0.0.0.0"}],
+          "certificate_providers": [{"type": "acme", "data_directory": "/tmp"}],
+          "network_namespaces": [{"type": "unshare", "pid_file": "/tmp/p"}],
+          "route": {"final": "d"},
+          "experimental": {
+            "cache_file": {"path": "/tmp/c.db", "store_fakeip": true},
+            "clash_api": {"external_controller": "0.0.0.0:9090", "external_ui": "/tmp/ui"},
+            "v2ray_api": {"listen": "0.0.0.0:1"},
+            "debug": {"listen": "0.0.0.0:2"}
+          }
+        }"#);
+        assert_eq!(
+            out["inbounds"],
+            serde_json::json!([{"type": "mixed", "tag": "m", "listen": "127.0.0.1", "listen_port": 7890}]),
+            "入站换成本地混合端口，沿用原 tag"
+        );
+        assert_eq!(
+            out["experimental"],
+            serde_json::json!({
+                "clash_api": {"external_controller": "127.0.0.1:12345", "secret": "sek"},
+                "cache_file": {"enabled": true, "store_fakeip": true, "cache_id": "sub1"}
+            })
+        );
+        assert_eq!(
+            out["log"],
+            serde_json::json!({"level": "info", "timestamp": true})
+        );
+        assert_eq!(
+            out["ntp"],
+            serde_json::json!({"enabled": true, "server": "a"})
+        );
+        for k in [
+            "$schema",
+            "services",
+            "certificate_providers",
+            "network_namespaces",
+        ] {
+            assert!(out.get(k).is_none(), "{k} 应被删除");
+        }
+        assert_eq!(out["route"]["final"], "d");
+        assert_eq!(out["outbounds"][0]["headers"]["Host"], "h");
+    }
+
+    #[test]
+    fn singbox_defaults_without_optional_sections() {
+        let out = sb(r#"{"outbounds": [{"type": "direct", "tag": "d"}]}"#);
+        assert_eq!(out["inbounds"][0]["tag"], "mixed-in");
+        assert_eq!(out["log"]["level"], "warn");
+        assert_eq!(out["experimental"]["cache_file"]["enabled"], true);
+        let tun_only = sb(r#"{"inbounds": [{"type": "tun", "tag": "tun-in"}], "outbounds": []}"#);
+        assert_eq!(tun_only["inbounds"][0]["tag"], "tun-in");
+    }
+
+    #[test]
+    fn singbox_rejects_exec_and_remote_access() {
+        assert!(
+            sb_err(r#"{"outbounds":[{"type":"tor","executable_path":"/bin/sh"}]}"#).contains("tor")
+        );
+        assert!(
+            sb_err(r#"{"outbounds":[],"endpoints":[{"type":"tailscale","ssh_server":{}}]}"#)
+                .contains("tailscale")
+        );
+        let out = sb(
+            r#"{"outbounds":[],"endpoints":[{"type":"wireguard","tag":"w","system":true,"listen_port":5,"name":"utun9"}]}"#,
+        );
+        assert_eq!(
+            out["endpoints"],
+            serde_json::json!([{"type": "wireguard", "tag": "w", "name": "utun9"}])
+        );
+    }
+
+    /// sing-box 解析键名不区分大小写（实测 1.14.10）：大写写法能绕过按字段名的过滤，一律拒绝
+    #[test]
+    fn singbox_rejects_case_tricks() {
+        for body in [
+            r#"{"outbounds":[{"type":"direct","tag":"x","Type":"tor"}]}"#,
+            r#"{"outbounds":[],"experimental":{"cache_file":{"Path":"/tmp/x"}}}"#,
+            r#"{"Services":[],"outbounds":[]}"#,
+            r#"{"outbounds":[{"type":"direct","\u017fystem":true}]}"#,
+        ] {
+            assert!(sb_err(body).contains("字段名"), "{body}");
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@ export component MainWindow inherits Window {
                         spacing: 8px;
                         name := LineEdit { placeholder-text: "名称（可空）"; horizontal-stretch: 1; }
                         url := LineEdit { placeholder-text: "订阅地址或本地文件路径"; horizontal-stretch: 3; }
-                        kind := ComboBox { model: ["mihomo", "CantaBox"]; current-value: "mihomo"; }
+                        kind := ComboBox { model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
                         Button { text: "添加"; clicked => { root.add-sub(name.text, url.text, kind.current-value); } }
                     }
                     ListView {

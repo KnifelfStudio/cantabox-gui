@@ -17,7 +17,7 @@ pub enum Req {
     AddSub {
         name: String,
         url: String,
-        /// "mihomo" | "cantabox"
+        /// "mihomo" | "singbox" | "cantabox"
         kind: String,
         ua: Option<String>,
     },
@@ -196,7 +196,7 @@ mod tests {
         let req = Req::AddSub {
             name: "n".into(),
             url: "http://127.0.0.1:1/x".into(),
-            kind: "singbox".into(),
+            kind: "v2ray".into(),
             ua: None,
         };
         match call(d.path(), &token, &req).unwrap() {

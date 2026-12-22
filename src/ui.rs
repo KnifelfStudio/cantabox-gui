@@ -120,12 +120,15 @@ fn status_text(st: &crate::engine::Status) -> String {
     }
 }
 
+/// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 window.slint 里
+const KINDS: [(&str, &str); 3] = [
+    ("mihomo", "mihomo"),
+    ("singbox", "sing-box"),
+    ("cantabox", "CantaBox"),
+];
+
 fn kind_label(kind: &str) -> &'static str {
-    if kind == "cantabox" {
-        "CantaBox"
-    } else {
-        "mihomo"
-    }
+    KINDS.iter().find(|k| k.0 == kind).map_or("mihomo", |k| k.1)
 }
 
 fn load(l: &Link) -> Result<View, String> {
@@ -260,12 +263,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         |n, u, k| Req::AddSub {
             name: n.to_string(),
             url: u.to_string(),
-            kind: if k == "CantaBox" {
-                "cantabox"
-            } else {
-                "mihomo"
-            }
-            .into(),
+            kind: KINDS
+                .iter()
+                .find(|x| k == x.1)
+                .map_or("mihomo", |x| x.0)
+                .into(),
             ua: None
         },
         "已添加订阅"
@@ -338,6 +340,7 @@ mod tests {
             active: None,
             mixed_port: 7890,
             compat: Some("naive ×1".into()),
+            mode_switch: true,
         };
         assert!(status_text(&st).contains("兼容模式（naive ×1）"));
         st.compat = None;

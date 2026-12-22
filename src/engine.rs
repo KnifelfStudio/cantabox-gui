@@ -1,5 +1,6 @@
 //! 托盘进程的核心：订阅库、内核进程、系统代理的唯一所有者（设计 §4 处理流程、§7）。
-//! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为 good.yaml。
+//! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
+//! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 use crate::config::{self, RunParams};
 use crate::kernel::{self, Flavor, Kernel};
 use crate::relay::RelayParams;
@@ -9,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// sing-box 当主内核时的可用配置（在 `singbox_dir` 下）
+const SB_GOOD: &str = "main-good.json";
 
 pub type ProxyFn = Box<dyn Fn(u16, bool) -> Result<(), String> + Send + Sync>;
 
@@ -24,6 +28,8 @@ pub struct Status {
     pub mixed_port: u16,
     /// 兼容模式的原因（如 `naive ×1`）；没有中转节点时为 None（设计 §6）
     pub compat: Option<String>,
+    /// 规则/全局/直连切换是否有效：sing-box 订阅没写 `clash_mode` 规则时切了没效果（设计 §9）
+    pub mode_switch: bool,
 }
 
 struct Inner {
@@ -33,6 +39,7 @@ struct Inner {
     /// 换 sing-box 的过程中另一个（新起的或待停的）；见 `RunInfo.relay_spare`
     relay_spare: Option<crate::store::ProcRef>,
     compat: Option<String>,
+    mode_switch: bool,
     params: Option<RunParams>,
     error: Option<String>,
     /// 我们是否已设置系统代理（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）
@@ -48,6 +55,7 @@ pub struct Engine {
     singbox: Result<PathBuf, String>,
     proxy: ProxyFn,
     version: OnceLock<String>,
+    singbox_version: OnceLock<String>,
     inner: Mutex<Inner>,
 }
 
@@ -57,8 +65,8 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// 从 good.json 读回 sing-box 的控制接口，回退时按原样重起
-fn relay_run_params(path: &Path) -> Option<RunParams> {
+/// 从 sing-box 的可用配置读回控制接口，回退时按原样重起
+fn singbox_run_params(path: &Path) -> Option<RunParams> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let api = &v["experimental"]["clash_api"];
     Some(RunParams {
@@ -76,7 +84,7 @@ fn relay_run_params(path: &Path) -> Option<RunParams> {
 fn relay_params_of(path: &Path) -> Option<RelayParams> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let inb = &v["inbounds"][0];
-    let ctl = relay_run_params(path)?;
+    let ctl = singbox_run_params(path)?;
     Some(RelayParams {
         port: u16::try_from(inb["listen_port"].as_u64()?).ok()?,
         password: inb["users"][0]["password"].as_str()?.to_string(),
@@ -135,6 +143,7 @@ fn relay_summary(path: &Path) -> Option<String> {
 fn check_body(kind: &str, body: &str) -> Result<(), String> {
     match kind {
         "cantabox" => subscription::check_superset(body),
+        "singbox" => subscription::check_singbox(body),
         _ => subscription::check_clash(body),
     }
 }
@@ -158,6 +167,7 @@ impl Engine {
             relay: None,
             relay_spare: None,
             compat: None,
+            mode_switch: true,
             params: None,
             error: None,
             proxy_applied: false,
@@ -171,6 +181,7 @@ impl Engine {
             singbox,
             proxy,
             version: OnceLock::new(),
+            singbox_version: OnceLock::new(),
             inner: Mutex::new(inner),
         })
     }
@@ -184,18 +195,27 @@ impl Engine {
     }
 
     fn ua(&self, sub: &SubMeta) -> String {
-        sub.ua.clone().unwrap_or_else(|| {
-            if sub.kind == "cantabox" {
-                return subscription::cantabox_ua();
-            }
-            let v = self.version.get_or_init(|| {
-                self.bin()
+        if let Some(ua) = &sub.ua {
+            return ua.clone();
+        }
+        let version = |cell: &OnceLock<String>, f: Flavor, bin: &Result<PathBuf, String>| {
+            cell.get_or_init(|| {
+                bin.as_ref()
                     .ok()
-                    .and_then(|b| kernel::version(b).ok())
+                    .and_then(|b| kernel::version(f, b).ok())
                     .unwrap_or_else(|| "0.0.0".into())
-            });
-            subscription::default_ua(v)
-        })
+            })
+            .clone()
+        };
+        match sub.kind.as_str() {
+            "cantabox" => subscription::cantabox_ua(),
+            "singbox" => subscription::singbox_ua(&version(
+                &self.singbox_version,
+                Flavor::SingBox,
+                &self.singbox,
+            )),
+            _ => subscription::default_ua(&version(&self.version, Flavor::Mihomo, &self.bin)),
+        }
     }
 
     fn find_sub(&self, id: &str) -> Option<SubMeta> {
@@ -212,6 +232,17 @@ impl Engine {
         g.kernel.is_some()
     }
 
+    fn main_is(g: &Inner, f: Flavor) -> bool {
+        g.kernel.as_ref().is_some_and(|k| k.flavor == f)
+    }
+
+    fn stop_kernels(g: &mut Inner) {
+        for mut k in g.kernel.take().into_iter().chain(g.relay.take()) {
+            k.stop();
+        }
+        g.compat = None;
+    }
+
     fn persist_run(&self, g: &Inner) {
         let r = match (&g.kernel, &g.params) {
             (Some(k), Some(p)) => RunInfo {
@@ -222,6 +253,7 @@ impl Engine {
                 relay: g.relay.as_ref().map(Kernel::proc_ref),
                 compat: g.compat.clone(),
                 relay_spare: g.relay_spare.clone(),
+                singbox: k.flavor == Flavor::SingBox,
             },
             _ if g.proxy_applied || g.relay_spare.is_some() => RunInfo {
                 pid: 0,
@@ -231,6 +263,7 @@ impl Engine {
                 relay: None,
                 compat: None,
                 relay_spare: g.relay_spare.clone(),
+                singbox: false,
             },
             _ => return self.store.clear_run(),
         };
@@ -249,6 +282,18 @@ impl Engine {
     /// 内核起来（或接管）后的收尾：落盘运行信息、恢复各组选择、让系统代理与设置一致。
     fn after_start(&self, g: &mut Inner, s: &Settings) {
         self.persist_run(g);
+        if let Some(k) = &g.kernel {
+            g.mode_switch = match k.flavor {
+                Flavor::Mihomo => true, // 模式写在配置里
+                Flavor::SingBox => {
+                    // cache.db 里记着上次的模式，启动后以设置为准
+                    let _ = k.api.set_mode(&s.mode);
+                    k.api
+                        .configs()
+                        .is_ok_and(|c| c["mode-list"].as_array().is_some_and(|l| l.len() > 1))
+                }
+            };
+        }
         if let (Some(k), Some(m)) = (
             &g.kernel,
             s.active.as_deref().and_then(|id| self.find_sub(id)),
@@ -271,15 +316,22 @@ impl Engine {
             g.proxy_applied = info.proxy_applied;
             // 上次在换 sing-box 的过程中被杀：无法判断 mihomo 指向哪个，停掉换到一半的，整体重来
             let in_flight = info.relay_spare.is_some();
-            if let Some(mut sp) = info.relay_spare.as_ref().and_then(Kernel::adopt) {
+            let adopt = |r: &crate::store::ProcRef| Kernel::adopt(Flavor::SingBox, r);
+            if let Some(mut sp) = info.relay_spare.as_ref().and_then(adopt) {
                 sp.stop();
             }
-            if let Some(mut k) = Kernel::adopt(&crate::store::ProcRef {
+            let flavor = if info.singbox {
+                Flavor::SingBox
+            } else {
+                Flavor::Mihomo
+            };
+            let main = crate::store::ProcRef {
                 pid: info.pid,
                 port: info.port,
                 secret: info.secret.clone(),
-            }) {
-                let relay = info.relay.as_ref().map(Kernel::adopt);
+            };
+            if let Some(mut k) = Kernel::adopt(flavor, &main) {
+                let relay = info.relay.as_ref().map(adopt);
                 // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来
                 if in_flight || matches!(relay, Some(None)) {
                     k.stop();
@@ -296,7 +348,7 @@ impl Engine {
                 }
             }
             // mihomo 没接管上而 sing-box 还活着：别留着孤儿进程
-            if let Some(mut r) = info.relay.as_ref().and_then(Kernel::adopt) {
+            if let Some(mut r) = info.relay.as_ref().and_then(adopt) {
                 r.stop();
             }
             if info.proxy_applied {
@@ -350,10 +402,13 @@ impl Engine {
             .store
             .read_body(&id)
             .map_err(|e| format!("读取订阅失败：{e}"))?;
+        if sub.kind == "singbox" {
+            return self.apply_singbox(g, &s, &id, &body);
+        }
         let bin = self.bin()?.to_path_buf();
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
-        let running = Self::running(g);
+        let running = Self::running(g) && Self::main_is(g, Flavor::Mihomo);
         if !running && let Some(mut r) = g.relay.take() {
             // mihomo 没在跑，旧中转没有用处；留着会在新配置起不来时成为孤儿（run.json 只记一个）
             r.stop();
@@ -450,6 +505,10 @@ impl Engine {
                 return Err(e);
             }
         } else {
+            // 主内核还是 sing-box（刚切换订阅类型）：先停掉腾出混合端口
+            if let Some(mut k) = g.kernel.take() {
+                k.stop();
+            }
             let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断；日志页（第四阶段）再做轮转
             match Kernel::spawn(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
                 Ok(k) => {
@@ -476,6 +535,7 @@ impl Engine {
         g.relay_spare = None;
         std::fs::rename(&cand, &good).map_err(|e| format!("保存可用配置失败：{e}"))?;
         // 可用配置是一对：good.yaml 与 good.json，回退时要一起恢复
+        let _ = std::fs::remove_file(sdir.join(SB_GOOD));
         if !reuse {
             if relay.is_some() {
                 std::fs::rename(&scand, &sgood).map_err(|e| format!("保存可用配置失败：{e}"))?;
@@ -487,9 +547,89 @@ impl Engine {
         Ok(())
     }
 
-    /// 内核没在跑、新配置又起不来：换回上一份能用的那一对（good.yaml + singbox/good.json）。
+    /// sing-box 订阅：只有一个内核。它没有可用的热重载（`PUT /configs` 是空操作，设计 §4），混合端口和
+    /// cache.db 又被旧进程占着，只能先停后起；起不来由 `apply_locked` 换回上一份。
+    fn apply_singbox(
+        &self,
+        g: &mut Inner,
+        s: &Settings,
+        id: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let bin = self
+            .singbox
+            .clone()
+            .map_err(|e| format!("这个订阅需要 sing-box：{e}"))?;
+        let dir = self.store.singbox_dir();
+        let running = Self::running(g) && Self::main_is(g, Flavor::SingBox);
+        let params = match (&g.params, running) {
+            (Some(p), true) => p.clone(),
+            _ => RunParams {
+                controller_port: kernel::free_port(),
+                secret: random_hex(16),
+            },
+        };
+        let json = config::build_singbox(body, s, &params, id)?;
+        let (cand, good, log) = (
+            dir.join("main-candidate.json"),
+            dir.join(SB_GOOD),
+            dir.join("main.log"),
+        );
+        // 内容没变就不重启（如每天一次的自动更新）
+        if running && same_json(&json, &good) {
+            self.after_start(g, s);
+            return Ok(());
+        }
+        // 含服务器密码，0600
+        write_private(&cand, json.as_bytes()).map_err(|e| format!("写候选配置失败：{e}"))?;
+        kernel::check(Flavor::SingBox, &bin, &dir, &cand)?;
+        Self::stop_kernels(g);
+        let _ = std::fs::write(&log, "");
+        // ponytail: 启动期间（最长 30 秒）托盘被杀，这个进程还没记进 run.json，会一直占着混合端口；
+        // 要根治就让 spawn 在等控制接口之前先把 pid 落盘（mihomo 路径同样）
+        g.kernel = Some(Kernel::spawn(
+            Flavor::SingBox,
+            &bin,
+            &dir,
+            &cand,
+            &params,
+            &log,
+        )?);
+        g.params = Some(params);
+        std::fs::rename(&cand, &good).map_err(|e| format!("保存可用配置失败：{e}"))?;
+        let _ = std::fs::remove_file(self.store.mihomo_dir().join("good.yaml"));
+        let _ = std::fs::remove_file(dir.join("good.json"));
+        self.after_start(g, s);
+        Ok(())
+    }
+
+    fn restore_singbox(&self, g: &mut Inner, good: &Path) {
+        let (Ok(bin), Some(params)) = (&self.singbox, singbox_run_params(good)) else {
+            return;
+        };
+        let dir = self.store.singbox_dir();
+        Self::stop_kernels(g);
+        if let Ok(k) = Kernel::spawn(
+            Flavor::SingBox,
+            bin,
+            &dir,
+            good,
+            &params,
+            &dir.join("main.log"),
+        ) {
+            g.kernel = Some(k);
+            g.params = Some(params);
+            self.after_start(g, &self.store.load_settings());
+        }
+    }
+
+    /// 内核没在跑、新配置又起不来：换回上一份能用的（good.yaml + singbox/good.json，或 main-good.json）。
     /// good.yaml 里写死的是当时的控制接口与密钥，所以要从它读回来，不能用新生成的。
     fn restore_good(&self, g: &mut Inner) {
+        let sb_good = self.store.singbox_dir().join(SB_GOOD);
+        if sb_good.exists() {
+            return self.restore_singbox(g, &sb_good);
+        }
         let Ok(bin) = self.bin() else { return };
         let s = self.store.load_settings();
         let (home, sdir) = (self.store.mihomo_dir(), self.store.singbox_dir());
@@ -503,7 +643,7 @@ impl Engine {
         g.compat = None;
         let mut relay = None;
         if sgood.exists() {
-            let (Ok(sb), Some(p)) = (&self.singbox, relay_run_params(&sgood)) else {
+            let (Ok(sb), Some(p)) = (&self.singbox, singbox_run_params(&sgood)) else {
                 return;
             };
             match Kernel::spawn(
@@ -552,7 +692,7 @@ impl Engine {
         kind: &str,
         ua: Option<String>,
     ) -> Result<String, String> {
-        if !["mihomo", "cantabox"].contains(&kind) {
+        if !["mihomo", "singbox", "cantabox"].contains(&kind) {
             return Err(format!("未知订阅类型：{kind}"));
         }
         let mut m = SubMeta {
@@ -625,6 +765,10 @@ impl Engine {
         if r.is_err() {
             s.active = prev;
             let _ = self.store.save_settings(&s);
+            // 回退时按新订阅的 id 写过节点选择，换回原订阅后重写一次
+            if Self::running(&mut g) {
+                self.after_start(&mut g, &s);
+            }
         }
         r
     }
@@ -708,6 +852,7 @@ impl Engine {
             active: s.active,
             mixed_port: s.mixed_port,
             compat: g.compat.clone().filter(|_| running),
+            mode_switch: !running || g.mode_switch,
         }
     }
 
@@ -725,7 +870,15 @@ impl Engine {
             let slept = g.tick_at.1.duration_since(wall).unwrap_or_default()
                 > mono.elapsed() + Duration::from_secs(5);
             let s = self.store.load_settings();
-            if s.active.is_some() && self.bin.is_ok() {
+            let has_bin = s
+                .active
+                .as_deref()
+                .and_then(|id| self.find_sub(id))
+                .is_some_and(|m| match m.kind.as_str() {
+                    "singbox" => self.singbox.is_ok(),
+                    _ => self.bin.is_ok(),
+                });
+            if has_bin {
                 let healthy = Self::running(&mut g)
                     && (!slept || g.kernel.as_ref().is_some_and(|k| k.api.alive()));
                 let may_retry = g.retry_apply_at.is_none_or(|t| Instant::now() >= t);
@@ -757,13 +910,7 @@ impl Engine {
 
     pub fn shutdown(&self) {
         let mut g = self.g();
-        if let Some(mut k) = g.kernel.take() {
-            k.stop();
-        }
-        if let Some(mut r) = g.relay.take() {
-            r.stop();
-        }
-        g.compat = None;
+        Self::stop_kernels(&mut g);
         if g.proxy_applied {
             let _ = self.set_proxy(&mut g, false);
         }
@@ -1045,7 +1192,7 @@ mod tests {
         let e2 = engine_on(&t.store, &t.bin, &t.calls);
         e2.start().unwrap();
         assert!(
-            Kernel::adopt(&old_mh_ref).is_none(),
+            Kernel::adopt(Flavor::Mihomo, &old_mh_ref).is_none(),
             "配置指向空端口的旧 mihomo 应已停"
         );
         assert_ne!(mihomo_pid(&e2), mh);
@@ -1108,8 +1255,8 @@ mod tests {
         };
         assert!(t.store.load_run().unwrap().relay.is_some());
         t.eng.shutdown();
-        assert!(Kernel::adopt(&mh_ref).is_none());
-        assert!(Kernel::adopt(&sb_ref).is_none());
+        assert!(Kernel::adopt(Flavor::Mihomo, &mh_ref).is_none());
+        assert!(Kernel::adopt(Flavor::SingBox, &sb_ref).is_none());
         assert!(t.store.load_run().is_none());
     }
 
@@ -1226,7 +1373,7 @@ mod tests {
             "重载不重启 mihomo"
         );
         assert!(
-            crate::kernel::Kernel::adopt(&old_ref).is_none(),
+            crate::kernel::Kernel::adopt(Flavor::SingBox, &old_ref).is_none(),
             "旧 sing-box 应已停"
         );
         let (u2, _) = serve(GOOD);
@@ -1292,7 +1439,7 @@ mod tests {
         let e2 = engine_on(&t.store, &t.bin, &t.calls);
         e2.start().unwrap();
         assert!(
-            Kernel::adopt(&spare_ref).is_none(),
+            Kernel::adopt(Flavor::SingBox, &spare_ref).is_none(),
             "换到一半的 sing-box 应被停掉"
         );
         assert_ne!(mihomo_pid(&e2), mh, "状态不明时不接管，整体重来");
@@ -1316,7 +1463,7 @@ mod tests {
     fn unknown_kind_rejected() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let e = t.eng.add_sub("x", &url, "singbox", None).unwrap_err();
+        let e = t.eng.add_sub("x", &url, "v2ray", None).unwrap_err();
         assert!(e.contains("未知订阅类型"), "{e}");
         assert!(t.eng.subs().is_empty());
     }
@@ -1476,6 +1623,7 @@ mod tests {
                 relay: None,
                 compat: None,
                 relay_spare: None,
+                singbox: false,
             })
             .unwrap();
         t.eng.start().unwrap();
@@ -1493,5 +1641,164 @@ mod tests {
         t.eng.shutdown();
         assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
         assert!(!t.eng.status().running);
+    }
+
+    const SB: &str = r#"{"outbounds":[
+        {"type":"selector","tag":"PROXY","outbounds":["a","b"]},
+        {"type":"direct","tag":"a"},{"type":"direct","tag":"b"}],
+        "route":{"final":"PROXY"}}"#;
+
+    fn main_of(e: &Engine) -> (u32, Flavor) {
+        let g = e.inner.lock().unwrap();
+        let k = g.kernel.as_ref().unwrap();
+        (k.pid(), k.flavor)
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn port_open(t: &T) -> bool {
+        std::net::TcpStream::connect(("127.0.0.1", t.store.load_settings().mixed_port)).is_ok()
+    }
+
+    #[test]
+    fn singbox_sub_runs_selects_and_has_no_mode_switch() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SB);
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let st = t.eng.status();
+        assert!(st.running, "{:?}", st.error);
+        assert_eq!(main_of(&t.eng).1, Flavor::SingBox);
+        assert!(!st.mode_switch, "没有 clash_mode 规则");
+        assert!(st.compat.is_none());
+        assert!(port_open(&t));
+        t.eng.select("PROXY", "b").unwrap();
+        assert_eq!(now_of(&t, "PROXY"), "b");
+        let m = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
+        assert_eq!(m.selected["PROXY"], "b");
+        assert!(t.store.singbox_dir().join("main-good.json").exists());
+    }
+
+    #[test]
+    fn singbox_mode_switch_follows_clash_mode_rules() {
+        let Some(t) = t2() else { return };
+        let body = SB.replace(
+            r#""route":{"#,
+            r#""route":{"rules":[{"clash_mode":"Direct","outbound":"a"},{"clash_mode":"global","outbound":"PROXY"}],"#,
+        );
+        t.eng.set_mode("direct").unwrap();
+        let (url, _) = serve(&body);
+        t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        assert!(t.eng.status().mode_switch);
+        let mode = || {
+            let g = t.eng.inner.lock().unwrap();
+            g.kernel.as_ref().unwrap().api.configs().unwrap()["mode"].clone()
+        };
+        assert_eq!(mode(), "Direct", "启动后写回设置里的模式");
+        t.eng.set_mode("global").unwrap();
+        assert_eq!(mode(), "global");
+    }
+
+    #[test]
+    fn singbox_update_restarts_only_when_changed() {
+        let Some(t) = t2() else { return };
+        let (url, body) = serve(SB);
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        t.eng.select("PROXY", "b").unwrap();
+        let (pid, _) = main_of(&t.eng);
+        t.eng.update_sub(&id).unwrap();
+        assert_eq!(main_of(&t.eng).0, pid, "内容没变不重启");
+        *body.lock().unwrap() = SB.replace(r#"["a","b"]"#, r#"["b","a"]"#);
+        t.eng.update_sub(&id).unwrap();
+        assert_ne!(main_of(&t.eng).0, pid);
+        assert!(!pid_alive(pid));
+        assert_eq!(now_of(&t, "PROXY"), "b");
+    }
+
+    /// check 通过但启动失败（规则集下载不到）：换回上一份
+    fn sb_unstartable() -> String {
+        SB.replace(
+            r#""route":{"#,
+            r#""route":{"rule_set":[{"type":"remote","tag":"r","format":"binary","url":"http://127.0.0.1:1/r.srs"}],"rules":[{"rule_set":"r","outbound":"a"}],"#,
+        )
+    }
+
+    #[test]
+    fn singbox_bad_update_keeps_or_restores_previous() {
+        let Some(t) = t2() else { return };
+        let (url, body) = serve(SB);
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let (pid, _) = main_of(&t.eng);
+        // 自检不过：旧进程原样继续
+        *body.lock().unwrap() = r#"{"outbounds":[{"type":"nonsense"}]}"#.into();
+        assert!(t.eng.update_sub(&id).is_err());
+        assert_eq!(main_of(&t.eng).0, pid);
+        // 自检过而起不来：停过旧进程，要换回上一份
+        *body.lock().unwrap() = sb_unstartable();
+        let e = t.eng.update_sub(&id).unwrap_err();
+        assert!(e.contains("启动失败"), "{e}");
+        assert!(t.eng.status().running);
+        assert!(port_open(&t));
+        assert!(!t.store.read_body(&id).unwrap().contains("rule_set"));
+    }
+
+    #[test]
+    fn switches_between_main_kernels() {
+        let Some(t) = t2() else { return };
+        let (u1, _) = serve(SUPERSET);
+        let mh = t.eng.add_sub("m", &u1, "cantabox", None).unwrap();
+        let (mh_pid, _) = main_of(&t.eng);
+        let relay = relay_pid(&t).unwrap();
+        let (u2, _) = serve(SB);
+        let sb = t.eng.add_sub("s", &u2, "singbox", None).unwrap();
+        t.eng.activate(&sb).unwrap();
+        assert_eq!(main_of(&t.eng).1, Flavor::SingBox);
+        assert!(!pid_alive(mh_pid) && !pid_alive(relay), "两个旧进程都要停");
+        assert!(t.eng.status().compat.is_none());
+        assert!(!t.store.mihomo_dir().join("good.yaml").exists());
+        assert!(!t.store.singbox_dir().join("good.json").exists());
+        let (sb_pid, _) = main_of(&t.eng);
+        t.eng.activate(&mh).unwrap();
+        assert_eq!(main_of(&t.eng).1, Flavor::Mihomo);
+        assert!(!pid_alive(sb_pid));
+        assert!(!t.store.singbox_dir().join("main-good.json").exists());
+        assert!(port_open(&t));
+    }
+
+    #[test]
+    fn switching_to_unstartable_singbox_restores_mihomo() {
+        let Some(t) = t2() else { return };
+        let (u1, _) = serve(GOOD);
+        let mh = t.eng.add_sub("m", &u1, "mihomo", None).unwrap();
+        t.eng.select("PROXY", "b").unwrap();
+        let (u2, _) = serve(&sb_unstartable());
+        let sb = t.eng.add_sub("s", &u2, "singbox", None).unwrap();
+        assert!(t.eng.activate(&sb).is_err());
+        assert_eq!(t.eng.status().active.as_deref(), Some(mh.as_str()));
+        assert!(t.eng.status().running);
+        assert_eq!(main_of(&t.eng).1, Flavor::Mihomo);
+        assert_eq!(now_of(&t, "PROXY"), "b", "原订阅的选择还在");
+    }
+
+    #[test]
+    fn singbox_adopted_after_tray_killed_and_restarted_when_dead() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SB);
+        t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let (pid, _) = main_of(&t.eng);
+        let e2 = engine_on(&t.store, &t.bin, &t.calls);
+        e2.start().unwrap();
+        assert_eq!(main_of(&e2), (pid, Flavor::SingBox));
+        kill9(pid);
+        t.eng.tick();
+        assert!(t.eng.status().running);
+        assert_ne!(main_of(&t.eng).0, pid);
+        assert_eq!(main_of(&t.eng).1, Flavor::SingBox);
     }
 }

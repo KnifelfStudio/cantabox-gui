@@ -1,11 +1,11 @@
-//! mihomo 进程与 Clash API（设计 §4、§7）。
+//! 内核进程与 Clash API（设计 §4、§7）：mihomo 与 sing-box 都实现了这套 API。
 use crate::config::RunParams;
 use crate::store::{ProcRef, Store};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// 内核种类：mihomo 是主内核，sing-box 只做中转（设计 §6）；二者的二进制名、自检与启动参数不同。
+/// 内核种类。二者的二进制名、自检与启动参数不同；sing-box 既当 sing-box 订阅的主内核，也做兼容模式的中转。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flavor {
     Mihomo,
@@ -68,21 +68,24 @@ fn quiet(c: &mut Command) -> &mut Command {
     c
 }
 
+/// `Mihomo Meta v1.19.35 …` 与 `sing-box version 1.14.10 …` 里第一个形如版本号的词
 pub fn parse_version(s: &str) -> Option<String> {
-    s.split_whitespace().find_map(|w| {
-        w.strip_prefix('v')
-            .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
-            .map(str::to_string)
-    })
+    s.split_whitespace()
+        .map(|w| w.strip_prefix('v').unwrap_or(w))
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.'))
+        .map(str::to_string)
 }
 
-pub fn version(bin: &Path) -> Result<String, String> {
+pub fn version(f: Flavor, bin: &Path) -> Result<String, String> {
     let out = quiet(&mut Command::new(bin))
-        .arg("-v")
+        .arg(match f {
+            Flavor::Mihomo => "-v",
+            Flavor::SingBox => "version",
+        })
         .output()
-        .map_err(|e| format!("无法运行 mihomo：{e}"))?;
+        .map_err(|e| format!("无法运行 {}：{e}", f.label()))?;
     parse_version(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| "无法识别 mihomo 版本".into())
+        .ok_or_else(|| format!("无法识别 {} 版本", f.label()))
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -185,15 +188,23 @@ impl Api {
         )
     }
 
-    pub fn proxies(&self) -> Result<serde_json::Value, String> {
+    fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
         let mut r = self
             .agent()
-            .get(&self.url("/proxies"))
+            .get(&self.url(path))
             .header("Authorization", self.auth())
             .call()
             .map_err(|e| e.to_string())?;
         serde_json::from_str(&r.body_mut().read_to_string().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())
+    }
+
+    pub fn proxies(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/proxies")
+    }
+
+    pub fn configs(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/configs")
     }
 
     pub fn select(&self, group: &str, name: &str) -> Result<(), String> {
@@ -215,6 +226,7 @@ impl Api {
 }
 
 pub struct Kernel {
+    pub flavor: Flavor,
     pub api: Api,
     pid: u32,
     child: Option<Child>,
@@ -252,6 +264,7 @@ impl Kernel {
             .spawn()
             .map_err(|e| format!("无法启动 {}：{e}", f.label()))?;
         let mut k = Kernel {
+            flavor: f,
             api: Api {
                 port: p.controller_port,
                 secret: p.secret.clone(),
@@ -259,7 +272,12 @@ impl Kernel {
             pid: child.id(),
             child: Some(child),
         };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // sing-box 首次启动要先下载远程规则集才应答，给久一点
+        let secs = match f {
+            Flavor::Mihomo => 15,
+            Flavor::SingBox => 30,
+        };
+        let deadline = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < deadline {
             if k.api.alive() {
                 return Ok(k);
@@ -279,12 +297,13 @@ impl Kernel {
     }
 
     /// 接管上一个托盘留下的内核。密钥是随机的，API 用它应答就说明确实是我们起的那个，不必再比对路径。
-    pub fn adopt(r: &ProcRef) -> Option<Kernel> {
+    pub fn adopt(flavor: Flavor, r: &ProcRef) -> Option<Kernel> {
         let api = Api {
             port: r.port,
             secret: r.secret.clone(),
         };
         api.alive().then_some(Kernel {
+            flavor,
             api,
             pid: r.pid,
             child: None,
@@ -408,7 +427,7 @@ mod tests {
         std::fs::write(&bad, "proxies:\n  - {name: a, type: naive}\n").unwrap();
         assert!(check(Flavor::Mihomo, &b, &e.home, &bad).is_err());
         assert!(check(Flavor::Mihomo, &b, &e.home, &e.cfg).is_ok());
-        assert!(version(&b).unwrap().starts_with("1."));
+        assert!(version(Flavor::Mihomo, &b).unwrap().starts_with("1."));
     }
 
     #[test]
@@ -461,8 +480,8 @@ mod tests {
             secret: "bad".into(),
             ..info.clone()
         };
-        assert!(Kernel::adopt(&wrong).is_none());
-        let mut k2 = Kernel::adopt(&info).expect("应接管仍在运行的内核");
+        assert!(Kernel::adopt(Flavor::Mihomo, &wrong).is_none());
+        let mut k2 = Kernel::adopt(Flavor::Mihomo, &info).expect("应接管仍在运行的内核");
         assert!(!k2.exited());
         k2.stop();
         assert!(!k2.api.alive());
@@ -536,6 +555,7 @@ mod tests {
         // 接管来的内核死了以后 pid 可能已被别的进程复用：控制接口不应答就不能再按 pid 终止
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
         let mut k = Kernel {
+            flavor: Flavor::Mihomo,
             api: Api {
                 port: free_port(),
                 secret: "sek".into(),

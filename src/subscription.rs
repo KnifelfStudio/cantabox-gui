@@ -11,6 +11,10 @@ pub struct Fetched {
     pub expire: Option<u64>,
 }
 
+pub fn singbox_ua(version: &str) -> String {
+    format!("sing-box {version}")
+}
+
 pub fn default_ua(mihomo_version: &str) -> String {
     // 不能含 cantabox：面板按子串匹配 UA，否则会误发超集格式（设计 §4）
     format!("clash.meta/{mihomo_version}")
@@ -230,6 +234,25 @@ pub fn check_clash(body: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// sing-box 类型：内容必须是带 `outbounds` 的 JSON 对象。
+pub fn check_singbox(body: &str) -> Result<(), String> {
+    let t = body.trim();
+    if !t.starts_with('{') {
+        return Err(match check_common(t) {
+            Ok(_) => "返回的是 Clash 配置，请改用 mihomo 或 CantaBox 类型".into(),
+            Err(e) if e.contains("链接列表") || e.contains("网页") => e,
+            Err(_) => "不是 sing-box 配置（应为 JSON）".into(),
+        });
+    }
+    // ponytail: sing-box 允许 JSON 里写注释，这里不允许；有订阅这么写再换解析器
+    let v: serde_json::Value =
+        serde_json::from_str(t).map_err(|e| format!("不是 sing-box 配置（JSON 解析失败：{e}）"))?;
+    if !v["outbounds"].is_array() {
+        return Err("不是 sing-box 配置（没有 outbounds）".into());
+    }
+    Ok(())
+}
+
 /// CantaBox 类型：Clash 是合法的超集，所以内容判断相同，但允许 naive，并检查格式版本（设计 §5）。
 pub fn check_superset(body: &str) -> Result<(), String> {
     let v = check_common(body)?;
@@ -387,6 +410,18 @@ mod tests {
                 .unwrap_err()
                 .contains("CantaBox")
         );
+    }
+
+    #[test]
+    fn check_singbox_accepts_json_and_explains_wrong_types() {
+        assert!(check_singbox("{\"outbounds\":[]}").is_ok());
+        let err = |b: &str| check_singbox(b).unwrap_err();
+        assert!(err("proxies: []").contains("mihomo 或 CantaBox"));
+        assert!(err("dm1lc3M6Ly94eHh4eHg=").contains("链接列表"));
+        assert!(err("<html>x</html>").contains("网页"));
+        assert!(err("{\"log\":{}}").contains("outbounds"));
+        assert!(err("{broken").contains("JSON"));
+        assert!(err("port: 1").contains("JSON"));
     }
 
     #[test]
