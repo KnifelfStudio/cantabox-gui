@@ -1,6 +1,7 @@
 slint::include_modules!();
 
 mod macos;
+mod store;
 mod tray;
 mod ui;
 

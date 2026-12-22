@@ -5,7 +5,7 @@ use std::process::{Child, Command};
 use std::rc::Rc;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 
 /// 单实例：持有返回的 File 期间锁有效；进程被杀后系统自动释放。
@@ -17,12 +17,6 @@ pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
-}
-
-// ponytail: 临时目录 + 用户名，第二阶段确定正式数据目录后替换
-fn lock_dir() -> PathBuf {
-    let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
-    std::env::temp_dir().join(format!("cantabox-gui-{user}"))
 }
 
 /// 记录托盘拉起的窗口进程，已在运行就不重复拉起。
@@ -56,7 +50,7 @@ impl WindowHandle {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let Some(_lock) = acquire_lock(&lock_dir())? else {
+    let Some(_lock) = acquire_lock(&crate::store::data_dir())? else {
         eprintln!("cantabox-gui: 托盘已在运行");
         return Ok(());
     };
