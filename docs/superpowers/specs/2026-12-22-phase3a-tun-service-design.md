@@ -104,7 +104,7 @@
 
 ### 4.4 TUN 配置（托盘侧生成，`config.rs`）
 
-- **mihomo**：`tun` 只保留订阅里的 `stack`、`mtu`、`dns-hijack`、`route-address`、`route-exclude-address`、`strict-route`，其余丢掉；强制 `enable: true`、`auto-route: true`、`auto-detect-interface: true`；`stack` 缺省 `system`（第一阶段实测用的）。`dns` 没启用时写入缺省 fake-ip DNS（§4，取值同 `spikes/relay` 里已验证的）。有中转节点时在规则最前面加 `PROCESS-NAME,sing-box,DIRECT`（兜底，主要靠 `auto_detect_interface`；2b-A 推迟到此）。
+- **mihomo**：`tun` 只保留订阅里的 `stack`、`mtu`、`dns-hijack`、`route-address`、`route-exclude-address`、`strict-route`，其余丢掉；`dns-hijack` 订阅没写时缺省 `[any:53]`（Clash Verge 的默认值，第一阶段 TUN 用例也这样写；没有它，fake-ip 下应用的 DNS 查询进不了 mihomo）；强制 `enable: true`、`auto-route: true`、`auto-detect-interface: true`；`stack` 缺省 `system`（第一阶段实测用的）。`dns` 没启用时写入缺省 fake-ip DNS（§4，取值同 `spikes/relay` 里已验证的）。有中转节点时在规则最前面加 `PROCESS-NAME,sing-box,DIRECT`（兜底，主要靠 `auto_detect_interface`；2b-A 推迟到此）。
 - **sing-box**：入站 = 本地 mixed + `tun`（`address`、`auto_route: true`，订阅自带的 `tun` 入站只沿用白名单字段）；`route.auto_detect_interface: true`；没有 `hijack-dns` 规则就在 `route.rules` 最前面补一条。**[验]** 具体字段与 DNS 劫持规则以真实订阅为准。
 - 关 TUN 时 mihomo 订阅自带的 `tun` 仍强制关闭（现有行为不变）。
 
