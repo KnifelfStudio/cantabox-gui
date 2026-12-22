@@ -70,6 +70,41 @@ fn relay_run_params(path: &Path) -> Option<RunParams> {
     })
 }
 
+/// 从 good.yaml 读回 mihomo 的控制接口与密钥
+fn mihomo_run_params(path: &Path) -> Option<RunParams> {
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&std::fs::read(path).ok()?).ok()?;
+    Some(RunParams {
+        controller_port: v
+            .get("external-controller")?
+            .as_str()?
+            .rsplit(':')
+            .next()?
+            .parse()
+            .ok()?,
+        secret: v.get("secret")?.as_str()?.to_string(),
+    })
+}
+
+/// 回退后还原“兼容模式”文案：sing-box 出站类型就是 relay 汇总里用的名字
+fn relay_summary(path: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let mut counts: Vec<(String, usize)> = vec![];
+    for o in v["outbounds"].as_array()? {
+        let t = o["type"].as_str()?.to_string();
+        match counts.iter_mut().find(|c| c.0 == t) {
+            Some(c) => c.1 += 1,
+            None => counts.push((t, 1)),
+        }
+    }
+    Some(
+        counts
+            .iter()
+            .map(|(l, c)| format!("{l} ×{c}"))
+            .collect::<Vec<_>>()
+            .join("、"),
+    )
+}
+
 fn check_body(kind: &str, body: &str) -> Result<(), String> {
     match kind {
         "cantabox" => subscription::check_superset(body),
@@ -255,6 +290,10 @@ impl Engine {
             Err(e) => {
                 g.error = Some(e.clone());
                 if !Self::running(g) {
+                    // 内核没在跑：先换回上一份能用的那一对（设计 §4），成功了系统代理就不用关
+                    self.restore_good(g);
+                }
+                if !Self::running(g) {
                     g.retry_apply_at = Some(Instant::now() + Duration::from_secs(60));
                     if self.store.load_settings().system_proxy || g.proxy_applied {
                         let _ = self.set_proxy(g, false);
@@ -280,6 +319,11 @@ impl Engine {
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
         let running = Self::running(g);
+        if !running && let Some(mut r) = g.relay.take() {
+            // mihomo 没在跑，旧中转没有用处；留着会在新配置起不来时成为孤儿（run.json 只记一个）
+            r.stop();
+            g.compat = None;
+        }
         // 内核在跑就沿用它的控制接口与密钥，重载时不改监听
         let params = match (&g.params, running) {
             (Some(p), true) => p.clone(),
@@ -353,7 +397,6 @@ impl Engine {
                 }
                 Err(e) => {
                     stop(new_relay);
-                    self.restore_good(g, &s, &bin, &params);
                     return Err(e);
                 }
             }
@@ -372,17 +415,20 @@ impl Engine {
         Ok(())
     }
 
-    /// 新配置起不来（内核当时没在跑）：换回上一份能用的那一对。
-    fn restore_good(&self, g: &mut Inner, s: &Settings, bin: &Path, params: &RunParams) {
+    /// 内核没在跑、新配置又起不来：换回上一份能用的那一对（good.yaml + singbox/good.json）。
+    /// good.yaml 里写死的是当时的控制接口与密钥，所以要从它读回来，不能用新生成的。
+    fn restore_good(&self, g: &mut Inner) {
+        let Ok(bin) = self.bin() else { return };
+        let s = self.store.load_settings();
         let (home, sdir) = (self.store.mihomo_dir(), self.store.singbox_dir());
         let (good, sgood) = (home.join("good.yaml"), sdir.join("good.json"));
-        if !good.exists() {
+        let Some(params) = mihomo_run_params(&good) else {
             return;
-        }
-        // 旧中转的端口与 good.yaml 里写的不一定一致，按 good.json 重起
+        };
         if let Some(mut r) = g.relay.take() {
             r.stop();
         }
+        g.compat = None;
         let mut relay = None;
         if sgood.exists() {
             let (Ok(sb), Some(p)) = (&self.singbox, relay_run_params(&sgood)) else {
@@ -405,20 +451,20 @@ impl Engine {
             bin,
             &home,
             &good,
-            params,
+            &params,
             &home.join("mihomo.log"),
         ) {
             Ok(k) => {
                 g.kernel = Some(k);
-                g.params = Some(params.clone());
+                g.params = Some(params);
+                g.compat = relay.as_ref().and_then(|_| relay_summary(&sgood));
                 g.relay = relay;
-                self.after_start(g, s);
+                self.after_start(g, &s);
             }
             Err(_) => {
                 if let Some(mut r) = relay {
                     r.stop();
                 }
-                g.compat = None;
             }
         }
     }
@@ -979,6 +1025,42 @@ mod tests {
         assert!(Kernel::adopt(&mh_ref).is_none());
         assert!(Kernel::adopt(&sb_ref).is_none());
         assert!(t.store.load_run().is_none());
+    }
+
+    /// 内核（mihomo）被杀、新配置又起不来时，换回上一份能用的：good.yaml 里写死的是当时的控制接口，不能用新生成的
+    #[test]
+    fn falls_back_to_last_good_when_candidate_cannot_start() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let meta = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
+        t.store
+            .save_sub(&meta, Some("proxies:\n  - {name: n, type: naive}\n"))
+            .unwrap();
+        kill9(mihomo_pid(&t.eng));
+        t.eng.tick();
+        assert!(t.eng.status().running, "应换回上一份能用的配置");
+        assert!(t.eng.status().error.is_some(), "失败原因仍要报告");
+    }
+
+    #[test]
+    fn falls_back_to_last_good_pair_in_compat_mode() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let meta = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
+        let bad = SUPERSET.replace(
+            "password: p}",
+            "password: p, quic: true, congestion-controller: nonsense}",
+        );
+        t.store.save_sub(&meta, Some(&bad)).unwrap();
+        kill9(mihomo_pid(&t.eng));
+        t.eng.tick();
+        assert!(t.eng.status().running);
+        assert_eq!(t.eng.status().compat.as_deref(), Some("naive ×1"));
+        let (port, pw) = relay_creds(&t);
+        assert!(socks_auth(port, "n0", &pw), "回退后中转也要在");
+        assert!(relay_pid(&t).is_some());
     }
 
     #[test]

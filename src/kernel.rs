@@ -301,7 +301,11 @@ impl Kernel {
             let _ = c.wait();
             return;
         }
-        // 接管来的进程不是我们的子进程，按 pid 终止
+        // 接管来的进程不是我们的子进程，按 pid 终止。控制接口（带随机密钥）不应答就说明它已经死了，
+        // pid 可能已被别的进程复用（Windows 回收很快），这时不能再发信号（设计 §7：防止误杀别的进程）
+        if !self.api.alive() {
+            return;
+        }
         let pid = self.pid.to_string();
         let _ = if cfg!(windows) {
             quiet(&mut Command::new("taskkill"))
@@ -509,5 +513,24 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    #[test]
+    fn stop_does_not_signal_a_dead_adopted_pid() {
+        // 接管来的内核死了以后 pid 可能已被别的进程复用：控制接口不应答就不能再按 pid 终止
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut k = Kernel {
+            api: Api {
+                port: free_port(),
+                secret: "sek".into(),
+            },
+            pid: other.id(),
+            child: None,
+        };
+        k.stop();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(other.try_wait().unwrap().is_none(), "无关进程被误杀");
+        let _ = other.kill();
+        let _ = other.wait();
     }
 }
