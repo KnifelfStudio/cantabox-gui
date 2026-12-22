@@ -1,10 +1,25 @@
 export component TrayApp inherits SystemTrayIcon {
     icon: @image-url("../assets/icon.png");
     tooltip: "CantaBox";
+    in property <string> status-text: "启动中…";
+    in property <bool> sysproxy;
+    in property <string> mode: "rule";
     callback open-window();
     callback quit();
+    callback toggle-sysproxy();
+    callback set-mode(string);
+    callback update-active();
     Menu {
+        MenuItem { title: root.status-text; enabled: false; }
         MenuItem { title: "打开窗口"; activated => { root.open-window(); } }
+        MenuItem { title: root.sysproxy ? "✓ 系统代理" : "系统代理"; activated => { root.toggle-sysproxy(); } }
+        Menu {
+            title: "模式";
+            MenuItem { title: root.mode == "rule" ? "✓ 规则" : "规则"; activated => { root.set-mode("rule"); } }
+            MenuItem { title: root.mode == "global" ? "✓ 全局" : "全局"; activated => { root.set-mode("global"); } }
+            MenuItem { title: root.mode == "direct" ? "✓ 直连" : "直连"; activated => { root.set-mode("direct"); } }
+        }
+        MenuItem { title: "更新当前订阅"; activated => { root.update-active(); } }
         MenuItem { title: "退出"; activated => { root.quit(); } }
     }
 }

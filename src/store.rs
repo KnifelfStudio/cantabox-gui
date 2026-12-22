@@ -1,0 +1,285 @@
+//! 数据目录与持久化：设置一个文件、订阅各一个文件，不用数据库（设计 §7）。
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub fn data_dir() -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Application Support"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home().map(|h| h.join(".local/share")))
+    };
+    // 读不到家目录时回落到临时目录，至少不至于起不来
+    base.unwrap_or_else(std::env::temp_dir).join("cantabox-gui")
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut b = vec![0u8; bytes];
+    getrandom::fill(&mut b).expect("系统随机数不可用");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub mixed_port: u16,
+    /// "rule" | "global" | "direct"
+    pub mode: String,
+    pub system_proxy: bool,
+    pub active: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mixed_port: 7890,
+            mode: "rule".into(),
+            system_proxy: false,
+            active: None,
+        }
+    }
+}
+
+fn kind_default() -> String {
+    "mihomo".into()
+}
+fn interval_default() -> u64 {
+    24
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SubMeta {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    /// 2b 起会出现 "singbox" / "cantabox"
+    #[serde(default = "kind_default")]
+    pub kind: String,
+    #[serde(default)]
+    pub ua: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default = "interval_default")]
+    pub interval_h: u64,
+    #[serde(default)]
+    pub used: Option<u64>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub expire: Option<u64>,
+    /// 策略组名 → 节点名。mihomo 缓存只按组名区分，多订阅会互相覆盖，所以由我们按订阅记（设计 §7）
+    #[serde(default)]
+    pub selected: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RunInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub secret: String,
+    /// 我们是否设置过系统代理：托盘崩溃后下次启动据此恢复
+    pub proxy_applied: bool,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+/// 原子写：先写临时文件再改名；含订阅地址或密钥的文件 Unix 下 0600。
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    io::Write::write_all(&mut o.open(&tmp)?, data)?;
+    std::fs::rename(tmp, path)
+}
+
+impl Store {
+    pub fn new(dir: PathBuf) -> io::Result<Store> {
+        std::fs::create_dir_all(dir.join("subs"))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        Ok(Store { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn load_settings(&self) -> Settings {
+        std::fs::read(self.dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
+        write_private(
+            &self.dir.join("settings.json"),
+            &serde_json::to_vec_pretty(s)?,
+        )
+    }
+
+    pub fn list_subs(&self) -> Vec<SubMeta> {
+        let mut v: Vec<SubMeta> = std::fs::read_dir(self.dir.join("subs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+            .collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    /// body 为 None 时只更新元数据，保留原正文。
+    pub fn save_sub(&self, m: &SubMeta, body: Option<&str>) -> io::Result<()> {
+        let base = self.dir.join("subs").join(&m.id);
+        if let Some(b) = body {
+            write_private(&base.with_extension("yaml"), b.as_bytes())?;
+        }
+        write_private(&base.with_extension("json"), &serde_json::to_vec_pretty(m)?)
+    }
+
+    pub fn read_body(&self, id: &str) -> io::Result<String> {
+        std::fs::read_to_string(self.dir.join("subs").join(id).with_extension("yaml"))
+    }
+
+    pub fn remove_sub(&self, id: &str) {
+        for e in ["json", "yaml"] {
+            let _ = std::fs::remove_file(self.dir.join("subs").join(id).with_extension(e));
+        }
+    }
+
+    pub fn mihomo_dir(&self) -> PathBuf {
+        let d = self.dir.join("mihomo");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    pub fn token(&self) -> io::Result<String> {
+        let p = self.dir.join("ipc.token");
+        if let Ok(t) = std::fs::read_to_string(&p)
+            && t.len() == 32
+        {
+            return Ok(t);
+        }
+        let t = random_hex(16);
+        write_private(&p, t.as_bytes())?;
+        Ok(t)
+    }
+
+    pub fn load_run(&self) -> Option<RunInfo> {
+        serde_json::from_slice(&std::fs::read(self.dir.join("run.json")).ok()?).ok()
+    }
+
+    pub fn save_run(&self, r: &RunInfo) -> io::Result<()> {
+        write_private(&self.dir.join("run.json"), &serde_json::to_vec(r)?)
+    }
+
+    pub fn clear_run(&self) {
+        let _ = std::fs::remove_file(self.dir.join("run.json"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::new(d.path().to_path_buf()).unwrap();
+        (d, s)
+    }
+
+    fn sub(id: &str) -> SubMeta {
+        serde_json::from_str(&format!(
+            r#"{{"id":"{id}","name":"n","url":"https://a.example.com/x?token=S","updated_at":1,"interval_h":24}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn settings_roundtrip_and_defaults() {
+        let (d, s) = store();
+        let def = s.load_settings();
+        assert_eq!(
+            (def.mixed_port, def.mode.as_str(), def.system_proxy),
+            (7890, "rule", false)
+        );
+        let mut m = def.clone();
+        m.mixed_port = 7000;
+        m.active = Some("ab".into());
+        s.save_settings(&m).unwrap();
+        let r = s.load_settings();
+        assert_eq!((r.mixed_port, r.active), (7000, Some("ab".into())));
+        std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
+        assert_eq!(s.load_settings().mixed_port, 7890);
+    }
+
+    #[test]
+    fn sub_roundtrip_and_list() {
+        let (_d, s) = store();
+        s.save_sub(&sub("a1"), Some("proxies: []")).unwrap();
+        s.save_sub(&sub("b2"), Some("x: 1")).unwrap();
+        assert_eq!(s.list_subs().len(), 2);
+        assert_eq!(s.read_body("a1").unwrap(), "proxies: []");
+        assert_eq!(s.list_subs()[0].kind, "mihomo");
+        s.remove_sub("a1");
+        assert_eq!(s.list_subs().len(), 1);
+    }
+
+    #[test]
+    fn save_sub_without_body_keeps_old_body() {
+        let (_d, s) = store();
+        s.save_sub(&sub("a1"), Some("old")).unwrap();
+        s.save_sub(&sub("a1"), None).unwrap();
+        assert_eq!(s.read_body("a1").unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sub_files_are_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, s) = store();
+        s.save_sub(&sub("a1"), Some("x")).unwrap();
+        let mode =
+            |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(d.path().join("subs/a1.json")), 0o600);
+        assert_eq!(mode(d.path().join("subs/a1.yaml")), 0o600);
+        assert_eq!(mode(d.path().to_path_buf()), 0o700);
+    }
+
+    #[test]
+    fn token_is_stable() {
+        let (_d, s) = store();
+        let t = s.token().unwrap();
+        assert_eq!(t.len(), 32);
+        assert_eq!(t, s.token().unwrap());
+    }
+
+    #[test]
+    fn run_info_roundtrip() {
+        let (_d, s) = store();
+        assert!(s.load_run().is_none());
+        s.save_run(&RunInfo {
+            pid: 5,
+            port: 9,
+            secret: "s".into(),
+            proxy_applied: true,
+        })
+        .unwrap();
+        assert_eq!(s.load_run().unwrap().port, 9);
+        s.clear_run();
+        assert!(s.load_run().is_none());
+    }
+}
