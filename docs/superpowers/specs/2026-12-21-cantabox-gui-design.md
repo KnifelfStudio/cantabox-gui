@@ -22,7 +22,7 @@
 **目标**
 
 - 日常使用能替换掉 Clash Verge。
-- 关窗后界面内存全部还给系统。初始目标 **[提]**：关窗后（不含内核）不超过 50 MB，开窗后界面进程不超过 150 MB。第一阶段实测后定死；达不到就回来重新讨论框架，不硬做。口径：macOS 用活动监视器的“内存”（footprint），Windows 用专用工作集，Linux 用 PSS；“关窗后”是托盘与服务两个进程之和。
+- 关窗后界面内存全部还给系统。初始目标 **[提]**：关窗后（不含内核）不超过 50 MB，开窗后界面进程不超过 150 MB。第一阶段实测后定死；达不到就回来重新讨论框架，不硬做。macOS 实测（2026-12-22，软件渲染）：关窗后托盘进程 14 MB，开窗后窗口进程 38 MB，均达标；Windows、Linux 待测，数字定死前阈值不变。口径：macOS 用活动监视器的“内存”（footprint），Windows 用专用工作集，Linux 用 PSS；“关窗后”是托盘与服务两个进程之和。
 - 随包内核能接受的 Clash 订阅、sing-box 订阅都能直接导入。
 
 **不做 [提]**
@@ -140,7 +140,7 @@ proxies:
 |---|---|---|
 | `naive` | sing-box | mihomo 1.19.35 报 `unsupport proxy type: naive` |
 | `snell` 带 `userkey`，版本 4 或 5 | sing-box（都写成出站版本 4） | mihomo 报 `userkey is only supported on version 6`；版本 5 的映射与面板现有代码一致 |
-| `snell` 版本 6 带 `userkey` | mihomo | 配置检查通过，**实际连接 [验]**；连不上就把这一行改成交给 sing-box |
+| `snell` 版本 6 带 `userkey` | mihomo | 配置检查通过，**实际连接 [验]**（2026-12-22 手头只有 v5 服务器，未验证）；连不上就把这一行改成交给 sing-box |
 | 其他 | mihomo | 自检失败就按原文报错，不自动转交 |
 
 **工作方式**：表里命中任意一个节点，就同时启动两个内核。**[定]** mihomo 始终是主内核，负责分流、TUN 和 DNS；sing-box 只做本地中转。
