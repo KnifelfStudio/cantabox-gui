@@ -1,0 +1,58 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 项目
+
+用 Rust + Slint 写的桌面代理客户端，双内核（mihomo 为主、sing-box 只做 naive/snell 等 mihomo 不支持节点的本地中转），目标平台 Windows / Linux / macOS，GPL-3.0。起因是 Clash Verge 的 WebView 占内存大，所以**关窗后内存必须全部还给系统**是第一约束。
+
+设计文档是唯一的需求来源：`docs/superpowers/specs/2026-12-21-cantabox-gui-design.md`（标记：**[定]** 用户定的、**[提]** 提议可改、**[验]** 待验证）。动手前先读对应章节；实现与设计冲突时改文档并说明，不要悄悄偏离。阶段计划在 `docs/superpowers/plans/`，实测结论在 `docs/superpowers/phase1/report.md`（里面有会推翻设计的实测，如 `udp: false` 会泄漏真实 IP）。
+
+当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）已在 macOS 完成；Windows/Linux 内存与中文输入法待测。后续阶段见设计文档 §12。
+
+## 命令
+
+```sh
+cargo build --release                 # release 配置：opt-level=s, LTO, strip, panic=abort（内存指标以此为准）
+cargo run -- ui                       # 直接起窗口进程；无参数 = 托盘进程；其他参数（含 service）报错退出码 2
+cargo test                            # 全部单测（tray 测试会起 /bin/sleep 和 kill，仅 Unix）
+cargo test tray::tests::lock_is_exclusive_and_released_on_drop   # 单个测试
+cargo clippy --all-targets && cargo fmt
+
+scripts/measure-run-macos.sh [winit-femtovg|winit-software]      # 托盘/开窗/关窗三个内存点，需终端有辅助功能权限
+scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB；Windows 用 measure.ps1 -ProcId <pid>
+```
+
+兼容模式验证脚本在 `spikes/relay/`（`./run.py <case>`，TUN 类要 `sudo` 且先退出 Clash Verge）。需要自己准备 `local.env` 和 `bin/{mihomo,sing-box}`，都不入库；这是一次性验证，不是应用代码。
+
+## 架构（需要跨文件才能看懂的部分）
+
+**一个可执行文件，按参数分三种运行方式**（设计 §7）：
+
+| 参数 | 进程 | 说明 |
+|---|---|---|
+| 无 | 托盘 | 常驻、单实例（`tray.lock` 文件锁，进程被杀自动释放，不能改成“文件存在”判断）；以后承载设置、订阅处理流程、内核看护 |
+| `ui` | 窗口 | 由托盘 `WindowHandle` 拉起，关窗 = 事件循环退出 = 进程退出，内存才会还给系统 |
+| `service` | root/SYSTEM | 第三阶段才有（TUN 用），现在必须仍报未知参数 |
+
+- 窗口与托盘**不能合并成一个进程里开关窗**：这是内存目标的前提。窗口崩溃不得影响代理。第二阶段起窗口经本地套接字向托盘发命令，流量/连接/日志直接读内核 Clash API；切换节点必须经托盘（mihomo 缓存按策略组名区分，多订阅会互相覆盖）。
+- `src/main.rs` 只做参数分发；`slint::include_modules!()` 把 `ui/app.slint`（由 `build.rs` 编译，再 re-export `window.slint`、`tray.slint`）生成的 `MainWindow`、`TrayApp` 暴露在 crate 根，其他模块用 `crate::MainWindow` 引用。
+- 托盘在 `.slint` 里是 `SystemTrayIcon` 根组件，不是 Rust 里建的菜单。
+- 窗口进程强制 `winit` + `software` 渲染器（比 femtovg 省约 70 MB），环境变量 `SLINT_BACKEND` 可覆盖；改渲染器要重新量内存。
+- macOS：托盘进程要 `Accessory`（不占 Dock），**必须在事件循环启动后**用 `Timer::single_shot(ZERO, …)` 设置，否则被 winit 改回 Regular。平台专有代码放 `src/<platform>.rs`，用 `cfg` 提供其他平台的空实现，调用处不写 `cfg`。
+
+**后续阶段的核心设计约束**（实现时容易违背，详见设计文档）：
+
+- 订阅处理流程单一入口：拉取 → 解析 → 全局脚本 → 写入客户端设置 → 拆出中转节点 → 内核自检 → 启动/重载；失败换回上一份可用配置。端口、TUN、控制接口、密钥在脚本之后写入，脚本改不了。
+- 兼容模式：哪些节点交给 sing-box 由**一张表**决定（§6），加协议就加一行。mihomo 里中转节点换成同名 socks5 且**一律 `udp: true`**（`udp: false` 在规则模式会直连泄漏）；sing-box 用 `auto_detect_interface`，不写死网卡名。
+- 超集订阅格式（§5）里 `cantabox` 键交给 mihomo 前要去掉；订阅 UA 对 mihomo/sing-box 类型不能含 `cantabox`。
+- 安全（§8）：服务只信安装它的用户，会写文件/对外监听的字段由服务再次强制覆盖；订阅 URL 等同密码，日志里只显示域名。
+- 持久化：设置一个文件、订阅各一个文件，不用数据库；不拆 workspace，单 crate 按模块划分。
+
+## 代码风格
+
+- 注释与文档用中文，写“为什么”（平台坑、实测结论），不复述代码。引用实测依据时指向 `docs/superpowers/phase1/report.md`。
+- 刻意的简化必须留 `// ponytail:` 注释，写明上限与升级路径（例：`tray.rs` 的临时锁目录，第二阶段换正式数据目录）。要找债务：`grep -rn "ponytail:" src`。
+- 单测写在同文件 `#[cfg(test)] mod tests`；涉及进程/文件锁的行为要测“被外部杀掉/锁释放”的边界，不只测正常路径。
+- 新依赖要有理由：先看 Slint 与标准库（如 `File::try_lock`）能否解决。
+- 不要把凭据、订阅地址、服务器 IP 写进仓库；验证用凭据只放 `spikes/relay/local.env`。
