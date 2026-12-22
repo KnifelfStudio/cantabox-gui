@@ -316,7 +316,7 @@ impl Engine {
             g.proxy_applied = info.proxy_applied;
             // 上次在换 sing-box 的过程中被杀：无法判断 mihomo 指向哪个，停掉换到一半的，整体重来
             let in_flight = info.relay_spare.is_some();
-            let adopt = |r: &crate::store::ProcRef| Kernel::adopt(Flavor::SingBox, r);
+            let adopt = |r: &crate::store::ProcRef| Kernel::adopt(Flavor::SingBox, r, None);
             if let Some(mut sp) = info.relay_spare.as_ref().and_then(adopt) {
                 sp.stop();
             }
@@ -330,7 +330,7 @@ impl Engine {
                 port: info.port,
                 secret: info.secret.clone(),
             };
-            if let Some(mut k) = Kernel::adopt(flavor, &main) {
+            if let Some(mut k) = Kernel::adopt(flavor, &main, None) {
                 let relay = info.relay.as_ref().map(adopt);
                 // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来
                 if in_flight || matches!(relay, Some(None)) {
@@ -1192,7 +1192,7 @@ mod tests {
         let e2 = engine_on(&t.store, &t.bin, &t.calls);
         e2.start().unwrap();
         assert!(
-            Kernel::adopt(Flavor::Mihomo, &old_mh_ref).is_none(),
+            Kernel::adopt(Flavor::Mihomo, &old_mh_ref, None).is_none(),
             "配置指向空端口的旧 mihomo 应已停"
         );
         assert_ne!(mihomo_pid(&e2), mh);
@@ -1255,8 +1255,8 @@ mod tests {
         };
         assert!(t.store.load_run().unwrap().relay.is_some());
         t.eng.shutdown();
-        assert!(Kernel::adopt(Flavor::Mihomo, &mh_ref).is_none());
-        assert!(Kernel::adopt(Flavor::SingBox, &sb_ref).is_none());
+        assert!(Kernel::adopt(Flavor::Mihomo, &mh_ref, None).is_none());
+        assert!(Kernel::adopt(Flavor::SingBox, &sb_ref, None).is_none());
         assert!(t.store.load_run().is_none());
     }
 
@@ -1373,7 +1373,7 @@ mod tests {
             "重载不重启 mihomo"
         );
         assert!(
-            crate::kernel::Kernel::adopt(Flavor::SingBox, &old_ref).is_none(),
+            crate::kernel::Kernel::adopt(Flavor::SingBox, &old_ref, None).is_none(),
             "旧 sing-box 应已停"
         );
         let (u2, _) = serve(GOOD);
@@ -1439,7 +1439,7 @@ mod tests {
         let e2 = engine_on(&t.store, &t.bin, &t.calls);
         e2.start().unwrap();
         assert!(
-            Kernel::adopt(Flavor::SingBox, &spare_ref).is_none(),
+            Kernel::adopt(Flavor::SingBox, &spare_ref, None).is_none(),
             "换到一半的 sing-box 应被停掉"
         );
         assert_ne!(mihomo_pid(&e2), mh, "状态不明时不接管，整体重来");

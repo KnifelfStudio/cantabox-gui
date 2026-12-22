@@ -1,5 +1,6 @@
 //! 内核进程与 Clash API（设计 §4、§7）：mihomo 与 sing-box 都实现了这套 API。
 use crate::config::RunParams;
+use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{ProcRef, Store};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -230,6 +231,9 @@ pub struct Kernel {
     pub api: Api,
     pid: u32,
     child: Option<Child>,
+    /// 内核跑在 TUN 服务（root）里时的套接字。服务位置的内核不是我们的子进程，
+    /// 也不能由用户 kill，停止与重载都要经服务（3a 设计 §4.2）
+    svc: Option<PathBuf>,
 }
 
 /// 起内核的命令。`clean_env`：服务（root）用，不继承服务自己的环境，只给 `HOME`（3a 设计 §4.2）；
@@ -308,6 +312,7 @@ impl Kernel {
             },
             pid: child.id(),
             child: Some(child),
+            svc: None,
         };
         // sing-box 首次启动要先下载远程规则集才应答，给久一点
         let secs = match f {
@@ -333,8 +338,48 @@ impl Kernel {
         ))
     }
 
+    /// 让 TUN 服务起内核。服务自己等控制接口应答，这里不再等一遍。
+    /// 非 `Ready` 时按状态报错，文案都以“TUN 服务”开头，界面可以直接显示。
+    // 引擎在任务 8 接线，之前只有测试用到
+    #[allow(dead_code)]
+    pub fn spawn_in_service(
+        f: Flavor,
+        socket: &Path,
+        config: &str,
+        p: &RunParams,
+    ) -> Result<Kernel, String> {
+        match service::state(socket) {
+            ServiceState::Ready => {}
+            ServiceState::NotInstalled => return Err("TUN 服务未安装".into()),
+            ServiceState::Unavailable => return Err("TUN 服务没有响应".into()),
+            ServiceState::Outdated => return Err("TUN 服务版本过旧，请重新开启 TUN 以重装".into()),
+            ServiceState::OtherUser => return Err("TUN 服务属于其他用户".into()),
+        }
+        let req = Req::Start {
+            flavor: service::name(f).into(),
+            config: config.to_string(),
+            port: p.controller_port,
+            secret: p.secret.clone(),
+        };
+        match service::call(socket, &req)? {
+            Resp::Started { pid } => Ok(Kernel {
+                flavor: f,
+                api: Api {
+                    port: p.controller_port,
+                    secret: p.secret.clone(),
+                },
+                pid,
+                child: None,
+                svc: Some(socket.to_path_buf()),
+            }),
+            Resp::Err(e) => Err(e),
+            _ => Err("TUN 服务的应答不符合预期".into()),
+        }
+    }
+
     /// 接管上一个托盘留下的内核。密钥是随机的，API 用它应答就说明确实是我们起的那个，不必再比对路径。
-    pub fn adopt(flavor: Flavor, r: &ProcRef) -> Option<Kernel> {
+    /// `svc`：内核在 TUN 服务里（`run.json` 记着），此后的停止与重载仍经服务。
+    pub fn adopt(flavor: Flavor, r: &ProcRef, svc: Option<&Path>) -> Option<Kernel> {
         let api = Api {
             port: r.port,
             secret: r.secret.clone(),
@@ -344,7 +389,30 @@ impl Kernel {
             api,
             pid: r.pid,
             child: None,
+            svc: svc.map(Path::to_path_buf),
         })
+    }
+
+    // 引擎在任务 8 接线，之前只有测试用到
+    #[allow(dead_code)]
+    pub fn in_service(&self) -> bool {
+        self.svc.is_some()
+    }
+
+    /// 热重载候选配置。服务位置的内核看不到用户目录里的文件（也不该信路径），把内容发给服务，
+    /// 由服务强制覆盖后写进自己的家目录再重载
+    // 引擎在任务 8 接线，之前只有测试用到
+    #[allow(dead_code)]
+    pub fn reload(&self, cand: &Path) -> Result<(), String> {
+        let Some(socket) = &self.svc else {
+            return self.api.reload(cand);
+        };
+        let config = std::fs::read_to_string(cand).map_err(|e| format!("无法读取配置：{e}"))?;
+        match service::call(socket, &Req::Reload { config })? {
+            Resp::Ok => Ok(()),
+            Resp::Err(e) => Err(e),
+            _ => Err("TUN 服务的应答不符合预期".into()),
+        }
     }
 
     pub fn proc_ref(&self) -> ProcRef {
@@ -367,7 +435,25 @@ impl Kernel {
     }
 
     pub fn stop(&mut self) {
+        if let Some(socket) = &self.svc {
+            // 内核是 root 的，用户 kill 不了；让服务停（它自己先 SIGTERM）。服务没了就当内核也没了
+            let _ = service::call(socket, &Req::Stop);
+            self.wait_api_gone();
+            return;
+        }
         if let Some(mut c) = self.child.take() {
+            // 先请它自己退出：TUN 内核被 SIGKILL 可能留下路由和 DNS 设置。Windows 没有等价物，直接杀
+            #[cfg(unix)]
+            {
+                terminate(c.id());
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if !matches!(c.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             let _ = c.kill();
             let _ = c.wait();
             return;
@@ -377,19 +463,28 @@ impl Kernel {
         if !self.api.alive() {
             return;
         }
-        let pid = self.pid.to_string();
-        let _ = if cfg!(windows) {
-            quiet(&mut Command::new("taskkill"))
-                .args(["/PID", &pid, "/F"])
-                .output()
-        } else {
-            Command::new("kill").arg(&pid).output()
-        };
+        terminate(self.pid);
+        self.wait_api_gone();
+    }
+
+    fn wait_api_gone(&self) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.api.alive() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// 请进程退出：Unix 发 SIGTERM（不引入 libc，用 `kill` 命令），Windows 只有 `taskkill /F`
+fn terminate(pid: u32) {
+    let pid = pid.to_string();
+    let _ = if cfg!(windows) {
+        quiet(&mut Command::new("taskkill"))
+            .args(["/PID", &pid, "/F"])
+            .output()
+    } else {
+        Command::new("kill").arg(&pid).output()
+    };
 }
 
 #[cfg(test)]
@@ -535,8 +630,8 @@ mod tests {
             secret: "bad".into(),
             ..info.clone()
         };
-        assert!(Kernel::adopt(Flavor::Mihomo, &wrong).is_none());
-        let mut k2 = Kernel::adopt(Flavor::Mihomo, &info).expect("应接管仍在运行的内核");
+        assert!(Kernel::adopt(Flavor::Mihomo, &wrong, None).is_none());
+        let mut k2 = Kernel::adopt(Flavor::Mihomo, &info, None).expect("应接管仍在运行的内核");
         assert!(!k2.exited());
         k2.stop();
         assert!(!k2.api.alive());
@@ -647,11 +742,184 @@ mod tests {
             },
             pid: other.id(),
             child: None,
+            svc: None,
         };
         k.stop();
         std::thread::sleep(Duration::from_millis(200));
         assert!(other.try_wait().unwrap().is_none(), "无关进程被误杀");
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    /// 测试中途失败也不留下孤儿内核（服务那头的）
+    struct StopSvc(PathBuf);
+    impl Drop for StopSvc {
+        fn drop(&mut self) {
+            let _ = crate::service::call(&self.0, &crate::service::Req::Stop);
+        }
+    }
+
+    fn svc_running(socket: &Path) -> bool {
+        match crate::service::call(socket, &crate::service::Req::Status).unwrap() {
+            crate::service::Resp::Status { running, .. } => running,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn service_kernel_spawn_reload_stop() {
+        let Some((_d, o)) = crate::service::testing::start() else {
+            return;
+        };
+        let _g = StopSvc(o.socket.clone());
+        let e = env();
+        let cfg = std::fs::read_to_string(&e.cfg).unwrap();
+        let mut k = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        assert!(k.in_service());
+        assert!(k.api.alive());
+        assert!(!k.exited());
+        assert!(svc_running(&o.socket));
+        // 服务位置的重载：读文件发给服务；坏的路径只报错，旧配置继续生效
+        let cfg2 = e.home.join("c2.yaml");
+        std::fs::write(
+            &cfg2,
+            build("proxies: []\nrules: []\n", &e.settings, &e.params).unwrap(),
+        )
+        .unwrap();
+        k.reload(&cfg2).unwrap();
+        assert!(k.reload(&e.home.join("nope.yaml")).is_err());
+        assert!(k.api.alive());
+        k.stop();
+        assert!(!k.api.alive());
+        assert!(k.exited());
+        assert!(!svc_running(&o.socket));
+    }
+
+    #[test]
+    fn adopt_service_kernel_and_stop_via_service() {
+        let Some((_d, o)) = crate::service::testing::start() else {
+            return;
+        };
+        let _g = StopSvc(o.socket.clone());
+        let e = env();
+        let cfg = std::fs::read_to_string(&e.cfg).unwrap();
+        let k = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        let info = k.proc_ref();
+        std::mem::forget(k); // 模拟托盘被杀：服务和内核仍在
+        let mut k2 =
+            Kernel::adopt(Flavor::Mihomo, &info, Some(&o.socket)).expect("应接管服务里的内核");
+        assert!(k2.in_service());
+        k2.stop();
+        assert!(!k2.api.alive());
+        assert!(
+            !svc_running(&o.socket),
+            "应经服务停止，而不是 kill root 的进程"
+        );
+    }
+
+    #[test]
+    fn spawn_in_service_without_service_reports_it() {
+        let d = tempfile::tempdir().unwrap();
+        let e = env();
+        let spawn = |socket: &Path| {
+            Kernel::spawn_in_service(Flavor::Mihomo, socket, "", &e.params)
+                .err()
+                .expect("没有服务应当失败")
+        };
+        let missing = spawn(&d.path().join("none.sock"));
+        // 残留的套接字文件：绑定后丢弃监听者，文件还在但没人应答
+        let stale = d.path().join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let stale = spawn(&stale);
+        assert!(
+            missing.starts_with("TUN 服务") && missing.contains("未安装"),
+            "{missing}"
+        );
+        assert!(
+            stale.starts_with("TUN 服务") && stale.contains("没有响应"),
+            "{stale}"
+        );
+        assert_ne!(missing, stale);
+    }
+
+    /// 协议版本不符、套接字属于别人这两种状态的文案（用假服务和 0 权限的套接字造出来）
+    #[test]
+    fn spawn_in_service_reports_outdated_and_other_user() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir().unwrap();
+        let e = env();
+        let spawn = |socket: &Path| {
+            Kernel::spawn_in_service(Flavor::Mihomo, socket, "", &e.params)
+                .err()
+                .expect("服务不可用应当失败")
+        };
+        let old = d.path().join("old.sock");
+        let l = UnixListener::bind(&old).unwrap();
+        let t = std::thread::spawn(move || {
+            let (c, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&c).read_line(&mut line).unwrap();
+            (&c).write_all(b"{\"Hello\":{\"proto\":9999,\"version\":\"x\"}}\n")
+                .unwrap();
+        });
+        let outdated = spawn(&old);
+        t.join().unwrap();
+        assert!(
+            outdated.starts_with("TUN 服务") && outdated.contains("版本过旧"),
+            "{outdated}"
+        );
+
+        let other = d.path().join("other.sock");
+        let _l = UnixListener::bind(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let other = spawn(&other);
+        assert!(
+            other.starts_with("TUN 服务") && other.contains("其他用户"),
+            "{other}"
+        );
+    }
+
+    /// 先 SIGTERM 再 SIGKILL：TUN 内核被 SIGKILL 可能留下路由/DNS（3a 设计 §4.2）
+    #[cfg(unix)]
+    #[test]
+    fn owned_kernel_gets_sigterm_first() {
+        let d = tempfile::tempdir().unwrap();
+        let (marker, ready) = (d.path().join("term"), d.path().join("ready"));
+        let script = format!(
+            r#"trap "echo term > {}; exit 0" TERM; : > {}; while :; do sleep 0.1; done"#,
+            marker.display(),
+            ready.display()
+        );
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut k = Kernel {
+            flavor: Flavor::Mihomo,
+            api: Api {
+                port: free_port(),
+                secret: "sek".into(),
+            },
+            pid,
+            child: Some(child),
+            svc: None,
+        };
+        // 等 trap 装好再停，不然 SIGTERM 落在装 trap 之前会直接杀死 sh
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "脚本没起来");
+        k.stop();
+        assert!(marker.exists(), "应先收到 SIGTERM（trap 里写标记）");
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(!alive.status.success(), "进程应已退出");
     }
 }

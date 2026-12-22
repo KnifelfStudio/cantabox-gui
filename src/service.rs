@@ -73,8 +73,6 @@ pub struct Opts {
     pub no_tun: bool,
 }
 
-// 托盘侧（Kernel 的服务后端）在任务 7 接线
-#[allow(dead_code)]
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ServiceState {
     NotInstalled,
@@ -95,8 +93,8 @@ fn flavor_of(s: &str) -> Result<Flavor, String> {
     }
 }
 
-/// 协议里的种类名，也是家目录名
-fn name(f: Flavor) -> &'static str {
+/// 协议里的种类名，也是家目录名。托盘侧（`Kernel::spawn_in_service`）也用它，别在别处另写一份
+pub(crate) fn name(f: Flavor) -> &'static str {
     match f {
         Flavor::Mihomo => "mihomo",
         Flavor::SingBox => "singbox",
@@ -149,8 +147,11 @@ impl Server {
         }
         let mut k = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
         // 内核自己退出了（崩溃、被杀）就清掉：Status 报真实情况，Reload 不对着死进程
-        if k.as_mut().is_some_and(Kernel::exited) {
-            *k = None;
+        // 已经死了，stop 只是收尾（回收子进程）；不能直接丢弃
+        if k.as_mut().is_some_and(Kernel::exited)
+            && let Some(mut old) = k.take()
+        {
+            old.stop();
         }
         match req {
             Req::Start {
@@ -383,8 +384,6 @@ fn exchange(conn: Stream, req: &Req) -> Result<Resp, String> {
 
 /// 托盘用。ponytail: 没有读超时：Start 可能要几十秒（自检、停旧、sing-box 首次下载规则集），
 /// 服务卡死时调用线程会一直挂着；托盘里这类调用都在引擎线程，要防就按请求种类给超时
-// 任务 7 接线
-#[allow(dead_code)]
 pub fn call(socket: &Path, req: &Req) -> Result<Resp, String> {
     let conn = connect(socket).map_err(|e| format!("连不上 TUN 服务：{e}"))?;
     exchange(conn, req)
@@ -398,8 +397,6 @@ fn state_of(hello: &Resp) -> ServiceState {
     }
 }
 
-// 任务 7 接线
-#[allow(dead_code)]
 pub fn state(socket: &Path) -> ServiceState {
     if !socket.exists() {
         return ServiceState::NotInstalled;
