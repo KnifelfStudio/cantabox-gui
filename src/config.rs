@@ -310,8 +310,6 @@ pub fn build_singbox(
 
 /// 这份配置是不是要开 TUN：决定内核由谁起（TUN 要 root 服务起，设计 §4.3）。
 /// 解析失败当作不要，让后面的自检去报真正的格式错误。
-// 引擎接线在后续任务；在那之前只有测试读
-#[allow(dead_code)]
 pub fn wants_tun(f: crate::kernel::Flavor, body: &str) -> bool {
     match f {
         crate::kernel::Flavor::Mihomo => {

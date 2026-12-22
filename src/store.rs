@@ -109,6 +109,9 @@ pub struct RunInfo {
     /// 主内核是 sing-box（接管时要知道是哪种）
     #[serde(default)]
     pub singbox: bool,
+    /// 主内核跑在 TUN 服务（root）里：接管后的停止、重载都要经服务（3a 设计 §4.3）
+    #[serde(default)]
+    pub service: bool,
 }
 
 #[derive(Clone)]
@@ -316,9 +319,11 @@ mod tests {
             compat: None,
             relay_spare: None,
             singbox: false,
+            service: true,
         })
         .unwrap();
         assert_eq!(s.load_run().unwrap().port, 9);
+        assert!(s.load_run().unwrap().service);
         // 旧 run.json 没有 relay/compat 字段也能读
         std::fs::write(
             s.dir().join("run.json"),
@@ -326,6 +331,7 @@ mod tests {
         )
         .unwrap();
         assert!(s.load_run().unwrap().relay.is_none());
+        assert!(!s.load_run().unwrap().service);
         s.clear_run();
         assert!(s.load_run().is_none());
     }

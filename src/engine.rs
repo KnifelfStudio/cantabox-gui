@@ -4,6 +4,7 @@
 use crate::config::{self, RunParams};
 use crate::kernel::{self, Flavor, Kernel};
 use crate::relay::RelayParams;
+use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private};
 use crate::subscription;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,65 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SB_GOOD: &str = "main-good.json";
 
 pub type ProxyFn = Box<dyn Fn(u16, bool) -> Result<(), String> + Send + Sync>;
+
+/// TUN 服务在哪、怎么装卸（3a 设计 §4.1、§8 建议像 `ProxyFn` 一样注入，测试指向临时服务）
+pub struct ServiceCfg {
+    pub socket: PathBuf,
+    // 任务 9 的 set_tun / uninstall_service 才调用；在那之前只在这里组装
+    #[allow(dead_code)]
+    pub install: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+    #[allow(dead_code)]
+    pub uninstall: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+impl ServiceCfg {
+    /// 生产用：系统套接字；安装、卸载弹系统授权框（会阻塞到用户操作完）
+    pub fn system(
+        store: &Store,
+        bin: &Result<PathBuf, String>,
+        singbox: &Result<PathBuf, String>,
+    ) -> ServiceCfg {
+        let (dir, home) = (store.dir().to_path_buf(), store.mihomo_dir());
+        let (bin, singbox) = (bin.clone(), singbox.clone());
+        ServiceCfg {
+            socket: crate::macos::SERVICE_SOCKET.into(),
+            install: Box::new(move || {
+                let a = crate::macos::InstallArgs {
+                    exe: std::env::current_exe().map_err(|e| format!("找不到本程序：{e}"))?,
+                    mihomo: bin.clone()?,
+                    // 安装脚本总是复制两个内核（sing-box 订阅与兼容模式都要它）
+                    singbox: singbox
+                        .clone()
+                        .map_err(|e| format!("安装 TUN 服务需要 sing-box：{e}"))?,
+                    user_mihomo_home: home.clone(),
+                    uid: owner_uid(&dir)?,
+                };
+                crate::macos::install_service(&a)
+            }),
+            uninstall: Box::new(crate::macos::uninstall_service),
+        }
+    }
+
+    /// 测试用：安装、卸载都是空操作
+    #[cfg(test)]
+    pub fn noop(socket: PathBuf) -> ServiceCfg {
+        ServiceCfg {
+            socket,
+            install: Box::new(|| Ok(())),
+            uninstall: Box::new(|| Ok(())),
+        }
+    }
+}
+
+/// 安装者 = 数据目录的属主（托盘以用户身份建的）。不引入 libc 取 euid
+fn owner_uid(dir: &Path) -> Result<u32, String> {
+    #[cfg(unix)]
+    return std::fs::metadata(dir)
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+        .map_err(|e| format!("无法读取数据目录：{e}"));
+    #[cfg(not(unix))]
+    Err("TUN 服务暂只支持 macOS".into())
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Status {
@@ -54,6 +114,7 @@ pub struct Engine {
     bin: Result<PathBuf, String>,
     singbox: Result<PathBuf, String>,
     proxy: ProxyFn,
+    svc: ServiceCfg,
     version: OnceLock<String>,
     singbox_version: OnceLock<String>,
     inner: Mutex<Inner>,
@@ -140,6 +201,12 @@ fn relay_summary(path: &Path) -> Option<String> {
     )
 }
 
+/// 回退只接受位置与设置一致的好配置（3a 设计 §4.3 失败规则）：开着 TUN 时退回用户位置 = 流量悄悄直连；
+/// 关着 TUN 时含 TUN 的配置只能交给服务，又违背设置。不一致就什么都不起，报错、关系统代理、60 秒后重试
+fn placement_ok(f: Flavor, good: &Path, s: &Settings) -> bool {
+    std::fs::read_to_string(good).is_ok_and(|c| config::wants_tun(f, &c) == s.tun)
+}
+
 fn check_body(kind: &str, body: &str) -> Result<(), String> {
     match kind {
         "cantabox" => subscription::check_superset(body),
@@ -153,7 +220,8 @@ impl Engine {
         let bin = kernel::find_binary(Flavor::Mihomo, &store);
         // 找不到 sing-box 不算错：只有订阅里真有中转节点时才需要它
         let singbox = kernel::find_binary(Flavor::SingBox, &store);
-        Self::with(store, bin, singbox, Box::new(crate::sysproxy::set))
+        let svc = ServiceCfg::system(&store, &bin, &singbox);
+        Self::with(store, bin, singbox, Box::new(crate::sysproxy::set), svc)
     }
 
     pub fn with(
@@ -161,6 +229,7 @@ impl Engine {
         bin: Result<PathBuf, String>,
         singbox: Result<PathBuf, String>,
         proxy: ProxyFn,
+        svc: ServiceCfg,
     ) -> Arc<Engine> {
         let inner = Inner {
             kernel: None,
@@ -180,6 +249,7 @@ impl Engine {
             bin,
             singbox,
             proxy,
+            svc,
             version: OnceLock::new(),
             singbox_version: OnceLock::new(),
             inner: Mutex::new(inner),
@@ -236,6 +306,31 @@ impl Engine {
         g.kernel.as_ref().is_some_and(|k| k.flavor == f)
     }
 
+    /// 在跑的主内核位置与设置一致（开 TUN = 在服务里）。不一致只能停旧起新：
+    /// root 与非 root 不能热切换（3a 设计 §4.3）
+    fn placed(g: &Inner, s: &Settings) -> bool {
+        g.kernel.as_ref().is_some_and(|k| k.in_service() == s.tun)
+    }
+
+    /// 主内核放在哪由配置内容决定（3a 设计 §4.3）：要 TUN 就交给服务（root）起，否则自己起。
+    /// `cfg` 只会是引擎自己写的候选/好配置（合并键已展开，`wants_tun` 才看得准）。中转不走这里，永远在用户位置
+    fn start_kernel(
+        &self,
+        f: Flavor,
+        bin: &Path,
+        home: &Path,
+        cfg: &Path,
+        p: &RunParams,
+        log: &Path,
+    ) -> Result<Kernel, String> {
+        let content = std::fs::read_to_string(cfg).map_err(|e| format!("读取配置失败：{e}"))?;
+        if config::wants_tun(f, &content) {
+            Kernel::spawn_in_service(f, &self.svc.socket, &content, p)
+        } else {
+            Kernel::spawn(f, bin, home, cfg, p, log)
+        }
+    }
+
     fn stop_kernels(g: &mut Inner) {
         for mut k in g.kernel.take().into_iter().chain(g.relay.take()) {
             k.stop();
@@ -254,6 +349,7 @@ impl Engine {
                 compat: g.compat.clone(),
                 relay_spare: g.relay_spare.clone(),
                 singbox: k.flavor == Flavor::SingBox,
+                service: k.in_service(),
             },
             _ if g.proxy_applied || g.relay_spare.is_some() => RunInfo {
                 pid: 0,
@@ -264,6 +360,7 @@ impl Engine {
                 compat: None,
                 relay_spare: g.relay_spare.clone(),
                 singbox: false,
+                service: false,
             },
             _ => return self.store.clear_run(),
         };
@@ -330,7 +427,8 @@ impl Engine {
                 port: info.port,
                 secret: info.secret.clone(),
             };
-            if let Some(mut k) = Kernel::adopt(flavor, &main, None) {
+            let svc = info.service.then_some(self.svc.socket.as_path());
+            if let Some(mut k) = Kernel::adopt(flavor, &main, svc) {
                 let relay = info.relay.as_ref().map(adopt);
                 // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来
                 if in_flight || matches!(relay, Some(None)) {
@@ -354,6 +452,17 @@ impl Engine {
             if info.proxy_applied {
                 let _ = self.set_proxy(&mut g, false); // 内核已不在，别让系统代理指向空端口
             }
+        }
+        // 走到这里手上没有主内核：服务里若还有一个（run.json 丢了、接管不上），就是孤儿，
+        // 可能还占着 TUN；用户态杀不了 root 进程，经服务停（3a 设计 §4.3）
+        let sock = &self.svc.socket;
+        if service::state(sock) == ServiceState::Ready
+            && matches!(
+                service::call(sock, &Req::Status),
+                Ok(Resp::Status { running: true, .. })
+            )
+        {
+            let _ = service::call(sock, &Req::Stop);
         }
         if s.active.is_none() {
             return Ok(());
@@ -408,9 +517,12 @@ impl Engine {
         let bin = self.bin()?.to_path_buf();
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
-        let running = Self::running(g) && Self::main_is(g, Flavor::Mihomo);
-        if !running && let Some(mut r) = g.relay.take() {
-            // mihomo 没在跑，旧中转没有用处；留着会在新配置起不来时成为孤儿（run.json 只记一个）
+        let alive = Self::running(g) && Self::main_is(g, Flavor::Mihomo);
+        let running = alive && Self::placed(g, &s);
+        if !alive && let Some(mut r) = g.relay.take() {
+            // mihomo 没在跑，旧中转没有用处；留着会在新配置起不来时成为孤儿（run.json 只记一个）。
+            // 只是位置不对（刚开关 TUN）时旧 mihomo 还活着：中转先留着，新配置在动手之前就失败的话
+            // 旧的一对原样继续
             r.stop();
             g.compat = None;
         }
@@ -498,19 +610,21 @@ impl Engine {
             }
         };
         if running {
-            if let Err(e) = g.kernel.as_ref().unwrap().api.reload(&cand) {
+            if let Err(e) = g.kernel.as_ref().unwrap().reload(&cand) {
                 stop(new_relay);
                 g.relay_spare = None;
                 self.persist_run(g);
                 return Err(e);
             }
         } else {
-            // 主内核还是 sing-box（刚切换订阅类型）：先停掉腾出混合端口
+            // 主内核还是 sing-box（刚切换订阅类型）或位置不对（刚开关 TUN）：先停旧再起新，腾出混合端口；
+            // 服务一次只管一个内核，旧的服务句柄必须在新的起来之前停掉（之后再停会停掉新的）。
+            // 旧中转（位置不对时还活着）在下面换上新中转后停；起不来则由 restore_good 停
             if let Some(mut k) = g.kernel.take() {
                 k.stop();
             }
             let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断；日志页（第四阶段）再做轮转
-            match Kernel::spawn(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
+            match self.start_kernel(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
                 Ok(k) => {
                     g.kernel = Some(k);
                     g.params = Some(params);
@@ -561,7 +675,7 @@ impl Engine {
             .clone()
             .map_err(|e| format!("这个订阅需要 sing-box：{e}"))?;
         let dir = self.store.singbox_dir();
-        let running = Self::running(g) && Self::main_is(g, Flavor::SingBox);
+        let running = Self::running(g) && Self::main_is(g, Flavor::SingBox) && Self::placed(g, s);
         let params = match (&g.params, running) {
             (Some(p), true) => p.clone(),
             _ => RunParams {
@@ -586,15 +700,9 @@ impl Engine {
         Self::stop_kernels(g);
         let _ = std::fs::write(&log, "");
         // ponytail: 启动期间（最长 30 秒）托盘被杀，这个进程还没记进 run.json，会一直占着混合端口；
-        // 要根治就让 spawn 在等控制接口之前先把 pid 落盘（mihomo 路径同样）
-        g.kernel = Some(Kernel::spawn(
-            Flavor::SingBox,
-            &bin,
-            &dir,
-            &cand,
-            &params,
-            &log,
-        )?);
+        // 要根治就让 spawn 在等控制接口之前先把 pid 落盘（mihomo 路径同样）。服务里的不受此限：
+        // 下次启动时按孤儿经服务停掉
+        g.kernel = Some(self.start_kernel(Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
         g.params = Some(params);
         std::fs::rename(&cand, &good).map_err(|e| format!("保存可用配置失败：{e}"))?;
         let _ = std::fs::remove_file(self.store.mihomo_dir().join("good.yaml"));
@@ -604,12 +712,16 @@ impl Engine {
     }
 
     fn restore_singbox(&self, g: &mut Inner, good: &Path) {
+        let s = self.store.load_settings();
         let (Ok(bin), Some(params)) = (&self.singbox, singbox_run_params(good)) else {
             return;
         };
+        if !placement_ok(Flavor::SingBox, good, &s) {
+            return;
+        }
         let dir = self.store.singbox_dir();
         Self::stop_kernels(g);
-        if let Ok(k) = Kernel::spawn(
+        if let Ok(k) = self.start_kernel(
             Flavor::SingBox,
             bin,
             &dir,
@@ -619,13 +731,19 @@ impl Engine {
         ) {
             g.kernel = Some(k);
             g.params = Some(params);
-            self.after_start(g, &self.store.load_settings());
+            self.after_start(g, &s);
         }
     }
 
     /// 内核没在跑、新配置又起不来：换回上一份能用的（good.yaml + singbox/good.json，或 main-good.json）。
     /// good.yaml 里写死的是当时的控制接口与密钥，所以要从它读回来，不能用新生成的。
+    /// 好配置的位置与设置不一致就什么都不起（见 `placement_ok`）。
     fn restore_good(&self, g: &mut Inner) {
+        // 只在主内核没在跑时调用：旧中转无论恢复成不成都没用了，留着会成孤儿
+        if let Some(mut r) = g.relay.take() {
+            r.stop();
+        }
+        g.compat = None;
         let sb_good = self.store.singbox_dir().join(SB_GOOD);
         if sb_good.exists() {
             return self.restore_singbox(g, &sb_good);
@@ -637,10 +755,9 @@ impl Engine {
         let Some(params) = mihomo_run_params(&good) else {
             return;
         };
-        if let Some(mut r) = g.relay.take() {
-            r.stop();
+        if !placement_ok(Flavor::Mihomo, &good, &s) {
+            return;
         }
-        g.compat = None;
         let mut relay = None;
         if sgood.exists() {
             let (Ok(sb), Some(p)) = (&self.singbox, singbox_run_params(&sgood)) else {
@@ -658,7 +775,7 @@ impl Engine {
                 Err(_) => return,
             }
         }
-        match Kernel::spawn(
+        match self.start_kernel(
             Flavor::Mihomo,
             bin,
             &home,
@@ -1001,11 +1118,22 @@ mod tests {
         )
     }
 
+    /// 不开 TUN 的测试：套接字指向不存在的文件（= 服务未安装）
     fn engine_with_sb(
         store: &Store,
         bin: &Path,
         sb: Result<PathBuf, String>,
         calls: &Calls,
+    ) -> Arc<Engine> {
+        engine_at(store, bin, sb, calls, store.dir().join("no-service.sock"))
+    }
+
+    fn engine_at(
+        store: &Store,
+        bin: &Path,
+        sb: Result<PathBuf, String>,
+        calls: &Calls,
+        socket: PathBuf,
     ) -> Arc<Engine> {
         let c = calls.clone();
         Engine::with(
@@ -1016,6 +1144,7 @@ mod tests {
                 c.lock().unwrap().push((p, on));
                 Ok(())
             }),
+            ServiceCfg::noop(socket),
         )
     }
 
@@ -1624,6 +1753,7 @@ mod tests {
                 compat: None,
                 relay_spare: None,
                 singbox: false,
+                service: false,
             })
             .unwrap();
         t.eng.start().unwrap();
@@ -1800,5 +1930,277 @@ mod tests {
         assert!(t.eng.status().running);
         assert_ne!(main_of(&t.eng).0, pid);
         assert_eq!(main_of(&t.eng).1, Flavor::SingBox);
+    }
+
+    // ---- TUN：内核按配置内容放在服务或用户位置（3a 设计 §4.3）----
+
+    /// 测试中途失败也不留下服务里的孤儿内核
+    struct StopSvc(PathBuf);
+    impl Drop for StopSvc {
+        fn drop(&mut self) {
+            let _ = service::call(&self.0, &service::Req::Stop);
+        }
+    }
+
+    /// 引擎指向临时 TUN 服务（普通用户身份、`no_tun`）。字段按声明顺序析构：
+    /// 先 `T` 的 shutdown，再兜底 Stop，最后删服务目录
+    struct TS {
+        t: T,
+        socket: PathBuf,
+        _stop: StopSvc,
+        _svc: tempfile::TempDir,
+    }
+    impl std::ops::Deref for TS {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.t
+        }
+    }
+
+    /// 第二个引擎（模拟托盘重启）：测试中途失败也停掉它起的内核
+    struct Down(Arc<Engine>);
+    impl Drop for Down {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+    impl std::ops::Deref for Down {
+        type Target = Engine;
+        fn deref(&self) -> &Engine {
+            &self.0
+        }
+    }
+
+    fn svc_engine(t: &T, socket: &Path) -> Arc<Engine> {
+        let sb = test_singbox().ok_or_else(|| "测试里没有 sing-box".to_string());
+        engine_at(&t.store, &t.bin, sb, &t.calls, socket.to_path_buf())
+    }
+
+    fn t_svc() -> Option<TS> {
+        let (svc, o) = service::testing::start()?;
+        let mut t = t()?;
+        t.eng = svc_engine(&t, &o.socket);
+        Some(TS {
+            t,
+            _stop: StopSvc(o.socket.clone()),
+            socket: o.socket,
+            _svc: svc,
+        })
+    }
+
+    fn tun_setting(t: &T, on: bool) {
+        let mut s = t.store.load_settings();
+        s.tun = on;
+        t.store.save_settings(&s).unwrap();
+    }
+
+    /// 服务报告的（在跑与否，pid）
+    fn svc_status(socket: &Path) -> (bool, u32) {
+        match service::call(socket, &service::Req::Status).unwrap() {
+            service::Resp::Status { running, pid, .. } => (running, pid),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn main_in_service(e: &Engine) -> bool {
+        e.inner
+            .lock()
+            .unwrap()
+            .kernel
+            .as_ref()
+            .unwrap()
+            .in_service()
+    }
+
+    #[test]
+    fn tun_kernel_runs_in_service_and_toggle_moves_it() {
+        let Some(t) = t_svc() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let user_pid = mihomo_pid(&t.eng);
+        assert!(!main_in_service(&t.eng));
+        tun_setting(&t, true);
+        t.eng.apply().unwrap();
+        assert!(main_in_service(&t.eng));
+        assert_eq!(svc_status(&t.socket), (true, mihomo_pid(&t.eng)));
+        assert!(!pid_alive(user_pid), "位置变了要停旧起新");
+        assert!(t.store.load_run().unwrap().service, "接管时要知道经服务停");
+        tun_setting(&t, false);
+        t.eng.apply().unwrap();
+        assert!(!main_in_service(&t.eng));
+        assert!(!svc_status(&t.socket).0, "服务里的内核应已停");
+        assert!(port_open(&t));
+        assert!(!t.store.load_run().unwrap().service);
+    }
+
+    #[test]
+    fn reload_in_service_keeps_pid() {
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let pid = mihomo_pid(&t.eng);
+        assert!(main_in_service(&t.eng));
+        assert_eq!(now_of(&t, "PROXY"), "a");
+        let meta = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
+        t.store.save_sub(&meta, Some(GOOD_BA)).unwrap();
+        t.eng.apply().unwrap();
+        assert_eq!(mihomo_pid(&t.eng), pid, "同一位置只重载，不重启");
+        assert_eq!(now_of(&t, "PROXY"), "b");
+    }
+
+    #[test]
+    fn adopt_service_kernel_after_tray_killed() {
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let pid = mihomo_pid(&t.eng);
+        // 模拟托盘被杀：旧 Engine 没有机会清理，此后也不能再碰它（它手里的是同一个内核）
+        let e2 = Down(svc_engine(&t, &t.socket));
+        e2.start().unwrap();
+        assert!(main_in_service(&e2));
+        assert_eq!(mihomo_pid(&e2), pid);
+        e2.shutdown();
+        assert!(!svc_status(&t.socket).0, "接管来的内核要经服务停");
+    }
+
+    #[test]
+    fn orphan_service_kernel_is_stopped_when_run_json_missing() {
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let api_of = |e: &Engine| e.inner.lock().unwrap().kernel.as_ref().unwrap().api.clone();
+        let old = api_of(&t.eng);
+        t.store.clear_run();
+        let e2 = Down(svc_engine(&t, &t.socket));
+        e2.start().unwrap();
+        assert!(!old.alive(), "旧 pid 的控制接口不该再应答");
+        assert_eq!(svc_status(&t.socket), (true, mihomo_pid(&e2)), "只有一个");
+        // TUN 也关了（新内核不经服务，Start 不会顺手替掉旧的）：孤儿只能靠启动时的清理
+        let old = api_of(&e2);
+        t.store.clear_run();
+        tun_setting(&t, false);
+        let e3 = Down(svc_engine(&t, &t.socket));
+        e3.start().unwrap();
+        assert!(!old.alive());
+        assert!(!svc_status(&t.socket).0, "服务里不该再有内核");
+        assert!(!main_in_service(&e3));
+    }
+
+    #[test]
+    fn service_down_with_tun_does_not_fall_back() {
+        // 套接字指向不存在的文件
+        let Some(t) = t() else { return };
+        let mut s = t.store.load_settings();
+        s.system_proxy = true;
+        t.store.save_settings(&s).unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert!(port_open(&t), "先在用户位置跑，留下一份非 TUN 的好配置");
+        tun_setting(&t, true);
+        let e = t.eng.apply().unwrap_err();
+        assert!(e.contains("TUN 服务"), "{e}");
+        assert!(!t.eng.status().running);
+        assert!(!port_open(&t), "不能退回用户位置的内核");
+        assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
+    }
+
+    #[test]
+    fn tick_restarts_service_kernel() {
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let pid = mihomo_pid(&t.eng);
+        kill9(pid); // 测试里的服务是普通用户身份，杀得掉它的内核
+        t.eng.tick();
+        assert!(main_in_service(&t.eng));
+        assert_ne!(mihomo_pid(&t.eng), pid);
+        assert!(
+            t.eng
+                .inner
+                .lock()
+                .unwrap()
+                .kernel
+                .as_ref()
+                .unwrap()
+                .api
+                .alive()
+        );
+        assert_eq!(svc_status(&t.socket), (true, mihomo_pid(&t.eng)));
+    }
+
+    /// 兼容模式开 TUN：主内核进服务，中转仍由我们以用户身份起（phase3/report-3a.md 实测不回环），
+    /// 旧中转随旧内核一起停
+    #[test]
+    fn tun_with_relay_keeps_relay_in_user_space() {
+        let Some(t) = t_svc() else { return };
+        if test_singbox().is_none() {
+            return;
+        }
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let old_relay = relay_pid(&t).unwrap();
+        tun_setting(&t, true);
+        t.eng.apply().unwrap();
+        assert!(main_in_service(&t.eng));
+        let relay_in_service =
+            |e: &Engine| e.inner.lock().unwrap().relay.as_ref().unwrap().in_service();
+        assert!(!relay_in_service(&t.eng));
+        assert!(!pid_alive(old_relay), "旧中转应随旧内核停掉");
+        let (port, pw) = relay_creds(&t);
+        assert!(socks_auth(port, "n0", &pw));
+        assert_eq!(t.eng.status().compat.as_deref(), Some("naive ×1"));
+    }
+
+    /// 开 TUN 在动任何东西之前就失败（这里：要换新中转却找不到 sing-box）：旧 mihomo 与它的中转原样继续，
+    /// 不能只剩一个指向空端口的 mihomo
+    #[test]
+    fn failed_tun_toggle_keeps_old_pair() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (mh, sb) = (mihomo_pid(&t.eng), relay_pid(&t).unwrap());
+        let e2 = Down(engine_with_sb(
+            &t.store,
+            &t.bin,
+            Err("没有 sing-box".into()),
+            &t.calls,
+        ));
+        e2.start().unwrap(); // 接管这一对
+        tun_setting(&t, true);
+        let e = e2.apply().unwrap_err();
+        assert!(e.contains("sing-box"), "{e}");
+        assert_eq!(mihomo_pid(&e2), mh);
+        assert_eq!(e2.inner.lock().unwrap().relay.as_ref().unwrap().pid(), sb);
+        let (port, pw) = relay_creds(&t);
+        assert!(socks_auth(port, "n0", &pw), "中转要还在");
+    }
+
+    #[test]
+    fn restore_good_requires_matching_placement() {
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+        assert!(config::wants_tun(Flavor::Mihomo, &good));
+        let restore_after = |tun| {
+            Engine::stop_kernels(&mut t.eng.g());
+            tun_setting(&t, tun);
+            t.eng.restore_good(&mut t.eng.g());
+        };
+        // 含 TUN 的好配置，设置不开 TUN：既不能交给用户位置，也不能回到服务里
+        restore_after(false);
+        assert!(!t.eng.status().running);
+        assert!(!svc_status(&t.socket).0);
+        // 反过来：非 TUN 的好配置，设置开着 TUN：也不起
+        t.eng.apply().unwrap();
+        assert!(!main_in_service(&t.eng));
+        restore_after(true);
+        assert!(!t.eng.status().running);
+        assert!(!port_open(&t));
     }
 }

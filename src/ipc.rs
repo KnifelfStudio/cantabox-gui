@@ -155,6 +155,7 @@ mod tests {
             Err("测试里没有内核".into()),
             Err("测试里没有 sing-box".into()),
             Box::new(|_, _| Ok(())),
+            crate::engine::ServiceCfg::noop(d.path().join("no-service.sock")),
         );
         let token = store.token().unwrap();
         serve(eng.clone(), d.path(), token.clone()).unwrap();

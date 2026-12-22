@@ -340,8 +340,6 @@ impl Kernel {
 
     /// 让 TUN 服务起内核。服务自己等控制接口应答，这里不再等一遍。
     /// 非 `Ready` 时按状态报错，文案都以“TUN 服务”开头，界面可以直接显示。
-    // 引擎在任务 8 接线，之前只有测试用到
-    #[allow(dead_code)]
     pub fn spawn_in_service(
         f: Flavor,
         socket: &Path,
@@ -393,16 +391,12 @@ impl Kernel {
         })
     }
 
-    // 引擎在任务 8 接线，之前只有测试用到
-    #[allow(dead_code)]
     pub fn in_service(&self) -> bool {
         self.svc.is_some()
     }
 
     /// 热重载候选配置。服务位置的内核看不到用户目录里的文件（也不该信路径），把内容发给服务，
     /// 由服务强制覆盖后写进自己的家目录再重载
-    // 引擎在任务 8 接线，之前只有测试用到
-    #[allow(dead_code)]
     pub fn reload(&self, cand: &Path) -> Result<(), String> {
         let Some(socket) = &self.svc else {
             return self.api.reload(cand);

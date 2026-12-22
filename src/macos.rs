@@ -181,13 +181,10 @@ fn run_privileged(_script: &str, _prompt: &str) -> Result<(), String> {
     Err("TUN 服务暂只支持 macOS".into())
 }
 
-// 托盘侧在任务 7 接线；带 allow 的函数当作活的，它们用到的构建函数不会报死代码
-#[allow(dead_code)]
 pub fn install_service(a: &InstallArgs) -> Result<(), String> {
     run_privileged(&install_script(a), INSTALL_PROMPT)
 }
 
-#[allow(dead_code)]
 pub fn uninstall_service() -> Result<(), String> {
     run_privileged(&uninstall_script(), UNINSTALL_PROMPT)
 }
