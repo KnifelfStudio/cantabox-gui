@@ -1,0 +1,26 @@
+export component MainWindow inherits Window {
+    title: "CantaBox";
+    preferred-width: 640px;
+    preferred-height: 420px;
+    in property <string> curve;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        Text { text: "CantaBox 代理客户端 · 第一阶段骨架"; font-size: 18px; }
+        Rectangle {
+            border-width: 1px;
+            border-color: #888;
+            height: 32px;
+            TextInput { x: 8px; width: parent.width - 16px; single-line: true; }
+        }
+        Path {
+            viewbox-width: 120;
+            viewbox-height: 100;
+            commands: root.curve;
+            stroke: #3b82f6;
+            stroke-width: 2px;
+            vertical-stretch: 1;
+        }
+    }
+}

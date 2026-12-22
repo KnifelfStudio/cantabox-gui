@@ -1,5 +1,8 @@
+slint::include_modules!();
+
 mod macos;
 mod tray;
+mod ui;
 
 #[derive(Debug)]
 enum Mode {
@@ -19,7 +22,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match parse_mode(&args) {
         Ok(Mode::Tray) => tray::run().map_err(|e| e.to_string()),
-        Ok(Mode::Ui) => Err("ui 模式 Task 2 实现".to_string()),
+        Ok(Mode::Ui) => ui::run().map_err(|e| e.to_string()),
         Err(e) => Err(e),
     };
     if let Err(e) = r {
