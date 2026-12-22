@@ -1,4 +1,7 @@
+use crate::engine::{Engine, Status};
+use crate::store::Store;
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::error::Error;
 use std::ffi::OsString;
 use std::process::{Child, Command};
@@ -16,6 +19,18 @@ pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
         Ok(()) => Ok(Some(f)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// 菜单第一行的状态文字。错误只取首行并截断，菜单放不下长文本。
+pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
+    if s.running {
+        return format!("运行中 · {}", active_name.unwrap_or(""));
+    }
+    match (&s.error, &s.active) {
+        (Some(e), _) => format!("未运行：{}", e.lines().next().unwrap_or("").chars().take(40).collect::<String>()),
+        (None, None) => "未运行 · 请先在窗口里添加订阅".into(),
+        (None, Some(_)) => "未运行".into(),
     }
 }
 
@@ -49,21 +64,57 @@ impl WindowHandle {
     }
 }
 
+/// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
+fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
+    let (e, w) = (engine.clone(), tray.clone());
+    std::thread::spawn(move || {
+        let s = e.status();
+        let name = s.active.as_deref().and_then(|id| e.subs().into_iter().find(|m| m.id == id)).map(|m| m.name);
+        let text = status_text(&s, name.as_deref());
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(t) = w.upgrade() {
+                t.set_status_text(text.into());
+                t.set_sysproxy(s.system_proxy);
+                t.set_mode(s.mode.into());
+            }
+        });
+    });
+}
+
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let Some(_lock) = acquire_lock(&crate::store::data_dir())? else {
+    let dir = crate::store::data_dir();
+    let Some(_lock) = acquire_lock(&dir)? else {
         eprintln!("cantabox-gui: 托盘已在运行");
         return Ok(());
     };
+    let store = Store::new(dir.clone())?;
+    let engine = Engine::new(store.clone());
+    crate::ipc::serve(engine.clone(), &dir, store.token()?)?;
     let tray = crate::TrayApp::new()?;
     // winit 在 didFinishLaunching 里把策略设回 Regular，所以要在事件循环起来之后再设
     slint::Timer::single_shot(std::time::Duration::ZERO, crate::macos::set_accessory);
-    let win = Rc::new(RefCell::new(WindowHandle::new(vec![
-        std::env::current_exe()?.into_os_string(),
-        "ui".into(),
-    ])));
-    let w = win.clone();
+    let weak = tray.as_weak();
+
+    // 启动用本地上一份订阅，不等网络；之后每 10 秒看护内核、按间隔更新订阅
+    {
+        let (e, w) = (engine.clone(), weak.clone());
+        std::thread::spawn(move || {
+            if let Err(err) = e.start() {
+                eprintln!("cantabox-gui: 启动内核失败: {err}");
+            }
+            loop {
+                refresh(&e, &w);
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                e.tick();
+            }
+        });
+    }
+
+    let win = Rc::new(RefCell::new(WindowHandle::new(vec![std::env::current_exe()?.into_os_string(), "ui".into()])));
+    let (w, e) = (win.clone(), engine.clone());
     tray.on_quit(move || {
         w.borrow_mut().kill(); // 托盘退出时一并关掉窗口
+        e.shutdown(); // 停内核、关系统代理
         let _ = slint::quit_event_loop();
     });
     let w = win.clone();
@@ -72,6 +123,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             eprintln!("cantabox-gui: 打开窗口失败: {e}");
         }
     });
+    // 动作在线程里做，做完刷新菜单
+    let action = move |f: Box<dyn FnOnce(&Engine) -> Result<(), String> + Send>| {
+        let (e, w) = (engine.clone(), weak.clone());
+        std::thread::spawn(move || {
+            if let Err(err) = f(&e) {
+                eprintln!("cantabox-gui: {err}");
+            }
+            refresh(&e, &w);
+        });
+    };
+    let a = action.clone();
+    tray.on_toggle_sysproxy({
+        let t = tray.as_weak();
+        move || {
+            let on = !t.upgrade().is_some_and(|t| t.get_sysproxy());
+            a(Box::new(move |e| e.set_system_proxy(on)));
+        }
+    });
+    let a = action.clone();
+    tray.on_set_mode(move |m| {
+        let m = m.to_string();
+        a(Box::new(move |e| e.set_mode(&m)));
+    });
+    tray.on_update_active(move || {
+        action(Box::new(|e| match e.status().active {
+            Some(id) => e.update_sub(&id),
+            None => Err("没有激活的订阅".into()),
+        }));
+    });
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
@@ -79,6 +159,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn st(running: bool, error: Option<&str>, active: Option<&str>) -> crate::engine::Status {
+        crate::engine::Status { running, error: error.map(Into::into), controller: String::new(), secret: String::new(), mode: "rule".into(), system_proxy: false, active: active.map(Into::into), mixed_port: 7890 }
+    }
+
+    #[test]
+    fn status_text_cases() {
+        assert_eq!(status_text(&st(true, None, Some("a")), Some("机场")), "运行中 · 机场");
+        assert_eq!(status_text(&st(false, Some("配置自检失败：x\n第二行"), Some("a")), Some("机场")), "未运行：配置自检失败：x");
+        assert_eq!(status_text(&st(false, None, None), None), "未运行 · 请先在窗口里添加订阅");
+        assert_eq!(status_text(&st(false, None, Some("a")), Some("机场")), "未运行");
+        assert!(status_text(&st(false, Some(&"长".repeat(100)), None), None).chars().count() < 50);
+    }
 
     #[test]
     fn ensure_open_respawns_after_child_dies() {
