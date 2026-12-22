@@ -430,6 +430,24 @@ mod tests {
         assert!(version(Flavor::Mihomo, &b).unwrap().starts_with("1."));
     }
 
+    /// 开 TUN 生成的配置（含缺省 fake-ip DNS）要能过内核自检；`-t` 在非 root 下也通过（3a 设计 §6）
+    #[test]
+    fn check_accepts_tun_config() {
+        let Some(b) = bin() else { return };
+        let e = env();
+        let s = Settings {
+            tun: true,
+            ..e.settings.clone()
+        };
+        let cfg = e.home.join("tun.yaml");
+        std::fs::write(
+            &cfg,
+            build("proxies: []\nrules: []\n", &s, &e.params).unwrap(),
+        )
+        .unwrap();
+        check(Flavor::Mihomo, &b, &e.home, &cfg).unwrap();
+    }
+
     #[test]
     fn spawn_reload_stop() {
         let Some(b) = bin() else { return };

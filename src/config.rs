@@ -61,6 +61,17 @@ pub fn build_cantabox(
     let m = v.as_mapping_mut().expect("parse 已确认是映射");
     let relay = crate::relay::split(m, rp)?;
     apply_settings(m, s, r);
+    if s.tun && relay.is_some() {
+        // 兜底：sing-box 主要靠 auto_detect_interface 绑物理网卡不回环（phase1 报告），
+        // 这条让万一进了 TUN 的 sing-box 流量也直连。
+        // ponytail: 进程名写死 `sing-box`；Windows 上叫 `sing-box.exe`，做 Windows 阶段时按平台取
+        let rules = m
+            .entry("rules".into())
+            .or_insert_with(|| Value::Sequence(vec![]));
+        if let Some(r) = rules.as_sequence_mut() {
+            r.insert(0, "PROCESS-NAME,sing-box,DIRECT".into());
+        }
+    }
     Ok(Built {
         mihomo: serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())?,
         relay,
@@ -181,6 +192,49 @@ pub fn build_singbox(
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
+/// 这份配置是不是要开 TUN：决定内核由谁起（TUN 要 root 服务起，设计 §4.3）。
+/// 解析失败当作不要，让后面的自检去报真正的格式错误。
+// 引擎接线在后续任务；在那之前只有测试读
+#[allow(dead_code)]
+pub fn wants_tun(f: crate::kernel::Flavor, body: &str) -> bool {
+    match f {
+        crate::kernel::Flavor::Mihomo => {
+            serde_yaml_ng::from_str::<Value>(body).is_ok_and(|v| v["tun"]["enable"] == true)
+        }
+        crate::kernel::Flavor::SingBox => serde_json::from_str::<J>(body).is_ok_and(|v| {
+            v["inbounds"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|i| i["type"] == "tun"))
+        }),
+    }
+}
+
+/// mihomo `tun` 块的白名单（设计 §4.4、§5）：订阅是不可信内容，`device`、`file-descriptor`、
+/// `auto-redirect` 等会改网卡名、接管别人的描述符或装 nftables 规则，一律丢掉。
+/// 托盘生成配置与服务 `harden` 都调它，两边口径一致。
+/// `stack` 缺省 `system`：第一阶段实测用的（phase1 报告）。
+pub(crate) fn clean_tun(t: &Mapping) -> Mapping {
+    const KEPT: &[&str] = &[
+        "stack",
+        "mtu",
+        "dns-hijack",
+        "route-address",
+        "route-exclude-address",
+        "strict-route",
+    ];
+    let mut out = Mapping::new();
+    for k in KEPT {
+        if let Some(v) = t.get(*k) {
+            out.insert((*k).into(), v.clone());
+        }
+    }
+    out.entry("stack".into()).or_insert("system".into());
+    for k in ["enable", "auto-route", "auto-detect-interface"] {
+        out.insert(k.into(), true.into());
+    }
+    out
+}
+
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
 fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
     for k in STRIPPED {
@@ -201,8 +255,26 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
     if !m.contains_key("log-level") {
         m.insert("log-level".into(), "warning".into());
     }
-    // 第三阶段才开放 TUN；非 root 下订阅自带的 tun 会让内核起不来
-    if let Some(t) = m.get_mut("tun").and_then(Value::as_mapping_mut) {
+    if s.tun {
+        let t = clean_tun(
+            m.get("tun")
+                .and_then(Value::as_mapping)
+                .unwrap_or(&Mapping::new()),
+        );
+        m.insert("tun".into(), t.into());
+        // fake-ip DNS 取值同 spikes/relay 里已验证的；订阅自己启用了 dns 就尊重它
+        if m.get("dns").and_then(|d| d.get("enable")) != Some(&Value::Bool(true)) {
+            m.insert(
+                "dns".into(),
+                serde_yaml_ng::from_str::<Value>(
+                    "{enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, \
+                     default-nameserver: [223.5.5.5], nameserver: [223.5.5.5]}",
+                )
+                .expect("常量 YAML"),
+            );
+        }
+    } else if let Some(t) = m.get_mut("tun").and_then(Value::as_mapping_mut) {
+        // 没开 TUN 时内核在用户权限下跑，订阅自带的 tun 会让它起不来
         t.insert("enable".into(), false.into());
     }
 }
@@ -421,6 +493,111 @@ mod tests {
         ] {
             assert!(sb_err(body).contains("字段名"), "{body}");
         }
+    }
+
+    fn tun_on() -> Settings {
+        Settings {
+            tun: true,
+            ..Default::default()
+        }
+    }
+
+    fn built(input: &str, s: &Settings) -> Value {
+        serde_yaml_ng::from_str(&build(input, s, &params()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn tun_on_forces_enable_and_whitelists_keys() {
+        let out = built(
+            "tun: {enable: false, auto-route: false, device: utun9, file-descriptor: 3, auto-redirect: true, stack: gvisor, mtu: 1400, dns-hijack: [\"any:53\"]}\nproxies: []",
+            &tun_on(),
+        );
+        let t = &out["tun"];
+        for k in ["enable", "auto-route", "auto-detect-interface"] {
+            assert_eq!(t[k], true, "{k}");
+        }
+        assert_eq!(t["stack"], "gvisor");
+        assert_eq!(t["mtu"], 1400);
+        assert_eq!(t["dns-hijack"][0], "any:53");
+        for k in ["device", "file-descriptor", "auto-redirect"] {
+            assert!(t.get(k).is_none(), "{k} 应被丢掉");
+        }
+    }
+
+    #[test]
+    fn tun_on_without_tun_block_defaults_stack_system() {
+        let out = built("proxies: []", &tun_on());
+        assert_eq!(out["tun"]["stack"], "system");
+        assert_eq!(out["tun"]["enable"], true);
+    }
+
+    #[test]
+    fn tun_on_adds_default_dns_only_when_not_enabled() {
+        let out = built("proxies: []", &tun_on());
+        let d = &out["dns"];
+        assert_eq!(d["enable"], true);
+        assert_eq!(d["enhanced-mode"], "fake-ip");
+        assert_eq!(d["fake-ip-range"], "198.18.0.1/16");
+        assert_eq!(
+            d["default-nameserver"],
+            serde_yaml_ng::from_str::<Value>("[223.5.5.5]").unwrap()
+        );
+        assert_eq!(
+            d["nameserver"],
+            serde_yaml_ng::from_str::<Value>("[223.5.5.5]").unwrap()
+        );
+
+        let mine: Value =
+            serde_yaml_ng::from_str("{enable: true, enhanced-mode: redir-host}").unwrap();
+        let out = built(
+            "dns: {enable: true, enhanced-mode: redir-host}\nproxies: []",
+            &tun_on(),
+        );
+        assert_eq!(out["dns"], mine, "订阅已启用 dns 就原样不动");
+
+        // 关 TUN 时不碰 dns，也不加 tun
+        let out = built("proxies: []", &Settings::default());
+        assert!(out.get("dns").is_none() && out.get("tun").is_none());
+    }
+
+    #[test]
+    fn tun_with_relay_prepends_process_rule() {
+        let input = "cantabox: 1\nproxies:\n  - {name: n, type: naive, server: a, port: 1, username: u, password: p}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [n]}\nrules:\n  - MATCH,PROXY\n";
+        let rules = |s: &Settings, input: &str| -> Vec<String> {
+            let b = build_cantabox(input, s, &params(), &rp()).unwrap();
+            let out: Value = serde_yaml_ng::from_str(&b.mihomo).unwrap();
+            out["rules"]
+                .as_sequence()
+                .map(|r| r.iter().map(|x| x.as_str().unwrap().to_string()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            rules(&tun_on(), input),
+            ["PROCESS-NAME,sing-box,DIRECT", "MATCH,PROXY"]
+        );
+        assert_eq!(rules(&Settings::default(), input), ["MATCH,PROXY"]);
+        // 没有中转节点就不加
+        let plain = "cantabox: 1\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
+        assert_eq!(rules(&tun_on(), plain), ["MATCH,DIRECT"]);
+    }
+
+    #[test]
+    fn wants_tun_cases() {
+        use crate::kernel::Flavor::{Mihomo, SingBox};
+        assert!(wants_tun(Mihomo, "tun: {enable: true}"));
+        assert!(!wants_tun(Mihomo, "tun: {enable: false}"));
+        assert!(!wants_tun(Mihomo, "tun: {stack: system}"));
+        assert!(!wants_tun(Mihomo, "proxies: []"));
+        assert!(!wants_tun(Mihomo, "- a"));
+        assert!(!wants_tun(Mihomo, "tun: [: bad"));
+        assert!(wants_tun(
+            SingBox,
+            r#"{"inbounds":[{"type":"mixed"},{"type":"tun"}]}"#
+        ));
+        assert!(!wants_tun(SingBox, r#"{"inbounds":[{"type":"mixed"}]}"#));
+        assert!(!wants_tun(SingBox, r#"{"outbounds":[]}"#));
+        assert!(!wants_tun(SingBox, "not json"));
+        assert!(!wants_tun(SingBox, "[1]"));
     }
 
     #[test]

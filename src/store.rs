@@ -33,6 +33,8 @@ pub struct Settings {
     pub mode: String,
     pub system_proxy: bool,
     pub active: Option<String>,
+    /// TUN 模式：内核改由 root 服务起（第三阶段 3a）。旧设置文件没有这个键，缺省关
+    pub tun: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             mode: "rule".into(),
             system_proxy: false,
             active: None,
+            tun: false,
         }
     }
 }
@@ -246,9 +249,15 @@ mod tests {
         let mut m = def.clone();
         m.mixed_port = 7000;
         m.active = Some("ab".into());
+        m.tun = true;
         s.save_settings(&m).unwrap();
         let r = s.load_settings();
         assert_eq!((r.mixed_port, r.active), (7000, Some("ab".into())));
+        assert!(!def.tun && r.tun);
+        // 旧版本写的设置文件没有 tun 键
+        std::fs::write(d.path().join("settings.json"), r#"{"mixed_port": 7001}"#).unwrap();
+        let old = s.load_settings();
+        assert_eq!((old.mixed_port, old.tun), (7001, false));
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);
     }
