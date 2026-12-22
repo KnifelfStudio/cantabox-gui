@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 设计文档是唯一的需求来源：`docs/superpowers/specs/2026-12-21-cantabox-gui-design.md`（标记：**[定]** 用户定的、**[提]** 提议可改、**[验]** 待验证）。动手前先读对应章节；实现与设计冲突时改文档并说明，不要悄悄偏离。阶段计划在 `docs/superpowers/plans/`，实测结论在 `docs/superpowers/phase1/report.md`（里面有会推翻设计的实测，如 `udp: false` 会泄漏真实 IP）。
 
-当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）已在 macOS 完成；Windows/Linux 内存与中文输入法待测。后续阶段见设计文档 §12。
+当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。下一步 2b：sing-box / CantaBox 订阅类型与兼容模式。后续阶段见设计文档 §12。
 
 ## 命令
 
@@ -20,6 +20,7 @@ cargo test tray::tests::lock_is_exclusive_and_released_on_drop   # 单个测试
 cargo clippy --all-targets && cargo fmt
 
 scripts/measure-run-macos.sh [winit-femtovg|winit-software]      # 托盘/开窗/关窗三个内存点，需终端有辅助功能权限
+CANTABOX_MIHOMO=/path/to/mihomo cargo run   # 内核位置：该环境变量 → 可执行文件同目录 → <数据目录>/bin；开发时可指向 spikes/relay/bin/mihomo
 scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB；Windows 用 measure.ps1 -ProcId <pid>
 ```
 
@@ -35,6 +36,7 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 | `ui` | 窗口 | 由托盘 `WindowHandle` 拉起，关窗 = 事件循环退出 = 进程退出，内存才会还给系统 |
 | `service` | root/SYSTEM | 第三阶段才有（TUN 用），现在必须仍报未知参数 |
 
+- 模块分工（2a）：`store`（数据目录、设置、订阅文件、`run.json`）、`subscription`（拉取与内容判断）、`config`（订阅 + 设置 → mihomo 配置，纯函数）、`kernel`（进程、自检、Clash API）、`engine`（托盘进程的核心，所有改配置的操作走 `Engine::try_apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为 `good.yaml`）、`ipc`（窗口 → 托盘套接字，每条请求带令牌）、`sysproxy`。托盘崩溃后内核留着，重启时凭 `run.json` 里的随机密钥接管。
 - 窗口与托盘**不能合并成一个进程里开关窗**：这是内存目标的前提。窗口崩溃不得影响代理。第二阶段起窗口经本地套接字向托盘发命令，流量/连接/日志直接读内核 Clash API；切换节点必须经托盘（mihomo 缓存按策略组名区分，多订阅会互相覆盖）。
 - `src/main.rs` 只做参数分发；`slint::include_modules!()` 把 `ui/app.slint`（由 `build.rs` 编译，再 re-export `window.slint`、`tray.slint`）生成的 `MainWindow`、`TrayApp` 暴露在 crate 根，其他模块用 `crate::MainWindow` 引用。
 - 托盘在 `.slint` 里是 `SystemTrayIcon` 根组件，不是 Rust 里建的菜单。
