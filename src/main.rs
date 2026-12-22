@@ -1,6 +1,7 @@
 slint::include_modules!();
 
 mod config;
+mod kernel;
 mod macos;
 mod store;
 mod subscription;

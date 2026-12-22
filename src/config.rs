@@ -3,6 +3,7 @@
 use crate::store::Settings;
 use serde_yaml_ng::{Mapping, Value};
 
+#[derive(Clone)]
 pub struct RunParams {
     pub controller_port: u16,
     pub secret: String,
