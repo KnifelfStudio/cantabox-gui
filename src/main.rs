@@ -6,8 +6,8 @@ mod ipc;
 mod kernel;
 mod macos;
 mod store;
-mod sysproxy;
 mod subscription;
+mod sysproxy;
 mod tray;
 mod ui;
 
@@ -43,7 +43,14 @@ mod tests {
     #[test]
     fn parse_mode_cases() {
         assert!(matches!(super::parse_mode(&[]), Ok(super::Mode::Tray)));
-        assert!(matches!(super::parse_mode(&["ui".into()]), Ok(super::Mode::Ui)));
-        assert!(super::parse_mode(&["service".into()]).unwrap_err().contains("service"));
+        assert!(matches!(
+            super::parse_mode(&["ui".into()]),
+            Ok(super::Mode::Ui)
+        ));
+        assert!(
+            super::parse_mode(&["service".into()])
+                .unwrap_err()
+                .contains("service")
+        );
     }
 }

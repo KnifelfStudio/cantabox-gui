@@ -1,20 +1,23 @@
 use crate::engine::{Engine, Status};
 use crate::store::Store;
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::error::Error;
 use std::ffi::OsString;
-use std::process::{Child, Command};
-use std::rc::Rc;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-
+use std::process::{Child, Command};
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// 单实例：持有返回的 File 期间锁有效；进程被杀后系统自动释放。
 pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
     std::fs::create_dir_all(dir)?;
-    let f = OpenOptions::new().create(true).write(true).truncate(false).open(dir.join("tray.lock"))?;
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("tray.lock"))?;
     match f.try_lock() {
         Ok(()) => Ok(Some(f)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -28,7 +31,15 @@ pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
         return format!("运行中 · {}", active_name.unwrap_or(""));
     }
     match (&s.error, &s.active) {
-        (Some(e), _) => format!("未运行：{}", e.lines().next().unwrap_or("").chars().take(40).collect::<String>()),
+        (Some(e), _) => format!(
+            "未运行：{}",
+            e.lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect::<String>()
+        ),
         (None, None) => "未运行 · 请先在窗口里添加订阅".into(),
         (None, Some(_)) => "未运行".into(),
     }
@@ -47,10 +58,10 @@ impl WindowHandle {
 
     /// 拉起了新进程返回 true；原进程还活着返回 false。
     pub fn ensure_open(&mut self) -> io::Result<bool> {
-        if let Some(c) = &mut self.child {
-            if c.try_wait()?.is_none() {
-                return Ok(false);
-            }
+        if let Some(c) = &mut self.child
+            && c.try_wait()?.is_none()
+        {
+            return Ok(false);
         }
         self.child = Some(Command::new(&self.cmd[0]).args(&self.cmd[1..]).spawn()?);
         Ok(true)
@@ -64,12 +75,18 @@ impl WindowHandle {
     }
 }
 
+type Action = Box<dyn FnOnce(&Engine) -> Result<(), String> + Send>;
+
 /// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
 fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     let (e, w) = (engine.clone(), tray.clone());
     std::thread::spawn(move || {
         let s = e.status();
-        let name = s.active.as_deref().and_then(|id| e.subs().into_iter().find(|m| m.id == id)).map(|m| m.name);
+        let name = s
+            .active
+            .as_deref()
+            .and_then(|id| e.subs().into_iter().find(|m| m.id == id))
+            .map(|m| m.name);
         let text = status_text(&s, name.as_deref());
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(t) = w.upgrade() {
@@ -110,7 +127,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         });
     }
 
-    let win = Rc::new(RefCell::new(WindowHandle::new(vec![std::env::current_exe()?.into_os_string(), "ui".into()])));
+    let win = Rc::new(RefCell::new(WindowHandle::new(vec![
+        std::env::current_exe()?.into_os_string(),
+        "ui".into(),
+    ])));
     let (w, e) = (win.clone(), engine.clone());
     tray.on_quit(move || {
         w.borrow_mut().kill(); // 托盘退出时一并关掉窗口
@@ -124,7 +144,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     });
     // 动作在线程里做，做完刷新菜单
-    let action = move |f: Box<dyn FnOnce(&Engine) -> Result<(), String> + Send>| {
+    let action = move |f: Action| {
         let (e, w) = (engine.clone(), weak.clone());
         std::thread::spawn(move || {
             if let Err(err) = f(&e) {
@@ -161,16 +181,45 @@ mod tests {
     use super::*;
 
     fn st(running: bool, error: Option<&str>, active: Option<&str>) -> crate::engine::Status {
-        crate::engine::Status { running, error: error.map(Into::into), controller: String::new(), secret: String::new(), mode: "rule".into(), system_proxy: false, active: active.map(Into::into), mixed_port: 7890 }
+        crate::engine::Status {
+            running,
+            error: error.map(Into::into),
+            controller: String::new(),
+            secret: String::new(),
+            mode: "rule".into(),
+            system_proxy: false,
+            active: active.map(Into::into),
+            mixed_port: 7890,
+        }
     }
 
     #[test]
     fn status_text_cases() {
-        assert_eq!(status_text(&st(true, None, Some("a")), Some("机场")), "运行中 · 机场");
-        assert_eq!(status_text(&st(false, Some("配置自检失败：x\n第二行"), Some("a")), Some("机场")), "未运行：配置自检失败：x");
-        assert_eq!(status_text(&st(false, None, None), None), "未运行 · 请先在窗口里添加订阅");
-        assert_eq!(status_text(&st(false, None, Some("a")), Some("机场")), "未运行");
-        assert!(status_text(&st(false, Some(&"长".repeat(100)), None), None).chars().count() < 50);
+        assert_eq!(
+            status_text(&st(true, None, Some("a")), Some("机场")),
+            "运行中 · 机场"
+        );
+        assert_eq!(
+            status_text(
+                &st(false, Some("配置自检失败：x\n第二行"), Some("a")),
+                Some("机场")
+            ),
+            "未运行：配置自检失败：x"
+        );
+        assert_eq!(
+            status_text(&st(false, None, None), None),
+            "未运行 · 请先在窗口里添加订阅"
+        );
+        assert_eq!(
+            status_text(&st(false, None, Some("a")), Some("机场")),
+            "未运行"
+        );
+        assert!(
+            status_text(&st(false, Some(&"长".repeat(100)), None), None)
+                .chars()
+                .count()
+                < 50
+        );
     }
 
     #[test]
@@ -188,7 +237,10 @@ mod tests {
         let mut h = WindowHandle::new(vec!["/bin/sleep".into(), "30".into()]);
         assert!(h.ensure_open().unwrap());
         let pid = h.child.as_ref().unwrap().id();
-        Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300)); // 句柄仍持有已死的子进程
         assert!(h.ensure_open().unwrap());
         h.kill();

@@ -11,7 +11,9 @@ pub fn data_dir() -> PathBuf {
     } else if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home().map(|h| h.join(".local/share")))
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home().map(|h| h.join(".local/share")))
     };
     // 读不到家目录时回落到临时目录，至少不至于起不来
     base.unwrap_or_else(std::env::temp_dir).join("cantabox-gui")
@@ -35,7 +37,12 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { mixed_port: 7890, mode: "rule".into(), system_proxy: false, active: None }
+        Self {
+            mixed_port: 7890,
+            mode: "rule".into(),
+            system_proxy: false,
+            active: None,
+        }
     }
 }
 
@@ -109,11 +116,17 @@ impl Store {
     }
 
     pub fn load_settings(&self) -> Settings {
-        std::fs::read(self.dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        std::fs::read(self.dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
-        write_private(&self.dir.join("settings.json"), &serde_json::to_vec_pretty(s)?)
+        write_private(
+            &self.dir.join("settings.json"),
+            &serde_json::to_vec_pretty(s)?,
+        )
     }
 
     pub fn list_subs(&self) -> Vec<SubMeta> {
@@ -155,10 +168,10 @@ impl Store {
 
     pub fn token(&self) -> io::Result<String> {
         let p = self.dir.join("ipc.token");
-        if let Ok(t) = std::fs::read_to_string(&p) {
-            if t.len() == 32 {
-                return Ok(t);
-            }
+        if let Ok(t) = std::fs::read_to_string(&p)
+            && t.len() == 32
+        {
+            return Ok(t);
         }
         let t = random_hex(16);
         write_private(&p, t.as_bytes())?;
@@ -199,7 +212,10 @@ mod tests {
     fn settings_roundtrip_and_defaults() {
         let (d, s) = store();
         let def = s.load_settings();
-        assert_eq!((def.mixed_port, def.mode.as_str(), def.system_proxy), (7890, "rule", false));
+        assert_eq!(
+            (def.mixed_port, def.mode.as_str(), def.system_proxy),
+            (7890, "rule", false)
+        );
         let mut m = def.clone();
         m.mixed_port = 7000;
         m.active = Some("ab".into());
@@ -236,7 +252,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (d, s) = store();
         s.save_sub(&sub("a1"), Some("x")).unwrap();
-        let mode = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode =
+            |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(d.path().join("subs/a1.json")), 0o600);
         assert_eq!(mode(d.path().join("subs/a1.yaml")), 0o600);
         assert_eq!(mode(d.path().to_path_buf()), 0o700);
@@ -254,7 +271,13 @@ mod tests {
     fn run_info_roundtrip() {
         let (_d, s) = store();
         assert!(s.load_run().is_none());
-        s.save_run(&RunInfo { pid: 5, port: 9, secret: "s".into(), proxy_applied: true }).unwrap();
+        s.save_run(&RunInfo {
+            pid: 5,
+            port: 9,
+            secret: "s".into(),
+            proxy_applied: true,
+        })
+        .unwrap();
         assert_eq!(s.load_run().unwrap().port, 9);
         s.clear_run();
         assert!(s.load_run().is_none());

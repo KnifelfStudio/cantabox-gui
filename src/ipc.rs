@@ -2,7 +2,9 @@
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
 use crate::engine::{Engine, Status};
 use crate::store::SubMeta;
-use interprocess::local_socket::{prelude::*, GenericFilePath, GenericNamespaced, ListenerOptions, Stream};
+use interprocess::local_socket::{
+    GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
@@ -12,13 +14,20 @@ use std::sync::Arc;
 pub enum Req {
     Status,
     Subs,
-    AddSub { name: String, url: String, ua: Option<String> },
+    AddSub {
+        name: String,
+        url: String,
+        ua: Option<String>,
+    },
     UpdateSub(String),
     Activate(String),
     RemoveSub(String),
     SetMode(String),
     SetSystemProxy(bool),
-    Select { group: String, name: String },
+    Select {
+        group: String,
+        name: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -51,8 +60,18 @@ fn handle(e: &Engine, req: Req) -> Resp {
     match req {
         Req::Status => Resp::Status(e.status()),
         // 窗口用不着完整订阅地址，少一处泄漏
-        Req::Subs => Resp::Subs(e.subs().into_iter().map(|m| SubMeta { url: crate::subscription::host_of(&m.url), ..m }).collect()),
-        Req::AddSub { name, url, ua } => e.add_sub(&name, &url, ua).map_or_else(Resp::Err, Resp::Id),
+        Req::Subs => Resp::Subs(
+            e.subs()
+                .into_iter()
+                .map(|m| SubMeta {
+                    url: crate::subscription::host_of(&m.url),
+                    ..m
+                })
+                .collect(),
+        ),
+        Req::AddSub { name, url, ua } => {
+            e.add_sub(&name, &url, ua).map_or_else(Resp::Err, Resp::Id)
+        }
         Req::UpdateSub(id) => unit(e.update_sub(&id)),
         Req::Activate(id) => unit(e.activate(&id)),
         Req::RemoveSub(id) => unit(e.remove_sub(&id)),
@@ -65,7 +84,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
 fn serve_conn(engine: &Engine, token: &str, conn: Stream) -> io::Result<()> {
     let mut line = String::new();
     BufReader::new(&conn).read_line(&mut line)?;
-    let Ok(env) = serde_json::from_str::<Envelope>(&line) else { return Ok(()) };
+    let Ok(env) = serde_json::from_str::<Envelope>(&line) else {
+        return Ok(());
+    };
     if env.token != token {
         return Ok(());
     }
@@ -75,9 +96,15 @@ fn serve_conn(engine: &Engine, token: &str, conn: Stream) -> io::Result<()> {
 }
 
 pub fn serve(engine: Arc<Engine>, dir: &Path, token: String) -> io::Result<()> {
-    let listener = ListenerOptions::new().name(name(dir)?).try_overwrite(true).create_sync()?;
+    let listener = ListenerOptions::new()
+        .name(name(dir)?)
+        .try_overwrite(true)
+        .create_sync()?;
     #[cfg(unix)]
-    std::fs::set_permissions(dir.join("tray.sock"), std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    std::fs::set_permissions(
+        dir.join("tray.sock"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let (e, t) = (engine.clone(), token.clone());
@@ -91,12 +118,16 @@ pub fn serve(engine: Arc<Engine>, dir: &Path, token: String) -> io::Result<()> {
 
 /// 窗口进程用。ponytail: 没有读超时，托盘卡死时调用方的线程会一直挂着；窗口里这类调用都在后台线程。
 pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
-    let conn = Stream::connect(name(dir).map_err(|e| e.to_string())?).map_err(|e| format!("托盘未运行（{e}）"))?;
-    let mut msg = serde_json::to_vec(&serde_json::json!({ "token": token, "req": req })).map_err(|e| e.to_string())?;
+    let conn = Stream::connect(name(dir).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("托盘未运行（{e}）"))?;
+    let mut msg = serde_json::to_vec(&serde_json::json!({ "token": token, "req": req }))
+        .map_err(|e| e.to_string())?;
     msg.push(b'\n');
     (&conn).write_all(&msg).map_err(|e| e.to_string())?;
     let mut line = String::new();
-    BufReader::new(&conn).read_line(&mut line).map_err(|e| e.to_string())?;
+    BufReader::new(&conn)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
     if line.is_empty() {
         return Err("托盘拒绝了请求".into());
     }
@@ -112,7 +143,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let store = Store::new(d.path().to_path_buf()).unwrap();
         store.save_settings(&Settings::default()).unwrap();
-        let eng = Engine::with(store.clone(), Err("测试里没有内核".into()), Box::new(|_, _| Ok(())));
+        let eng = Engine::with(
+            store.clone(),
+            Err("测试里没有内核".into()),
+            Box::new(|_, _| Ok(())),
+        );
         let token = store.token().unwrap();
         serve(eng.clone(), d.path(), token.clone()).unwrap();
         (d, store, eng, token)
@@ -136,7 +171,10 @@ mod tests {
     #[test]
     fn subs_hide_full_url() {
         let (d, store, _e, token) = setup();
-        let m: SubMeta = serde_json::from_str(r#"{"id":"a1","name":"n","url":"https://h.example.com/s?token=SECRET"}"#).unwrap();
+        let m: SubMeta = serde_json::from_str(
+            r#"{"id":"a1","name":"n","url":"https://h.example.com/s?token=SECRET"}"#,
+        )
+        .unwrap();
         store.save_sub(&m, Some("proxies: []")).unwrap();
         let r = call(d.path(), &token, &Req::Subs).unwrap();
         let text = serde_json::to_string(&r).unwrap();
@@ -158,7 +196,10 @@ mod tests {
     fn socket_is_0600() {
         use std::os::unix::fs::PermissionsExt;
         let (d, _s, _e, _t) = setup();
-        let mode = std::fs::metadata(d.path().join("tray.sock")).unwrap().permissions().mode();
+        let mode = std::fs::metadata(d.path().join("tray.sock"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o077, 0);
     }
 }

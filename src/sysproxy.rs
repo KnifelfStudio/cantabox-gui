@@ -5,7 +5,9 @@ use std::process::Command;
 const HOST: &str = "127.0.0.1";
 
 pub fn bypass_list() -> Vec<String> {
-    let mut v: Vec<String> = ["localhost", "127.0.0.1", "10.*", "192.168.*", "*.local"].map(String::from).into();
+    let mut v: Vec<String> = ["localhost", "127.0.0.1", "10.*", "192.168.*", "*.local"]
+        .map(String::from)
+        .into();
     v.extend((16..=31).map(|n| format!("172.{n}.*")));
     v
 }
@@ -16,28 +18,51 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
     let o = c.output().map_err(|e| format!("无法运行 {cmd}：{e}"))?;
-    if o.status.success() { Ok(()) } else { Err(format!("{cmd} 失败：{}", String::from_utf8_lossy(&o.stderr).trim())) }
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{cmd} 失败：{}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    }
 }
 
 /// `networksetup -listallnetworkservices` 的输出：首行是说明，带 `*` 的是已禁用的服务。
 pub fn macos_services(out: &str) -> Vec<String> {
-    out.lines().skip(1).map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('*')).map(String::from).collect()
+    out.lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('*'))
+        .map(String::from)
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
 pub fn set(port: u16, on: bool) -> Result<(), String> {
-    let o = Command::new("networksetup").arg("-listallnetworkservices").output().map_err(|e| format!("无法运行 networksetup：{e}"))?;
+    let o = Command::new("networksetup")
+        .arg("-listallnetworkservices")
+        .output()
+        .map_err(|e| format!("无法运行 networksetup：{e}"))?;
     let (p, bypass) = (port.to_string(), bypass_list());
     for svc in macos_services(&String::from_utf8_lossy(&o.stdout)) {
         if on {
-            for cmd in ["-setwebproxy", "-setsecurewebproxy", "-setsocksfirewallproxy"] {
+            for cmd in [
+                "-setwebproxy",
+                "-setsecurewebproxy",
+                "-setsocksfirewallproxy",
+            ] {
                 run("networksetup", &[cmd, &svc, HOST, &p])?;
             }
             let mut args = vec!["-setproxybypassdomains", svc.as_str()];
             args.extend(bypass.iter().map(String::as_str));
             run("networksetup", &args)?;
         } else {
-            for cmd in ["-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"] {
+            for cmd in [
+                "-setwebproxystate",
+                "-setsecurewebproxystate",
+                "-setsocksfirewallproxystate",
+            ] {
                 run("networksetup", &[cmd, &svc, "off"])?;
             }
         }
@@ -49,10 +74,16 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
 pub fn set(port: u16, on: bool) -> Result<(), String> {
     // ponytail: 不调用 InternetSetOption 通知，部分程序要重开才生效；要立即生效时改用 windows-sys
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    let reg = |name: &str, ty: &str, val: &str| run("reg", &["add", key, "/v", name, "/t", ty, "/d", val, "/f"]);
+    let reg = |name: &str, ty: &str, val: &str| {
+        run("reg", &["add", key, "/v", name, "/t", ty, "/d", val, "/f"])
+    };
     if on {
         reg("ProxyServer", "REG_SZ", &format!("{HOST}:{port}"))?;
-        reg("ProxyOverride", "REG_SZ", &format!("{};<local>", bypass_list().join(";")))?;
+        reg(
+            "ProxyOverride",
+            "REG_SZ",
+            &format!("{};<local>", bypass_list().join(";")),
+        )?;
     }
     reg("ProxyEnable", "REG_DWORD", if on { "1" } else { "0" })
 }
@@ -67,10 +98,27 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
             gs(&schema, "host", HOST)?;
             gs(&schema, "port", &port.to_string())?;
         }
-        let hosts: Vec<String> = ["localhost", "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"].iter().map(|h| format!("'{h}'")).collect();
-        gs("org.gnome.system.proxy", "ignore-hosts", &format!("[{}]", hosts.join(", ")))?;
+        let hosts: Vec<String> = [
+            "localhost",
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ]
+        .iter()
+        .map(|h| format!("'{h}'"))
+        .collect();
+        gs(
+            "org.gnome.system.proxy",
+            "ignore-hosts",
+            &format!("[{}]", hosts.join(", ")),
+        )?;
     }
-    gs("org.gnome.system.proxy", "mode", if on { "manual" } else { "none" })
+    gs(
+        "org.gnome.system.proxy",
+        "mode",
+        if on { "manual" } else { "none" },
+    )
 }
 
 #[cfg(test)]
@@ -86,7 +134,15 @@ mod tests {
     #[test]
     fn bypass_covers_loopback_and_private_ranges() {
         let b = bypass_list();
-        for want in ["localhost", "127.0.0.1", "10.*", "192.168.*", "172.16.*", "172.31.*", "*.local"] {
+        for want in [
+            "localhost",
+            "127.0.0.1",
+            "10.*",
+            "192.168.*",
+            "172.16.*",
+            "172.31.*",
+            "*.local",
+        ] {
             assert!(b.contains(&want.to_string()), "缺 {want}");
         }
         assert!(!b.contains(&"172.32.*".to_string()));
@@ -97,12 +153,24 @@ mod tests {
     #[test]
     #[ignore]
     fn macos_roundtrip() {
-        let get = || String::from_utf8(Command::new("networksetup").args(["-getwebproxy", "Wi-Fi"]).output().unwrap().stdout).unwrap();
+        let get = || {
+            String::from_utf8(
+                Command::new("networksetup")
+                    .args(["-getwebproxy", "Wi-Fi"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+        };
         set(7890, true).unwrap();
         let on = get();
         set(7890, false).unwrap();
         let off = get();
-        assert!(on.contains("Enabled: Yes") && on.contains("127.0.0.1") && on.contains("7890"), "{on}");
+        assert!(
+            on.contains("Enabled: Yes") && on.contains("127.0.0.1") && on.contains("7890"),
+            "{on}"
+        );
         assert!(off.contains("Enabled: No"), "{off}");
     }
 }

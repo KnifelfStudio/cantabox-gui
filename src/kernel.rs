@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const EXE: &str = if cfg!(windows) { "mihomo.exe" } else { "mihomo" };
+const EXE: &str = if cfg!(windows) {
+    "mihomo.exe"
+} else {
+    "mihomo"
+};
 
 /// ponytail: 随包附带在第六阶段，现在只靠这三处找内核
 pub fn find_binary(store: &Store) -> Result<PathBuf, String> {
@@ -13,12 +17,22 @@ pub fn find_binary(store: &Store) -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("CANTABOX_MIHOMO") {
         tried.push(PathBuf::from(p));
     }
-    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+    if let Some(d) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
         tried.push(d.join(EXE));
     }
     tried.push(store.dir().join("bin").join(EXE));
     tried.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
-        format!("找不到 mihomo。已查找：{}（可用环境变量 CANTABOX_MIHOMO 指定）", tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("、"))
+        format!(
+            "找不到 mihomo。已查找：{}（可用环境变量 CANTABOX_MIHOMO 指定）",
+            tried
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、")
+        )
     })
 }
 
@@ -29,12 +43,20 @@ fn quiet(c: &mut Command) -> &mut Command {
 }
 
 pub fn parse_version(s: &str) -> Option<String> {
-    s.split_whitespace().find_map(|w| w.strip_prefix('v').filter(|v| v.starts_with(|c: char| c.is_ascii_digit())).map(str::to_string))
+    s.split_whitespace().find_map(|w| {
+        w.strip_prefix('v')
+            .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+            .map(str::to_string)
+    })
 }
 
 pub fn version(bin: &Path) -> Result<String, String> {
-    let out = quiet(&mut Command::new(bin)).arg("-v").output().map_err(|e| format!("无法运行 mihomo：{e}"))?;
-    parse_version(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "无法识别 mihomo 版本".into())
+    let out = quiet(&mut Command::new(bin))
+        .arg("-v")
+        .output()
+        .map_err(|e| format!("无法运行 mihomo：{e}"))?;
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "无法识别 mihomo 版本".into())
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -44,16 +66,30 @@ fn tail(s: &str, n: usize) -> String {
 
 /// `mihomo -t`：自检失败返回输出末尾几行。
 pub fn check(bin: &Path, home: &Path, config: &Path) -> Result<(), String> {
-    let out = quiet(&mut Command::new(bin)).arg("-t").arg("-d").arg(home).arg("-f").arg(config).output().map_err(|e| format!("无法运行 mihomo：{e}"))?;
+    let out = quiet(&mut Command::new(bin))
+        .arg("-t")
+        .arg("-d")
+        .arg(home)
+        .arg("-f")
+        .arg(config)
+        .output()
+        .map_err(|e| format!("无法运行 mihomo：{e}"))?;
     if out.status.success() {
         return Ok(());
     }
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Err(format!("配置自检失败：{}", tail(&text, 3)))
 }
 
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(19090)
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(19090)
 }
 
 /// Clash API 客户端。只连 127.0.0.1，不走任何代理（含环境变量里的）。
@@ -65,7 +101,11 @@ pub struct Api {
 
 impl Api {
     fn agent(&self) -> ureq::Agent {
-        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3))).proxy(None).build().into()
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .proxy(None)
+            .build()
+            .into()
     }
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
@@ -75,11 +115,23 @@ impl Api {
     }
 
     pub fn alive(&self) -> bool {
-        self.agent().get(&self.url("/version")).header("Authorization", self.auth()).call().is_ok()
+        self.agent()
+            .get(&self.url("/version"))
+            .header("Authorization", self.auth())
+            .call()
+            .is_ok()
     }
 
-    fn send(&self, req: ureq::RequestBuilder<ureq::typestate::WithBody>, body: &str) -> Result<(), String> {
-        req.header("Authorization", self.auth()).header("Content-Type", "application/json").send(body).map(|_| ()).map_err(|e| e.to_string())
+    fn send(
+        &self,
+        req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        body: &str,
+    ) -> Result<(), String> {
+        req.header("Authorization", self.auth())
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// `PUT /configs?force=true`。失败时旧配置继续生效。
@@ -87,21 +139,43 @@ impl Api {
         // 不能 canonicalize：mihomo 按 -d 原样的路径比对“是否在家目录下”，macOS 的 /var 会被解析成 /private/var 而被拒
         let abs = std::path::absolute(path).map_err(|e| format!("配置路径无效：{e}"))?;
         let body = serde_json::json!({ "path": abs.to_string_lossy() }).to_string();
-        self.send(self.agent().put(&self.url("/configs?force=true")), &body).map_err(|e| format!("重载失败：{e}"))
+        self.send(self.agent().put(&self.url("/configs?force=true")), &body)
+            .map_err(|e| format!("重载失败：{e}"))
     }
 
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        self.send(self.agent().patch(&self.url("/configs")), &serde_json::json!({ "mode": mode }).to_string())
+        self.send(
+            self.agent().patch(&self.url("/configs")),
+            &serde_json::json!({ "mode": mode }).to_string(),
+        )
     }
 
     pub fn proxies(&self) -> Result<serde_json::Value, String> {
-        let mut r = self.agent().get(&self.url("/proxies")).header("Authorization", self.auth()).call().map_err(|e| e.to_string())?;
-        serde_json::from_str(&r.body_mut().read_to_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        let mut r = self
+            .agent()
+            .get(&self.url("/proxies"))
+            .header("Authorization", self.auth())
+            .call()
+            .map_err(|e| e.to_string())?;
+        serde_json::from_str(&r.body_mut().read_to_string().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
     }
 
     pub fn select(&self, group: &str, name: &str) -> Result<(), String> {
-        let enc: String = group.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-        self.send(self.agent().put(&self.url(&format!("/proxies/{enc}"))), &serde_json::json!({ "name": name }).to_string())
+        let enc: String = group
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        self.send(
+            self.agent().put(&self.url(&format!("/proxies/{enc}"))),
+            &serde_json::json!({ "name": name }).to_string(),
+        )
     }
 }
 
@@ -112,12 +186,39 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    pub fn spawn(bin: &Path, home: &Path, config: &Path, p: &RunParams, log: &Path) -> Result<Kernel, String> {
-        let logf = || std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| format!("无法写内核日志：{e}"));
+    pub fn spawn(
+        bin: &Path,
+        home: &Path,
+        config: &Path,
+        p: &RunParams,
+        log: &Path,
+    ) -> Result<Kernel, String> {
+        let logf = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .map_err(|e| format!("无法写内核日志：{e}"))
+        };
         let mut cmd = Command::new(bin);
-        cmd.arg("-d").arg(home).arg("-f").arg(config).stdin(Stdio::null()).stdout(logf()?).stderr(logf()?);
-        let child = quiet(&mut cmd).spawn().map_err(|e| format!("无法启动 mihomo：{e}"))?;
-        let mut k = Kernel { api: Api { port: p.controller_port, secret: p.secret.clone() }, pid: child.id(), child: Some(child) };
+        cmd.arg("-d")
+            .arg(home)
+            .arg("-f")
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(logf()?)
+            .stderr(logf()?);
+        let child = quiet(&mut cmd)
+            .spawn()
+            .map_err(|e| format!("无法启动 mihomo：{e}"))?;
+        let mut k = Kernel {
+            api: Api {
+                port: p.controller_port,
+                secret: p.secret.clone(),
+            },
+            pid: child.id(),
+            child: Some(child),
+        };
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if k.api.alive() {
@@ -130,13 +231,23 @@ impl Kernel {
         }
         k.stop();
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        Err(format!("mihomo 启动失败（控制接口无响应）：{}", tail(&text, 3)))
+        Err(format!(
+            "mihomo 启动失败（控制接口无响应）：{}",
+            tail(&text, 3)
+        ))
     }
 
     /// 接管上一个托盘留下的内核。密钥是随机的，API 用它应答就说明确实是我们起的那个，不必再比对路径。
     pub fn adopt(info: &RunInfo) -> Option<Kernel> {
-        let api = Api { port: info.port, secret: info.secret.clone() };
-        api.alive().then_some(Kernel { api, pid: info.pid, child: None })
+        let api = Api {
+            port: info.port,
+            secret: info.secret.clone(),
+        };
+        api.alive().then_some(Kernel {
+            api,
+            pid: info.pid,
+            child: None,
+        })
     }
 
     pub fn pid(&self) -> u32 {
@@ -158,7 +269,13 @@ impl Kernel {
         }
         // 接管来的进程不是我们的子进程，按 pid 终止
         let pid = self.pid.to_string();
-        let _ = if cfg!(windows) { quiet(&mut Command::new("taskkill")).args(["/PID", &pid, "/F"]).output() } else { Command::new("kill").arg(&pid).output() };
+        let _ = if cfg!(windows) {
+            quiet(&mut Command::new("taskkill"))
+                .args(["/PID", &pid, "/F"])
+                .output()
+        } else {
+            Command::new("kill").arg(&pid).output()
+        };
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.api.alive() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -169,14 +286,16 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{build, RunParams};
+    use crate::config::{RunParams, build};
     use crate::store::Settings;
 
     /// 没有真实内核的环境（如 CI）直接跳过，不失败
     fn bin() -> Option<PathBuf> {
         let p = std::env::var_os("CANTABOX_MIHOMO")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo"));
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo")
+            });
         if p.exists() {
             Some(p)
         } else {
@@ -196,16 +315,35 @@ mod tests {
     fn env() -> Env {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().to_path_buf();
-        let params = RunParams { controller_port: free_port(), secret: "sek".into() };
-        let settings = Settings { mixed_port: free_port(), ..Default::default() };
+        let params = RunParams {
+            controller_port: free_port(),
+            secret: "sek".into(),
+        };
+        let settings = Settings {
+            mixed_port: free_port(),
+            ..Default::default()
+        };
         let cfg = home.join("c.yaml");
-        std::fs::write(&cfg, build("proxies: []\nrules: []\n", &settings, &params).unwrap()).unwrap();
-        Env { _d: d, home, cfg, params, settings }
+        std::fs::write(
+            &cfg,
+            build("proxies: []\nrules: []\n", &settings, &params).unwrap(),
+        )
+        .unwrap();
+        Env {
+            _d: d,
+            home,
+            cfg,
+            params,
+            settings,
+        }
     }
 
     #[test]
     fn version_parses() {
-        assert_eq!(parse_version("Mihomo Meta v1.19.35 darwin arm64 with go1.22.12 Sat Dec 12"), Some("1.19.35".into()));
+        assert_eq!(
+            parse_version("Mihomo Meta v1.19.35 darwin arm64 with go1.22.12 Sat Dec 12"),
+            Some("1.19.35".into())
+        );
         assert_eq!(parse_version("garbage"), None);
     }
 
@@ -228,7 +366,11 @@ mod tests {
         assert!(k.api.alive());
         assert!(!k.exited());
         let cfg2 = e.home.join("c2.yaml");
-        std::fs::write(&cfg2, build("proxies: []\nrules: []\n", &e.settings, &e.params).unwrap()).unwrap();
+        std::fs::write(
+            &cfg2,
+            build("proxies: []\nrules: []\n", &e.settings, &e.params).unwrap(),
+        )
+        .unwrap();
         k.api.reload(&cfg2).unwrap();
         assert!(k.api.reload(&e.home.join("nope.yaml")).is_err());
         assert!(k.api.alive(), "重载失败后旧配置应继续生效");
@@ -243,9 +385,17 @@ mod tests {
         let Some(b) = bin() else { return };
         let e = env();
         let k = Kernel::spawn(&b, &e.home, &e.cfg, &e.params, &e.home.join("k.log")).unwrap();
-        let info = crate::store::RunInfo { pid: k.pid(), port: e.params.controller_port, secret: "sek".into(), proxy_applied: false };
+        let info = crate::store::RunInfo {
+            pid: k.pid(),
+            port: e.params.controller_port,
+            secret: "sek".into(),
+            proxy_applied: false,
+        };
         std::mem::forget(k); // 模拟托盘被杀：内核仍在跑
-        let wrong = crate::store::RunInfo { secret: "bad".into(), ..info.clone() };
+        let wrong = crate::store::RunInfo {
+            secret: "bad".into(),
+            ..info.clone()
+        };
         assert!(Kernel::adopt(&wrong).is_none());
         let mut k2 = Kernel::adopt(&info).expect("应接管仍在运行的内核");
         assert!(!k2.exited());

@@ -1,4 +1,4 @@
-use crate::ipc::{call, Req, Resp};
+use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::error::Error;
@@ -18,9 +18,17 @@ struct GroupData {
 /// 只取手动选择组（Selector）；顺序跟 GLOBAL 组里的列表一致（即配置文件里的顺序），GLOBAL 自己放最后。
 /// 全局模式下流量走 GLOBAL，所以它也得能选。
 fn proxy_groups(v: &serde_json::Value) -> Vec<GroupData> {
-    let Some(all) = v.get("proxies").and_then(|p| p.as_object()) else { return vec![] };
+    let Some(all) = v.get("proxies").and_then(|p| p.as_object()) else {
+        return vec![];
+    };
     let selector = |n: &str| all.get(n).filter(|g| g["type"] == "Selector");
-    let mut order: Vec<String> = all.get("GLOBAL").and_then(|g| g["all"].as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    let mut order: Vec<String> = all
+        .get("GLOBAL")
+        .and_then(|g| g["all"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(String::from))
+        .collect();
     order.retain(|n| n != "GLOBAL" && selector(n).is_some());
     if selector("GLOBAL").is_some() {
         order.push("GLOBAL".into());
@@ -29,8 +37,16 @@ fn proxy_groups(v: &serde_json::Value) -> Vec<GroupData> {
         .into_iter()
         .filter_map(|n| {
             let g = selector(&n)?;
-            let list = g["all"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
-            Some(GroupData { now: g["now"].as_str().unwrap_or("").into(), all: list, name: n })
+            let list = g["all"]
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            Some(GroupData {
+                now: g["now"].as_str().unwrap_or("").into(),
+                all: list,
+                name: n,
+            })
         })
         .collect()
 }
@@ -87,10 +103,24 @@ struct View {
 }
 
 fn load(l: &Link) -> Result<View, String> {
-    let Resp::Status(st) = l.call(Req::Status)? else { return Err("托盘返回了意外的内容".into()) };
-    let Resp::Subs(subs) = l.call(Req::Subs)? else { return Err("托盘返回了意外的内容".into()) };
-    let groups = match st.controller.rsplit_once(':').and_then(|(_, p)| p.parse().ok()) {
-        Some(port) if st.running => Api { port, secret: st.secret.clone() }.proxies().map(|v| proxy_groups(&v)).unwrap_or_default(),
+    let Resp::Status(st) = l.call(Req::Status)? else {
+        return Err("托盘返回了意外的内容".into());
+    };
+    let Resp::Subs(subs) = l.call(Req::Subs)? else {
+        return Err("托盘返回了意外的内容".into());
+    };
+    let groups = match st
+        .controller
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse().ok())
+    {
+        Some(port) if st.running => Api {
+            port,
+            secret: st.secret.clone(),
+        }
+        .proxies()
+        .map(|v| proxy_groups(&v))
+        .unwrap_or_default(),
         _ => vec![],
     };
     let status = match (st.running, &st.error) {
@@ -100,10 +130,30 @@ fn load(l: &Link) -> Result<View, String> {
     };
     let subs: Vec<crate::SubRow> = subs
         .into_iter()
-        .map(|m| crate::SubRow { active: st.active.as_deref() == Some(&m.id), usage: format_usage(m.used, m.total, m.expire).into(), host: m.url.into(), name: m.name.into(), id: m.id.into() })
+        .map(|m| crate::SubRow {
+            active: st.active.as_deref() == Some(&m.id),
+            usage: format_usage(m.used, m.total, m.expire).into(),
+            host: m.url.into(),
+            name: m.name.into(),
+            id: m.id.into(),
+        })
         .collect();
-    let key = format!("{status}|{}|{}", subs.iter().map(|r| format!("{}{}{}{}", r.id, r.name, r.usage, r.active)).collect::<String>(), groups.iter().map(|g| format!("{}{}{:?}", g.name, g.now, g.all)).collect::<String>());
-    Ok(View { key, status, subs, groups })
+    let key = format!(
+        "{status}|{}|{}",
+        subs.iter()
+            .map(|r| format!("{}{}{}{}", r.id, r.name, r.usage, r.active))
+            .collect::<String>(),
+        groups
+            .iter()
+            .map(|g| format!("{}{}{:?}", g.name, g.now, g.all))
+            .collect::<String>()
+    );
+    Ok(View {
+        key,
+        status,
+        subs,
+        groups,
+    })
 }
 
 /// 套接字调用都放后台线程，结果回到 UI 线程再写属性（Slint 的模型不是 Send）。
@@ -126,7 +176,16 @@ fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>)
                     let rows: Vec<crate::GroupRow> = v
                         .groups
                         .into_iter()
-                        .map(|g| crate::GroupRow { name: g.name.into(), now: g.now.into(), all: ModelRc::new(VecModel::from(g.all.into_iter().map(SharedString::from).collect::<Vec<_>>())) })
+                        .map(|g| crate::GroupRow {
+                            name: g.name.into(),
+                            now: g.now.into(),
+                            all: ModelRc::new(VecModel::from(
+                                g.all
+                                    .into_iter()
+                                    .map(SharedString::from)
+                                    .collect::<Vec<_>>(),
+                            )),
+                        })
                         .collect();
                     w.set_groups(ModelRc::new(VecModel::from(rows)));
                 }
@@ -155,10 +214,16 @@ fn act(w: &slint::Weak<crate::MainWindow>, l: &Link, req: Req, ok: &'static str)
 pub fn run() -> Result<(), Box<dyn Error>> {
     // 软件渲染比 femtovg 省约 70 MB（见 docs/superpowers/phase1/report.md）；SLINT_BACKEND 可覆盖
     if std::env::var_os("SLINT_BACKEND").is_none() {
-        slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("software".into())
+            .select()?;
     }
     let dir = crate::store::data_dir();
-    let link = Link { token: crate::store::Store::new(dir.clone())?.token()?, dir };
+    let link = Link {
+        token: crate::store::Store::new(dir.clone())?.token()?,
+        dir,
+    };
     let w = crate::MainWindow::new()?;
     let wk = w.as_weak();
     macro_rules! hook {
@@ -167,16 +232,39 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             w.$on(move |$($a),*| act(&wk, &l, $req, $ok));
         }};
     }
-    hook!(on_add_sub, |n, u| Req::AddSub { name: n.to_string(), url: u.to_string(), ua: None }, "已添加订阅");
+    hook!(
+        on_add_sub,
+        |n, u| Req::AddSub {
+            name: n.to_string(),
+            url: u.to_string(),
+            ua: None
+        },
+        "已添加订阅"
+    );
     hook!(on_update_sub, |id| Req::UpdateSub(id.to_string()), "已更新");
-    hook!(on_activate_sub, |id| Req::Activate(id.to_string()), "已切换订阅");
+    hook!(
+        on_activate_sub,
+        |id| Req::Activate(id.to_string()),
+        "已切换订阅"
+    );
     hook!(on_remove_sub, |id| Req::RemoveSub(id.to_string()), "已删除");
-    hook!(on_select_proxy, |g, n| Req::Select { group: g.to_string(), name: n.to_string() }, "已切换节点");
+    hook!(
+        on_select_proxy,
+        |g, n| Req::Select {
+            group: g.to_string(),
+            name: n.to_string()
+        },
+        "已切换节点"
+    );
     reload(&wk, &link, None);
     let timer = slint::Timer::default();
     {
         let (wk, l) = (wk.clone(), link.clone());
-        timer.start(slint::TimerMode::Repeated, Duration::from_secs(5), move || reload(&wk, &l, None));
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(5),
+            move || reload(&wk, &l, None),
+        );
     }
     w.run()?;
     Ok(())
@@ -198,14 +286,23 @@ mod tests {
         )
         .unwrap();
         let g = proxy_groups(&v);
-        assert_eq!(g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Z组", "A组", "GLOBAL"]);
-        assert_eq!((g[0].now.as_str(), g[0].all.clone()), ("b", vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(
+            g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            ["Z组", "A组", "GLOBAL"]
+        );
+        assert_eq!(
+            (g[0].now.as_str(), g[0].all.clone()),
+            ("b", vec!["a".to_string(), "b".to_string()])
+        );
         assert!(proxy_groups(&serde_json::json!({})).is_empty());
     }
 
     #[test]
     fn usage_formatting() {
-        assert_eq!(format_usage(Some(3 << 29), Some(100 << 30), Some(1798761600)), "1.5 GB / 100.0 GB · 到期 2027-01-01");
+        assert_eq!(
+            format_usage(Some(3 << 29), Some(100 << 30), Some(1798761600)),
+            "1.5 GB / 100.0 GB · 到期 2027-01-01"
+        );
         assert_eq!(format_usage(None, Some(1 << 30), None), "总量 1.0 GB");
         assert_eq!(format_usage(None, None, None), "");
     }

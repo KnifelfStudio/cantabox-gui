@@ -2,7 +2,7 @@
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为 good.yaml。
 use crate::config::{self, RunParams};
 use crate::kernel::{self, Kernel};
-use crate::store::{random_hex, RunInfo, Settings, Store, SubMeta};
+use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex};
 use crate::subscription;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,9 @@ pub struct Engine {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl Engine {
@@ -53,8 +55,22 @@ impl Engine {
     }
 
     pub fn with(store: Store, bin: Result<PathBuf, String>, proxy: ProxyFn) -> Arc<Engine> {
-        let inner = Inner { kernel: None, params: None, error: None, proxy_applied: false, tick_at: (Instant::now(), SystemTime::now()), retry_update_at: None, retry_apply_at: None };
-        Arc::new(Engine { store, bin, proxy, version: OnceLock::new(), inner: Mutex::new(inner) })
+        let inner = Inner {
+            kernel: None,
+            params: None,
+            error: None,
+            proxy_applied: false,
+            tick_at: (Instant::now(), SystemTime::now()),
+            retry_update_at: None,
+            retry_apply_at: None,
+        };
+        Arc::new(Engine {
+            store,
+            bin,
+            proxy,
+            version: OnceLock::new(),
+            inner: Mutex::new(inner),
+        })
     }
 
     fn g(&self) -> MutexGuard<'_, Inner> {
@@ -67,7 +83,12 @@ impl Engine {
 
     fn ua(&self, sub: &SubMeta) -> String {
         sub.ua.clone().unwrap_or_else(|| {
-            let v = self.version.get_or_init(|| self.bin().ok().and_then(|b| kernel::version(b).ok()).unwrap_or_else(|| "0.0.0".into()));
+            let v = self.version.get_or_init(|| {
+                self.bin()
+                    .ok()
+                    .and_then(|b| kernel::version(b).ok())
+                    .unwrap_or_else(|| "0.0.0".into())
+            });
             subscription::default_ua(v)
         })
     }
@@ -78,18 +99,28 @@ impl Engine {
 
     /// 内核是否在跑；已退出的顺手清掉。
     fn running(g: &mut Inner) -> bool {
-        if g.kernel.as_mut().is_some_and(|k| k.exited()) {
-            if let Some(mut k) = g.kernel.take() {
-                k.stop();
-            }
+        if g.kernel.as_mut().is_some_and(|k| k.exited())
+            && let Some(mut k) = g.kernel.take()
+        {
+            k.stop();
         }
         g.kernel.is_some()
     }
 
     fn persist_run(&self, g: &Inner) {
         let r = match (&g.kernel, &g.params) {
-            (Some(k), Some(p)) => RunInfo { pid: k.pid(), port: p.controller_port, secret: p.secret.clone(), proxy_applied: g.proxy_applied },
-            _ if g.proxy_applied => RunInfo { pid: 0, port: 0, secret: String::new(), proxy_applied: true },
+            (Some(k), Some(p)) => RunInfo {
+                pid: k.pid(),
+                port: p.controller_port,
+                secret: p.secret.clone(),
+                proxy_applied: g.proxy_applied,
+            },
+            _ if g.proxy_applied => RunInfo {
+                pid: 0,
+                port: 0,
+                secret: String::new(),
+                proxy_applied: true,
+            },
             _ => return self.store.clear_run(),
         };
         let _ = self.store.save_run(&r);
@@ -107,15 +138,18 @@ impl Engine {
     /// 内核起来（或接管）后的收尾：落盘运行信息、恢复各组选择、让系统代理与设置一致。
     fn after_start(&self, g: &mut Inner, s: &Settings) {
         self.persist_run(g);
-        if let (Some(k), Some(m)) = (&g.kernel, s.active.as_deref().and_then(|id| self.find_sub(id))) {
+        if let (Some(k), Some(m)) = (
+            &g.kernel,
+            s.active.as_deref().and_then(|id| self.find_sub(id)),
+        ) {
             for (group, name) in &m.selected {
                 let _ = k.api.select(group, name); // 组或节点已不存在是正常的
             }
         }
-        if s.system_proxy != g.proxy_applied {
-            if let Err(e) = self.set_proxy(g, s.system_proxy) {
-                eprintln!("cantabox-gui: 设置系统代理失败: {e}");
-            }
+        if s.system_proxy != g.proxy_applied
+            && let Err(e) = self.set_proxy(g, s.system_proxy)
+        {
+            eprintln!("cantabox-gui: 设置系统代理失败: {e}");
         }
     }
 
@@ -125,7 +159,10 @@ impl Engine {
         if let Some(info) = self.store.load_run() {
             g.proxy_applied = info.proxy_applied;
             if let Some(k) = Kernel::adopt(&info) {
-                g.params = Some(RunParams { controller_port: info.port, secret: info.secret });
+                g.params = Some(RunParams {
+                    controller_port: info.port,
+                    secret: info.secret,
+                });
                 g.kernel = Some(k);
                 self.after_start(&mut g, &s);
                 return Ok(());
@@ -140,6 +177,7 @@ impl Engine {
         self.apply_locked(&mut g)
     }
 
+    #[cfg(test)]
     pub fn apply(&self) -> Result<(), String> {
         let mut g = self.g();
         self.apply_locked(&mut g)
@@ -168,17 +206,28 @@ impl Engine {
     fn try_apply(&self, g: &mut Inner) -> Result<(), String> {
         let s = self.store.load_settings();
         let id = s.active.clone().ok_or("没有激活的订阅")?;
-        let body = self.store.read_body(&id).map_err(|e| format!("读取订阅失败：{e}"))?;
+        let body = self
+            .store
+            .read_body(&id)
+            .map_err(|e| format!("读取订阅失败：{e}"))?;
         let bin = self.bin()?.to_path_buf();
         let home = self.store.mihomo_dir();
         let running = Self::running(g);
         // 内核在跑就沿用它的控制接口与密钥，重载时不改监听
         let params = match (&g.params, running) {
             (Some(p), true) => p.clone(),
-            _ => RunParams { controller_port: kernel::free_port(), secret: random_hex(16) },
+            _ => RunParams {
+                controller_port: kernel::free_port(),
+                secret: random_hex(16),
+            },
         };
-        let (cand, good, log) = (home.join("candidate.yaml"), home.join("good.yaml"), home.join("mihomo.log"));
-        std::fs::write(&cand, config::build(&body, &s, &params)?).map_err(|e| format!("写候选配置失败：{e}"))?;
+        let (cand, good, log) = (
+            home.join("candidate.yaml"),
+            home.join("good.yaml"),
+            home.join("mihomo.log"),
+        );
+        std::fs::write(&cand, config::build(&body, &s, &params)?)
+            .map_err(|e| format!("写候选配置失败：{e}"))?;
         kernel::check(&bin, &home, &cand)?;
         if running {
             g.kernel.as_ref().unwrap().api.reload(&cand)?;
@@ -191,12 +240,12 @@ impl Engine {
                 }
                 Err(e) => {
                     // 新配置起不来：换回上一份能用的
-                    if good.exists() {
-                        if let Ok(k) = Kernel::spawn(&bin, &home, &good, &params, &log) {
-                            g.kernel = Some(k);
-                            g.params = Some(params);
-                            self.after_start(g, &s);
-                        }
+                    if good.exists()
+                        && let Ok(k) = Kernel::spawn(&bin, &home, &good, &params, &log)
+                    {
+                        g.kernel = Some(k);
+                        g.params = Some(params);
+                        self.after_start(g, &s);
                     }
                     return Err(e);
                 }
@@ -228,11 +277,16 @@ impl Engine {
         let f = subscription::fetch(&m.url, &self.ua(&m), self.proxy_port())?;
         subscription::check_clash(&f.body)?;
         if m.name.is_empty() {
-            m.name = f.title.clone().unwrap_or_else(|| subscription::host_of(&m.url));
+            m.name = f
+                .title
+                .clone()
+                .unwrap_or_else(|| subscription::host_of(&m.url));
         }
         m.interval_h = f.interval_h.unwrap_or(24);
         (m.used, m.total, m.expire) = (f.used, f.total, f.expire);
-        self.store.save_sub(&m, Some(&f.body)).map_err(|e| format!("保存订阅失败：{e}"))?;
+        self.store
+            .save_sub(&m, Some(&f.body))
+            .map_err(|e| format!("保存订阅失败：{e}"))?;
         if self.store.load_settings().active.is_none() {
             self.activate(&m.id)?;
         }
@@ -248,8 +302,14 @@ impl Engine {
         let mut m = old.clone();
         m.updated_at = now();
         m.interval_h = f.interval_h.unwrap_or(m.interval_h);
-        (m.used, m.total, m.expire) = (f.used.or(m.used), f.total.or(m.total), f.expire.or(m.expire));
-        self.store.save_sub(&m, Some(&f.body)).map_err(|e| format!("保存订阅失败：{e}"))?;
+        (m.used, m.total, m.expire) = (
+            f.used.or(m.used),
+            f.total.or(m.total),
+            f.expire.or(m.expire),
+        );
+        self.store
+            .save_sub(&m, Some(&f.body))
+            .map_err(|e| format!("保存订阅失败：{e}"))?;
         if self.store.load_settings().active.as_deref() == Some(id) {
             let mut g = self.g();
             if let Err(e) = self.apply_locked(&mut g) {
@@ -302,14 +362,28 @@ impl Engine {
         s.system_proxy = on;
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         let mut g = self.g();
-        if Self::running(&mut g) { self.set_proxy(&mut g, on) } else { Ok(()) }
+        if Self::running(&mut g) {
+            self.set_proxy(&mut g, on)
+        } else {
+            Ok(())
+        }
     }
 
     /// 切换节点必须经托盘：mihomo 缓存按组名区分，多订阅会互相覆盖（设计 §7）。
     pub fn select(&self, group: &str, name: &str) -> Result<(), String> {
-        let mut g = self.g();
-        g.kernel.as_ref().ok_or("内核未运行")?.api.select(group, name)?;
-        if let Some(mut m) = self.store.load_settings().active.as_deref().and_then(|id| self.find_sub(id)) {
+        let g = self.g();
+        g.kernel
+            .as_ref()
+            .ok_or("内核未运行")?
+            .api
+            .select(group, name)?;
+        if let Some(mut m) = self
+            .store
+            .load_settings()
+            .active
+            .as_deref()
+            .and_then(|id| self.find_sub(id))
+        {
             m.selected.insert(group.to_string(), name.to_string());
             self.store.save_sub(&m, None).map_err(|e| e.to_string())?;
         }
@@ -323,8 +397,18 @@ impl Engine {
         Status {
             running,
             error: g.error.clone(),
-            controller: g.params.as_ref().filter(|_| running).map(|p| format!("127.0.0.1:{}", p.controller_port)).unwrap_or_default(),
-            secret: g.params.as_ref().filter(|_| running).map(|p| p.secret.clone()).unwrap_or_default(),
+            controller: g
+                .params
+                .as_ref()
+                .filter(|_| running)
+                .map(|p| format!("127.0.0.1:{}", p.controller_port))
+                .unwrap_or_default(),
+            secret: g
+                .params
+                .as_ref()
+                .filter(|_| running)
+                .map(|p| p.secret.clone())
+                .unwrap_or_default(),
             mode: s.mode,
             system_proxy: s.system_proxy,
             active: s.active,
@@ -343,10 +427,12 @@ impl Engine {
             let (mono, wall) = g.tick_at;
             g.tick_at = (Instant::now(), SystemTime::now());
             // 刚唤醒：挂钟走了而单调时钟没走（macOS/Linux 的单调时钟睡眠时暂停）
-            let slept = g.tick_at.1.duration_since(wall).unwrap_or_default() > mono.elapsed() + Duration::from_secs(5);
+            let slept = g.tick_at.1.duration_since(wall).unwrap_or_default()
+                > mono.elapsed() + Duration::from_secs(5);
             let s = self.store.load_settings();
             if s.active.is_some() && self.bin.is_ok() {
-                let healthy = Self::running(&mut g) && (!slept || g.kernel.as_ref().is_some_and(|k| k.api.alive()));
+                let healthy = Self::running(&mut g)
+                    && (!slept || g.kernel.as_ref().is_some_and(|k| k.api.alive()));
                 let may_retry = g.retry_apply_at.is_none_or(|t| Instant::now() >= t);
                 if !healthy && may_retry {
                     if let Some(mut k) = g.kernel.take() {
@@ -356,13 +442,17 @@ impl Engine {
                 }
             }
             let retry_ok = g.retry_update_at.is_none_or(|t| Instant::now() >= t);
-            s.active.as_deref().and_then(|id| self.find_sub(id)).filter(|m| retry_ok && m.updated_at + m.interval_h * 3600 < now()).map(|m| m.id)
+            s.active
+                .as_deref()
+                .and_then(|id| self.find_sub(id))
+                .filter(|m| retry_ok && m.updated_at + m.interval_h * 3600 < now())
+                .map(|m| m.id)
         };
-        if let Some(id) = due {
-            if let Err(e) = self.update_sub(&id) {
-                eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
-                self.g().retry_update_at = Some(Instant::now() + Duration::from_secs(600));
-            }
+        if let Some(id) = due
+            && let Err(e) = self.update_sub(&id)
+        {
+            eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
+            self.g().retry_update_at = Some(Instant::now() + Duration::from_secs(600));
         }
     }
 
@@ -395,7 +485,9 @@ mod tests {
     fn test_bin() -> Option<PathBuf> {
         let p = std::env::var_os("CANTABOX_MIHOMO")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo"));
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo")
+            });
         if p.exists() {
             Some(p)
         } else {
@@ -416,7 +508,11 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let _ = c.read(&mut buf);
                 let body = b.lock().unwrap().clone();
-                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
             }
         });
         (url, body)
@@ -439,25 +535,43 @@ mod tests {
 
     fn engine_on(store: &Store, bin: &Path, calls: &Calls) -> Arc<Engine> {
         let c = calls.clone();
-        Engine::with(store.clone(), Ok(bin.to_path_buf()), Box::new(move |p, on| {
-            c.lock().unwrap().push((p, on));
-            Ok(())
-        }))
+        Engine::with(
+            store.clone(),
+            Ok(bin.to_path_buf()),
+            Box::new(move |p, on| {
+                c.lock().unwrap().push((p, on));
+                Ok(())
+            }),
+        )
     }
 
     fn t() -> Option<T> {
         let bin = test_bin()?;
         let d = tempfile::tempdir().unwrap();
         let store = Store::new(d.path().to_path_buf()).unwrap();
-        store.save_settings(&Settings { mixed_port: free_port(), ..Default::default() }).unwrap();
+        store
+            .save_settings(&Settings {
+                mixed_port: free_port(),
+                ..Default::default()
+            })
+            .unwrap();
         let calls: Calls = Default::default();
         let eng = engine_on(&store, &bin, &calls);
-        Some(T { _d: d, store, eng, calls, bin })
+        Some(T {
+            _d: d,
+            store,
+            eng,
+            calls,
+            bin,
+        })
     }
 
     fn now_of(t: &T, group: &str) -> String {
         let g = t.eng.inner.lock().unwrap();
-        g.kernel.as_ref().unwrap().api.proxies().unwrap()["proxies"][group]["now"].as_str().unwrap().to_string()
+        g.kernel.as_ref().unwrap().api.proxies().unwrap()["proxies"][group]["now"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     #[test]
@@ -479,7 +593,10 @@ mod tests {
         *body.lock().unwrap() = "{\"outbounds\":[]}".into();
         assert!(t.eng.update_sub(&id).unwrap_err().contains("换订阅类型"));
         assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
-        assert!(t.eng.add_sub("y", &url, None).is_err(), "类型不对时不应保存新订阅");
+        assert!(
+            t.eng.add_sub("y", &url, None).is_err(),
+            "类型不对时不应保存新订阅"
+        );
         assert_eq!(t.eng.subs().len(), 1);
     }
 
@@ -504,7 +621,8 @@ mod tests {
         let (url, body) = serve(GOOD);
         let id = t.eng.add_sub("x", &url, None).unwrap();
         // 合法 Clash 但内核自检不过：策略组引用了不存在的节点
-        *body.lock().unwrap() = "proxies: []\nproxy-groups:\n  - {name: P, type: select, proxies: [nope]}\n".into();
+        *body.lock().unwrap() =
+            "proxies: []\nproxy-groups:\n  - {name: P, type: select, proxies: [nope]}\n".into();
         assert!(t.eng.update_sub(&id).is_err());
         assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
         assert!(t.eng.status().running);
@@ -546,11 +664,17 @@ mod tests {
         let (url, _) = serve(GOOD);
         t.eng.add_sub("x", &url, None).unwrap();
         let pid = t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid();
-        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         t.eng.tick();
         assert!(t.eng.status().running);
-        assert_ne!(t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid(), pid);
+        assert_ne!(
+            t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid(),
+            pid
+        );
     }
 
     #[test]
@@ -560,7 +684,9 @@ mod tests {
         s.system_proxy = true;
         s.active = Some("bad1".into());
         t.store.save_settings(&s).unwrap();
-        let m: crate::store::SubMeta = serde_json::from_str(r#"{"id":"bad1","name":"bad","url":"http://127.0.0.1:1/"}"#).unwrap();
+        let m: crate::store::SubMeta =
+            serde_json::from_str(r#"{"id":"bad1","name":"bad","url":"http://127.0.0.1:1/"}"#)
+                .unwrap();
         t.store.save_sub(&m, Some(NAIVE)).unwrap();
         assert!(t.eng.start().is_err());
         assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
@@ -570,7 +696,14 @@ mod tests {
     #[test]
     fn stale_proxy_marker_cleared_on_start() {
         let Some(t) = t() else { return };
-        t.store.save_run(&RunInfo { pid: 0, port: 0, secret: String::new(), proxy_applied: true }).unwrap();
+        t.store
+            .save_run(&RunInfo {
+                pid: 0,
+                port: 0,
+                secret: String::new(),
+                proxy_applied: true,
+            })
+            .unwrap();
         t.eng.start().unwrap();
         assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
         assert!(t.store.load_run().is_none());
