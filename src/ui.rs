@@ -1,14 +1,154 @@
-use slint::ComponentHandle;
+use crate::ipc::{call, Req, Resp};
+use crate::kernel::Api;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::error::Error;
+use std::path::PathBuf;
 use std::time::Duration;
 
+thread_local! {
+    static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
 
-fn curve_path(points: &[f32]) -> String {
-    let mut s = String::new();
-    for (i, y) in points.iter().enumerate() {
-        s += &format!("{} {i} {y} ", if i == 0 { "M" } else { "L" });
+struct GroupData {
+    name: String,
+    now: String,
+    all: Vec<String>,
+}
+
+/// 只取手动选择组（Selector）；顺序跟 GLOBAL 组里的列表一致（即配置文件里的顺序），GLOBAL 自己放最后。
+/// 全局模式下流量走 GLOBAL，所以它也得能选。
+fn proxy_groups(v: &serde_json::Value) -> Vec<GroupData> {
+    let Some(all) = v.get("proxies").and_then(|p| p.as_object()) else { return vec![] };
+    let selector = |n: &str| all.get(n).filter(|g| g["type"] == "Selector");
+    let mut order: Vec<String> = all.get("GLOBAL").and_then(|g| g["all"].as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    order.retain(|n| n != "GLOBAL" && selector(n).is_some());
+    if selector("GLOBAL").is_some() {
+        order.push("GLOBAL".into());
     }
-    s
+    order
+        .into_iter()
+        .filter_map(|n| {
+            let g = selector(&n)?;
+            let list = g["all"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+            Some(GroupData { now: g["now"].as_str().unwrap_or("").into(), all: list, name: n })
+        })
+        .collect()
+}
+
+fn gb(n: u64) -> String {
+    format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
+}
+
+/// 秒 → `YYYY-MM-DD`（UTC）。不为一个日期格式引入日期库。
+fn ymd(secs: u64) -> String {
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
+}
+
+fn format_usage(used: Option<u64>, total: Option<u64>, expire: Option<u64>) -> String {
+    let mut parts = Vec::new();
+    match (used, total) {
+        (Some(u), Some(t)) => parts.push(format!("{} / {}", gb(u), gb(t))),
+        (None, Some(t)) => parts.push(format!("总量 {}", gb(t))),
+        (Some(u), None) => parts.push(format!("已用 {}", gb(u))),
+        _ => {}
+    }
+    if let Some(e) = expire.filter(|e| *e > 0) {
+        parts.push(format!("到期 {}", ymd(e)));
+    }
+    parts.join(" · ")
+}
+
+#[derive(Clone)]
+struct Link {
+    dir: PathBuf,
+    token: String,
+}
+
+impl Link {
+    fn call(&self, r: Req) -> Result<Resp, String> {
+        call(&self.dir, &self.token, &r)
+    }
+}
+
+struct View {
+    /// 内容指纹：没变就不重设模型，否则每 5 秒刷新会把正在展开的下拉框关掉
+    key: String,
+    status: String,
+    subs: Vec<crate::SubRow>,
+    groups: Vec<GroupData>,
+}
+
+fn load(l: &Link) -> Result<View, String> {
+    let Resp::Status(st) = l.call(Req::Status)? else { return Err("托盘返回了意外的内容".into()) };
+    let Resp::Subs(subs) = l.call(Req::Subs)? else { return Err("托盘返回了意外的内容".into()) };
+    let groups = match st.controller.rsplit_once(':').and_then(|(_, p)| p.parse().ok()) {
+        Some(port) if st.running => Api { port, secret: st.secret.clone() }.proxies().map(|v| proxy_groups(&v)).unwrap_or_default(),
+        _ => vec![],
+    };
+    let status = match (st.running, &st.error) {
+        (true, _) => format!("内核运行中 · 混合端口 {}", st.mixed_port),
+        (false, Some(e)) => format!("内核未运行：{e}"),
+        (false, None) => "内核未运行".into(),
+    };
+    let subs: Vec<crate::SubRow> = subs
+        .into_iter()
+        .map(|m| crate::SubRow { active: st.active.as_deref() == Some(&m.id), usage: format_usage(m.used, m.total, m.expire).into(), host: m.url.into(), name: m.name.into(), id: m.id.into() })
+        .collect();
+    let key = format!("{status}|{}|{}", subs.iter().map(|r| format!("{}{}{}{}", r.id, r.name, r.usage, r.active)).collect::<String>(), groups.iter().map(|g| format!("{}{}{:?}", g.name, g.now, g.all)).collect::<String>());
+    Ok(View { key, status, subs, groups })
+}
+
+/// 套接字调用都放后台线程，结果回到 UI 线程再写属性（Slint 的模型不是 Send）。
+fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>) {
+    let (w, l) = (w.clone(), l.clone());
+    std::thread::spawn(move || {
+        let v = load(&l);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = w.upgrade() else { return };
+            match v {
+                Ok(v) => {
+                    if let Some(m) = message {
+                        w.set_message(m.into());
+                    }
+                    if LAST.with(|l| l.replace(v.key.clone())) == v.key {
+                        return;
+                    }
+                    w.set_status(v.status.into());
+                    w.set_subs(ModelRc::new(VecModel::from(v.subs)));
+                    let rows: Vec<crate::GroupRow> = v
+                        .groups
+                        .into_iter()
+                        .map(|g| crate::GroupRow { name: g.name.into(), now: g.now.into(), all: ModelRc::new(VecModel::from(g.all.into_iter().map(SharedString::from).collect::<Vec<_>>())) })
+                        .collect();
+                    w.set_groups(ModelRc::new(VecModel::from(rows)));
+                }
+                Err(e) => {
+                    w.set_status(e.into());
+                    w.set_subs(ModelRc::default());
+                    w.set_groups(ModelRc::default());
+                }
+            }
+        });
+    });
+}
+
+fn act(w: &slint::Weak<crate::MainWindow>, l: &Link, req: Req, ok: &'static str) {
+    let (w, l) = (w.clone(), l.clone());
+    std::thread::spawn(move || {
+        let msg = match l.call(req) {
+            Ok(Resp::Err(e)) | Err(e) => e,
+            Ok(_) => ok.to_string(),
+        };
+        reload(&w, &l, Some(msg));
+    });
 }
 
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
@@ -17,28 +157,56 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if std::env::var_os("SLINT_BACKEND").is_none() {
         slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
     }
+    let dir = crate::store::data_dir();
+    let link = Link { token: crate::store::Store::new(dir.clone())?.token()?, dir };
     let w = crate::MainWindow::new()?;
-    let mut points = vec![50.0f32; 120];
-    let mut seed = 12345u32;
-    let weak = w.as_weak();
+    let wk = w.as_weak();
+    macro_rules! hook {
+        ($on:ident, |$($a:ident),*| $req:expr, $ok:expr) => {{
+            let (wk, l) = (wk.clone(), link.clone());
+            w.$on(move |$($a),*| act(&wk, &l, $req, $ok));
+        }};
+    }
+    hook!(on_add_sub, |n, u| Req::AddSub { name: n.to_string(), url: u.to_string(), ua: None }, "已添加订阅");
+    hook!(on_update_sub, |id| Req::UpdateSub(id.to_string()), "已更新");
+    hook!(on_activate_sub, |id| Req::Activate(id.to_string()), "已切换订阅");
+    hook!(on_remove_sub, |id| Req::RemoveSub(id.to_string()), "已删除");
+    hook!(on_select_proxy, |g, n| Req::Select { group: g.to_string(), name: n.to_string() }, "已切换节点");
+    reload(&wk, &link, None);
     let timer = slint::Timer::default();
-    // 假数据：每秒推一个点，代表"有动画的页面"，用于量内存
-    timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        points.remove(0);
-        points.push((seed >> 24) as f32 / 255.0 * 100.0);
-        if let Some(w) = weak.upgrade() {
-            w.set_curve(curve_path(&points).into());
-        }
-    });
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        timer.start(slint::TimerMode::Repeated, Duration::from_secs(5), move || reload(&wk, &l, None));
+    }
     w.run()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn curve_path_starts_with_move_then_lines() {
-        assert_eq!(super::curve_path(&[1.0, 2.0]), "M 0 1 L 1 2 ");
+    fn proxy_groups_keeps_config_order_and_global_last() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"proxies":{
+              "Z组":{"type":"Selector","now":"b","all":["a","b"]},
+              "A组":{"type":"Selector","now":"x","all":["x"]},
+              "自动":{"type":"URLTest","now":"a","all":["a","b"]},
+              "a":{"type":"Direct"},
+              "GLOBAL":{"type":"Selector","now":"Z组","all":["Z组","A组","自动","DIRECT"]}}}"#,
+        )
+        .unwrap();
+        let g = proxy_groups(&v);
+        assert_eq!(g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Z组", "A组", "GLOBAL"]);
+        assert_eq!((g[0].now.as_str(), g[0].all.clone()), ("b", vec!["a".to_string(), "b".to_string()]));
+        assert!(proxy_groups(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn usage_formatting() {
+        assert_eq!(format_usage(Some(3 << 29), Some(100 << 30), Some(1798761600)), "1.5 GB / 100.0 GB · 到期 2027-01-01");
+        assert_eq!(format_usage(None, Some(1 << 30), None), "总量 1.0 GB");
+        assert_eq!(format_usage(None, None, None), "");
     }
 }

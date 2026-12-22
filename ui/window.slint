@@ -1,26 +1,77 @@
+import { TabWidget, Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
+
+export struct SubRow { id: string, name: string, host: string, usage: string, active: bool }
+export struct GroupRow { name: string, now: string, all: [string] }
+
 export component MainWindow inherits Window {
     title: "CantaBox";
-    preferred-width: 640px;
-    preferred-height: 420px;
-    in property <string> curve;
+    preferred-width: 720px;
+    preferred-height: 480px;
+    in property <[SubRow]> subs;
+    in property <[GroupRow]> groups;
+    in property <string> status;
+    in property <string> message;
+    callback add-sub(string, string);
+    callback update-sub(string);
+    callback activate-sub(string);
+    callback remove-sub(string);
+    callback select-proxy(string, string);
 
     VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
-        Text { text: "CantaBox 代理客户端 · 第一阶段骨架"; font-size: 18px; }
-        Rectangle {
-            border-width: 1px;
-            border-color: #888;
-            height: 32px;
-            TextInput { x: 8px; width: parent.width - 16px; single-line: true; }
+        padding: 12px;
+        spacing: 8px;
+        Text { text: root.status; font-size: 13px; }
+        TabWidget {
+            Tab {
+                title: "订阅";
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        name := LineEdit { placeholder-text: "名称（可空）"; horizontal-stretch: 1; }
+                        url := LineEdit { placeholder-text: "订阅地址"; horizontal-stretch: 3; }
+                        Button { text: "添加"; clicked => { root.add-sub(name.text, url.text); } }
+                    }
+                    ListView {
+                        for s in root.subs: Rectangle {
+                            height: 48px;
+                            HorizontalLayout {
+                                padding: 4px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: (s.active ? "● " : "") + s.name; font-weight: 600; overflow: elide; }
+                                    Text { text: s.host + (s.usage != "" ? " · " + s.usage : ""); font-size: 11px; color: #888; overflow: elide; }
+                                }
+                                Button { text: "更新"; clicked => { root.update-sub(s.id); } }
+                                Button { text: "设为当前"; enabled: !s.active; clicked => { root.activate-sub(s.id); } }
+                                Button { text: "删除"; enabled: !s.active; clicked => { root.remove-sub(s.id); } }
+                            }
+                        }
+                    }
+                }
+            }
+            Tab {
+                title: "代理";
+                ListView {
+                    for g in root.groups: Rectangle {
+                        height: 44px;
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 8px;
+                            Text { text: g.name; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            ComboBox {
+                                model: g.all;
+                                current-value: g.now;
+                                horizontal-stretch: 1;
+                                selected(v) => { root.select-proxy(g.name, v); }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Path {
-            viewbox-width: 120;
-            viewbox-height: 100;
-            commands: root.curve;
-            stroke: #3b82f6;
-            stroke-width: 2px;
-            vertical-stretch: 1;
-        }
+        Text { text: root.message; font-size: 12px; wrap: word-wrap; }
     }
 }
