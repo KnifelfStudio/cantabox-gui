@@ -79,10 +79,10 @@ B 的短板这样补 **[提]**：
 
 - **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]**
 - **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本和订阅都改不了它们。
-- **sing-box 订阅**的 `inbounds` 整个换成客户端的（本地端口，加上开启时的 TUN；订阅自带 TUN 入站时沿用它的地址等参数），并写入 `experimental.clash_api`。
+- **sing-box 订阅**的 `inbounds` 整个换成客户端的（本地端口，加上开启时的 TUN；订阅自带 TUN 入站时沿用它的地址等参数），并写入 `experimental.clash_api`。订阅是不可信内容，顶层只取 `dns`、`ntp`、`certificate`、`http_clients`、`endpoints`、`outbounds`、`route`，另留日志级别和不带 `path` 的 `cache_file`；`tor` 出站与 wireguard 以外的端点报错。sing-box 解析键名不区分大小写（实测 1.14.10），所以带大写或非 ASCII 字段名的订阅整份拒绝（`headers`、`predefined` 里的键除外）。`cache_id` 固定为订阅 id。
 - **DNS 缺省值**：开 TUN 而 Clash 配置没有启用 `dns` 时，写入一份缺省的 fake-ip DNS，否则 TUN 下域名解析会出问题。配置自带 DNS 时不动它。
 - **自检**：`mihomo -t` 或 `sing-box check`，兼容模式两份都检查。自检通过但启动后控制接口迟迟不响应（如端口被占），也算失败，换回上一份。
-- **重载**：mihomo 走 `PUT /configs`；sing-box 1.14.10 的同名接口是空操作，只能重启进程。兼容模式下先启动新的 sing-box，再重载 mihomo，最后停掉旧的 sing-box，中间不会有指向空端口的节点。
+- **重载**：mihomo 走 `PUT /configs`；sing-box 1.14.10 的同名接口是空操作，只能重启进程（自检通过才停旧起新，内容没变不重启）。兼容模式下先启动新的 sing-box，再重载 mihomo，最后停掉旧的 sing-box，中间不会有指向空端口的节点。
 
 ## 5. 超集格式 v1（草案）
 
@@ -188,7 +188,7 @@ proxies:
 
 - 服务只接受安装它的那个用户：Unix 套接字检查对端 UID，Windows 命名管道用 ACL 限制。
 - 服务只运行自己目录里的内核，目录仅管理员可写；配置以内容传入，写进服务自己的目录。
-- 服务端再次强制覆盖会写文件或对外监听的字段（日志输出路径、缓存路径、外部界面目录、控制接口地址等），不信任调用方已经处理过。
+- 服务端再次强制覆盖会写文件或对外监听的字段（日志输出路径、缓存路径、外部界面目录、控制接口地址等），不信任调用方已经处理过。sing-box 配置要按 §4 的同一套规则复查（含字段名大小写）。
 - 控制接口只监听 127.0.0.1，密钥每次启动随机。开 TUN 时重载也交给服务做，配置同样先过上一条的检查。
 - 已知的剩余风险：同一用户下能拿到密钥的程序仍可直接调 mihomo 的 `PUT /configs`，绕过服务的检查。能造成多大影响取决于 mihomo 是否只允许读写自己的工作目录，做 TUN 服务的阶段要确认 **[验]**。
 - 订阅地址等同密码：文件权限 0600，日志与报错里只显示域名。
@@ -227,7 +227,7 @@ proxies:
 每个阶段单独写计划，做完能用再进下一个。
 
 1. **验证与骨架**：托盘加窗口双进程；三平台实测内存；中文显示与输入法；用真实 naive 服务器验证 §6 的三点和 Snell v6（TUN 用管理员权限手动启动内核，不等服务）；macOS 下托盘进程不占 Dock、窗口进程正常显示。
-2. **内核与订阅**：三种订阅、处理流程、兼容模式、系统代理，加一个最简单的订阅页和托盘菜单。做完就能不开 TUN 日常使用。拆成 2a（mihomo 订阅、处理流程、内核看护、系统代理；已在 macOS 完成，见 `docs/superpowers/phase2/report.md`）与 2b。2b 再拆成 2b-A（CantaBox 订阅类型与兼容模式；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-a.md`）和 2b-B（sing-box 作为主内核的订阅类型）。
+2. **内核与订阅**：三种订阅、处理流程、兼容模式、系统代理，加一个最简单的订阅页和托盘菜单。做完就能不开 TUN 日常使用。拆成 2a（mihomo 订阅、处理流程、内核看护、系统代理；已在 macOS 完成，见 `docs/superpowers/phase2/report.md`）与 2b。2b 再拆成 2b-A（CantaBox 订阅类型与兼容模式；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-a.md`）和 2b-B（sing-box 作为主内核的订阅类型；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-b.md`）。
 3. **TUN 服务**：三平台的安装、卸载、授权与 §8 的检查。
 4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。
 5. **补齐功能**：脚本、热键、开机启动、测试页、内核更新、备份。

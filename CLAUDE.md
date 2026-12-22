@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目
 
-用 Rust + Slint 写的桌面代理客户端，双内核（mihomo 为主、sing-box 只做 naive/snell 等 mihomo 不支持节点的本地中转），目标平台 Windows / Linux / macOS，GPL-3.0。起因是 Clash Verge 的 WebView 占内存大，所以**关窗后内存必须全部还给系统**是第一约束。
+用 Rust + Slint 写的桌面代理客户端，双内核（mihomo 为主；sing-box 跑 sing-box 订阅，并给 naive/snell 等 mihomo 不支持的节点做本地中转），目标平台 Windows / Linux / macOS，GPL-3.0。起因是 Clash Verge 的 WebView 占内存大，所以**关窗后内存必须全部还给系统**是第一约束。
 
 设计文档是唯一的需求来源：`docs/superpowers/specs/2026-12-21-cantabox-gui-design.md`（标记：**[定]** 用户定的、**[提]** 提议可改、**[验]** 待验证）。动手前先读对应章节；实现与设计冲突时改文档并说明，不要悄悄偏离。阶段计划在 `docs/superpowers/plans/`，实测结论在 `docs/superpowers/phase1/report.md`（里面有会推翻设计的实测，如 `udp: false` 会泄漏真实 IP）。
 
-当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。下一步 2b-B：sing-box 作为主内核的订阅类型（要把 `Kernel`/`Api` 做成能跑两种主内核）。后续阶段见设计文档 §12。
+当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。2b-B（sing-box 订阅类型，sing-box 当主内核）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-b.md`。下一步第三阶段：TUN 服务。后续阶段见设计文档 §12。
 
 ## 命令
 
@@ -36,7 +36,7 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 | `ui` | 窗口 | 由托盘 `WindowHandle` 拉起，关窗 = 事件循环退出 = 进程退出，内存才会还给系统 |
 | `service` | root/SYSTEM | 第三阶段才有（TUN 用），现在必须仍报未知参数 |
 
-- 模块分工（2a）：`store`（数据目录、设置、订阅文件、`run.json`）、`subscription`（拉取与内容判断）、`config`（订阅 + 设置 → mihomo 配置，纯函数）、`kernel`（进程、自检、Clash API）、`engine`（托盘进程的核心，所有改配置的操作走 `Engine::try_apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为 `good.yaml`）、`ipc`（窗口 → 托盘套接字，每条请求带令牌）、`sysproxy`。托盘崩溃后内核留着，重启时凭 `run.json` 里的随机密钥接管。
+- 模块分工（2a）：`store`（数据目录、设置、订阅文件、`run.json`）、`subscription`（拉取与内容判断）、`config`（订阅 + 设置 → mihomo 配置，纯函数）、`kernel`（进程、自检、Clash API）、`engine`（托盘进程的核心，所有改配置的操作走 `Engine::try_apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为可用配置；mihomo 订阅走热重载，sing-box 订阅只能停旧起新）、`ipc`（窗口 → 托盘套接字，每条请求带令牌）、`sysproxy`。托盘崩溃后内核留着，重启时凭 `run.json` 里的随机密钥接管。
 - 窗口与托盘**不能合并成一个进程里开关窗**：这是内存目标的前提。窗口崩溃不得影响代理。第二阶段起窗口经本地套接字向托盘发命令，流量/连接/日志直接读内核 Clash API；切换节点必须经托盘（mihomo 缓存按策略组名区分，多订阅会互相覆盖）。
 - `src/main.rs` 只做参数分发；`slint::include_modules!()` 把 `ui/app.slint`（由 `build.rs` 编译，再 re-export `window.slint`、`tray.slint`）生成的 `MainWindow`、`TrayApp` 暴露在 crate 根，其他模块用 `crate::MainWindow` 引用。
 - 托盘在 `.slint` 里是 `SystemTrayIcon` 根组件，不是 Rust 里建的菜单。
