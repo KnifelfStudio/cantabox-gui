@@ -341,6 +341,8 @@ mod tests {
             mixed_port: 7890,
             compat: Some("naive ×1".into()),
             mode_switch: true,
+            tun: false,
+            service: crate::service::ServiceState::NotInstalled,
         };
         assert!(status_text(&st).contains("兼容模式（naive ×1）"));
         st.compat = None;

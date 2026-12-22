@@ -26,6 +26,8 @@ pub enum Req {
     RemoveSub(String),
     SetMode(String),
     SetSystemProxy(bool),
+    SetTun(bool),
+    UninstallService,
     Select {
         group: String,
         name: String,
@@ -84,6 +86,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::RemoveSub(id) => unit(e.remove_sub(&id)),
         Req::SetMode(m) => unit(e.set_mode(&m)),
         Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
+        Req::SetTun(on) => unit(e.set_tun(on)),
+        Req::UninstallService => unit(e.uninstall_service()),
         Req::Select { group, name } => unit(e.select(&group, &name)),
     }
 }
@@ -144,9 +148,16 @@ pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::ServiceCfg;
     use crate::store::{Settings, Store, SubMeta};
 
     fn setup() -> (tempfile::TempDir, Store, Arc<Engine>, String) {
+        setup_with(|d| ServiceCfg::noop(d.join("no-service.sock")))
+    }
+
+    fn setup_with(
+        svc: impl FnOnce(&Path) -> ServiceCfg,
+    ) -> (tempfile::TempDir, Store, Arc<Engine>, String) {
         let d = tempfile::tempdir().unwrap();
         let store = Store::new(d.path().to_path_buf()).unwrap();
         store.save_settings(&Settings::default()).unwrap();
@@ -155,7 +166,7 @@ mod tests {
             Err("测试里没有内核".into()),
             Err("测试里没有 sing-box".into()),
             Box::new(|_, _| Ok(())),
-            crate::engine::ServiceCfg::noop(d.path().join("no-service.sock")),
+            svc(d.path()),
         );
         let token = store.token().unwrap();
         serve(eng.clone(), d.path(), token.clone()).unwrap();
@@ -226,6 +237,21 @@ mod tests {
             Resp::Err(e) => assert!(e.contains("不存在")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn set_tun_over_ipc_reports_error() {
+        let (d, _s, _e, token) = setup_with(|d| ServiceCfg {
+            socket: d.join("no-service.sock"),
+            install: Box::new(|| Err("用户取消".into())),
+            uninstall: Box::new(|| Err("卸载失败".into())),
+        });
+        let err = |req| match call(d.path(), &token, &req).unwrap() {
+            Resp::Err(e) => e,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(err(Req::SetTun(true)), "用户取消");
+        assert_eq!(err(Req::UninstallService), "卸载失败");
     }
 
     #[cfg(unix)]

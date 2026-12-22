@@ -20,10 +20,7 @@ pub type ProxyFn = Box<dyn Fn(u16, bool) -> Result<(), String> + Send + Sync>;
 /// TUN 服务在哪、怎么装卸（3a 设计 §4.1、§8 建议像 `ProxyFn` 一样注入，测试指向临时服务）
 pub struct ServiceCfg {
     pub socket: PathBuf,
-    // 任务 9 的 set_tun / uninstall_service 才调用；在那之前只在这里组装
-    #[allow(dead_code)]
     pub install: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
-    #[allow(dead_code)]
     pub uninstall: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 
@@ -66,7 +63,9 @@ impl ServiceCfg {
     }
 }
 
-/// 安装者 = 数据目录的属主（托盘以用户身份建的）。不引入 libc 取 euid
+/// 安装者 = 数据目录的属主（托盘以用户身份建的）。
+/// ponytail: 不引入 libc 取 euid，借数据目录属主代替；数据目录所在卷挂成 noowners、或被搬到别的用户的卷上时
+/// uid 会错（服务只认错的人）。有了 libc/nix 依赖的理由后改用 getuid
 fn owner_uid(dir: &Path) -> Result<u32, String> {
     #[cfg(unix)]
     return std::fs::metadata(dir)
@@ -90,6 +89,9 @@ pub struct Status {
     pub compat: Option<String>,
     /// 规则/全局/直连切换是否有效：sing-box 订阅没写 `clash_mode` 规则时切了没效果（设计 §9）
     pub mode_switch: bool,
+    /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
+    pub tun: bool,
+    pub service: ServiceState,
 }
 
 struct Inner {
@@ -115,6 +117,8 @@ pub struct Engine {
     singbox: Result<PathBuf, String>,
     proxy: ProxyFn,
     svc: ServiceCfg,
+    /// 开关 TUN、卸载服务一次只做一个：托盘菜单与窗口 IPC 可能同时来，不能弹两个授权框
+    toggling: Mutex<()>,
     version: OnceLock<String>,
     singbox_version: OnceLock<String>,
     inner: Mutex<Inner>,
@@ -250,6 +254,7 @@ impl Engine {
             singbox,
             proxy,
             svc,
+            toggling: Mutex::new(()),
             version: OnceLock::new(),
             singbox_version: OnceLock::new(),
             inner: Mutex::new(inner),
@@ -949,6 +954,8 @@ impl Engine {
     }
 
     pub fn status(&self) -> Status {
+        // 要连服务（最长 5 秒），在锁外问
+        let service = service::state(&self.svc.socket);
         let mut g = self.g();
         let running = Self::running(&mut g);
         let s = self.store.load_settings();
@@ -973,7 +980,69 @@ impl Engine {
             mixed_port: s.mixed_port,
             compat: g.compat.clone().filter(|_| running),
             mode_switch: !running || g.mode_switch,
+            tun: s.tun,
+            service,
         }
+    }
+
+    fn toggle_guard(&self) -> Result<MutexGuard<'_, ()>, String> {
+        match self.toggling.try_lock() {
+            Ok(t) => Ok(t),
+            Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err("正在处理上一次 TUN 操作".into()),
+        }
+    }
+
+    /// 用户开关 TUN（3a 设计 §4.3、§4.5）。开时服务不可用就先装：授权框可能一直开着，所以在引擎锁外装。
+    /// 之后“存设置 → 应用 → 失败改回设置并恢复”在同一把锁里（同 `activate`），
+    /// status()/tick 看不到设置与内核位置不一致的中间态。关 TUN 用不着服务
+    pub fn set_tun(&self, on: bool) -> Result<(), String> {
+        let _t = self.toggle_guard()?;
+        if on {
+            match service::state(&self.svc.socket) {
+                ServiceState::Ready => {}
+                ServiceState::OtherUser => {
+                    return Err("TUN 服务属于其他用户，不能使用，也不能重装".into());
+                }
+                _ => (self.svc.install)()?, // 取消或失败原样返回，设置不变
+            }
+        }
+        let mut g = self.g();
+        let mut s = self.store.load_settings();
+        let prev = std::mem::replace(&mut s.tun, on);
+        self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        if s.active.is_none() {
+            return Ok(());
+        }
+        let r = self.apply_locked(&mut g);
+        if r.is_err() {
+            // 用户触发的失败：开关回到原状，按原设置恢复（开失败 → 非 TUN 的旧内核；关失败 → 旧的 TUN 配置）
+            s.tun = prev;
+            let _ = self.store.save_settings(&s);
+            if Self::running(&mut g) {
+                // 在动手之前就失败，旧内核还在原位置
+                self.after_start(&mut g, &s);
+            } else {
+                self.restore_good(&mut g);
+            }
+        }
+        r
+    }
+
+    /// 先关 TUN（内核回到用户位置）再卸：应用失败也照卸，服务已死也要能卸（3a 设计 §4.5）。
+    /// 卸载同样弹授权框，在引擎锁外调
+    pub fn uninstall_service(&self) -> Result<(), String> {
+        let _t = self.toggle_guard()?;
+        {
+            let mut g = self.g();
+            let mut s = self.store.load_settings();
+            s.tun = false;
+            self.store.save_settings(&s).map_err(|e| e.to_string())?;
+            if s.active.is_some() {
+                let _ = self.apply_locked(&mut g);
+            }
+        }
+        (self.svc.uninstall)()
     }
 
     pub fn subs(&self) -> Vec<SubMeta> {
@@ -1128,7 +1197,8 @@ mod tests {
         sb: Result<PathBuf, String>,
         calls: &Calls,
     ) -> Arc<Engine> {
-        engine_at(store, bin, sb, calls, store.dir().join("no-service.sock"))
+        let socket = store.dir().join("no-service.sock");
+        engine_at(store, bin, sb, calls, ServiceCfg::noop(socket))
     }
 
     fn engine_at(
@@ -1136,7 +1206,7 @@ mod tests {
         bin: &Path,
         sb: Result<PathBuf, String>,
         calls: &Calls,
-        socket: PathBuf,
+        svc: ServiceCfg,
     ) -> Arc<Engine> {
         let c = calls.clone();
         Engine::with(
@@ -1147,7 +1217,7 @@ mod tests {
                 c.lock().unwrap().push((p, on));
                 Ok(())
             }),
-            ServiceCfg::noop(socket),
+            svc,
         )
     }
 
@@ -1976,7 +2046,13 @@ mod tests {
 
     fn svc_engine(t: &T, socket: &Path) -> Arc<Engine> {
         let sb = test_singbox().ok_or_else(|| "测试里没有 sing-box".to_string());
-        engine_at(&t.store, &t.bin, sb, &t.calls, socket.to_path_buf())
+        engine_at(
+            &t.store,
+            &t.bin,
+            sb,
+            &t.calls,
+            ServiceCfg::noop(socket.to_path_buf()),
+        )
     }
 
     fn t_svc() -> Option<TS> {
@@ -2238,5 +2314,215 @@ mod tests {
         restore_after(true);
         assert!(!t.eng.status().running);
         assert!(!port_open(&t));
+    }
+
+    // ---- set_tun / uninstall_service（3a 设计 §4.3 失败规则、§4.5）----
+
+    fn with_svc(t: &mut T, svc: ServiceCfg) {
+        t.eng = engine_at(
+            &t.store,
+            &t.bin,
+            Err("测试里不用 sing-box".into()),
+            &t.calls,
+            svc,
+        );
+    }
+
+    /// 不需要内核的引擎：只测设置、服务状态与串行化
+    fn bare(svc: ServiceCfg) -> (tempfile::TempDir, Arc<Engine>) {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        store.save_settings(&Settings::default()).unwrap();
+        let e = Engine::with(
+            store,
+            Err("测试里没有内核".into()),
+            Err("测试里没有 sing-box".into()),
+            Box::new(|_, _| Ok(())),
+            svc,
+        );
+        (d, e)
+    }
+
+    #[test]
+    fn set_tun_install_cancelled_changes_nothing() {
+        let Some(mut t) = t() else { return };
+        let socket = t.store.dir().join("no-service.sock");
+        with_svc(
+            &mut t,
+            ServiceCfg {
+                socket,
+                install: Box::new(|| Err("用户取消".into())),
+                uninstall: Box::new(|| Ok(())),
+            },
+        );
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let pid = mihomo_pid(&t.eng);
+        assert_eq!(t.eng.set_tun(true).unwrap_err(), "用户取消", "原样返回");
+        assert!(!t.store.load_settings().tun);
+        assert_eq!(mihomo_pid(&t.eng), pid);
+    }
+
+    /// 装了（空操作）却连不上服务：停过旧内核才失败，设置改回后按非 TUN 的好配置重起，系统代理跟着回来
+    #[test]
+    fn set_tun_failure_reverts_and_restores_previous() {
+        let Some(t) = t() else { return };
+        let mut s = t.store.load_settings();
+        s.system_proxy = true;
+        t.store.save_settings(&s).unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let e = t.eng.set_tun(true).unwrap_err();
+        assert!(e.contains("TUN 服务"), "{e}");
+        assert!(!t.store.load_settings().tun);
+        let st = t.eng.status();
+        assert!(st.running && !st.tun, "{:?}", st.error);
+        assert!(!main_in_service(&t.eng));
+        assert!(port_open(&t));
+        assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(true));
+    }
+
+    /// 开 TUN 在动任何东西之前就失败（要换新中转却找不到 sing-box）：旧的一对还在跑，
+    /// 设置必须改回，否则设置是 TUN 而内核在用户位置（`failed_tun_toggle_keeps_old_pair` 是改回之前的样子）
+    #[test]
+    fn set_tun_early_failure_reverts_setting() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (mh, sb) = (mihomo_pid(&t.eng), relay_pid(&t).unwrap());
+        let e2 = Down(engine_with_sb(
+            &t.store,
+            &t.bin,
+            Err("没有 sing-box".into()),
+            &t.calls,
+        ));
+        e2.start().unwrap(); // 接管这一对
+        let e = e2.set_tun(true).unwrap_err();
+        assert!(e.contains("sing-box"), "{e}");
+        assert!(!t.store.load_settings().tun, "设置要改回");
+        assert!(!e2.status().tun);
+        assert_eq!(mihomo_pid(&e2), mh);
+        assert_eq!(e2.inner.lock().unwrap().relay.as_ref().unwrap().pid(), sb);
+        // 设置与位置一致：再应用只重载（沿用中转，用不着 sing-box）
+        e2.apply().unwrap();
+        assert_eq!(mihomo_pid(&e2), mh);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_tun_other_user_refuses_without_installing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let sd = tempfile::tempdir().unwrap();
+        // root 不受 0000 限制，测不出
+        if std::fs::metadata(sd.path()).unwrap().uid() == 0 {
+            return;
+        }
+        let socket = sd.path().join("s.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (_d, eng) = bare(ServiceCfg {
+            socket,
+            install: Box::new(move || {
+                n2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            uninstall: Box::new(|| Ok(())),
+        });
+        let e = eng.set_tun(true).unwrap_err();
+        assert!(e.contains("其他用户"), "{e}");
+        assert_eq!(n.load(Ordering::SeqCst), 0, "不能重装抢走别人的服务");
+        assert!(!eng.status().tun);
+    }
+
+    #[test]
+    fn set_tun_on_off_roundtrip() {
+        let Some(t) = t_svc() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.set_tun(true).unwrap();
+        assert!(main_in_service(&t.eng));
+        assert!(t.eng.status().tun);
+        assert_eq!(svc_status(&t.socket), (true, mihomo_pid(&t.eng)));
+        t.eng.set_tun(false).unwrap();
+        assert!(!main_in_service(&t.eng));
+        assert!(!t.eng.status().tun);
+        assert!(!svc_status(&t.socket).0);
+        assert!(port_open(&t));
+    }
+
+    #[test]
+    fn status_reports_tun_and_service_state() {
+        let Some((svc, o)) = service::testing::start() else {
+            return;
+        };
+        let (_d, eng) = bare(ServiceCfg::noop(o.socket.clone()));
+        let st = eng.status();
+        assert_eq!((st.tun, st.service), (false, ServiceState::Ready));
+        eng.set_tun(true).unwrap(); // 没有激活的订阅：只存设置
+        assert!(eng.status().tun);
+        drop(svc); // 删掉服务目录（连同套接字）
+        assert_eq!(eng.status().service, ServiceState::NotInstalled);
+    }
+
+    #[test]
+    fn uninstall_turns_tun_off_first() {
+        let Some(mut ts) = t_svc() else { return };
+        let seen: Arc<Mutex<Vec<bool>>> = Default::default();
+        let (s2, sock) = (seen.clone(), ts.socket.clone());
+        with_svc(
+            &mut ts.t,
+            ServiceCfg {
+                socket: ts.socket.clone(),
+                install: Box::new(|| Ok(())),
+                // 记下卸载那一刻服务里还有没有内核：要先把内核挪回用户位置再卸
+                uninstall: Box::new(move || {
+                    s2.lock().unwrap().push(svc_status(&sock).0);
+                    Ok(())
+                }),
+            },
+        );
+        tun_setting(&ts, true);
+        let (url, _) = serve(GOOD);
+        ts.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert!(main_in_service(&ts.eng));
+        ts.eng.uninstall_service().unwrap();
+        assert!(!ts.store.load_settings().tun);
+        assert!(!main_in_service(&ts.eng));
+        assert!(port_open(&ts));
+        assert_eq!(*seen.lock().unwrap(), [false], "只调一次，且在关 TUN 之后");
+    }
+
+    /// 授权框可能一直开着：第二次开关直接拒绝（不弹第二个框），引擎锁也不能被占着
+    #[test]
+    fn concurrent_tun_toggles_are_refused() {
+        use std::sync::mpsc::channel;
+        let wait = Duration::from_secs(10); // 出错时失败而不是挂住
+        let (entered, entered_rx) = channel();
+        let (release, release_rx) = channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let (_d, eng) = bare(ServiceCfg {
+            socket: PathBuf::from("/nonexistent/cantabox-test.sock"),
+            install: Box::new(move || {
+                let _ = entered.send(()); // 进了授权框
+                let _ = release_rx.lock().unwrap().recv_timeout(wait); // 等用户点取消
+                Err("用户取消".into())
+            }),
+            uninstall: Box::new(|| Ok(())),
+        });
+        let e2 = eng.clone();
+        let first = std::thread::spawn(move || e2.set_tun(true));
+        entered_rx.recv_timeout(wait).expect("第一次开关应进入安装");
+        assert!(eng.inner.try_lock().is_ok(), "授权框期间不能持引擎锁");
+        assert_eq!(eng.set_tun(true).unwrap_err(), "正在处理上一次 TUN 操作");
+        assert_eq!(
+            eng.uninstall_service().unwrap_err(),
+            "正在处理上一次 TUN 操作"
+        );
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap_err(), "用户取消");
+        eng.set_tun(false).unwrap(); // 上一次结束后可以再来
     }
 }

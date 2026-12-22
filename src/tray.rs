@@ -195,6 +195,8 @@ mod tests {
             mixed_port: 7890,
             compat: None,
             mode_switch: true,
+            tun: false,
+            service: crate::service::ServiceState::NotInstalled,
         }
     }
 
