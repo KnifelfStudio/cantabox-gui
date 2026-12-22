@@ -212,7 +212,8 @@ pub fn wants_tun(f: crate::kernel::Flavor, body: &str) -> bool {
 /// mihomo `tun` 块的白名单（设计 §4.4、§5）：订阅是不可信内容，`device`、`file-descriptor`、
 /// `auto-redirect` 等会改网卡名、接管别人的描述符或装 nftables 规则，一律丢掉。
 /// 托盘生成配置与服务 `harden` 都调它，两边口径一致。
-/// `stack` 缺省 `system`：第一阶段实测用的（phase1 报告）。
+/// `stack` 缺省 `system`、`dns-hijack` 缺省 `["any:53"]`：都是第一阶段实测用的（phase1 报告）；
+/// 没有 dns-hijack，缺省的 fake-ip DNS 收不到应用的查询。订阅明确写了（含空列表 = 不劫持）就照用。
 pub(crate) fn clean_tun(t: &Mapping) -> Mapping {
     const KEPT: &[&str] = &[
         "stack",
@@ -229,6 +230,8 @@ pub(crate) fn clean_tun(t: &Mapping) -> Mapping {
         }
     }
     out.entry("stack".into()).or_insert("system".into());
+    out.entry("dns-hijack".into())
+        .or_insert_with(|| Value::Sequence(vec!["any:53".into()]));
     for k in ["enable", "auto-route", "auto-detect-interface"] {
         out.insert(k.into(), true.into());
     }
@@ -529,6 +532,30 @@ mod tests {
         let out = built("proxies: []", &tun_on());
         assert_eq!(out["tun"]["stack"], "system");
         assert_eq!(out["tun"]["enable"], true);
+        assert_eq!(out["tun"]["dns-hijack"][0], "any:53");
+        assert_eq!(out["tun"]["dns-hijack"].as_sequence().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn clean_tun_dns_hijack_default_only_when_absent() {
+        let tun = |y: &str| -> Mapping { serde_yaml_ng::from_str(y).unwrap() };
+        let hijack = |y: &str| clean_tun(&tun(y))["dns-hijack"].clone();
+        let seq = |y: &str| -> Value { serde_yaml_ng::from_str(y).unwrap() };
+        assert_eq!(hijack("{}"), seq(r#"["any:53"]"#), "缺省劫持 any:53");
+        assert_eq!(
+            hijack("{dns-hijack: []}"),
+            seq("[]"),
+            "空列表 = 用户不要劫持，不补"
+        );
+        assert_eq!(
+            hijack(r#"{dns-hijack: ["tcp://any:53"]}"#),
+            seq(r#"["tcp://any:53"]"#)
+        );
+        // 服务端 harden 会对已清洗过的配置再调一次
+        for y in ["{}", "{dns-hijack: []}", "{stack: gvisor, mtu: 1400}"] {
+            let once = clean_tun(&tun(y));
+            assert_eq!(clean_tun(&once), once, "{y}");
+        }
     }
 
     #[test]
