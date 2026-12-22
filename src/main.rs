@@ -2,6 +2,7 @@ slint::include_modules!();
 
 mod config;
 mod engine;
+mod harden;
 mod ipc;
 mod kernel;
 mod macos;

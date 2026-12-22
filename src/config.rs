@@ -11,7 +11,7 @@ pub struct RunParams {
 }
 
 /// 订阅不得带进来的字段：额外监听端口、外部界面目录、Unix 控制套接字、本机代理认证等
-const STRIPPED: &[&str] = &[
+pub(crate) const STRIPPED: &[&str] = &[
     "port",
     "socks-port",
     "redir-port",
