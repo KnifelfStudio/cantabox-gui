@@ -1,4 +1,5 @@
 use crate::engine::{Engine, Status};
+use crate::service::ServiceState;
 use crate::store::Store;
 use std::cell::RefCell;
 use std::error::Error;
@@ -45,6 +46,12 @@ pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
         (None, None) => "未运行 · 请先在窗口里添加订阅".into(),
         (None, Some(_)) => "未运行".into(),
     }
+}
+
+/// “卸载 TUN 服务”菜单项是否可用。坏的/旧的服务也要能卸；
+/// 别的用户的服务不提供卸载项，免得本用户的菜单删掉别人的服务。
+fn service_installed(s: ServiceState) -> bool {
+    !matches!(s, ServiceState::NotInstalled | ServiceState::OtherUser)
 }
 
 /// 记录托盘拉起的窗口进程，已在运行就不重复拉起。
@@ -96,6 +103,8 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_sysproxy(s.system_proxy);
                 t.set_mode(s.mode.into());
                 t.set_mode_switch(s.mode_switch);
+                t.set_tun(s.tun);
+                t.set_service_installed(service_installed(s.service));
             }
         });
     });
@@ -163,6 +172,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let on = !t.upgrade().is_some_and(|t| t.get_sysproxy());
             a(Box::new(move |e| e.set_system_proxy(on)));
         }
+    });
+    // 开 TUN 可能要装服务、卸载也要授权：系统授权框会一直阻塞到用户回应，所以必须走 action 的线程
+    let a = action.clone();
+    tray.on_toggle_tun({
+        let t = tray.as_weak();
+        move || {
+            let on = !t.upgrade().is_some_and(|t| t.get_tun());
+            a(Box::new(move |e| e.set_tun(on)));
+        }
+    });
+    let a = action.clone();
+    tray.on_uninstall_service(move || {
+        a(Box::new(|e| e.uninstall_service()));
     });
     let a = action.clone();
     tray.on_set_mode(move |m| {
@@ -235,6 +257,22 @@ mod tests {
                 .count()
                 < 50
         );
+    }
+
+    #[test]
+    fn service_installed_cases() {
+        use crate::service::ServiceState::*;
+        for (s, want) in [
+            (NotInstalled, false),
+            (Ready, true),
+            // 坏的或旧的服务也得能从菜单卸掉，否则只能手动清理
+            (Outdated, true),
+            (Unavailable, true),
+            // 别的用户的服务：不能提供会删掉它的菜单项
+            (OtherUser, false),
+        ] {
+            assert_eq!(service_installed(s), want, "{s:?}");
+        }
     }
 
     #[test]
