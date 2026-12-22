@@ -39,4 +39,31 @@
 
 ## 4. 兼容模式验证（§6）
 
-（Task 5 填写）
+脚本：`spikes/relay/run.py <case>`（标准库 Python；配置由脚本生成）。服务器：naive 与 snell 同在 203.0.113.1（域名解析到同一地址），所以"出口 IP == 服务器 IP"用来证明流量确实经过节点。
+
+**已跑（不需要 root，2026-12-22）**
+
+| case | 结果 | 说明 |
+|---|---|---|
+| `relay-ok` | PASS | sing-box 本地 socks（用户名 n3）→ naive 出站，出口 203.0.113.1 = 服务器 |
+| `relay-auth` | PASS | 错误密码、无认证都被拒；正确密码通。对应 §11"未知用户名和无密码被拒" |
+| `dns-explicit` | PASS | 显式 DNS + `default_domain_resolver` 可连 |
+| `dns-system` | 无结论 | 本机正开着 Clash Verge 的 TUN（fake-ip），系统 DNS 给出 198.18.x，但连接又被 Verge 的 TUN 接走，结果可连不能说明什么；要在 mihomo TUN 单独运行时测（`tun-dns-system`）。另外 naive 出站内置 Chromium 网络栈，服务器域名可能是它自己解析的，这点也留给 `tun-dns-system` 判断 |
+| `snell` | PASS | 按 §4 映射写成 sing-box snell 出站 `version: 4` + `userkey`，服务器是 v5，能通 |
+| `snell-mihomo-v5` | PASS | mihomo 1.19.35 对 snell v5 + userkey 报 `userkey is only supported on version 6`，与 §6 表一致 |
+
+发现：本机默认出口网卡是 **en1** 不是 en0（`PHYS_IFACE` 已改；实现里不能写死网卡名，sing-box 的 `auto_detect_interface` 已经自己处理）。
+
+**未跑：需要 sudo 且要先退出 Clash Verge（它的 TUN 在运行，会冲突）**
+
+| case | 要验证的 | 通过条件 |
+|---|---|---|
+| `loop-rule` | §6 第 1 点：规则模式 + `PROCESS-NAME,sing-box,DIRECT` | 出口 = 服务器 IP；没有发往服务器、链路经过 n3 的连接 |
+| `loop-global` | §6 第 1 点：全局模式不看规则，只靠 `auto_detect_interface` | 同上 |
+| `udp-off` | §6 第 2 点：节点 `udp: false` 时 UDP 必须失败而不是直连 | `dig @8.8.8.8` 无应答，物理网卡上抓不到发往 8.8.8.8:53 的 UDP |
+| `udp-on` | `udp: true` + naive `udp_over_tcp` | `dig` 有应答，物理网卡上抓不到 |
+| `tun-dns-system` | §6 第 3 点：TUN + fake-ip，sing-box 不配显式 DNS | 记录通/不通；不通则印证该点 |
+
+运行：退出 Clash Verge 后，在仓库里 `cd spikes/relay && sudo ./run.py loop-rule`（其余同理）。脚本约 20 秒后自动恢复网络；万一中断，`sudo pkill mihomo` 即可。
+
+**Snell v6**：你给的 Snell 服务器是 `version=5`，所以 v6（`userkey` 在 mihomo 里能否实际连接）**未验证**，§6 表里那一行保持 [验]。
