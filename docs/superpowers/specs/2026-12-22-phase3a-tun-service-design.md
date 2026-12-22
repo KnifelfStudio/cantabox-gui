@@ -120,9 +120,9 @@
 
 | 处理 | 字段 |
 |---|---|
-| 删除 | 现有 `STRIPPED` 全部，加 `listeners`、`tunnels`、`dns.listen`（root 能绑 53） |
+| 删除 | 现有 `STRIPPED` 全部，加 `listeners`、`tunnels`、`dns.listen`（root 能绑 53）、`ss-config`、`vmess-config`、`tuic-server`（实测它们按配置里的地址开监听，不受 `bind-address` 约束）；`STRIPPED` 本身也补上这三项，托盘与服务共用 |
 | 强制 | `external-controller` = `127.0.0.1:<port>`、`secret`、`allow-lan: false`、`bind-address: 127.0.0.1`、`ntp.write-to-system: false`（实测它真的会改系统时间，见 §6） |
-| 校验，不合格整份拒绝 | `mixed-port`、控制端口 ≥ 1024；`proxy-providers` / `rule-providers` 的 `path` 必须是不含 `..` 的相对路径 |
+| 校验，不合格整份拒绝 | `mixed-port`、控制端口 ≥ 1024；`proxy-providers` / `rule-providers` 的 `path` 必须是不含 `..` 的相对路径（键名按不区分大小写匹配：实测 mihomo 把 `Path`、`PATH` 也当作 `path`）；YAML 合并键 `<<` 先展开、展开后仍有的 `<<` 与任何 YAML 标签一律拒绝（内核的 Go 解析器会把它们重新展开，带回已删除的字段）。托盘生成配置时同样先做这一步 |
 | 白名单 | `tun` 按 §4.4 |
 
 **sing-box（JSON）**：复用 `build_singbox` 的同一套检查，抽成一个共用函数让托盘与服务都调：顶层白名单、`tor` 出站与 wireguard 以外端点拒绝、`ntp.write_to_system`、`log.output`、`cache_file.path`、字段名大小写与非 ASCII 整份拒绝（2b-B 实测 sing-box 键名不区分大小写）。入站由服务重建：只允许 `tun`（白名单字段）与 `mixed`（强制 `127.0.0.1`、端口 ≥ 1024）；`clash_api` 强制为 `127.0.0.1:<port>` 与随机密钥。
