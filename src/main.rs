@@ -2,6 +2,7 @@ slint::include_modules!();
 
 mod macos;
 mod store;
+mod subscription;
 mod tray;
 mod ui;
 
