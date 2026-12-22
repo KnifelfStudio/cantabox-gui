@@ -21,8 +21,6 @@ fn user_port(what: &str, p: Option<u64>) -> Result<u64, String> {
 
 /// 服务端强制覆盖（设计 §5）：删字段、强制监听面、校验端口与路径、tun/入站按白名单重建。
 /// `port`、`secret` 是服务自己与内核约定的控制接口，配置里写的一律不算。
-// 服务端任务接线前只有测试调
-#[allow(dead_code)]
 pub fn harden(f: Flavor, config: &str, port: u16, secret: &str) -> Result<String, String> {
     user_port("控制端口", Some(port.into()))?;
     // 空密钥 = 本机任何程序都能操作 root 内核的控制接口

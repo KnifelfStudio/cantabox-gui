@@ -232,12 +232,60 @@ pub struct Kernel {
     child: Option<Child>,
 }
 
+/// 起内核的命令。`clean_env`：服务（root）用，不继承服务自己的环境，只给 `HOME`（3a 设计 §4.2）；
+/// 环境变量能改内核行为，例如 mihomo 的 `SAFE_PATHS` 会放宽“只能读写家目录”的限制（设计 §6 的报错原文）。
+pub(crate) fn kernel_command(
+    f: Flavor,
+    bin: &Path,
+    home: &Path,
+    config: &Path,
+    clean_env: bool,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    if clean_env {
+        cmd.env_clear().env("HOME", home);
+    }
+    match f {
+        Flavor::Mihomo => cmd.arg("-d").arg(home).arg("-f").arg(config),
+        Flavor::SingBox => cmd
+            .arg("--disable-color")
+            .arg("run")
+            .arg("-c")
+            .arg(config)
+            .arg("-D")
+            .arg(home),
+    };
+    quiet(&mut cmd);
+    cmd
+}
+
 impl Kernel {
     pub fn spawn(
         f: Flavor,
         bin: &Path,
         home: &Path,
         config: &Path,
+        p: &RunParams,
+        log: &Path,
+    ) -> Result<Kernel, String> {
+        Self::spawn_with(kernel_command(f, bin, home, config, false), f, p, log)
+    }
+
+    /// 服务（root）起内核：同 `spawn`，只是环境清空、只留 `HOME`
+    pub fn spawn_service(
+        f: Flavor,
+        bin: &Path,
+        home: &Path,
+        config: &Path,
+        p: &RunParams,
+        log: &Path,
+    ) -> Result<Kernel, String> {
+        Self::spawn_with(kernel_command(f, bin, home, config, true), f, p, log)
+    }
+
+    fn spawn_with(
+        mut cmd: Command,
+        f: Flavor,
         p: &RunParams,
         log: &Path,
     ) -> Result<Kernel, String> {
@@ -248,19 +296,8 @@ impl Kernel {
                 .open(log)
                 .map_err(|e| format!("无法写内核日志：{e}"))
         };
-        let mut cmd = Command::new(bin);
-        match f {
-            Flavor::Mihomo => cmd.arg("-d").arg(home).arg("-f").arg(config),
-            Flavor::SingBox => cmd
-                .arg("--disable-color")
-                .arg("run")
-                .arg("-c")
-                .arg(config)
-                .arg("-D")
-                .arg(home),
-        };
         cmd.stdin(Stdio::null()).stdout(logf()?).stderr(logf()?);
-        let child = quiet(&mut cmd)
+        let child = cmd
             .spawn()
             .map_err(|e| format!("无法启动 {}：{e}", f.label()))?;
         let mut k = Kernel {
@@ -552,6 +589,36 @@ mod tests {
         std::fs::write(&bad, r#"{"outbounds":[{"type":"nope"}]}"#).unwrap();
         let e = check(Flavor::SingBox, &b, home, &bad).unwrap_err();
         assert!(!e.contains('\x1b'), "报错里不能带 ANSI 颜色码：{e:?}");
+    }
+
+    /// 服务（root）起内核时不继承自己的环境，只给 HOME（3a 设计 §4.2）
+    #[cfg(unix)]
+    #[test]
+    fn clean_env_leaves_only_home() {
+        use std::os::unix::fs::PermissionsExt;
+        // `/usr/bin/env` 不认内核参数（`-d` 是非法选项），用一个忽略参数的脚本转一手；
+        // sh 自己会补 PWD、SHLVL，过滤掉
+        let d = tempfile::tempdir().unwrap();
+        let sh = d.path().join("env.sh");
+        std::fs::write(&sh, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = d.path().join("home");
+        let cfg = home.join("c");
+        let vars = |clean| {
+            let out = kernel_command(Flavor::Mihomo, &sh, &home, &cfg, clean)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .filter(|l| !["PWD=", "SHLVL=", "_="].iter().any(|p| l.starts_with(p)))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vars(true), [format!("HOME={}", home.display())]);
+        // 对照：不清环境时父进程的变量都在，上面的断言不是因为脚本本来就看不到环境
+        assert!(vars(false).iter().any(|l| l.starts_with("PATH=")));
     }
 
     #[test]
