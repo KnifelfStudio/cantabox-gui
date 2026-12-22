@@ -65,7 +65,7 @@
   - `Kernel::adopt(r: &ProcRef) -> Option<Kernel>`；`Kernel::proc_ref(&self) -> ProcRef`（取自 `pid` 与 `api.port/secret`）
 - Produces（`store.rs`）：
   - `#[derive(Serialize, Deserialize, Clone, Debug)] pub struct ProcRef { pub pid: u32, pub port: u16, pub secret: String }`
-  - `RunInfo` 增加 `#[serde(default)] pub relay: Option<ProcRef>`（旧 `run.json` 仍可读）
+  - `RunInfo` 增加 `#[serde(default)] pub relay: Option<ProcRef>` 与 `#[serde(default)] pub compat: Option<String>`（兼容模式汇总文本，接管后还原界面标记用；旧 `run.json` 仍可读）
   - `Store::singbox_dir() -> PathBuf`（`<dir>/singbox`，建好，同 `mihomo_dir`）；`write_private` 改为 `pub(crate)`
 
 - [ ] **Step 1: 改现有测试使其按新签名编译并保持原断言**（`kernel.rs` 的 `check_rejects_bad_config`、`spawn_reload_stop`、`adopt_after_owner_dropped`，`engine.rs` 里构造 `RunInfo` 的字面量加 `relay: None`）。再加两个新测试（找不到 `sing-box` 时跳过）：
@@ -154,14 +154,14 @@ sing-box 配置（`Relay.singbox_json`）形状：`log.level: "warn"`；`inbound
 2. 写 `mihomo/candidate.yaml`；有中转时写 `singbox/candidate.json`（`store::write_private`，0600）；两个都自检（`Flavor::Mihomo`、`Flavor::SingBox`），任一失败返回 Err，旧状态不动。
 3. 有中转时先 `Kernel::spawn(SingBox, …)` 起新 sing-box（日志 `singbox/singbox.log`，每次启动截断，沿用 mihomo 的 ponytail）。
 4. mihomo 在跑：`reload`；失败就停掉第 3 步新起的 sing-box，返回 Err（旧的 mihomo 与旧 sing-box 继续用）。mihomo 没在跑：`spawn`，失败时停掉新 sing-box，并按 2a 的做法换回上一份可用配置——可用配置现在是**一对** `good.yaml` + `singbox/good.json`（后者可无）：先起 sing-box（如有），再起 mihomo；抽成私有 `start_pair` 供候选和回退共用。
-5. 成功后：停旧 sing-box（若有），`g.relay = 新的或 None`，`g.compat = relay.summary`，把候选升级为 good（无中转时删除 `singbox/good.json`），`persist_run`（含 `relay: g.relay.proc_ref()`）。
+5. 成功后：停旧 sing-box（若有），`g.relay = 新的或 None`，`g.compat = relay.summary`，把候选升级为 good（无中转时删除 `singbox/good.json`），`persist_run`（含 `relay: g.relay.as_ref().map(Kernel::proc_ref)` 与 `compat: g.compat.clone()`）。
 6. `shutdown` 同时停两个内核。
 
 - [ ] **Step 1: 测试（`engine.rs` 的 `mod tests`，沿用 `t()`/`serve()` 夹具；夹具里同时找 mihomo 与 sing-box，任一缺失则跳过；`engine_on` 加 sing-box 参数；新增 `const SUPERSET: &str`：含 `cantabox: 1`、一个 `type: naive` 节点 `{name: 香港 naive, server: 127.0.0.1, port: 1, username: u, password: p}`、一个 `direct` 节点、`PROXY` 组含两者、`rules: [MATCH,PROXY]`；新增测试辅助 `socks_auth(port, user, pass) -> bool`：手写 SOCKS5 握手（`05 01 02` → 期望 `05 02`；再发 `01 ulen user plen pass`，回包第二字节为 `00` 才算成功））**
   - `cantabox_naive_enters_compat_mode`：`add_sub("x", url, "cantabox", None)` 成功；`status().running`，`status().compat == Some("naive ×1")`；mihomo `/proxies` 里 `香港 naive` 存在且 `PROXY.all` 含它；中转端口上 `socks_auth(port, "n0", 中转密码)` 为 true，`socks_auth(port, "n9", 密码)`、`socks_auth(port, "n0", "wrong")` 均为 false（端口、密码从 `inner.relay` 的配置文件读，测试内可直接读 `singbox/candidate.json` 或 good.json）。
   - `cantabox_plain_clash_has_no_relay`：订阅是普通 Clash（`GOOD`）时 `compat == None`，`inner.relay.is_none()`，不需要 sing-box 也能跑（用 `Err` 的 sing-box 路径构造引擎）。
-  - `missing_singbox_keeps_old_config`：先用 `GOOD` 的 mihomo 订阅跑起来，再用 sing-box 路径为 `Err` 的引擎 `add_sub` 一个 SUPERSET 订阅并 `activate`：返回 Err 含 `sing-box`，原内核仍 alive，`settings.active` 仍是第一个订阅，`singbox/` 下没有残留进程（`ps` 里没有以该目录配置启动的 sing-box；可用 `Kernel::adopt` 不到作为判据——没有 `run.json.relay`）。
-  - `singbox_check_failure_keeps_old`：订阅里 naive 节点 `port: 0`（sing-box 自检不过）→ Err，旧配置继续、没有新 sing-box 进程残留。
+  - `missing_singbox_keeps_old_config`：先用 `GOOD` 的 mihomo 订阅跑起来，再用 sing-box 路径为 `Err` 的引擎 `add_sub` 一个 SUPERSET 订阅并 `activate`：返回 Err 含 `sing-box`，原内核仍 alive，`settings.active` 仍是第一个订阅，`inner.relay.is_none()` 且 `store.load_run().unwrap().relay.is_none()`。
+  - `singbox_check_failure_keeps_old`：订阅里 naive 节点 `port: 0`（sing-box 自检不过）→ Err，旧配置继续，`inner.relay.is_none()` 且 `run.json.relay` 为空（自检失败发生在起进程之前）。
   - `relay_swapped_on_update_and_stopped_on_switch`：SUPERSET 跑起来记下旧 sing-box 的 `pid`；`update_sub` 后新 `pid` 不同、旧的 `api.alive()` 为 false、mihomo `pid` 不变；再 `activate` 一个普通 mihomo 订阅：`inner.relay.is_none()`、`compat == None`、`singbox/good.json` 不存在、之前的 sing-box 已停。
   - `wrong_superset_version_does_not_overwrite`：`update_sub` 时服务端返回 `cantabox: 2` 的内容：Err 含“请升级客户端”，`store.read_body` 仍是更新前内容。
   - `unknown_kind_rejected`：`add_sub(…, "singbox", …)` 当前返回 Err（2b-B 才开）。
@@ -185,10 +185,10 @@ sing-box 配置（`Relay.singbox_json`）形状：`log.level: "warn"`；`inbound
 - `// ponytail:` 注释：sing-box 退出只做 60 秒一次的重试，没有指数退避（设计 §6 写“按退避重启”，与 mihomo 的看护同一处升级）。
 
 - [ ] **Step 1: 测试**
-  - `adopts_both_kernels_after_tray_killed`：仿 `adopts_running_kernel_after_tray_killed`：SUPERSET 跑起来记下两个 pid，另起一个 `Engine` 调 `start()`，两个 pid 都不变，`status().compat` 仍是 `Some(..)`（接管后 `compat` 要还原：从 `good.json` 重新数中转用户数没有意义，所以在 `RunInfo` 里不存 summary——改为接管后调用一次 `relay::split` 对 `good.yaml` 无法还原时，**把 `compat` 的文本也存进 `RunInfo.compat: Option<String>`（`#[serde(default)]`）**，接管时读回）。
+  - `adopts_both_kernels_after_tray_killed`：仿 `adopts_running_kernel_after_tray_killed`：SUPERSET 跑起来记下两个 pid，另起一个 `Engine` 调 `start()`，两个 pid 都不变，`status().compat` 仍是 `Some("naive ×1")`（接管时从 `RunInfo.compat` 读回）。
   - `relay_dead_at_start_is_not_adopted`：SUPERSET 跑起来，停掉 sing-box（`inner.relay.as_mut().unwrap().stop()`），再起新 `Engine` `start()`：旧 mihomo 的 `api.alive()` 为 false（已被停），新 `Engine` 里 mihomo 与 sing-box 都 alive 且 pid 与之前不同。
   - `tick_restarts_dead_relay_only`：SUPERSET 跑起来，记 mihomo pid 与 sing-box pid；停 sing-box；`tick()` 后 mihomo pid 不变，sing-box pid 变了且 alive，`socks_auth` 用新配置的端口与密码为 true。
-  - `tick_backs_off_after_relay_restart_failure`：停 sing-box 后把 `singbox` 路径改成 `Err`（用另一个 sing-box 路径为 `Err` 的 `Engine` 接管同一个 `run.json` 不好构造——改为直接把 `inner` 里的 `retry_apply_at` 观察）：构造 sing-box 路径 `Err` 的引擎对一个已有 `relay` 的状态 `tick()` 两次，第二次不再调用 `apply`（用 `Status.error` 文案不变与 `retry_apply_at.is_some()` 断言）。
+  - `tick_backs_off_after_relay_restart_failure`：SUPERSET 跑起来后停掉 sing-box，并把订阅正文改成 naive 节点 `port: 0`（sing-box 自检不过）；`tick()` 一次：`status().error.is_some()`，mihomo 仍在跑；再把正文改回合法内容并立刻 `tick()`：sing-box 仍未恢复（60 秒退避内不重试）。
   - `shutdown_stops_both_and_clears_run`：`shutdown()` 后两个 `api.alive()` 都为 false，`store.load_run().is_none()`。
 - [ ] **Step 2: 运行确认失败** `cargo test engine::` 预期失败。
 - [ ] **Step 3: 实现**；`RunInfo` 加 `#[serde(default)] pub compat: Option<String>`（`store.rs`），`Engine::start` 接管时填回 `g.compat`。
