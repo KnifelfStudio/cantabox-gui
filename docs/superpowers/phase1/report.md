@@ -73,11 +73,11 @@
 | `loop-rule` | PASS | 规则模式 + `PROCESS-NAME,sing-box,DIRECT`：出口 203.0.113.1 = 服务器，mihomo 连接表里没有发往服务器的连接 |
 | `loop-global` | PASS | 全局模式、不带 PROCESS-NAME 规则：同上。说明仅靠 sing-box 的 `auto_detect_interface` 就足以避免回环（§6 第 1 点成立），PROCESS-NAME 兜底不是必须的，可保留 |
 | `tun-dns-system` | PASS | TUN + fake-ip，sing-box 不配显式 DNS，**naive 照样连得上**。所以 §6 第 3 点对 naive 出站没有复现（naive 内置 Chromium 网络栈，域名可能是它自己解析的）；snell 出站由 sing-box 自己解析，没测。结论：中转配置仍写显式 DNS（成本低，且覆盖 snell/其他由 sing-box 解析的出站），但不再把它当成"没有就连不上"的硬依赖 |
-| `udp-on`（mihomo `udp: true` + naive `udp_over_tcp`） | PASS | `dig @223.5.5.5` 有应答，日志里该 UDP 流 `using GLOBAL` 经 sing-box 出去，物理网卡上没有直连包。UDP-over-TCP 可用（需要服务端是 sing-box，本服务器满足） |
-| `udp-off-rule`（旧设计：mihomo 节点 `udp: false`，规则模式） | **FAIL：真实 IP 泄漏** | dig 有应答，且物理网卡 `en1` 上抓到发往 223.5.5.5 的 UDP，即 mihomo 在规则模式下跳过不支持 UDP 的节点、落到 DIRECT。§2 的"失败"条件被触发，**这个设计不能用** |
-| `udp-off`（旧设计，全局模式） | FAIL（行为异常） | dig 有应答但物理网卡没抓到包，来路没查清（当时日志被后一个 case 覆盖）。旧设计本来就已否决，不再追查 |
+| `udp-off-rule`（旧设计：mihomo 节点 `udp: false`，规则模式） | **FAIL：真实 IP 泄漏** | 物理网卡 `en1` 上抓到发往 223.5.5.5 的 UDP，即 mihomo 在规则模式下跳过不支持 UDP 的节点、落到 DIRECT。§2 的"失败"条件被触发，**这个设计不能用** |
+| `udp-off`、`udp-off-rule`（新设计：mihomo `udp: true`，sing-box 不开 UoT） | **不泄漏**；"应答"判断待重跑 | 两种模式下日志都显示该 UDP 流到了 sing-box 并被拒：`router: UDP is not supported by outbound: n3`，物理网卡上 0 个发往 223.5.5.5 的包（抓包器确实在收包：4377、172 个）。脚本当时把 macOS `dig` 超时时打印的提示行（退出码 9）误判成"有应答"，所以 case 被判 FAIL，实为脚本错误，已改成看退出码 |
+| `udp-on` | **待重跑** | 之前的 PASS 同样用了错误的应答判断，不作数；日志里只能确认该 UDP 流经 sing-box，无直连包 |
 
-**设计结论**：mihomo 侧的中转节点**一律写 `udp: true`**，让 UDP 一律送到 sing-box；naive 没开 `udp-over-tcp` 时由 sing-box 拒绝（`router: UDP is not supported by outbound`，全局模式下已有 118 条这样的日志为证），应用拿到的是失败而不是直连。§6 第 2 点与 §6 工作方式里的"`udp: false`"据此改写。**还需重跑验证新设计**：`sudo ./run.py udp-off` 与 `sudo ./run.py udp-off-rule`（脚本已改成 mihomo 侧 `udp: true`、sing-box 不开 UoT，期望无应答且不泄漏；日志按 case 命名）。
+**设计结论**：mihomo 侧的中转节点**一律写 `udp: true`**，让 UDP 一律送到 sing-box；naive 没开 `udp-over-tcp` 时由 sing-box 拒绝（`router: UDP is not supported by outbound`，全局模式下已有 118 条这样的日志为证），应用拿到的是失败而不是直连。§6 第 2 点与 §6 工作方式里的"`udp: false`"据此改写。**还需重跑**（应答判断已修）：`sudo ./run.py udp-on`、`udp-off`、`udp-off-rule`。
 
 顺带的证据：`tun-dns-system` 那次 sing-box 日志里有 118 条 `router: UDP is not supported by outbound: n3`，即全局模式下 mihomo 即使写了 `udp: false` 也把应用的 UDP 送到了中转节点，是 sing-box 拒掉的。也就是说"naive 出站不开 UDP-over-TCP 时 UDP 在 sing-box 这一层失败"成立，全局模式失败时是关闭的、不会直连。规则模式（`udp-off-rule`）仍要验证。
 

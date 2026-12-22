@@ -173,7 +173,9 @@ def udp_probe(iface):
     dump.wait(5)
     if dig.returncode == 1 and "Invalid option" in dig.stdout + dig.stderr:
         raise SystemExit(f"FAIL dig 参数错误：{dig.stdout}{dig.stderr}")
-    return bool(dig.stdout.strip()), PROBE in log.read_text()
+    # macOS dig 超时时在 stdout 打印提示、退出码 9，不能用"stdout 非空"判断有应答
+    answered = dig.returncode == 0 and any(l and not l.startswith(";") for l in dig.stdout.splitlines())
+    return answered, PROBE in log.read_text()
 
 
 def tun_case(case):
