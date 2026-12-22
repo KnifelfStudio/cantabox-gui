@@ -254,6 +254,14 @@ mod tests {
         assert!(a.is_some());
         assert!(acquire_lock(d.path()).unwrap().is_none());
         drop(a);
-        assert!(acquire_lock(d.path()).unwrap().is_some());
+        // 并行的测试在 fork 子进程时会短暂继承这个文件描述符（exec 前锁仍被持有），所以给一点重试时间
+        let reacquired = (0..50).any(|_| {
+            let ok = acquire_lock(d.path()).unwrap().is_some();
+            if !ok {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            ok
+        });
+        assert!(reacquired);
     }
 }
