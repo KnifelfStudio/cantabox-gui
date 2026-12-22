@@ -5,6 +5,7 @@ mod engine;
 mod kernel;
 mod macos;
 mod store;
+mod sysproxy;
 mod subscription;
 mod tray;
 mod ui;

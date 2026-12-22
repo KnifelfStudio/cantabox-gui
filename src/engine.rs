@@ -47,6 +47,11 @@ fn now() -> u64 {
 }
 
 impl Engine {
+    pub fn new(store: Store) -> Arc<Engine> {
+        let bin = kernel::find_binary(&store);
+        Self::with(store, bin, Box::new(crate::sysproxy::set))
+    }
+
     pub fn with(store: Store, bin: Result<PathBuf, String>, proxy: ProxyFn) -> Arc<Engine> {
         let inner = Inner { kernel: None, params: None, error: None, proxy_applied: false, tick_at: (Instant::now(), SystemTime::now()), retry_update_at: None, retry_apply_at: None };
         Arc::new(Engine { store, bin, proxy, version: OnceLock::new(), inner: Mutex::new(inner) })
