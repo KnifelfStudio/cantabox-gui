@@ -11,13 +11,15 @@
 
 ## 已验证（macOS）
 
-- `cargo test`：76 个通过，另有 1 个 `#[ignore]`；`cargo clippy --all-targets` 无警告；`cargo fmt --check` 通过。需要内核的测试找不到二进制就跳过。
+- `cargo test`：79 个通过，另有 1 个 `#[ignore]`；`cargo clippy --all-targets` 无警告；`cargo fmt --check` 通过。需要内核的测试找不到二进制就跳过。
 - 单测覆盖：中转表每一行、naive/snell 字段对应、`udp: true`、`dialer-proxy` 报错、DNS 选择、版本检查；引擎里 sing-box 缺失/自检失败时旧配置继续、中转端口上正确用户名通过而未知用户名与错误密码被拒、更新时换 sing-box 而 mihomo 不重启、切到普通订阅后 sing-box 停掉、托盘被杀后双接管、中转已死时不接管、看护只重起中转、`shutdown` 停两个、`good.json` 0600、`Status` 不含中转密码、窗口拿不到本地路径。
 - 真实服务器端到端（发布版，隔离 HOME，本地文件订阅，`local.env` 里的 naive 与 snell 服务器）：
   - 状态汇总为 `naive ×1`（snell 服务器是 v6，带 `userkey` 留在 mihomo，符合表）；
   - 选 naive 节点（经 sing-box 中转）与选 snell 节点（经 mihomo），经 `127.0.0.1` 的混合端口取到的出口 IP 都等于对应服务器 IP；
   - `kill -9` 托盘后重启：mihomo 与 sing-box 的 pid 都不变；`kill -9` sing-box 后约 10 秒内被拉起（pid 变了），mihomo pid 不变，两个节点再次连通。
 - 内存（`scripts/measure.sh`，footprint，发布版，托盘带着两个内核运行）：托盘 14 MB，开窗 30 秒后窗口进程 36 MB，关窗 30 秒后托盘 13 MB。2a 为 14 / 43 / 14。
+
+- 最终审查（整分支）发现两处并已修复、各有先红后绿的测试：内核没在跑时“换回上一份能用的配置”从未成功（用新生成的控制端口/密钥去起写死了旧值的 `good.yaml`，2a 的同一处逻辑也有此问题）；接管来的内核死后 `stop()` 仍按 pid 发信号，pid 被复用时可能误杀别的进程。
 
 ## 未验证
 
@@ -39,3 +41,12 @@
 - sing-box 与 mihomo 没起来时都是 60 秒重试一次，没有指数退避（设计 §6 写“按退避重启”）。
 - `Relay.count` 目前只有测试读。
 - 非 TUN 下不加 `PROCESS-NAME,sing-box,DIRECT` 兜底规则，第三阶段开 TUN 时再加。
+
+## 审查遗留的小问题（未处理）
+
+- 后台中转重启失败时，窗口仍显示“内核运行中 · 兼容模式”，错误只在内核没在跑时显示。
+- sing-box 的 `check`/`run` 输出带 ANSI 颜色码，会进入窗口错误文案与 `singbox.log`（加 `--disable-color`）。
+- 缺“无密码”这一条中转鉴权测试（手工验证过）。
+- `free_port` 先绑再放，存在端口竞态；失败只是一次 apply 报错、60 秒后重试。
+- 托盘恰在“起了新 sing-box”与“写 `run.json`”之间被杀，新 sing-box 会成为孤儿。
+- 每次 apply（含每 24 小时的自动更新）都会换掉 sing-box，长连接会断；内容不变时可以保留旧的。
