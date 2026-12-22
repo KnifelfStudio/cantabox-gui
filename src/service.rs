@@ -354,8 +354,6 @@ pub fn serve(o: Opts) -> io::Result<()> {
 }
 
 /// `service` 子命令：起服务后永久阻塞。服务退出时 launchd 会连内核一起清掉
-// 任务 6 接线
-#[allow(dead_code)]
 pub fn run(o: Opts) -> io::Result<()> {
     serve(o)?;
     loop {
