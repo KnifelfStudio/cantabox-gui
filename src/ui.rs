@@ -13,6 +13,10 @@ fn curve_path(points: &[f32]) -> String {
 
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
 pub fn run() -> Result<(), Box<dyn Error>> {
+    // 软件渲染比 femtovg 省约 70 MB（见 docs/superpowers/phase1/report.md）；SLINT_BACKEND 可覆盖
+    if std::env::var_os("SLINT_BACKEND").is_none() {
+        slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
+    }
     let w = crate::MainWindow::new()?;
     let mut points = vec![50.0f32; 120];
     let mut seed = 12345u32;
