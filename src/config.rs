@@ -218,18 +218,23 @@ pub fn build_singbox(
                 tun
             ]),
         );
-        // 绑物理网卡出站，sing-box 自己的流量才不会回环进 TUN（phase1 报告）
-        let route = out.entry("route").or_insert_with(|| json!({}));
-        if let Some(r) = route.as_object_mut() {
-            r.insert("auto_detect_interface".into(), true.into());
-            // 没有它，进 TUN 的 DNS 查询没人接。
-            // ponytail: `protocol: dns` 要前面有 sniff 才匹配；订阅没写 sniff 时这条可能不生效，
-            // 要换 `{"port":53}` 或补 sniff 规则就在真实订阅上验过再改（设计 §4.4 [验]）
-            if let Some(rules) = r.entry("rules").or_insert_with(|| json!([])).as_array_mut()
-                && !rules.iter().any(|x| x["action"] == "hijack-dns")
-            {
-                rules.insert(0, json!({"protocol": "dns", "action": "hijack-dns"}));
-            }
+        // 绑物理网卡出站，sing-box 自己的流量才不会回环进 TUN（phase1 报告）。
+        // 订阅可能把 `route`/`rules` 写成 `null` 等非预期形状（Go 的空切片），sing-box 自检照样放行，
+        // 所以形状不对就整个换掉，保证这两项一定写进去，不能“跳过”
+        let route = out.entry("route").or_insert(J::Null);
+        if !route.is_object() {
+            *route = json!({});
+        }
+        route["auto_detect_interface"] = true.into();
+        if !route["rules"].is_array() {
+            route["rules"] = json!([]);
+        }
+        let rules = route["rules"].as_array_mut().expect("上面已保证是数组");
+        // 没有劫持规则，进 TUN 的 DNS 查询没人接。
+        // ponytail: `protocol: dns` 要前面有 sniff 才匹配；订阅没写 sniff 时这条可能不生效，
+        // 要换 `{"port":53}` 或补 sniff 规则就在真实订阅上验过再改（设计 §4.4 [验]）
+        if !rules.iter().any(|x| x["action"] == "hijack-dns") {
+            rules.insert(0, json!({"protocol": "dns", "action": "hijack-dns"}));
         }
     } else {
         let tag = tag_of(&["mixed", "http", "socks", "tun"]).unwrap_or("mixed-in");
@@ -761,6 +766,34 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// Go 生成的配置常把空切片序列化成 `null`，sing-box 也接受；订阅是不可信内容，
+    /// 无论 `route`/`rules` 是什么形状，开 TUN 就必须有 `auto_detect_interface` 与劫持规则（否则可能回环）
+    #[test]
+    fn singbox_tun_route_shapes_never_skip_flags() {
+        for route in [
+            r#""route": null,"#,
+            r#""route": "x","#,
+            r#""route": [],"#,
+            r#""route": {"rules": null},"#,
+            r#""route": {"rules": {}},"#,
+            r#""route": {"rules": "x"},"#,
+            r#""route": {"rules": [], "auto_detect_interface": false},"#,
+            r#""route": {"final": "d"},"#,
+            "",
+        ] {
+            let out = sb_tun(&format!(r#"{{{route} "outbounds": []}}"#));
+            assert_eq!(out["route"]["auto_detect_interface"], true, "{route}");
+            assert_eq!(
+                out["route"]["rules"],
+                json!([{"protocol": "dns", "action": "hijack-dns"}]),
+                "{route}"
+            );
+        }
+        // 合法形状里的其他字段不丢
+        let out = sb_tun(r#"{"route": {"final": "d", "rules": null}, "outbounds": []}"#);
+        assert_eq!(out["route"]["final"], "d");
     }
 
     #[test]
