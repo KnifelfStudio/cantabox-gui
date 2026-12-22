@@ -102,6 +102,28 @@ struct View {
     groups: Vec<GroupData>,
 }
 
+fn status_text(st: &crate::engine::Status) -> String {
+    match (st.running, &st.error) {
+        (true, _) => {
+            let compat = st
+                .compat
+                .as_ref()
+                .map_or(String::new(), |c| format!(" · 兼容模式（{c}）"));
+            format!("内核运行中 · 混合端口 {}{compat}", st.mixed_port)
+        }
+        (false, Some(e)) => format!("内核未运行：{e}"),
+        (false, None) => "内核未运行".into(),
+    }
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    if kind == "cantabox" {
+        "CantaBox"
+    } else {
+        "mihomo"
+    }
+}
+
 fn load(l: &Link) -> Result<View, String> {
     let Resp::Status(st) = l.call(Req::Status)? else {
         return Err("托盘返回了意外的内容".into());
@@ -123,17 +145,14 @@ fn load(l: &Link) -> Result<View, String> {
         .unwrap_or_default(),
         _ => vec![],
     };
-    let status = match (st.running, &st.error) {
-        (true, _) => format!("内核运行中 · 混合端口 {}", st.mixed_port),
-        (false, Some(e)) => format!("内核未运行：{e}"),
-        (false, None) => "内核未运行".into(),
-    };
+    let status = status_text(&st);
     let subs: Vec<crate::SubRow> = subs
         .into_iter()
         .map(|m| crate::SubRow {
             active: st.active.as_deref() == Some(&m.id),
             usage: format_usage(m.used, m.total, m.expire).into(),
             host: m.url.into(),
+            kind: kind_label(&m.kind).into(),
             name: m.name.into(),
             id: m.id.into(),
         })
@@ -141,7 +160,7 @@ fn load(l: &Link) -> Result<View, String> {
     let key = format!(
         "{status}|{}|{}",
         subs.iter()
-            .map(|r| format!("{}{}{}{}", r.id, r.name, r.usage, r.active))
+            .map(|r| format!("{}{}{}{}{}", r.id, r.name, r.usage, r.active, r.kind))
             .collect::<String>(),
         groups
             .iter()
@@ -234,9 +253,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     hook!(
         on_add_sub,
-        |n, u| Req::AddSub {
+        |n, u, k| Req::AddSub {
             name: n.to_string(),
             url: u.to_string(),
+            kind: if k == "CantaBox" {
+                "cantabox"
+            } else {
+                "mihomo"
+            }
+            .into(),
             ua: None
         },
         "已添加订阅"
@@ -295,6 +320,24 @@ mod tests {
             ("b", vec!["a".to_string(), "b".to_string()])
         );
         assert!(proxy_groups(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn status_text_shows_compat() {
+        let mut st = crate::engine::Status {
+            running: true,
+            error: None,
+            controller: String::new(),
+            secret: String::new(),
+            mode: "rule".into(),
+            system_proxy: false,
+            active: None,
+            mixed_port: 7890,
+            compat: Some("naive ×1".into()),
+        };
+        assert!(status_text(&st).contains("兼容模式（naive ×1）"));
+        st.compat = None;
+        assert!(!status_text(&st).contains("兼容模式"));
     }
 
     #[test]

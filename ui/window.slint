@@ -1,6 +1,6 @@
 import { TabWidget, Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
 
-export struct SubRow { id: string, name: string, host: string, usage: string, active: bool }
+export struct SubRow { id: string, name: string, host: string, kind: string, usage: string, active: bool }
 export struct GroupRow { name: string, now: string, all: [string] }
 
 export component MainWindow inherits Window {
@@ -11,7 +11,7 @@ export component MainWindow inherits Window {
     in property <[GroupRow]> groups;
     in property <string> status;
     in property <string> message;
-    callback add-sub(string, string);
+    callback add-sub(string, string, string);
     callback update-sub(string);
     callback activate-sub(string);
     callback remove-sub(string);
@@ -29,8 +29,9 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         name := LineEdit { placeholder-text: "名称（可空）"; horizontal-stretch: 1; }
-                        url := LineEdit { placeholder-text: "订阅地址"; horizontal-stretch: 3; }
-                        Button { text: "添加"; clicked => { root.add-sub(name.text, url.text); } }
+                        url := LineEdit { placeholder-text: "订阅地址或本地文件路径"; horizontal-stretch: 3; }
+                        kind := ComboBox { model: ["mihomo", "CantaBox"]; current-value: "mihomo"; }
+                        Button { text: "添加"; clicked => { root.add-sub(name.text, url.text, kind.current-value); } }
                     }
                     ListView {
                         for s in root.subs: Rectangle {
@@ -42,7 +43,7 @@ export component MainWindow inherits Window {
                                     horizontal-stretch: 1;
                                     alignment: center;
                                     Text { text: (s.active ? "● " : "") + s.name; font-weight: 600; overflow: elide; }
-                                    Text { text: s.host + (s.usage != "" ? " · " + s.usage : ""); font-size: 11px; color: #888; overflow: elide; }
+                                    Text { text: s.kind + " · " + s.host + (s.usage != "" ? " · " + s.usage : ""); font-size: 11px; color: #888; overflow: elide; }
                                 }
                                 Button { text: "更新"; clicked => { root.update-sub(s.id); } }
                                 Button { text: "设为当前"; enabled: !s.active; clicked => { root.activate-sub(s.id); } }

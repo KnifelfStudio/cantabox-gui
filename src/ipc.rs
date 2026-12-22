@@ -17,6 +17,8 @@ pub enum Req {
     AddSub {
         name: String,
         url: String,
+        /// "mihomo" | "cantabox"
+        kind: String,
         ua: Option<String>,
     },
     UpdateSub(String),
@@ -69,8 +71,13 @@ fn handle(e: &Engine, req: Req) -> Resp {
                 })
                 .collect(),
         ),
-        Req::AddSub { name, url, ua } => e
-            .add_sub(&name, &url, "mihomo", ua)
+        Req::AddSub {
+            name,
+            url,
+            kind,
+            ua,
+        } => e
+            .add_sub(&name, &url, &kind, ua)
             .map_or_else(Resp::Err, Resp::Id),
         Req::UpdateSub(id) => unit(e.update_sub(&id)),
         Req::Activate(id) => unit(e.activate(&id)),
@@ -181,6 +188,34 @@ mod tests {
         let text = serde_json::to_string(&r).unwrap();
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("h.example.com"));
+    }
+
+    #[test]
+    fn add_sub_passes_kind() {
+        let (d, _s, _e, token) = setup();
+        let req = Req::AddSub {
+            name: "n".into(),
+            url: "http://127.0.0.1:1/x".into(),
+            kind: "singbox".into(),
+            ua: None,
+        };
+        match call(d.path(), &token, &req).unwrap() {
+            Resp::Err(e) => assert!(e.contains("未知订阅类型"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn subs_hide_local_path() {
+        let (d, store, _e, token) = setup();
+        let m: SubMeta = serde_json::from_str(
+            r#"{"id":"l1","name":"n","url":"/Users/someone/secret/sub.yaml","kind":"cantabox"}"#,
+        )
+        .unwrap();
+        store.save_sub(&m, Some("proxies: []")).unwrap();
+        let text = serde_json::to_string(&call(d.path(), &token, &Req::Subs).unwrap()).unwrap();
+        assert!(!text.contains("someone"), "{text}");
+        assert!(text.contains("本地文件"), "{text}");
     }
 
     #[test]
