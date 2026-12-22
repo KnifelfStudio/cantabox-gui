@@ -4,19 +4,19 @@
 
 ## 结论
 
-**第一阶段完成了一部分，剩下的需要你动手（见"待办"）。已有结论：**
+**第一阶段大部分完成，剩下的需要你动手（见"待办"）。已有结论：**
 
 - **Slint 可以继续用（macOS 上）**：关窗后托盘进程 14 MB（目标 ≤ 50），开窗后窗口进程 38 MB（目标 ≤ 150）；用软件渲染，GPU 渲染要 108 MB。
 - 托盘 + 窗口双进程、单实例、关窗即退出、窗口被杀后能重开、macOS 托盘不占 Dock 都已实现并实测。
 - 兼容模式的链路本身是通的：sing-box 本地 socks + 用户名选出站 → naive / snell（按 §4 映射成 `version: 4`）都能连上真实服务器，错误密码和无认证被拒；mihomo 对 snell v5 + `userkey` 确实报错，与 §6 表一致。
-- 没有被推翻的设计假设。
+- §6 第 1 点（回环）、Snell v6、naive 的鉴权都已用真实服务器验证；第 3 点（fake-ip 下的 DNS）对 naive 没有复现；第 2 点（UDP）待重跑。
 
 **待办（已按此更新 §2、§6，其余设计不变）**
 
 1. TUN 相关三点（回环、UDP 不泄漏、fake-ip 下的 DNS）：需要你退出 Clash Verge 后运行 `sudo spikes/relay/run.py <case>`，六个 case 见 §4。
 2. Snell v6：现有服务器是 v5，需要一个 v6 服务器。
 3. 拼音输入法与粘贴：需要人手在窗口输入框里试（§3 清单）。
-4. Windows、Linux 的内存与中文显示。
+3. Windows、Linux 的内存与中文显示。
 
 ## 1. 内存（macOS，footprint，单位 MB）
 
@@ -66,16 +66,17 @@
 
 发现：本机默认出口网卡是 **en1** 不是 en0（`PHYS_IFACE` 已改；实现里不能写死网卡名，sing-box 的 `auto_detect_interface` 已经自己处理）。
 
-**未跑：需要 sudo 且要先退出 Clash Verge（它的 TUN 在运行，会冲突）**
+**TUN 类（你在 2026-12-22 自己跑的，Clash Verge 已退出）**
 
-| case | 要验证的 | 通过条件 |
+| case | 结果 | 说明 |
 |---|---|---|
-| `loop-rule` | §6 第 1 点：规则模式 + `PROCESS-NAME,sing-box,DIRECT` | 出口 = 服务器 IP；没有发往服务器、链路经过 n3 的连接 |
-| `loop-global` | §6 第 1 点：全局模式不看规则，只靠 `auto_detect_interface` | 同上 |
-| `udp-off`、`udp-off-rule` | §6 第 2 点：节点 `udp: false` 时 UDP 必须失败而不是直连；全局模式与规则模式各测一次（审查指出：mihomo 在规则模式下遇到不支持 UDP 的节点可能跳过该规则、落到 DIRECT，全局模式不会）。若 `udp-off-rule` 泄漏，设计改为：mihomo 侧中转节点一律写 `udp: true`，由 sing-box 的 naive 出站（无 UDP-over-TCP）让 UDP 失败，即失败时不通而不是直连 | `dig @8.8.8.8` 无应答，物理网卡上抓不到发往 8.8.8.8:53 的 UDP |
-| `udp-on` | `udp: true` + naive `udp_over_tcp` | `dig` 有应答，物理网卡上抓不到 |
-| `tun-dns-system` | §6 第 3 点：TUN + fake-ip，sing-box 不配显式 DNS | 记录通/不通；不通则印证该点 |
+| `loop-rule` | PASS | 规则模式 + `PROCESS-NAME,sing-box,DIRECT`：出口 203.0.113.1 = 服务器，mihomo 连接表里没有发往服务器的连接 |
+| `loop-global` | PASS | 全局模式、不带 PROCESS-NAME 规则：同上。说明仅靠 sing-box 的 `auto_detect_interface` 就足以避免回环（§6 第 1 点成立），PROCESS-NAME 兜底不是必须的，可保留 |
+| `tun-dns-system` | PASS | TUN + fake-ip，sing-box 不配显式 DNS，**naive 照样连得上**。所以 §6 第 3 点对 naive 出站没有复现（naive 内置 Chromium 网络栈，域名可能是它自己解析的）；snell 出站由 sing-box 自己解析，没测。结论：中转配置仍写显式 DNS（成本低，且覆盖 snell/其他由 sing-box 解析的出站），但不再把它当成"没有就连不上"的硬依赖 |
+| `udp-off` / `udp-off-rule` / `udp-on` | 无结论 | 抓包对照没过：脚本一开始用的探测目标 8.8.8.8 在直连下既无应答、`en1` 上也没抓到包，对照失败即中止。已改为探测 223.5.5.5（国内直连能通），网卡取"到该地址的路由出口"，并在开始时打印出来；`udp-on` 的 naive 选项改写成 `{"enabled": true}`（文档里是对象，之前的布尔值不是文档写法）。**需要重跑** |
 
-运行：退出 Clash Verge 后，在仓库里 `cd spikes/relay && sudo ./run.py loop-rule`（其余同理）。脚本约 20 秒后自动恢复网络；万一中断，`sudo pkill -f spikes/relay/bin/` 可同时停掉脚本启动的 mihomo 和 sing-box（不会动 Clash Verge）；之后 `run/` 目录属主若变成 root，`sudo chown -R $USER spikes/relay/run`。
+顺带的证据：`tun-dns-system` 那次 sing-box 日志里有 118 条 `router: UDP is not supported by outbound: n3`，即全局模式下 mihomo 即使写了 `udp: false` 也把应用的 UDP 送到了中转节点，是 sing-box 拒掉的。也就是说"naive 出站不开 UDP-over-TCP 时 UDP 在 sing-box 这一层失败"成立，全局模式失败时是关闭的、不会直连。规则模式（`udp-off-rule`）仍要验证。
 
-**Snell v6**：你给的 Snell 服务器是 `version=5`，所以 v6（`userkey` 在 mihomo 里能否实际连接）**未验证**，§6 表里那一行保持 [验]。
+发现：你的网络直连访问 api.ipify.org 不通（基线 IP 为空），所以脚本以"出口 == 服务器 IP"判定，不依赖基线。
+
+**Snell v6（2026-12-22，新服务器 `version=6`）**：`snell-mihomo` PASS —— mihomo 1.19.35 直接连 snell v6 + `userkey`，出口 203.0.113.1 = 服务器。§6 表里"snell 版本 6 带 `userkey` → mihomo"成立，不必转给 sing-box。（注：测试时 Clash Verge 的 TUN 开着，mihomo 到服务器的那条连接可能经过 Verge；出口 IP 与服务器一致，所以不影响结论。）

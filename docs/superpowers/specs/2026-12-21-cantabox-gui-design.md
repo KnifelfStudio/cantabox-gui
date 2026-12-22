@@ -140,7 +140,7 @@ proxies:
 |---|---|---|
 | `naive` | sing-box | mihomo 1.19.35 报 `unsupport proxy type: naive` |
 | `snell` 带 `userkey`，版本 4 或 5 | sing-box（都写成出站版本 4） | mihomo 报 `userkey is only supported on version 6`；版本 5 的映射与面板现有代码一致 |
-| `snell` 版本 6 带 `userkey` | mihomo | 配置检查通过，**实际连接 [验]**（2026-12-22 手头只有 v5 服务器，未验证）；连不上就把这一行改成交给 sing-box |
+| `snell` 版本 6 带 `userkey` | mihomo | 配置检查通过，实际连接已验证（2026-12-22，真实 v6 服务器经 mihomo 1.19.35 连通） |
 | 其他 | mihomo | 自检失败就按原文报错，不自动转交 |
 
 **工作方式**：表里命中任意一个节点，就同时启动两个内核。**[定]** mihomo 始终是主内核，负责分流、TUN 和 DNS；sing-box 只做本地中转。
@@ -159,9 +159,9 @@ proxies:
 
 **必须验证的三点 [验]**
 
-1. **回环**：mihomo 开着 TUN 时，sing-box 发往服务器的流量不能又被 TUN 抓回来。主要手段是 sing-box 的 `auto_detect_interface`（出站绑定物理网卡）。另在 mihomo 规则最前面加 `PROCESS-NAME,sing-box,DIRECT` 兜底，但全局模式不看规则，不能只靠它。
+1. **回环**：mihomo 开着 TUN 时，sing-box 发往服务器的流量不能又被 TUN 抓回来。主要手段是 sing-box 的 `auto_detect_interface`（出站绑定物理网卡）。另在 mihomo 规则最前面加 `PROCESS-NAME,sing-box,DIRECT` 兜底，但全局模式不看规则，不能只靠它。**已验证**（2026-12-22，macOS）：规则模式与全局模式下，只靠 `auto_detect_interface` 就没有回环。
 2. **UDP**：naive 默认不转发 UDP，对应的 socks5 节点写 `udp: false`；开了 `udp-over-tcp` 的写 `udp: true`。要确认前一种情况下 UDP 是失败而不是直连，否则会暴露真实 IP。
-3. **域名解析**：开 TUN 且用 fake-ip 时（CantaBox 的 Clash 订阅就是），sing-box 如果用系统 DNS 解析服务器域名，会拿到 mihomo 的假地址，再绑到物理网卡就连不上。所以中转配置要显式指定 DNS 服务器（取配置里 `proxy-server-nameserver`、`default-nameserver` 中第一个 IP 形式的，都没有就用 `223.5.5.5`），并设为 `route.default_domain_resolver`，查询同样走物理网卡。
+3. **域名解析**：开 TUN 且用 fake-ip 时（CantaBox 的 Clash 订阅就是），sing-box 如果用系统 DNS 解析服务器域名，会拿到 mihomo 的假地址，再绑到物理网卡就连不上。所以中转配置要显式指定 DNS 服务器（取配置里 `proxy-server-nameserver`、`default-nameserver` 中第一个 IP 形式的，都没有就用 `223.5.5.5`），并设为 `route.default_domain_resolver`，查询同样走物理网卡。**实测**（2026-12-22，macOS）：naive 出站在没有显式 DNS 时也连得上（它内置的网络栈自己解析），所以这条对 naive 没有复现；对由 sing-box 解析域名的出站（如 snell）未测，保留显式 DNS。
 
 **内核看护**：定时器发现时间跳变（说明系统刚唤醒）或进程退出时，检查控制接口是否响应，不响应就重启内核。
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """兼容模式验证（设计文档 §6 三点 + Snell）。用法: run.py <case>；TUN 类需 sudo 且先退出 Clash Verge。
-case: relay-ok relay-auth dns-system dns-explicit snell snell-mihomo-v5   （不需要 root）
+case: relay-ok relay-auth dns-system dns-explicit snell snell-mihomo snell-mihomo-v5   （不需要 root）
       loop-rule loop-global udp-off udp-off-rule udp-on tun-dns-system                （需要 sudo，会接管本机网络约 20 秒）
 """
 import json, os, pathlib, secrets, signal, socket, subprocess, sys, time, urllib.request
@@ -87,7 +87,7 @@ def naive_out(udp_over_tcp=False):
          "username": ENV["NAIVE_USER"], "password": ENV["NAIVE_PASS"],
          "tls": {"enabled": True, "server_name": ENV["NAIVE_HOST"]}}
     if udp_over_tcp:
-        o["udp_over_tcp"] = True
+        o["udp_over_tcp"] = {"enabled": True}
     return o
 
 
@@ -148,20 +148,28 @@ def api(ctl, secret, path, method="GET", body=None):
         return json.loads(d) if d else None
 
 
-def udp_probe():
-    """向 8.8.8.8:53 发一次 UDP 查询，同时在物理网卡上抓包。返回 (有应答, 物理网卡上抓到了包)。"""
+PROBE = "223.5.5.5"  # 国内直连能应答，对照才有意义
+
+
+def route_iface(dst):
+    return subprocess.run(f"route -n get {dst} | awk '/interface:/{{print $2}}'", shell=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def udp_probe(iface):
+    """向 PROBE:53 发一次 UDP 查询，同时在 iface 上抓包。返回 (有应答, iface 上抓到了包)。"""
     log = RUN / "tcpdump.log"
-    dump = subprocess.Popen(["tcpdump", "-n", "-l", "-i", ENV["PHYS_IFACE"], "udp and dst host 8.8.8.8 and dst port 53"],
+    dump = subprocess.Popen(["tcpdump", "-n", "-l", "-i", iface, f"udp and dst host {PROBE} and dst port 53"],
                             stdout=open(log, "w"), stderr=subprocess.STDOUT)
     procs.append(dump)
     time.sleep(1.5)
     if dump.poll() is not None:
-        raise SystemExit(f"FAIL tcpdump 起不来（网卡 {ENV['PHYS_IFACE']!r}）：{log.read_text()[-200:]}")
-    dig = subprocess.run(["dig", "@8.8.8.8", "example.com", "+udp", "+time=3", "+tries=1", "+short"], capture_output=True, text=True)
+        raise SystemExit(f"FAIL tcpdump 起不来（网卡 {iface!r}）：{log.read_text()[-200:]}")
+    dig = subprocess.run(["dig", f"@{PROBE}", "example.com", "+udp", "+time=3", "+tries=1", "+short"], capture_output=True, text=True)
     time.sleep(1)
     dump.terminate()
     dump.wait(5)
-    return bool(dig.stdout.strip()), "8.8.8.8" in log.read_text()
+    return bool(dig.stdout.strip()), PROBE in log.read_text()
 
 
 def tun_case(case):
@@ -172,10 +180,12 @@ def tun_case(case):
     udp_case = case.startswith("udp")
     baseline = curl()
     server_ip = resolve(ENV["NAIVE_HOST"])  # 必须在 TUN 起来之前解析
-    if udp_case:  # 正对照：没有 TUN 时 dig 应该有应答，且抓包器必须能看到发往 8.8.8.8 的包，否则后面的"没抓到"不算数
-        answered, seen = udp_probe()
+    if udp_case:  # 正对照：没有 TUN 时 dig 应该有应答，且抓包器必须能看到发往 PROBE 的包，否则后面的"没抓到"不算数
+        iface = route_iface(PROBE)  # TUN 起来之前，直连流量实际走的网卡
+        print(f"对照：到 {PROBE} 的路由出口 {iface}，默认出口 {ENV['PHYS_IFACE']}")
+        answered, seen = udp_probe(iface)
         if not (answered and seen):
-            raise SystemExit(f"FAIL 抓包对照失败（应答={answered}，抓到={seen}）：检查 PHYS_IFACE={ENV['PHYS_IFACE']}")
+            raise SystemExit(f"FAIL 抓包对照失败（应答={answered}，抓到={seen}，网卡 {iface}）")
     port, pw, ctl, secret = free_port(), secrets.token_hex(8), free_port(), secrets.token_hex(8)
     start_sb(sb_config(port, pw, outbound=naive_out(udp_over_tcp=(case == "udp-on")),
                        dns="system" if case == "tun-dns-system" else "explicit"))
@@ -190,10 +200,10 @@ def tun_case(case):
         api(ctl, secret, "/proxies/GLOBAL", "PUT", {"name": "n3"})
     time.sleep(2)
     if udp_case:
-        answered, leaked = udp_probe()
+        answered, leaked = udp_probe(iface)
         want = case == "udp-on"
         return result(case, (answered == want) and not leaked,
-                      f"dig {'有应答' if answered else '无应答'}（期望{'有' if want else '无'}），物理网卡上{'抓到' if leaked else '没有'}发往 8.8.8.8 的 UDP"
+                      f"dig {'有应答' if answered else '无应答'}（期望{'有' if want else '无'}），物理网卡上{'抓到' if leaked else '没有'}发往 223.5.5.5 的 UDP"
                       + ("  ← 真实 IP 泄漏" if leaked else ""))
     ip = curl()
     conns = api(ctl, secret, "/connections")["connections"] or []  # 没有连接时是 null
@@ -214,6 +224,21 @@ rules:
         r = subprocess.run([str(MH), "-t", "-d", str(RUN / "mh"), "-f", str(RUN / "m.yaml")], capture_output=True, text=True)
         err = [l for l in (r.stdout + r.stderr).splitlines() if "userkey" in l]
         return result(case, r.returncode != 0 and bool(err), f"退出码 {r.returncode}: {err[:1]}")
+    if case == "snell-mihomo":  # §6 表：snell 带 userkey 的版本 6 能否在 mihomo 里真实连接（版本取 SNELL_VERSION）
+        (RUN / "mh2").mkdir(exist_ok=True)
+        mport = free_port()
+        (RUN / "m2.yaml").write_text(f"""mixed-port: {mport}
+external-controller: ''
+proxies:
+  - {{name: s, type: snell, server: {ENV['SNELL_HOST']}, port: {ENV['SNELL_PORT']}, psk: {ENV['SNELL_PSK']}, userkey: {ENV['SNELL_USERKEY']}, version: {ENV['SNELL_VERSION']}}}
+rules:
+  - MATCH,s
+""")
+        spawn("mihomo2", [str(MH), "-d", str(RUN / "mh2"), "-f", str(RUN / "m2.yaml")])
+        if not wait_port(mport):
+            raise SystemExit("FAIL mihomo did not listen; see run/mihomo2.log")
+        ip, sip = curl("-x", f"http://127.0.0.1:{mport}"), resolve(ENV["SNELL_HOST"])
+        return result(case, ip == sip, f"snell v{ENV['SNELL_VERSION']} 经 mihomo 出口 {ip!r}，服务器 {sip}")
     if case in ("loop-rule", "loop-global", "udp-off", "udp-off-rule", "udp-on", "tun-dns-system"):
         return tun_case(case)
     port, pw = free_port(), secrets.token_hex(8)
