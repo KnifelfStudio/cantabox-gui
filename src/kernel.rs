@@ -421,7 +421,20 @@ impl Kernel {
         self.pid
     }
 
+    /// 服务位置：服务说它在跑、且跑的正是这个 pid。服务的 Status 自己 try_wait 过子进程，是准的；
+    /// 本机控制接口一次没应答（负载高、换页）不代表内核死了，不能拿它判断，否则会停掉好好的 TUN 内核。
+    /// 服务连不上也算不在跑：服务退出时 launchd 会连内核一起清掉
+    fn service_runs_me(&self, socket: &Path) -> bool {
+        matches!(
+            service::call(socket, &Req::Status),
+            Ok(Resp::Status { running: true, pid, .. }) if pid == self.pid
+        )
+    }
+
     pub fn exited(&mut self) -> bool {
+        if let Some(socket) = &self.svc {
+            return !self.service_runs_me(socket);
+        }
         match &mut self.child {
             Some(c) => !matches!(c.try_wait(), Ok(None)),
             None => !self.api.alive(),
@@ -430,9 +443,12 @@ impl Kernel {
 
     pub fn stop(&mut self) {
         if let Some(socket) = &self.svc {
-            // 内核是 root 的，用户 kill 不了；让服务停（它自己先 SIGTERM）。服务没了就当内核也没了
-            let _ = service::call(socket, &Req::Stop);
-            self.wait_api_gone();
+            // 内核是 root 的，用户 kill 不了；让服务停（它自己先 SIGTERM）。服务没了就当内核也没了。
+            // 服务里跑的已不是这个 pid：这是过时句柄（新内核替了它），发 Stop 会停掉新的，什么都不做
+            if self.service_runs_me(socket) {
+                let _ = service::call(socket, &Req::Stop);
+                self.wait_api_gone();
+            }
             return;
         }
         if let Some(mut c) = self.child.take() {
@@ -850,6 +866,51 @@ mod tests {
             !svc_running(&o.socket),
             "应经服务停止，而不是 kill root 的进程"
         );
+    }
+
+    /// 服务位置的内核在不在跑以服务的 Status 为准：本机控制接口一次没应答（负载高、换页）不能当成死了，
+    /// 否则引擎会把好好的 root TUN 内核停掉
+    #[test]
+    fn service_kernel_liveness_follows_service_status() {
+        let Some((_d, o)) = crate::service::testing::start() else {
+            return;
+        };
+        let _g = StopSvc(o.socket.clone());
+        let e = env();
+        let cfg = std::fs::read_to_string(&e.cfg).unwrap();
+        let mut k = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        k.api.port = free_port(); // 控制接口“没应答”
+        assert!(!k.exited(), "服务说它在跑，就没退出");
+        Command::new("kill")
+            .args(["-9", &k.pid().to_string()])
+            .status()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !k.exited() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(k.exited());
+    }
+
+    /// 服务一次只管一个内核：新内核起来后，旧句柄的 stop 不能把新的停掉
+    #[test]
+    fn stale_service_handle_does_not_stop_newer_kernel() {
+        let Some((_d, o)) = crate::service::testing::start() else {
+            return;
+        };
+        let _g = StopSvc(o.socket.clone());
+        let e = env();
+        let cfg = std::fs::read_to_string(&e.cfg).unwrap();
+        let mut old = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg, &e.params).unwrap();
+        let p2 = RunParams {
+            controller_port: free_port(),
+            secret: "sek2".into(),
+        };
+        let cfg2 = build("proxies: []\nrules: []\n", &e.settings, &p2).unwrap();
+        let new = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg2, &p2).unwrap();
+        old.stop();
+        assert!(new.api.alive(), "过时句柄停掉了新内核");
+        assert!(svc_running(&o.socket));
     }
 
     #[test]

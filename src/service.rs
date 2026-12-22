@@ -383,8 +383,10 @@ fn exchange(conn: Stream, req: &Req) -> Result<Resp, String> {
     serde_json::from_str(&line).map_err(|e| format!("TUN 服务的应答无法解析：{e}"))
 }
 
-/// 托盘用。ponytail: 没有读超时：Start 可能要几十秒（自检、停旧、sing-box 首次下载规则集），
-/// 服务卡死时调用线程会一直挂着；托盘里这类调用都在引擎线程，要防就按请求种类给超时
+/// 托盘用。ponytail: 没有读超时：Start 可能要几十秒（自检、停旧、sing-box 首次下载规则集）。
+/// 引擎持着自己的锁调用它（起停、重载，以及 status()/tick 经 `Kernel::exited` 查 Status），
+/// 服务卡死时托盘的状态刷新、菜单、窗口 IPC 都会跟着无限期挂住（用户位置起内核最多等 30 秒）。
+/// 升级路径：按请求种类给读超时，如 Start、Reload（要自检）60 秒，Status、Stop 5 秒
 pub fn call(socket: &Path, req: &Req) -> Result<Resp, String> {
     let conn = connect(socket).map_err(|e| format!("连不上 TUN 服务：{e}"))?;
     exchange(conn, req)

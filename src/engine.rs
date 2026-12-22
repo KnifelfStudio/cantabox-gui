@@ -430,8 +430,11 @@ impl Engine {
             let svc = info.service.then_some(self.svc.socket.as_path());
             if let Some(mut k) = Kernel::adopt(flavor, &main, svc) {
                 let relay = info.relay.as_ref().map(adopt);
-                // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来
-                if in_flight || matches!(relay, Some(None)) {
+                // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来。
+                // 位置与设置不符（托盘在开关 TUN 的半路被杀）同样整体重来：接管了就成了开着 TUN 跑非 TUN 内核
+                // （或反过来），之后的应用若失败也不会再纠正（3a 设计 §4.3 失败规则）
+                let misplaced = k.in_service() != s.tun;
+                if in_flight || misplaced || matches!(relay, Some(None)) {
                     k.stop();
                 } else {
                     g.params = Some(RunParams {
@@ -2087,6 +2090,39 @@ mod tests {
         assert!(!old.alive());
         assert!(!svc_status(&t.socket).0, "服务里不该再有内核");
         assert!(!main_in_service(&e3));
+    }
+
+    /// 托盘在开关 TUN 的半路被杀（设置已存、内核还没换）：重启时不能接管位置不对的内核就算完，
+    /// 要停掉它按设置重起（3a 设计 §4.3 失败规则：开着 TUN 不能跑非 TUN 内核）
+    #[test]
+    fn misplaced_kernel_is_not_adopted() {
+        let Some(t) = t_svc() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        // 旧内核是本测试进程的子进程，被 e2 停掉后在回收前仍是僵尸，kill -0 判断不了；看控制接口
+        let old = t
+            .eng
+            .inner
+            .lock()
+            .unwrap()
+            .kernel
+            .as_ref()
+            .unwrap()
+            .api
+            .clone();
+        tun_setting(&t, true);
+        let e2 = Down(svc_engine(&t, &t.socket));
+        e2.start().unwrap();
+        assert!(main_in_service(&e2));
+        assert!(!old.alive(), "位置不对的旧内核应已停");
+        assert_eq!(svc_status(&t.socket), (true, mihomo_pid(&e2)));
+        // 反过来：服务里的内核，设置已关 TUN
+        tun_setting(&t, false);
+        let e3 = Down(svc_engine(&t, &t.socket));
+        e3.start().unwrap();
+        assert!(!main_in_service(&e3));
+        assert!(!svc_status(&t.socket).0);
+        assert!(port_open(&t));
     }
 
     #[test]
