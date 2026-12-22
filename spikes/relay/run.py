@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """兼容模式验证（设计文档 §6 三点 + Snell）。用法: run.py <case>；TUN 类需 sudo 且先退出 Clash Verge。
+udp-off / udp-off-rule：mihomo 侧节点一律写 udp: true，sing-box 的 naive 不开 UDP-over-TCP，期望 UDP 被 sing-box 拒绝（无应答且不直连）。
 case: relay-ok relay-auth dns-system dns-explicit snell snell-mihomo snell-mihomo-v5   （不需要 root）
       loop-rule loop-global udp-off udp-off-rule udp-on tun-dns-system                （需要 sudo，会接管本机网络约 20 秒）
 """
@@ -14,6 +15,7 @@ if ENV.get("PHYS_IFACE", "auto") in ("", "auto"):  # 默认出口网卡（本机
 SB, MH, RUN = HERE / "bin/sing-box", HERE / "bin/mihomo", HERE / "run"
 RUN.mkdir(exist_ok=True)
 procs = []
+CASE = "x"  # 日志文件按 case 命名，重跑别的 case 不会覆盖证据
 
 
 def free_port():
@@ -28,7 +30,7 @@ def resolve(host):  # 绕开系统 DNS 与 53 端口劫持（Clash Verge 的 fak
 
 
 def spawn(name, argv):
-    p = subprocess.Popen(argv, stdout=open(RUN / f"{name}.log", "w"), stderr=subprocess.STDOUT)
+    p = subprocess.Popen(argv, stdout=open(RUN / f"{CASE}.{name}.log", "w"), stderr=subprocess.STDOUT)
     procs.append(p)
     return p
 
@@ -104,7 +106,7 @@ def start_sb(cfg):
         raise SystemExit(f"FAIL sing-box check: {chk.stdout}{chk.stderr}")
     spawn("singbox", [str(SB), "run", "-c", str(RUN / "singbox.json")])
     if not wait_port(cfg["inbounds"][0]["listen_port"]):
-        raise SystemExit("FAIL sing-box did not listen; see run/singbox.log")
+        raise SystemExit("FAIL sing-box did not listen; see run/<case>.singbox.log")
 
 
 def result(case, ok, msg):
@@ -158,7 +160,7 @@ def route_iface(dst):
 
 def udp_probe(iface):
     """向 PROBE:53 发一次 UDP 查询，同时在 iface 上抓包。返回 (有应答, iface 上抓到了包)。"""
-    log = RUN / "tcpdump.log"
+    log = RUN / f"{CASE}.tcpdump.log"
     dump = subprocess.Popen(["tcpdump", "-n", "-l", "-i", iface, f"udp and dst host {PROBE} and dst port 53"],
                             stdout=open(log, "w"), stderr=subprocess.STDOUT)
     procs.append(dump)
@@ -193,11 +195,11 @@ def tun_case(case):
                        dns="system" if case == "tun-dns-system" else "explicit"))
     (RUN / "mh").mkdir(exist_ok=True)
     (RUN / "mihomo.yaml").write_text(mihomo_yaml(
-        port, pw, mode="rule" if case in ("loop-rule", "udp-off-rule") else "global", udp=(case == "udp-on"),
+        port, pw, mode="rule" if case in ("loop-rule", "udp-off-rule") else "global", udp=True,  # 失败即关闭：UDP 交给 sing-box 拒绝
         secret=secret, ctl=ctl, loop_rule=(case == "loop-rule"), hijack=not udp_case))
     spawn("mihomo", [str(MH), "-d", str(RUN / "mh"), "-f", str(RUN / "mihomo.yaml")])
     if not wait_port(ctl):
-        raise SystemExit("FAIL mihomo controller did not come up; see run/mihomo.log")
+        raise SystemExit("FAIL mihomo controller did not come up; see run/<case>.mihomo.log")
     if case not in ("loop-rule", "udp-off-rule"):
         api(ctl, secret, "/proxies/GLOBAL", "PUT", {"name": "n3"})
     time.sleep(2)
@@ -238,7 +240,7 @@ rules:
 """)
         spawn("mihomo2", [str(MH), "-d", str(RUN / "mh2"), "-f", str(RUN / "m2.yaml")])
         if not wait_port(mport):
-            raise SystemExit("FAIL mihomo did not listen; see run/mihomo2.log")
+            raise SystemExit("FAIL mihomo did not listen; see run/<case>.mihomo2.log")
         ip, sip = curl("-x", f"http://127.0.0.1:{mport}"), resolve(ENV["SNELL_HOST"])
         return result(case, ip == sip, f"snell v{ENV['SNELL_VERSION']} 经 mihomo 出口 {ip!r}，服务器 {sip}")
     if case in ("loop-rule", "loop-global", "udp-off", "udp-off-rule", "udp-on", "tun-dns-system"):
@@ -263,6 +265,7 @@ rules:
 
 
 if __name__ == "__main__":
+    CASE = sys.argv[1]
     for sig in (signal.SIGTERM, signal.SIGHUP):  # 关终端发 SIGHUP；mihomo/sing-box 会把它当 reload，TUN 会一直留着
         signal.signal(sig, lambda *a: sys.exit(1))
     try:
