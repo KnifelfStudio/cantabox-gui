@@ -993,6 +993,14 @@ impl Engine {
         }
     }
 
+    /// 用户触发的开关在动内核之前就失败（取消授权、装不上、服务属于别人）：这些路径不经 `apply_locked`，
+    /// 不记下来的话状态头看不到，只剩 stderr（从 Finder/launchd 启动时看不见）。
+    /// 设计 §4.3/§4.5 要求“错误可见，不算悄悄退回”。取锁只为这一次赋值，调用时不能还持着引擎锁
+    fn note_error(&self, e: String) -> String {
+        self.g().error = Some(e.clone());
+        e
+    }
+
     fn toggle_guard(&self) -> Result<MutexGuard<'_, ()>, String> {
         match self.toggling.try_lock() {
             Ok(t) => Ok(t),
@@ -1010,9 +1018,12 @@ impl Engine {
             match service::state(&self.svc.socket) {
                 ServiceState::Ready => {}
                 ServiceState::OtherUser => {
-                    return Err("TUN 服务属于其他用户，不能使用，也不能重装".into());
+                    return Err(
+                        self.note_error("TUN 服务属于其他用户，不能使用，也不能重装".into())
+                    );
                 }
-                _ => (self.svc.install)()?, // 取消或失败原样返回，设置不变
+                // 取消或失败原样返回，设置不变；错误记进状态头
+                _ => (self.svc.install)().map_err(|e| self.note_error(e))?,
             }
         }
         let mut g = self.g();
@@ -1049,7 +1060,7 @@ impl Engine {
                 let _ = self.apply_locked(&mut g);
             }
         }
-        (self.svc.uninstall)()
+        (self.svc.uninstall)().map_err(|e| self.note_error(e))
     }
 
     pub fn subs(&self) -> Vec<SubMeta> {
@@ -2365,8 +2376,14 @@ mod tests {
         let (url, _) = serve(GOOD);
         t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         let pid = mihomo_pid(&t.eng);
+        assert!(t.eng.status().error.is_none());
         assert_eq!(t.eng.set_tun(true).unwrap_err(), "用户取消", "原样返回");
         assert!(!t.store.load_settings().tun);
+        assert_eq!(mihomo_pid(&t.eng), pid);
+        // 取消也要报错（设计 §4.5）：状态头靠 Status.error 显示，内核照常在跑
+        let st = t.eng.status();
+        assert_eq!(st.error.as_deref(), Some("用户取消"));
+        assert!(st.running && !st.tun);
         assert_eq!(mihomo_pid(&t.eng), pid);
     }
 
@@ -2441,7 +2458,22 @@ mod tests {
         let e = eng.set_tun(true).unwrap_err();
         assert!(e.contains("其他用户"), "{e}");
         assert_eq!(n.load(Ordering::SeqCst), 0, "不能重装抢走别人的服务");
-        assert!(!eng.status().tun);
+        let st = eng.status();
+        assert!(!st.tun);
+        assert!(st.error.is_some_and(|e| e.contains("其他用户")));
+    }
+
+    /// 卸载失败（或取消授权）：错误要进状态头，而不是只在 stderr
+    #[test]
+    fn uninstall_failure_is_visible_in_status() {
+        let (_d, eng) = bare(ServiceCfg {
+            socket: PathBuf::from("/nonexistent/cantabox-test.sock"),
+            install: Box::new(|| Ok(())),
+            uninstall: Box::new(|| Err("用户取消了授权".into())),
+        });
+        assert!(eng.status().error.is_none());
+        assert_eq!(eng.uninstall_service().unwrap_err(), "用户取消了授权");
+        assert_eq!(eng.status().error.as_deref(), Some("用户取消了授权"));
     }
 
     #[test]
@@ -2528,8 +2560,11 @@ mod tests {
             eng.uninstall_service().unwrap_err(),
             "正在处理上一次 TUN 操作"
         );
+        // 第一次还在进行：拒绝第二次不能往状态头写错误
+        assert!(eng.status().error.is_none());
         release.send(()).unwrap();
         assert_eq!(first.join().unwrap().unwrap_err(), "用户取消");
+        assert_eq!(eng.status().error.as_deref(), Some("用户取消"));
         eng.set_tun(false).unwrap(); // 上一次结束后可以再来
     }
 

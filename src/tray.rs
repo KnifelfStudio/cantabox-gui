@@ -159,6 +159,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let action = move |f: Action| {
         let (e, w) = (engine.clone(), weak.clone());
         std::thread::spawn(move || {
+            // ponytail: 开关 TUN/卸载服务的失败已由引擎记进状态头；其余动作（update_sub、set_system_proxy、set_mode）
+            // 的失败仍只有 stderr，从 Finder/launchd 启动时看不到。要补就把最近一次动作的错误显示在状态头或发系统通知
             if let Err(err) = f(&e) {
                 eprintln!("cantabox-gui: {err}");
             }
