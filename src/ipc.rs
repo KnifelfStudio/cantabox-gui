@@ -1,0 +1,164 @@
+//! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
+//! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
+use crate::engine::{Engine, Status};
+use crate::store::SubMeta;
+use interprocess::local_socket::{prelude::*, GenericFilePath, GenericNamespaced, ListenerOptions, Stream};
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Req {
+    Status,
+    Subs,
+    AddSub { name: String, url: String, ua: Option<String> },
+    UpdateSub(String),
+    Activate(String),
+    RemoveSub(String),
+    SetMode(String),
+    SetSystemProxy(bool),
+    Select { group: String, name: String },
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Resp {
+    Ok,
+    Err(String),
+    Status(Status),
+    Subs(Vec<SubMeta>),
+    Id(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    token: String,
+    req: Req,
+}
+
+fn name(dir: &Path) -> io::Result<interprocess::local_socket::Name<'static>> {
+    if cfg!(windows) {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        format!("cantabox-gui-{user}").to_ns_name::<GenericNamespaced>()
+    } else {
+        // ponytail: sun_path 在 macOS 上只有 104 字节，数据目录路径过长时会失败；真遇到再改用短路径
+        dir.join("tray.sock").to_fs_name::<GenericFilePath>()
+    }
+}
+
+fn handle(e: &Engine, req: Req) -> Resp {
+    let unit = |r: Result<(), String>| r.map_or_else(Resp::Err, |()| Resp::Ok);
+    match req {
+        Req::Status => Resp::Status(e.status()),
+        // 窗口用不着完整订阅地址，少一处泄漏
+        Req::Subs => Resp::Subs(e.subs().into_iter().map(|m| SubMeta { url: crate::subscription::host_of(&m.url), ..m }).collect()),
+        Req::AddSub { name, url, ua } => e.add_sub(&name, &url, ua).map_or_else(Resp::Err, Resp::Id),
+        Req::UpdateSub(id) => unit(e.update_sub(&id)),
+        Req::Activate(id) => unit(e.activate(&id)),
+        Req::RemoveSub(id) => unit(e.remove_sub(&id)),
+        Req::SetMode(m) => unit(e.set_mode(&m)),
+        Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
+        Req::Select { group, name } => unit(e.select(&group, &name)),
+    }
+}
+
+fn serve_conn(engine: &Engine, token: &str, conn: Stream) -> io::Result<()> {
+    let mut line = String::new();
+    BufReader::new(&conn).read_line(&mut line)?;
+    let Ok(env) = serde_json::from_str::<Envelope>(&line) else { return Ok(()) };
+    if env.token != token {
+        return Ok(());
+    }
+    let mut out = serde_json::to_vec(&handle(engine, env.req))?;
+    out.push(b'\n');
+    (&conn).write_all(&out)
+}
+
+pub fn serve(engine: Arc<Engine>, dir: &Path, token: String) -> io::Result<()> {
+    let listener = ListenerOptions::new().name(name(dir)?).try_overwrite(true).create_sync()?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir.join("tray.sock"), std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let (e, t) = (engine.clone(), token.clone());
+            std::thread::spawn(move || {
+                let _ = serve_conn(&e, &t, conn);
+            });
+        }
+    });
+    Ok(())
+}
+
+/// 窗口进程用。ponytail: 没有读超时，托盘卡死时调用方的线程会一直挂着；窗口里这类调用都在后台线程。
+pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
+    let conn = Stream::connect(name(dir).map_err(|e| e.to_string())?).map_err(|e| format!("托盘未运行（{e}）"))?;
+    let mut msg = serde_json::to_vec(&serde_json::json!({ "token": token, "req": req })).map_err(|e| e.to_string())?;
+    msg.push(b'\n');
+    (&conn).write_all(&msg).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(&conn).read_line(&mut line).map_err(|e| e.to_string())?;
+    if line.is_empty() {
+        return Err("托盘拒绝了请求".into());
+    }
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Settings, Store, SubMeta};
+
+    fn setup() -> (tempfile::TempDir, Store, Arc<Engine>, String) {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        store.save_settings(&Settings::default()).unwrap();
+        let eng = Engine::with(store.clone(), Err("测试里没有内核".into()), Box::new(|_, _| Ok(())));
+        let token = store.token().unwrap();
+        serve(eng.clone(), d.path(), token.clone()).unwrap();
+        (d, store, eng, token)
+    }
+
+    #[test]
+    fn roundtrip_status() {
+        let (d, _s, _e, token) = setup();
+        match call(d.path(), &token, &Req::Status).unwrap() {
+            Resp::Status(s) => assert!(!s.running),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn wrong_token_gets_nothing() {
+        let (d, _s, _e, _t) = setup();
+        assert!(call(d.path(), "bad", &Req::Status).is_err());
+    }
+
+    #[test]
+    fn subs_hide_full_url() {
+        let (d, store, _e, token) = setup();
+        let m: SubMeta = serde_json::from_str(r#"{"id":"a1","name":"n","url":"https://h.example.com/s?token=SECRET"}"#).unwrap();
+        store.save_sub(&m, Some("proxies: []")).unwrap();
+        let r = call(d.path(), &token, &Req::Subs).unwrap();
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("h.example.com"));
+    }
+
+    #[test]
+    fn errors_come_back_as_err_resp() {
+        let (d, _s, _e, token) = setup();
+        match call(d.path(), &token, &Req::Activate("nope".into())).unwrap() {
+            Resp::Err(e) => assert!(e.contains("不存在")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, _s, _e, _t) = setup();
+        let mode = std::fs::metadata(d.path().join("tray.sock")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+}
