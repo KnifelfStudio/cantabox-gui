@@ -880,6 +880,15 @@ impl Engine {
         Ok(())
     }
 
+    /// 用户操作失败时改回一项设置。重新读一遍再改，不写回操作开头读到的那份：失败路径上的应用可能要几十秒，
+    /// set_mode / set_system_proxy 在引擎锁外存设置，写回旧副本会冲掉它们在这期间的改动
+    fn revert_setting(&self, f: impl FnOnce(&mut Settings)) -> Settings {
+        let mut s = self.store.load_settings();
+        f(&mut s);
+        let _ = self.store.save_settings(&s);
+        s
+    }
+
     pub fn activate(&self, id: &str) -> Result<(), String> {
         self.find_sub(id).ok_or("订阅不存在")?;
         let mut g = self.g();
@@ -888,8 +897,7 @@ impl Engine {
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         let r = self.apply_locked(&mut g);
         if r.is_err() {
-            s.active = prev;
-            let _ = self.store.save_settings(&s);
+            let s = self.revert_setting(|s| s.active = prev);
             // 回退时按新订阅的 id 写过节点选择，换回原订阅后重写一次
             if Self::running(&mut g) {
                 self.after_start(&mut g, &s);
@@ -1017,8 +1025,7 @@ impl Engine {
         let r = self.apply_locked(&mut g);
         if r.is_err() {
             // 用户触发的失败：开关回到原状，按原设置恢复（开失败 → 非 TUN 的旧内核；关失败 → 旧的 TUN 配置）
-            s.tun = prev;
-            let _ = self.store.save_settings(&s);
+            let s = self.revert_setting(|s| s.tun = prev);
             if Self::running(&mut g) {
                 // 在动手之前就失败，旧内核还在原位置
                 self.after_start(&mut g, &s);
@@ -2524,5 +2531,57 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(first.join().unwrap().unwrap_err(), "用户取消");
         eng.set_tun(false).unwrap(); // 上一次结束后可以再来
+    }
+
+    /// 失败路径上关系统代理时改一项别的设置：模拟应用失败的那几十秒里 set_mode 在锁外存了设置。
+    /// 改回时必须重新读，不能写回开头读到的旧副本
+    fn engine_changing_mode_on_proxy_off(t: &T, sb: Result<PathBuf, String>) -> Arc<Engine> {
+        let st = t.store.clone();
+        Engine::with(
+            t.store.clone(),
+            Ok(t.bin.clone()),
+            sb,
+            Box::new(move |_, on| {
+                if !on {
+                    let mut s = st.load_settings();
+                    s.mode = "global".into();
+                    st.save_settings(&s).unwrap();
+                }
+                Ok(())
+            }),
+            ServiceCfg::noop(t.store.dir().join("no-service.sock")),
+        )
+    }
+
+    fn proxy_on(t: &T) {
+        let mut s = t.store.load_settings();
+        s.system_proxy = true;
+        t.store.save_settings(&s).unwrap();
+    }
+
+    #[test]
+    fn set_tun_revert_keeps_other_settings() {
+        let Some(mut t) = t() else { return };
+        t.eng = engine_changing_mode_on_proxy_off(&t, Err("测试里不用 sing-box".into()));
+        proxy_on(&t);
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.set_tun(true).unwrap_err(); // 服务不在：停过旧内核才失败，途中关过系统代理
+        let s = t.store.load_settings();
+        assert!(!s.tun);
+        assert_eq!(s.mode, "global", "期间别处改的设置不能被冲掉");
+    }
+
+    #[test]
+    fn activate_revert_keeps_other_settings() {
+        let Some(mut t) = t2() else { return };
+        t.eng = engine_changing_mode_on_proxy_off(&t, Ok(test_singbox().unwrap()));
+        proxy_on(&t);
+        let (url, _) = serve(&sb_unstartable());
+        // 第一个订阅自动激活；起不来又没有上一份可用配置，途中关系统代理
+        t.eng.add_sub("s", &url, "singbox", None).unwrap_err();
+        let s = t.store.load_settings();
+        assert_eq!(s.active, None);
+        assert_eq!(s.mode, "global", "期间别处改的设置不能被冲掉");
     }
 }
