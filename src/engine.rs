@@ -204,18 +204,30 @@ impl Engine {
         let s = self.store.load_settings();
         if let Some(info) = self.store.load_run() {
             g.proxy_applied = info.proxy_applied;
-            if let Some(k) = Kernel::adopt(&crate::store::ProcRef {
+            if let Some(mut k) = Kernel::adopt(&crate::store::ProcRef {
                 pid: info.pid,
                 port: info.port,
                 secret: info.secret.clone(),
             }) {
-                g.params = Some(RunParams {
-                    controller_port: info.port,
-                    secret: info.secret,
-                });
-                g.kernel = Some(k);
-                self.after_start(&mut g, &s);
-                return Ok(());
+                match info.relay.as_ref().map(Kernel::adopt) {
+                    // 中转已死：接管来的 mihomo 配置指向空端口，不接管，整体重来
+                    Some(None) => k.stop(),
+                    relay => {
+                        g.params = Some(RunParams {
+                            controller_port: info.port,
+                            secret: info.secret,
+                        });
+                        g.kernel = Some(k);
+                        g.relay = relay.flatten();
+                        g.compat = info.compat;
+                        self.after_start(&mut g, &s);
+                        return Ok(());
+                    }
+                }
+            }
+            // mihomo 没接管上而 sing-box 还活着：别留着孤儿进程
+            if let Some(mut r) = info.relay.as_ref().and_then(Kernel::adopt) {
+                r.stop();
             }
             if info.proxy_applied {
                 let _ = self.set_proxy(&mut g, false); // 内核已不在，别让系统代理指向空端口
@@ -247,6 +259,9 @@ impl Engine {
                     if self.store.load_settings().system_proxy || g.proxy_applied {
                         let _ = self.set_proxy(g, false);
                     }
+                } else if g.relay.as_mut().is_some_and(|r| r.exited()) {
+                    // mihomo 在跑而中转起不来：别每个 tick 都重试
+                    g.retry_apply_at = Some(Instant::now() + Duration::from_secs(60));
                 }
             }
         }
@@ -600,7 +615,11 @@ impl Engine {
                     if let Some(mut k) = g.kernel.take() {
                         k.stop();
                     }
-                    let _ = self.apply_locked(&mut g); // ponytail: 内核没起来时 60 秒重试一次；要指数退避再改这里
+                    // ponytail: mihomo 与 sing-box 没起来时都是 60 秒重试一次；设计 §6 写“按退避重启”，要指数退避就改这里
+                    let _ = self.apply_locked(&mut g);
+                } else if healthy && may_retry && g.relay.as_mut().is_some_and(|r| r.exited()) {
+                    // 只有中转挂了：走重载路径（新 sing-box → 重载 mihomo → 停旧），mihomo 进程不重启
+                    let _ = self.apply_locked(&mut g);
                 }
             }
             let retry_ok = g.retry_update_at.is_none_or(|t| Instant::now() >= t);
@@ -843,6 +862,123 @@ mod tests {
         assert!(socks_auth(port, "n0", &pw), "正确的用户名密码应通过");
         assert!(!socks_auth(port, "n9", &pw), "未知用户名必须被拒");
         assert!(!socks_auth(port, "n0", "wrong"), "错误密码必须被拒");
+    }
+
+    fn kill9(pid: u32) {
+        std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    fn mihomo_pid(e: &Engine) -> u32 {
+        e.inner.lock().unwrap().kernel.as_ref().unwrap().pid()
+    }
+
+    #[test]
+    fn adopts_both_kernels_after_tray_killed() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (mh, sb) = (mihomo_pid(&t.eng), relay_pid(&t).unwrap());
+        // 模拟托盘被杀：Engine 没有机会清理
+        let e2 = engine_on(&t.store, &t.bin, &t.calls);
+        e2.start().unwrap();
+        assert_eq!(mihomo_pid(&e2), mh);
+        assert_eq!(
+            e2.inner.lock().unwrap().relay.as_ref().unwrap().pid(),
+            sb,
+            "不能再起第二个 sing-box"
+        );
+        assert_eq!(e2.status().compat.as_deref(), Some("naive ×1"));
+    }
+
+    #[test]
+    fn relay_dead_at_start_is_not_adopted() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (mh, sb) = (mihomo_pid(&t.eng), relay_pid(&t).unwrap());
+        let old_mh_ref = t
+            .eng
+            .inner
+            .lock()
+            .unwrap()
+            .kernel
+            .as_ref()
+            .unwrap()
+            .proc_ref();
+        kill9(sb);
+        let e2 = engine_on(&t.store, &t.bin, &t.calls);
+        e2.start().unwrap();
+        assert!(
+            Kernel::adopt(&old_mh_ref).is_none(),
+            "配置指向空端口的旧 mihomo 应已停"
+        );
+        assert_ne!(mihomo_pid(&e2), mh);
+        let new_sb = e2.inner.lock().unwrap().relay.as_ref().unwrap().pid();
+        assert_ne!(new_sb, sb);
+        assert!(e2.status().running);
+        e2.shutdown();
+    }
+
+    #[test]
+    fn tick_restarts_dead_relay_only() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (mh, sb) = (mihomo_pid(&t.eng), relay_pid(&t).unwrap());
+        kill9(sb);
+        t.eng.tick();
+        assert_eq!(mihomo_pid(&t.eng), mh, "mihomo 不重启");
+        assert_ne!(relay_pid(&t).unwrap(), sb);
+        let (port, pw) = relay_creds(&t);
+        assert!(socks_auth(port, "n0", &pw));
+    }
+
+    #[test]
+    fn tick_backs_off_after_relay_restart_failure() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let sb = relay_pid(&t).unwrap();
+        let meta = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
+        let bad = SUPERSET.replace(
+            "password: p}",
+            "password: p, quic: true, congestion-controller: nonsense}",
+        );
+        t.store.save_sub(&meta, Some(&bad)).unwrap();
+        kill9(sb);
+        t.eng.tick();
+        assert!(t.eng.status().error.is_some());
+        assert!(t.eng.status().running, "mihomo 仍在跑");
+        // 内容恢复正常，但 60 秒退避内不重试
+        t.store.save_sub(&meta, Some(SUPERSET)).unwrap();
+        t.eng.tick();
+        assert!(
+            t.eng.inner.lock().unwrap().relay.as_mut().unwrap().exited(),
+            "退避期内不应重起"
+        );
+    }
+
+    #[test]
+    fn shutdown_stops_both_and_clears_run() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (mh_ref, sb_ref) = {
+            let g = t.eng.inner.lock().unwrap();
+            (
+                g.kernel.as_ref().unwrap().proc_ref(),
+                g.relay.as_ref().unwrap().proc_ref(),
+            )
+        };
+        assert!(t.store.load_run().unwrap().relay.is_some());
+        t.eng.shutdown();
+        assert!(Kernel::adopt(&mh_ref).is_none());
+        assert!(Kernel::adopt(&sb_ref).is_none());
+        assert!(t.store.load_run().is_none());
     }
 
     #[test]
