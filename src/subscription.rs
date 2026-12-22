@@ -16,7 +16,25 @@ pub fn default_ua(mihomo_version: &str) -> String {
     format!("clash.meta/{mihomo_version}")
 }
 
+/// 超集格式（设计 §5）：当前客户端认识的版本
+pub const SUPERSET_VERSION: u64 = 1;
+
+pub fn cantabox_ua() -> String {
+    format!("cantabox-gui/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// 不是 http(s) 开头的绝对路径视为本地文件（设计 §4 允许导入本地文件）。
+/// ponytail: 只能手填路径，没有文件选择对话框；要做再引入 rfd
+fn is_local(url: &str) -> bool {
+    !url.starts_with("http://")
+        && !url.starts_with("https://")
+        && std::path::Path::new(url).is_absolute()
+}
+
 pub fn host_of(url: &str) -> String {
+    if is_local(url) {
+        return "本地文件".into();
+    }
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"));
@@ -63,6 +81,22 @@ fn get(
 
 /// 先直连，失败再经本地代理端口重试。
 pub fn fetch(url: &str, ua: &str, proxy_port: Option<u16>) -> Result<Fetched, String> {
+    if is_local(url) {
+        // 报错只带文件名：路径里可能有用户名，与订阅地址一样不外泄（§8）
+        let name = std::path::Path::new(url)
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let body =
+            std::fs::read_to_string(url).map_err(|e| format!("读取本地文件 {name} 失败：{e}"))?;
+        return Ok(Fetched {
+            body,
+            title: None,
+            interval_h: None,
+            used: None,
+            total: None,
+            expire: None,
+        });
+    }
     let host = host_of(url);
     let resp = match get(url, ua, None) {
         Ok(r) => r,
@@ -189,6 +223,42 @@ pub fn parse_title(
 
 /// 内容与所选类型（mihomo）对不上时，给出能直接照做的提示（设计 §4）。
 pub fn check_clash(body: &str) -> Result<(), String> {
+    let v = check_common(body)?;
+    if has_naive(&v) {
+        return Err("含 naive 节点，mihomo 不支持，请改用 CantaBox 类型".into());
+    }
+    Ok(())
+}
+
+/// CantaBox 类型：Clash 是合法的超集，所以内容判断相同，但允许 naive，并检查格式版本（设计 §5）。
+pub fn check_superset(body: &str) -> Result<(), String> {
+    let v = check_common(body)?;
+    check_version(&v)
+}
+
+fn check_version(v: &serde_yaml_ng::Value) -> Result<(), String> {
+    match v.get("cantabox") {
+        None => Ok(()),
+        Some(n) => match n.as_u64() {
+            Some(n) if n <= SUPERSET_VERSION => Ok(()),
+            Some(n) => Err(format!(
+                "订阅格式版本 {n} 高于本客户端支持的 {SUPERSET_VERSION}，请升级客户端"
+            )),
+            None => Err("订阅里的 cantabox 键必须是整数版本号".into()),
+        },
+    }
+}
+
+fn has_naive(v: &serde_yaml_ng::Value) -> bool {
+    v.get("proxies")
+        .and_then(|p| p.as_sequence())
+        .is_some_and(|s| {
+            s.iter()
+                .any(|n| n.get("type").and_then(|t| t.as_str()) == Some("naive"))
+        })
+}
+
+fn check_common(body: &str) -> Result<serde_yaml_ng::Value, String> {
     let t = body.trim();
     if t.starts_with('{') || t.starts_with('[') {
         return Err("返回的是 JSON（可能是 sing-box 格式），请换订阅类型".into());
@@ -208,17 +278,7 @@ pub fn check_clash(body: &str) -> Result<(), String> {
     if v.get("proxies").is_none() && v.get("proxy-providers").is_none() {
         return Err("不是 Clash 配置（没有 proxies）".into());
     }
-    let has_naive = v
-        .get("proxies")
-        .and_then(|p| p.as_sequence())
-        .is_some_and(|s| {
-            s.iter()
-                .any(|n| n.get("type").and_then(|t| t.as_str()) == Some("naive"))
-        });
-    if has_naive {
-        return Err("含 naive 节点，mihomo 不支持，请改用 CantaBox 类型".into());
-    }
-    Ok(())
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -291,6 +351,62 @@ mod tests {
                 .unwrap_err()
                 .contains("CantaBox")
         );
+    }
+
+    #[test]
+    fn superset_accepts_naive_and_rejects_future_version() {
+        assert!(check_superset("cantabox: 1\nproxies:\n  - {name: a, type: naive}").is_ok());
+        assert!(check_superset("proxies: []").is_ok());
+        assert!(
+            check_superset("cantabox: 2\nproxies: []")
+                .unwrap_err()
+                .contains("请升级客户端")
+        );
+        assert!(
+            check_superset("cantabox: x\nproxies: []")
+                .unwrap_err()
+                .contains("cantabox")
+        );
+        assert!(
+            check_superset("{\"outbounds\":[]}")
+                .unwrap_err()
+                .contains("换订阅类型")
+        );
+        assert!(
+            check_superset("dm1lc3M6Ly94eHh4eHg=")
+                .unwrap_err()
+                .contains("链接列表")
+        );
+        assert!(
+            check_superset("<html>x</html>")
+                .unwrap_err()
+                .contains("网页")
+        );
+        assert!(
+            check_clash("proxies:\n  - {name: a, type: naive}")
+                .unwrap_err()
+                .contains("CantaBox")
+        );
+    }
+
+    #[test]
+    fn local_file_fetch() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("sub.yaml");
+        std::fs::write(&f, "proxies: []\n").unwrap();
+        let path = f.to_string_lossy().to_string();
+        assert_eq!(fetch(&path, "ua", None).unwrap().body, "proxies: []\n");
+        assert_eq!(host_of(&path), "本地文件");
+        let missing = d.path().join("nope.yaml").to_string_lossy().to_string();
+        let e = fetch(&missing, "ua", None).unwrap_err();
+        assert!(e.contains("nope.yaml"), "{e}");
+        assert!(!e.contains(&*d.path().to_string_lossy()), "{e}");
+    }
+
+    #[test]
+    fn ua_rules() {
+        assert!(cantabox_ua().starts_with("cantabox-gui/"));
+        assert!(!default_ua("1.19.35").contains("cantabox"));
     }
 
     #[test]
