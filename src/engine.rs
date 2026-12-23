@@ -5,6 +5,7 @@ use crate::config::{self, RunParams};
 use crate::kernel::{self, Flavor, Kernel};
 use crate::mask;
 use crate::relay::RelayParams;
+use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private};
 use crate::subscription;
@@ -110,6 +111,9 @@ pub struct Status {
     /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
     pub tun: bool,
     pub service: ServiceState,
+    /// 全局脚本开关与上次出错原因（5a 设计 §3）
+    pub script: bool,
+    pub script_error: Option<String>,
     /// 界面偏好（见 `Settings`），窗口据此显示
     pub theme: String,
     pub lang: String,
@@ -143,6 +147,10 @@ struct Inner {
     relay_spare: Option<crate::store::ProcRef>,
     compat: Option<String>,
     mode_switch: bool,
+    /// 全局脚本上次出错原因（5a 设计 §3）
+    script_error: Option<String>,
+    /// 上次应用时读到的脚本内容；`poll_script` 发现不一样才重新应用
+    script_seen: Option<String>,
     params: Option<RunParams>,
     error: Option<String>,
     /// 我们是否已设置系统代理（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）
@@ -313,6 +321,8 @@ impl Engine {
             relay_spare: None,
             compat: None,
             mode_switch: true,
+            script_error: None,
+            script_seen: None,
             params: None,
             error: None,
             proxy_applied: false,
@@ -641,6 +651,7 @@ impl Engine {
 
     fn try_apply(&self, g: &mut Inner) -> Result<(), String> {
         let s = self.store.load_settings();
+        g.script_error = None;
         let id = s
             .active
             .clone()
@@ -655,6 +666,7 @@ impl Engine {
         if sub.kind == "singbox" {
             return self.apply_singbox(g, &s, &id, &body);
         }
+        let body = self.scripted(g, &s, &sub, body)?;
         let bin = self.bin()?.to_path_buf();
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
@@ -820,6 +832,45 @@ impl Engine {
         }
         self.after_start(g, &s);
         Ok(())
+    }
+
+    /// 开着全局脚本时让它先改一遍订阅（5a 设计 §3）；关着原样返回
+    fn scripted(
+        &self,
+        g: &mut Inner,
+        s: &Settings,
+        sub: &SubMeta,
+        body: String,
+    ) -> Result<String, String> {
+        if !s.script {
+            return Ok(body);
+        }
+        let source = std::fs::read_to_string(self.store.script_path());
+        g.script_seen = source.as_ref().ok().cloned();
+        let r = source
+            .map_err(|e| {
+                trf!(
+                    "读取全局脚本失败：{e}",
+                    "Cannot read the global script: {e}"
+                )
+            })
+            .and_then(|source| {
+                let script = Script {
+                    source,
+                    profile: sub.name.clone(),
+                };
+                config::run_script(&body, &script, sub.kind == "cantabox")
+            });
+        g.script_error = r.as_ref().err().cloned();
+        r
+    }
+
+    /// 当前订阅过不过全局脚本：sing-box 订阅的配置结构不同，不过（设计 §4）
+    fn script_applies(&self, s: &Settings) -> bool {
+        s.active
+            .as_deref()
+            .and_then(|id| self.find_sub(id))
+            .is_some_and(|m| m.kind != "singbox")
     }
 
     /// sing-box 订阅：只有一个内核。它没有可用的热重载（`PUT /configs` 是空操作，设计 §4），混合端口和
@@ -1267,6 +1318,41 @@ impl Engine {
         self.set_pref(|s| s.test_url = url.into())
     }
 
+    /// 开关全局脚本（5a 设计 §3）。应用失败开关保持打开：改好脚本保存就自动重试
+    pub fn set_script(&self, on: bool) -> Result<(), String> {
+        let mut g = self.g();
+        if on {
+            self.store
+                .ensure_script()
+                .map_err(|e| trf!("写全局脚本失败：{e}", "Cannot write the global script: {e}"))?;
+        }
+        let mut s = self.store.load_settings();
+        s.script = on;
+        self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        g.script_error = None;
+        if !self.script_applies(&s) {
+            return Ok(());
+        }
+        self.apply_locked(&mut g)
+    }
+
+    /// 脚本内容和上次应用时不一样就重新应用（5a 设计 §3）。应用过返回 true
+    pub fn poll_script(&self) -> bool {
+        let s = self.store.load_settings();
+        if !s.script || !self.script_applies(&s) {
+            return false;
+        }
+        let now = std::fs::read_to_string(self.store.script_path()).ok();
+        let mut g = self.g();
+        if now == g.script_seen {
+            return false;
+        }
+        // 先记下：应用要是在跑脚本之前就失败（比如没有内核），也不能每 2 秒重来一次
+        g.script_seen = now;
+        let _ = self.apply_locked(&mut g);
+        true
+    }
+
     /// 内核没在跑时只记设置，内核起来后由 `after_start` 应用。
     pub fn set_system_proxy(&self, on: bool) -> Result<(), String> {
         let mut g = self.g(); // 见 set_mode
@@ -1335,6 +1421,8 @@ impl Engine {
             mode_switch: !running || g.mode_switch,
             tun: s.tun,
             service,
+            script: s.script,
+            script_error: g.script_error.clone(),
             theme: s.theme,
             lang: s.lang,
             test_url: s.test_url,
@@ -1731,6 +1819,70 @@ mod tests {
             socks_no_auth_refused(port),
             "无认证必须被拒（05 01 00 → 05 FF）"
         );
+    }
+
+    fn has_proxy(e: &Engine, name: &str) -> bool {
+        let g = e.inner.lock().unwrap();
+        let all = g.kernel.as_ref().unwrap().api.proxies().unwrap();
+        all["proxies"][name].is_object()
+    }
+
+    #[test]
+    fn script_rewrites_and_reloads_on_change() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve("proxies: []\nrules: []\n");
+        t.eng.add_sub("sub", &url, "mihomo", None).unwrap();
+        // 没有脚本文件时打开开关：写模板，不报错
+        t.eng.set_script(true).unwrap();
+        assert!(t.store.script_path().exists());
+
+        let write = |s: &str| std::fs::write(t.store.script_path(), s).unwrap();
+        let add = "function main(c, name) { c.proxies.push({ name: 'by ' + name, type: 'direct' }); return c }";
+        write(add);
+        assert!(t.eng.poll_script());
+        assert!(has_proxy(&t.eng, "by sub"));
+        assert!(!t.eng.poll_script(), "内容没变不重新应用");
+
+        write("function main(c) { oops() }");
+        assert!(t.eng.poll_script());
+        let st = t.eng.status();
+        assert!(st.running && st.script, "开关保持打开");
+        let e = st.script_error.expect("要有原因");
+        assert!(e.contains("oops"), "{e}");
+        assert!(has_proxy(&t.eng, "by sub"), "仍是上一份配置");
+        assert!(!t.eng.poll_script(), "坏脚本不反复应用");
+
+        write(&add.replace("by ", "again "));
+        assert!(t.eng.poll_script());
+        assert!(has_proxy(&t.eng, "again sub") && !has_proxy(&t.eng, "by sub"));
+        assert_eq!(t.eng.status().script_error, None);
+
+        // 托盘启动时脚本是坏的：用上一份配置起来
+        t.eng.shutdown();
+        write("nonsense(");
+        let e2 = engine_on(&t.store, &t.bin, &t.calls);
+        assert!(e2.start().is_err());
+        assert!(e2.status().running);
+        assert!(has_proxy(&e2, "again sub"));
+
+        e2.set_script(false).unwrap();
+        assert!(!has_proxy(&e2, "again sub"));
+        assert_eq!(e2.status().script_error, None);
+        e2.shutdown();
+    }
+
+    #[test]
+    fn singbox_ignores_the_script() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SB);
+        t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        std::fs::write(t.store.script_path(), "nonsense(").unwrap();
+        t.eng.set_script(true).unwrap();
+        assert!(!t.eng.poll_script());
+        t.eng.apply().unwrap();
+        let st = t.eng.status();
+        assert!(st.running && st.script);
+        assert_eq!((st.error, st.script_error), (None, None));
     }
 
     fn kill9(pid: u32) {

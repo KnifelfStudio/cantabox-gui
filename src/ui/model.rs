@@ -488,6 +488,8 @@ mod tests {
             mode_switch: true,
             tun: false,
             service: crate::service::ServiceState::NotInstalled,
+            script: false,
+            script_error: None,
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),

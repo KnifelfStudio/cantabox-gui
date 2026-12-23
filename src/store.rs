@@ -35,6 +35,8 @@ pub struct Settings {
     pub active: Option<String>,
     /// TUN 模式：内核改由 root 服务起（第三阶段 3a）。旧设置文件没有这个键，缺省关
     pub tun: bool,
+    /// 全局脚本开关（5a 设计 §3）。脚本本身在 `Store::script_path`
+    pub script: bool,
     /// 界面外观："dark" | "light"
     pub theme: String,
     /// 界面语言："zh" | "en"
@@ -51,6 +53,7 @@ impl Default for Settings {
             system_proxy: false,
             active: None,
             tun: false,
+            script: false,
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
@@ -203,6 +206,24 @@ impl Store {
         }
     }
 
+    pub fn script_path(&self) -> PathBuf {
+        self.dir.join("script.js")
+    }
+
+    /// 脚本文件不存在时写一份原样返回的模板。已有的不动
+    pub fn ensure_script(&self) -> io::Result<PathBuf> {
+        let path = self.script_path();
+        if !path.exists() {
+            let template = trf!(
+                "// 全局脚本：改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效。\nfunction main(config, profileName) {{\n  return config;\n}}\n",
+                "// Global script: rewrites mihomo and CantaBox subscription configs; applies when saved.\nfunction main(config, profileName) {{\n  return config;\n}}\n"
+            );
+            // 脚本里可能写着节点口令
+            write_private(&path, template.as_bytes())?;
+        }
+        Ok(path)
+    }
+
     pub fn mihomo_dir(&self) -> PathBuf {
         let d = self.dir.join("mihomo");
         let _ = std::fs::create_dir_all(&d);
@@ -284,6 +305,27 @@ mod tests {
         assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);
+    }
+
+    #[test]
+    fn ensure_script_writes_template_once() {
+        let (_d, s) = store();
+        let path = s.ensure_script().unwrap();
+        let script = crate::script::Script {
+            source: std::fs::read_to_string(&path).unwrap(),
+            profile: "s".into(),
+        };
+        let config = serde_yaml_ng::from_str("{a: [1]}").unwrap();
+        assert_eq!(crate::script::run(&script, &config).unwrap(), config);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        std::fs::write(&path, "mine").unwrap();
+        s.ensure_script().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine", "不能覆盖");
     }
 
     #[test]
