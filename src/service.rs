@@ -717,9 +717,8 @@ mod tests {
         let port = free_port();
         let cfg = mihomo_cfg(port, SECRET, false)
             + "proxy-groups:\n  - {name: 组, type: select, proxies: [DIRECT, REJECT]}\n";
-        let Resp::Started { .. } = start(&o.socket, "mihomo", &cfg, port) else {
-            panic!()
-        };
+        let started = start(&o.socket, "mihomo", &cfg, port);
+        assert!(matches!(started, Resp::Started { .. }), "{started:?}");
         let run = o.dir.join("mihomo/run.yaml");
         let v: serde_yaml_ng::Value =
             serde_yaml_ng::from_str(&std::fs::read_to_string(&run).unwrap()).unwrap();

@@ -35,6 +35,12 @@ pub struct Settings {
     pub active: Option<String>,
     /// TUN 模式：内核改由 root 服务起（第三阶段 3a）。旧设置文件没有这个键，缺省关
     pub tun: bool,
+    /// 界面外观："dark" | "light"
+    pub theme: String,
+    /// 界面语言："zh" | "en"
+    pub lang: String,
+    /// 测速地址；空 = 缺省的 gstatic `generate_204`
+    pub test_url: String,
 }
 
 impl Default for Settings {
@@ -45,6 +51,9 @@ impl Default for Settings {
             system_proxy: false,
             active: None,
             tun: false,
+            theme: "dark".into(),
+            lang: "zh".into(),
+            test_url: String::new(),
         }
     }
 }
@@ -257,10 +266,15 @@ mod tests {
         let r = s.load_settings();
         assert_eq!((r.mixed_port, r.active), (7000, Some("ab".into())));
         assert!(!def.tun && r.tun);
+        assert_eq!(
+            (def.theme.as_str(), def.lang.as_str(), def.test_url.as_str()),
+            ("dark", "zh", "")
+        );
         // 旧版本写的设置文件没有 tun 键
         std::fs::write(d.path().join("settings.json"), r#"{"mixed_port": 7001}"#).unwrap();
         let old = s.load_settings();
         assert_eq!((old.mixed_port, old.tun), (7001, false));
+        assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);
     }

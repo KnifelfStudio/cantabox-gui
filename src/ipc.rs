@@ -28,12 +28,18 @@ pub enum Req {
     SetSystemProxy(bool),
     SetTun(bool),
     UninstallService,
+    SetMixedPort(u16),
+    SetTestUrl(String),
+    SetTheme(String),
+    SetLang(String),
     Select {
         group: String,
         name: String,
     },
 }
 
+/// 一次性的应答值，构造完就序列化掉，变体大小悬殊无所谓
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Resp {
     Ok,
@@ -88,6 +94,10 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
         Req::SetTun(on) => unit(e.set_tun(on)),
         Req::UninstallService => unit(e.uninstall_service()),
+        Req::SetMixedPort(p) => unit(e.set_mixed_port(p)),
+        Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
+        Req::SetTheme(t) => unit(e.set_theme(&t)),
+        Req::SetLang(l) => unit(e.set_lang(&l)),
         Req::Select { group, name } => unit(e.select(&group, &name)),
     }
 }

@@ -100,6 +100,10 @@ pub struct Status {
     /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
     pub tun: bool,
     pub service: ServiceState,
+    /// 界面偏好（见 `Settings`），窗口据此显示
+    pub theme: String,
+    pub lang: String,
+    pub test_url: String,
 }
 
 struct Inner {
@@ -938,6 +942,76 @@ impl Engine {
         }
     }
 
+    /// 换混合端口（4c 设计 §3）：绑得上才动内核（内核起来后端口被占只记一行日志、照常运行），
+    /// 应用失败换回原端口
+    pub fn set_mixed_port(&self, port: u16) -> Result<(), String> {
+        if port < 1024 {
+            return Err("混合端口要在 1024–65535 之间".into());
+        }
+        let mut g = self.g();
+        let mut s = self.store.load_settings();
+        let prev = s.mixed_port;
+        if port == prev {
+            return Ok(());
+        }
+        std::net::TcpListener::bind(("127.0.0.1", port))
+            .map_err(|_| format!("端口 {port} 被别的程序占用，换一个端口"))?;
+        s.mixed_port = port;
+        self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        if s.active.is_none() {
+            return Ok(());
+        }
+        let r = self.apply_locked(&mut g);
+        if r.is_err() {
+            let s = self.revert_setting(|s| s.mixed_port = prev);
+            if Self::running(&mut g) {
+                self.after_start(&mut g, &s);
+            } else {
+                self.restore_good(&mut g);
+            }
+        }
+        // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
+        if g.proxy_applied {
+            let _ = self.set_proxy(&mut g, true);
+        }
+        r
+    }
+
+    /// 内核用不着的偏好，只落盘
+    fn set_pref(&self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let _g = self.g(); // 见 set_mode
+        let mut s = self.store.load_settings();
+        f(&mut s);
+        self.store.save_settings(&s).map_err(|e| e.to_string())
+    }
+
+    pub fn set_theme(&self, theme: &str) -> Result<(), String> {
+        if !["dark", "light"].contains(&theme) {
+            return Err(format!("未知外观：{theme}"));
+        }
+        self.set_pref(|s| s.theme = theme.into())
+    }
+
+    pub fn set_lang(&self, lang: &str) -> Result<(), String> {
+        if !["zh", "en"].contains(&lang) {
+            return Err(format!("未知语言：{lang}"));
+        }
+        self.set_pref(|s| s.lang = lang.into())
+    }
+
+    pub fn set_test_url(&self, url: &str) -> Result<(), String> {
+        let url = url.trim();
+        let ok = url.is_empty()
+            || !url.chars().any(char::is_whitespace)
+                && url
+                    .split_once("://")
+                    .is_some_and(|(s, rest)| matches!(s, "http" | "https") && !rest.is_empty());
+        if !ok {
+            return Err("测速地址要以 http:// 或 https:// 开头".into());
+        }
+        self.set_pref(|s| s.test_url = url.into())
+    }
+
     /// 内核没在跑时只记设置，内核起来后由 `after_start` 应用。
     pub fn set_system_proxy(&self, on: bool) -> Result<(), String> {
         let mut g = self.g(); // 见 set_mode
@@ -1006,6 +1080,9 @@ impl Engine {
             mode_switch: !running || g.mode_switch,
             tun: s.tun,
             service,
+            theme: s.theme,
+            lang: s.lang,
+            test_url: s.test_url,
         }
     }
 
@@ -1742,6 +1819,65 @@ mod tests {
         // 日志页要读中转的日志流：控制接口给窗口，节点口令不给
         let (port, secret) = status.relay.expect("兼容模式应带中转控制接口");
         assert!(crate::kernel::Api { port, secret }.alive());
+    }
+
+    /// 外观、语言、测速地址内核用不着，只落盘；非法值拒掉
+    #[test]
+    fn prefs_validate_and_persist() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        let eng = engine_on(&store, Path::new("/nonexistent"), &Default::default());
+        let prefs = || {
+            let s = eng.status();
+            (s.theme, s.lang, s.test_url)
+        };
+        assert_eq!(prefs(), ("dark".into(), "zh".into(), String::new()));
+        eng.set_theme("light").unwrap();
+        eng.set_lang("en").unwrap();
+        eng.set_test_url(" http://x.example/204 ").unwrap();
+        let want = ("light".into(), "en".into(), "http://x.example/204".into());
+        assert_eq!(prefs(), want);
+        for bad in ["ftp://x", "x.example", "http://", "https://a b"] {
+            assert!(eng.set_test_url(bad).is_err(), "{bad}");
+        }
+        assert!(eng.set_theme("blue").is_err());
+        assert!(eng.set_lang("fr").is_err());
+        assert_eq!(prefs(), want);
+        eng.set_test_url("").unwrap();
+        assert_eq!(store.load_settings().test_url, "");
+    }
+
+    /// 换混合端口：占用的端口在动内核前就拒掉，应用失败换回去，系统代理跟着走
+    #[test]
+    fn mixed_port_change() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        let old = t.store.load_settings().mixed_port;
+        let listening = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
+        assert!(listening(old));
+
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bp = busy.local_addr().unwrap().port();
+        assert!(t.eng.set_mixed_port(bp).unwrap_err().contains("占用"));
+        assert!(t.eng.set_mixed_port(80).is_err());
+        assert_eq!(t.store.load_settings().mixed_port, old);
+        assert!(listening(old));
+
+        let new = free_port();
+        t.eng.set_mixed_port(new).unwrap();
+        assert_eq!(t.eng.status().mixed_port, new);
+        assert!(listening(new) && !listening(old));
+        assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
+
+        // 应用失败（订阅内容被改坏）：端口换回原来的
+        let m = t.store.list_subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        assert!(t.eng.set_mixed_port(free_port()).is_err());
+        assert_eq!(t.store.load_settings().mixed_port, new);
+        assert!(listening(new));
+        assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
     }
 
     #[test]
