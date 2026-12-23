@@ -387,8 +387,14 @@ mod tests {
     #[test]
     fn subs_hide_local_path() {
         let (d, store, _e, token) = setup();
-        let m: SubMeta = serde_json::from_str(
-            r#"{"id":"l1","name":"n","url":"/Users/someone/secret/sub.yaml","kind":"cantabox"}"#,
+        // 本地文件订阅认的是本平台的绝对路径（Windows 上没有盘符的不算）
+        let path = if cfg!(windows) {
+            r"C:\Users\someone\secret\sub.yaml"
+        } else {
+            "/Users/someone/secret/sub.yaml"
+        };
+        let m: SubMeta = serde_json::from_value(
+            serde_json::json!({"id": "l1", "name": "n", "url": path, "kind": "cantabox"}),
         )
         .unwrap();
         store.save_sub(&m, Some("proxies: []")).unwrap();
