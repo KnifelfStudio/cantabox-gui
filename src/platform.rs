@@ -4,7 +4,7 @@
 //! 所以在一台 macOS 上就能测 Linux 的安装脚本与 Windows 的 PowerShell 引号；只有真正调系统的几行才用 `cfg`。
 //! 每个平台模块对外只需提供：`SERVICE_SOCKET`、`install(&InstallArgs)`、`uninstall()`、`registered()`。
 //! 其余（找安装者、起服务、把内核绑在服务生命期上）Unix 两个平台共用，写在这里。
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -54,14 +54,15 @@ fn own_exe() -> Result<String, String> {
 /// AppImage 里 `current_exe` 在临时挂载点上（`$APPDIR` 里），下次就没了，要指向 `$APPIMAGE` 那个文件。
 /// 两个变量会被子进程继承，程序不在 `$APPDIR` 里时不能信
 fn launch_path(exe: PathBuf, appdir: Option<OsString>, appimage: Option<OsString>) -> PathBuf {
-    match (appdir, appimage) {
-        (Some(dir), Some(file))
-            if !file.is_empty() && Path::new(&dir).has_root() && exe.starts_with(&dir) =>
-        {
-            file.into()
-        }
+    match appimage {
+        Some(file) if !file.is_empty() && in_appimage(&exe, appdir.as_deref()) => file.into(),
         _ => exe,
     }
+}
+
+/// `exe` 是否在 AppImage 的挂载点 `$APPDIR` 里
+pub(crate) fn in_appimage(exe: &Path, appdir: Option<&OsStr>) -> bool {
+    appdir.is_some_and(|dir| Path::new(dir).has_root() && exe.starts_with(dir))
 }
 
 /// macOS、Linux 上启动项是一个文件：（路径，应有的内容）
