@@ -4,8 +4,6 @@ name: release
 on:
   push:
     tags: ['v*']
-    # 合并前删掉：用来在分支上试跑
-    branches: [phase6b]
   workflow_dispatch:
 
 permissions:

@@ -47,4 +47,8 @@ jobs:
           echo "CANTABOX_SINGBOX=$GITHUB_WORKSPACE/target/kernels/sing-box${{ matrix.exe }}" >>"$GITHUB_ENV"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # 缺内核或工具时相关测试直接返回、算通过（不指内核时照样全绿）；CI 上不许这样
+      - name: cargo test
+        run: |
+          cargo test --locked -- --show-output | tee target/test.log
+          if grep -n '跳过' target/test.log; then echo "有测试跳过了，见上" >&2; exit 1; fi
