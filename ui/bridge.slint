@@ -123,6 +123,11 @@ export global Bridge {
     /// 打开编辑页：清掉上次留下的错误
     callback edit-sub(SubRow);
     /// id、名称、地址、类型、UA、间隔
+    /// 添加行和编辑页的地址框：系统对话框选中的路径写到这里
+    in-out property <string> add-url;
+    in-out property <string> edit-url;
+    /// true = 编辑页的地址框
+    callback pick-file(bool);
     callback save-sub(string, string, string, string, string, string);
     in property <bool> edit-busy;
     in property <string> edit-error;

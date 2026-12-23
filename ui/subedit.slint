@@ -1,6 +1,6 @@
 import { LineEdit, ComboBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, FormItem, Label } from "widgets.slint";
+import { AppButton, Card, FormItem, IconButton, Label } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 /// 编辑一份订阅。打开时的值来自 `Bridge.editing`；地址框留空表示不改（完整地址不发给窗口）
@@ -44,10 +44,23 @@ export component SubEditor inherits VerticalLayout {
             }
             FormItem {
                 title: @tr("订阅地址或本地文件（留空不改）");
-                url := LineEdit {
-                    accessible-label: @tr("订阅地址或本地文件");
-                    placeholder-text: @tr("现为：{}", Bridge.editing.host);
-                    accepted => { root.save(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    url := LineEdit {
+                        horizontal-stretch: 1;
+                        accessible-label: @tr("订阅地址或本地文件");
+                        placeholder-text: @tr("现为：{}", Bridge.editing.host);
+                        text <=> Bridge.edit-url;
+                        accepted => { root.save(); }
+                    }
+                    IconButton {
+                        width: 32px;
+                        height: 32px;
+                        bordered: true;
+                        icon: "M3 6H10L12 8H21V19H3Z";
+                        label: @tr("选择本地文件");
+                        clicked => { Bridge.pick-file(true); }
+                    }
                 }
             }
             HorizontalLayout {

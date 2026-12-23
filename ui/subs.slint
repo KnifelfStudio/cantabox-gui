@@ -1,6 +1,6 @@
 import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, FormItem, Icon, Label, Muted } from "widgets.slint";
+import { AppButton, Card, FormItem, Icon, IconButton, Label, Muted } from "widgets.slint";
 import { Bridge, SubRow } from "bridge.slint";
 import { SubEditor } from "subedit.slint";
 
@@ -228,7 +228,18 @@ export component SubsPage inherits VerticalLayout {
         FormItem {
             title: @tr("订阅地址或本地文件");
             horizontal-stretch: 3;
-            url := LineEdit { min-width: 120px; accessible-label: @tr("订阅地址或本地文件"); placeholder-text: "https://…"; }
+            url := LineEdit { min-width: 120px; accessible-label: @tr("订阅地址或本地文件"); placeholder-text: "https://…"; text <=> Bridge.add-url; }
+        }
+        VerticalLayout {
+            alignment: end;
+            IconButton {
+                width: 32px;
+                height: 32px;
+                bordered: true;
+                icon: "M3 6H10L12 8H21V19H3Z";
+                label: @tr("选择本地文件");
+                clicked => { Bridge.pick-file(false); }
+            }
         }
         FormItem {
             title: @tr("类型");

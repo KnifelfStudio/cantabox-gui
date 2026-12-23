@@ -73,6 +73,7 @@ fn open_edit(w: &slint::Weak<crate::MainWindow>, row: crate::SubRow) {
     b.set_edit_error("".into());
     b.set_interval_error("".into());
     b.set_edit_busy(false);
+    b.set_edit_url("".into());
     b.set_editing(row);
 }
 
@@ -110,8 +111,33 @@ fn save(w: &slint::Weak<crate::MainWindow>, l: &Link, id: SharedString, edit: Su
     });
 }
 
+/// 系统文件对话框。挂在主窗口上；取消就什么都不改
+fn pick_file(w: &slint::Weak<crate::MainWindow>, edit: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let dialog = rfd::AsyncFileDialog::new().set_parent(&ui.window().window_handle());
+    let w = w.clone();
+    // 对话框要从 UI 线程发起（macOS 的要求），所以不走后台线程
+    let _ = slint::spawn_local(async move {
+        let Some(file) = dialog.pick_file().await else {
+            return;
+        };
+        let Some(ui) = w.upgrade() else { return };
+        let b = ui.global::<crate::Bridge>();
+        let path = file.path().to_string_lossy().into_owned().into();
+        if edit {
+            b.set_edit_url(path);
+        } else {
+            b.set_add_url(path);
+        }
+    });
+}
+
 pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     let b = w.global::<crate::Bridge>();
+    {
+        let wk = w.as_weak();
+        b.on_pick_file(move |edit| pick_file(&wk, edit));
+    }
     {
         let (wk, l) = (w.as_weak(), link.clone());
         b.on_update_sub(move |id| update_one(&wk, &l, id));
