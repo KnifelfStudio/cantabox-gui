@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 设计文档是唯一的需求来源：`docs/superpowers/specs/2026-12-21-cantabox-gui-design.md`（标记：**[定]** 用户定的、**[提]** 提议可改、**[验]** 待验证）。动手前先读对应章节；实现与设计冲突时改文档并说明，不要悄悄偏离。阶段计划在 `docs/superpowers/plans/`，实测结论在 `docs/superpowers/phase1/report.md`（里面有会推翻设计的实测，如 `udp: false` 会泄漏真实 IP）。
 
-当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。2b-B（sing-box 订阅类型，sing-box 当主内核）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-b.md`。3a（TUN 服务，macOS：LaunchDaemon 常驻、托盘经 Unix 套接字让它启动内核）已在 macOS 完成，报告见 `docs/superpowers/phase3/report-3a.md`（含真机验证、未验证项与欠账）。3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC）已写完，报告见 `docs/superpowers/phase3/report-3b.md`：**开发机只有 macOS，Linux/Windows 的服务代码只通过了三平台编译、脚本生成逻辑的单测与 Linux 安装脚本的带桩运行，没有在真机上跑过**，未验证清单在报告里；改这些代码时别把“能编译”当成“能用”。第四阶段拆成 4a（外壳、首页、代理页、订阅页）、4b（连接、日志、规则）、4c（设置页与订阅页补全）。4a 已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4a.md`（新界面上的系统代理/TUN 开关没点过，Windows/Linux 界面没看过）。4b 已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4b.md`（TUN 服务位置的内核下三页没看过，Windows/Linux 没看过）。下一步：4c，以及有机器时先补 3b 的真机验证。后续阶段见设计文档 §12。
+当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。2b-B（sing-box 订阅类型，sing-box 当主内核）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-b.md`。3a（TUN 服务，macOS：LaunchDaemon 常驻、托盘经 Unix 套接字让它启动内核）已在 macOS 完成，报告见 `docs/superpowers/phase3/report-3a.md`（含真机验证、未验证项与欠账）。3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC）已写完，报告见 `docs/superpowers/phase3/report-3b.md`：**开发机只有 macOS，Linux/Windows 的服务代码只通过了三平台编译、脚本生成逻辑的单测与 Linux 安装脚本的带桩运行，没有在真机上跑过**，未验证清单在报告里；改这些代码时别把“能编译”当成“能用”。第四阶段拆成 4a（外壳、首页、代理页、订阅页）、4b（连接、日志、规则）、4c（设置页与订阅页补全）。4a 已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4a.md`（新界面上的系统代理/TUN 开关没点过，Windows/Linux 界面没看过）。4b 已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4b.md`（TUN 服务位置的内核下三页没看过，Windows/Linux 没看过）。4c（设置页、订阅页补全、亮色主题、英文、控制接口过滤代理）已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4c.md`（过滤代理没在装好的 root 服务里跑过，清单在报告里）。下一步：第五阶段；有人在场时先重装 TUN 服务做 4c 的验证，有机器时补 3b 的真机验证。后续阶段见设计文档 §12。
 
 ## 命令
 
@@ -39,9 +39,9 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 | `service --owner-uid <uid>`（macOS、Linux）/ `--owner-sid <sid>`（Windows） | root/SYSTEM | TUN 用，只负责启动/重载/停止内核；由 LaunchDaemon / systemd / SCM 拉起，非 root 直接退出，不要手动运行 |
 
 - 平台专有代码：`platform.rs` 是门面（调用处只写 `platform::…`、不写 `cfg`），背后是 `macos.rs`、`linux.rs`、`windows.rs`；三者生成脚本/unit/plist/SDDL 的纯函数在所有平台都编译并带单测，只有真正调系统的几行用 `cfg`。TUN 服务的安装者在 `service::Opts.owner` 里是字符串（Unix 的 uid / Windows 的 SID）；Unix 上校验靠套接字权限 + `SO_PEERCRED`/`LOCAL_PEERCRED`，Windows 上靠管道 DACL。
-- 模块分工（2a）：`store`（数据目录、设置、订阅文件、`run.json`）、`subscription`（拉取与内容判断）、`config`（订阅 + 设置 → mihomo 配置，纯函数）、`kernel`（进程、自检、Clash API）、`engine`（托盘进程的核心，所有改配置的操作走 `Engine::try_apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为可用配置；mihomo 订阅走热重载，sing-box 订阅只能停旧起新）、`ipc`（窗口 → 托盘套接字，每条请求带令牌）、`sysproxy`。托盘崩溃后内核留着，重启时凭 `run.json` 里的随机密钥接管。
+- 模块分工（2a）：`store`（数据目录、设置、订阅文件、`run.json`）、`subscription`（拉取与内容判断）、`config`（订阅 + 设置 → mihomo 配置，纯函数）、`kernel`（进程、自检、Clash API）、`engine`（托盘进程的核心，所有改配置的操作走 `Engine::try_apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为可用配置；mihomo 订阅走热重载，sing-box 订阅只能停旧起新）、`ipc`（窗口 → 托盘套接字，每条请求带令牌）、`sysproxy`、`guard`（TUN 服务里的控制接口过滤代理，内核接口新增用法要同时加放行清单并让 `service::PROTO` 加一）、`mask`（最终配置发给窗口前遮盖密码）、`i18n`（中英切换）。托盘崩溃后内核留着，重启时凭 `run.json` 里的随机密钥接管。
 - 窗口与托盘**不能合并成一个进程里开关窗**：这是内存目标的前提。窗口崩溃不得影响代理。第二阶段起窗口经本地套接字向托盘发命令，流量/连接/日志直接读内核 Clash API；切换节点必须经托盘（mihomo 缓存按策略组名区分，多订阅会互相覆盖）。
-- 窗口界面：`src/ui/mod.rs`（套接字与内核调用放后台线程，结果回 UI 线程）、`model.rs`、`traffic.rs`、`conns.rs`、`rules.rs`、`logs.rs`（纯函数带单测，界面上的判断都放这里）、`live.rs`（连接/规则/日志三页的接线：后台线程只写共享缓冲，UI 线程每 500 毫秒看一次，别逐条投递到事件循环）。界面数据全在 `ui/bridge.slint` 的 `global Bridge` 里，Rust 用 `w.global::<crate::Bridge>()` 读写；`.slint` 只管画（`window.slint` 外壳，`home`/`proxies`/`subs`/`conns`/`rules`/`logs.slint` 六页，`theme.slint` 颜色，`widgets.slint` 公共控件）。自绘控件要自己补 `accessible-role`、名称和键盘焦点。
+- 窗口界面：`src/ui/mod.rs`（套接字与内核调用放后台线程，结果回 UI 线程）、`model.rs`、`traffic.rs`、`conns.rs`、`rules.rs`、`logs.rs`（纯函数带单测，界面上的判断都放这里）、`settings.rs`、`subs.rs`（设置页、订阅页接线）、`live.rs`（连接/规则/日志三页的接线：后台线程只写共享缓冲，UI 线程每 500 毫秒看一次，别逐条投递到事件循环）。界面数据全在 `ui/bridge.slint` 的 `global Bridge` 里，Rust 用 `w.global::<crate::Bridge>()` 读写；`.slint` 只管画（`window.slint` 外壳，`home`/`proxies`/`subs`/`conns`/`rules`/`logs`/`settings.slint` 七页，`subedit`、`configview.slint` 两个子页，`theme.slint` 颜色，`widgets.slint` 公共控件）。自绘控件要自己补 `accessible-role`、名称和键盘焦点。
 - `src/main.rs` 只做参数分发；`slint::include_modules!()` 把 `ui/app.slint`（由 `build.rs` 编译，再 re-export `window.slint`、`tray.slint`）生成的 `MainWindow`、`TrayApp` 暴露在 crate 根，其他模块用 `crate::MainWindow` 引用。
 - 托盘在 `.slint` 里是 `SystemTrayIcon` 根组件，不是 Rust 里建的菜单。
 - 窗口进程强制 `winit` + `software` 渲染器（比 femtovg 省约 70 MB），环境变量 `SLINT_BACKEND` 可覆盖；改渲染器要重新量内存。
@@ -57,6 +57,7 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 
 ## 代码风格
 
+- 给用户看的文字要有中英两份：Rust 里用 `tr!("中文", "English")`、`trf!`，`.slint` 里用 `@tr("中文")` 并在 `translations/en/LC_MESSAGES/cantabox-gui.po` 加英文（`every_tr_string_has_english` 会查 `.slint` 的缺漏，Rust 侧没有检查）。`tr!` 不能放进 `const`。
 - 注释与文档用中文，写“为什么”（平台坑、实测结论），不复述代码。引用实测依据时指向 `docs/superpowers/phase1/report.md`。
 - 刻意的简化必须留 `// ponytail:` 注释，写明上限与升级路径（例：`tray.rs` 的临时锁目录，第二阶段换正式数据目录）。要找债务：`grep -rn "ponytail:" src`。
 - 单测写在同文件 `#[cfg(test)] mod tests`；涉及进程/文件锁的行为要测“被外部杀掉/锁释放”的边界，不只测正常路径。
