@@ -33,6 +33,8 @@ pub enum Req {
     SetTun(bool),
     SetScript(bool),
     UninstallService,
+    /// 用现在的版本重装 TUN 服务，会弹系统授权框
+    UpdateService,
     SetMixedPort(u16),
     SetTestUrl(String),
     AddTestSite {
@@ -158,6 +160,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetTun(on) => unit(e.set_tun(on)),
         Req::SetScript(on) => unit(e.set_script(on)),
         Req::UninstallService => unit(e.uninstall_service()),
+        Req::UpdateService => unit(e.update_service()),
         Req::SetMixedPort(p) => unit(e.set_mixed_port(p)),
         Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
         Req::AddTestSite { name, url } => unit(e.add_test_site(&name, &url)),

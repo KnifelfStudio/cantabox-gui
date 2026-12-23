@@ -1913,6 +1913,32 @@ impl Engine {
         (self.svc.uninstall)().map_err(|e| self.note_error(e))
     }
 
+    /// 用现在的程序和内核重装 TUN 服务（6c 设计 §2）。授权框可能一直开着，所以在引擎锁外装。
+    /// 重装会连旧服务里的内核一起停掉：TUN 开着就再应用一次，用新服务起；关着不顺带打开
+    pub fn update_service(&self) -> Result<(), String> {
+        let _t = self.toggle_guard()?;
+        match service::state(&self.svc.socket) {
+            ServiceState::NotInstalled => {
+                return Err(tr!("TUN 服务未安装", "The TUN service is not installed").into());
+            }
+            ServiceState::OtherUser => {
+                return Err(tr!(
+                    "TUN 服务属于其他用户，不能使用，也不能重装",
+                    "The TUN service belongs to another user; it can be neither used nor reinstalled"
+                )
+                .into());
+            }
+            _ => {}
+        }
+        (self.svc.install)()?;
+        let mut g = self.g();
+        let s = self.store.load_settings();
+        if !s.tun || s.active.is_none() {
+            return Ok(());
+        }
+        self.apply_locked(&mut g)
+    }
+
     pub fn subs(&self) -> Vec<SubMeta> {
         self.store.list_subs()
     }
@@ -3930,6 +3956,85 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [false], "只调一次，且在关 TUN 之后");
     }
 
+    /// “更新服务”只对本用户装着的服务做，装的结果原样返回（6c 设计 §2）
+    #[cfg(unix)]
+    #[test]
+    fn update_service_installs_only_when_there_is_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join("old.sock");
+        service::testing::fake(&old, "0.0.0");
+        let other = other_users_socket();
+        let mut cases = vec![
+            (old.clone(), Ok(()), 1, None),
+            (old, Err("用户取消".to_string()), 1, Some("用户取消")),
+            (d.path().join("none.sock"), Ok(()), 0, Some("未安装")),
+        ];
+        if let Some((_, socket, _)) = &other {
+            cases.push((socket.clone(), Ok(()), 0, Some("其他用户")));
+        }
+        for (socket, install, installs, error) in cases {
+            let n = Arc::new(AtomicUsize::new(0));
+            let n2 = n.clone();
+            let (_d, eng) = bare(ServiceCfg {
+                socket,
+                install: Box::new(move || {
+                    n2.fetch_add(1, Ordering::SeqCst);
+                    install.clone()
+                }),
+                uninstall: Box::new(|| Ok(())),
+            });
+            let r = eng.update_service();
+            assert_eq!(n.load(Ordering::SeqCst), installs, "{error:?}");
+            match error {
+                None => r.unwrap(),
+                Some(want) => assert!(r.unwrap_err().contains(want), "{want}"),
+            }
+        }
+    }
+
+    /// TUN 开着：装完用新服务重起内核；关着不顺带打开；装不上什么都不动
+    #[cfg(unix)]
+    #[test]
+    fn update_service_restarts_the_tun_kernel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(mut ts) = t_svc() else { return };
+        let cancel: Arc<AtomicBool> = Default::default();
+        let (c2, sock) = (cancel.clone(), ts.socket.clone());
+        with_svc(
+            &mut ts.t,
+            ServiceCfg {
+                socket: ts.socket.clone(),
+                // 真的安装脚本会停掉旧服务，内核跟着没
+                install: Box::new(move || {
+                    if c2.load(Ordering::SeqCst) {
+                        return Err("用户取消".into());
+                    }
+                    service::call(&sock, &service::Req::Stop).map(|_| ())
+                }),
+                uninstall: Box::new(|| Ok(())),
+            },
+        );
+        let (url, _) = serve(GOOD);
+        ts.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let pid = mihomo_pid(&ts.eng);
+        ts.eng.update_service().unwrap();
+        assert_eq!(mihomo_pid(&ts.eng), pid, "TUN 关着：内核不在服务里，不动它");
+        assert!(!ts.store.load_settings().tun);
+
+        ts.eng.set_tun(true).unwrap();
+        let pid = mihomo_pid(&ts.eng);
+        ts.eng.update_service().unwrap();
+        assert_ne!(mihomo_pid(&ts.eng), pid);
+        assert_eq!(svc_status(&ts.socket), (true, mihomo_pid(&ts.eng)));
+
+        let pid = mihomo_pid(&ts.eng);
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(ts.eng.update_service().unwrap_err(), "用户取消");
+        assert_eq!(svc_status(&ts.socket), (true, pid));
+        assert!(ts.store.load_settings().tun);
+    }
+
     /// 授权框可能一直开着：第二次开关直接拒绝（不弹第二个框），引擎锁也不能被占着
     #[test]
     fn concurrent_tun_toggles_are_refused() {
@@ -3957,6 +4062,10 @@ mod tests {
         );
         assert_eq!(
             eng.uninstall_service().unwrap_err(),
+            "正在处理上一次 TUN 操作或内核更新"
+        );
+        assert_eq!(
+            eng.update_service().unwrap_err(),
             "正在处理上一次 TUN 操作或内核更新"
         );
         // 第一次还在进行：拒绝第二次不能往状态头写错误
