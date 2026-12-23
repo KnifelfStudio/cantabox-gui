@@ -242,15 +242,44 @@ impl Api {
         }
     }
 
-    /// `/traffic`：内核每秒写一行 `{"up":..,"down":..}`，内核停掉时读到结束
-    pub fn traffic(&self) -> Result<impl std::io::BufRead + use<>, String> {
+    /// 当前连接的快照。没有连接时 mihomo 给 `null`、sing-box 给 `[]`
+    pub fn connections(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/connections")
+    }
+
+    pub fn close_connection(&self, id: &str) -> Result<(), String> {
+        self.agent()
+            .delete(&self.url(&format!("/connections/{}", escape(id))))
+            .header("Authorization", self.auth())
+            .call()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn rules(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/rules")
+    }
+
+    /// 不结束的逐行应答，内核停掉时读到结束
+    fn stream(&self, path: &str) -> Result<impl std::io::BufRead + use<>, String> {
         let r = self
             .agent_with(None)
-            .get(&self.url("/traffic"))
+            .get(&self.url(path))
             .header("Authorization", self.auth())
             .call()
             .map_err(|e| e.to_string())?;
         Ok(std::io::BufReader::new(r.into_body().into_reader()))
+    }
+
+    /// `/traffic`：内核每秒写一行 `{"up":..,"down":..}`
+    pub fn traffic(&self) -> Result<impl std::io::BufRead + use<>, String> {
+        self.stream("/traffic")
+    }
+
+    /// `/logs`：每行 `{"type":级别,"payload":正文}`。级别只决定这条流给多细，不改内核配置。
+    /// mihomo 要到有第一行可给时才回响应头，这个调用可能一直阻塞，只在后台线程里用
+    pub fn logs(&self, level: &str) -> Result<impl std::io::BufRead + use<>, String> {
+        self.stream(&format!("/logs?level={level}"))
     }
 
     pub fn select(&self, group: &str, name: &str) -> Result<(), String> {
@@ -903,6 +932,59 @@ mod tests {
         assert!(rx.recv().unwrap().starts_with("GET /traffic "));
     }
 
+    /// 起一个真内核：组 `G` 里是直连和一个连不上的 socks5，规则兜底走 `G`
+    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Kernel, u16) {
+        let d = tempfile::tempdir().unwrap();
+        let params = RunParams {
+            controller_port: free_port(),
+            secret: "sek".into(),
+        };
+        let settings = Settings {
+            mixed_port: free_port(),
+            ..Default::default()
+        };
+        let text = match flavor {
+            Flavor::Mihomo => build(
+                "proxies: [{name: dead, type: socks5, server: 127.0.0.1, port: 1}]\n\
+                 proxy-groups: [{name: G, type: select, proxies: [DIRECT, dead]}]\n\
+                 rules: ['MATCH,G']\n",
+                &settings,
+                &params,
+            )
+            .unwrap(),
+            Flavor::SingBox => serde_json::json!({
+                "log": {"level": "warn"},
+                "experimental": {"clash_api": {
+                    "external_controller": format!("127.0.0.1:{}", params.controller_port),
+                    "secret": "sek",
+                }},
+                "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1",
+                    "listen_port": settings.mixed_port}],
+                "outbounds": [
+                    {"type": "selector", "tag": "G", "outbounds": ["direct", "dead"]},
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "socks", "tag": "dead", "server": "127.0.0.1", "server_port": 1},
+                ],
+                "route": {"rules": [{"domain": ["a.invalid"], "outbound": "G"}]},
+            })
+            .to_string(),
+        };
+        let cfg = d.path().join("c.conf");
+        std::fs::write(&cfg, text).unwrap();
+        let log = d.path().join("k.log");
+        let k = Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log).unwrap();
+        (d, k, settings.mixed_port)
+    }
+
+    fn real_kernels() -> impl Iterator<Item = (Flavor, PathBuf, &'static str)> {
+        [
+            (Flavor::Mihomo, bin(), "DIRECT"),
+            (Flavor::SingBox, singbox(), "direct"),
+        ]
+        .into_iter()
+        .filter_map(|(f, b, direct)| Some((f, b?, direct)))
+    }
+
     /// 两个内核“整组测速”和“流量”的应答形状（4a 设计 §4）。测速目标是本机假服务，不访问外网
     #[test]
     fn group_delay_and_traffic_against_real_kernels() {
@@ -915,53 +997,109 @@ mod tests {
                 let _ = c.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
             }
         });
-        for (flavor, bin, direct) in [
-            (Flavor::Mihomo, bin(), "DIRECT"),
-            (Flavor::SingBox, singbox(), "direct"),
-        ] {
-            let Some(bin) = bin else { continue };
-            let d = tempfile::tempdir().unwrap();
-            let params = RunParams {
-                controller_port: free_port(),
-                secret: "sek".into(),
-            };
-            let settings = Settings {
-                mixed_port: free_port(),
-                ..Default::default()
-            };
-            let text = match flavor {
-                Flavor::Mihomo => build(
-                    "proxies: [{name: dead, type: socks5, server: 127.0.0.1, port: 1}]\n\
-                     proxy-groups: [{name: G, type: select, proxies: [DIRECT, dead]}]\n\
-                     rules: ['MATCH,G']\n",
-                    &settings,
-                    &params,
-                )
-                .unwrap(),
-                Flavor::SingBox => serde_json::json!({
-                    "log": {"level": "warn"},
-                    "experimental": {"clash_api": {
-                        "external_controller": format!("127.0.0.1:{}", params.controller_port),
-                        "secret": "sek",
-                    }},
-                    "outbounds": [
-                        {"type": "selector", "tag": "G", "outbounds": ["direct", "dead"]},
-                        {"type": "direct", "tag": "direct"},
-                        {"type": "socks", "tag": "dead", "server": "127.0.0.1", "server_port": 1},
-                    ],
-                })
-                .to_string(),
-            };
-            let cfg = d.path().join("c.conf");
-            std::fs::write(&cfg, text).unwrap();
-            let log = d.path().join("k.log");
-            let mut k = Kernel::spawn(flavor, &bin, d.path(), &cfg, &params, &log).unwrap();
+        for (flavor, bin, direct) in real_kernels() {
+            let (_d, mut k, _) = real(flavor, &bin);
             let delays = k.api.group_delay("G", &url, 2000).unwrap();
             assert!(delays.contains_key(direct), "{delays:?}");
             assert!(!delays.contains_key("dead"), "{delays:?}");
             let line = k.api.traffic().unwrap().lines().next().unwrap().unwrap();
             let v: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert!(v["up"].is_u64() && v["down"].is_u64(), "{line}");
+            k.stop();
+        }
+    }
+
+    #[test]
+    fn connection_rule_and_log_requests() {
+        use std::io::BufRead;
+        let (api, rx) = fake_api(vec![
+            (200, r#"{"connections":null}"#),
+            (204, ""),
+            (200, r#"{"rules":[]}"#),
+            (200, "{\"type\":\"info\"}\n{\"type\":\"error\"}\n"),
+            (401, r#"{"message":"Unauthorized"}"#),
+        ]);
+        let first = || rx.recv().unwrap();
+        assert!(api.connections().unwrap()["connections"].is_null());
+        assert!(first().starts_with("GET /connections "));
+        api.close_connection("a b/c").unwrap();
+        assert!(first().starts_with("DELETE /connections/a%20b%2Fc "));
+        assert!(api.rules().unwrap()["rules"].is_array());
+        assert!(first().starts_with("GET /rules "));
+        assert_eq!(api.logs("debug").unwrap().lines().count(), 2);
+        assert!(first().starts_with("GET /logs?level=debug "));
+        assert!(api.logs("info").is_err());
+    }
+
+    /// 两个内核“连接、规则、日志”的应答形状（4b 设计 §3）：界面按这些字段解析
+    #[test]
+    fn connections_rules_and_logs_against_real_kernels() {
+        use std::io::{BufRead, Read, Write};
+        // 收下请求但不回应，连接就一直挂在内核的列表里
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let web_port = web.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for mut c in web.incoming().flatten() {
+                let _ = c.read(&mut [0u8; 1024]);
+                held.push(c);
+            }
+        });
+        for (flavor, bin, _) in real_kernels() {
+            let (_d, mut k, mixed) = real(flavor, &bin);
+            let request = || {
+                let mut c = std::net::TcpStream::connect(("127.0.0.1", mixed)).unwrap();
+                write!(
+                    c,
+                    "GET http://127.0.0.1:{web_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\n\r\n"
+                )
+                .unwrap();
+                c
+            };
+            // mihomo 要到第一行日志才回响应头，读流得先在别的线程里挂着
+            let (tx, rx) = std::sync::mpsc::channel();
+            let api = k.api.clone();
+            std::thread::spawn(move || {
+                let line = api.logs("info").unwrap().lines().next().unwrap().unwrap();
+                let _ = tx.send(line);
+            });
+            let mut held = Vec::new();
+            let line = (0..25)
+                .find_map(|_| {
+                    held.push(request());
+                    rx.recv_timeout(Duration::from_millis(200)).ok()
+                })
+                .expect("应当读到一行日志");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(v["type"].is_string() && v["payload"].is_string(), "{line}");
+
+            let list = || {
+                k.api.connections().unwrap()["connections"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let c = list().into_iter().next().expect("应当有活动连接");
+            for key in ["id", "rule", "start"] {
+                assert!(c[key].is_string(), "{key}: {c}");
+            }
+            assert!(c["upload"].is_u64() && c["download"].is_u64(), "{c}");
+            assert!(c["chains"].is_array(), "{c}");
+            assert_eq!(
+                c["metadata"]["destinationPort"],
+                web_port.to_string(),
+                "{c}"
+            );
+            let before = list().len();
+            k.api.close_connection(c["id"].as_str().unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(list().len(), before - 1);
+
+            let rules = k.api.rules().unwrap();
+            let r = &rules["rules"][0];
+            for key in ["type", "payload", "proxy"] {
+                assert!(r[key].is_string(), "{key}: {rules}");
+            }
             k.stop();
         }
     }
