@@ -18,13 +18,14 @@ func render(size: Int, margin: CGFloat, to path: String) throws {
     g.saveGState()
     g.addPath(CGPath(roundedRect: board, cornerWidth: side * 0.225, cornerHeight: side * 0.225, transform: nil))
     g.clip()
-    // 界面主题色（theme.slint 的 primary，暗色在上、亮色在下）
-    let colors = [
-        CGColor(srgbRed: 0x76 / 255.0, green: 0x99 / 255.0, blue: 0xfb / 255.0, alpha: 1),
-        CGColor(srgbRed: 0x39 / 255.0, green: 0x59 / 255.0, blue: 0xda / 255.0, alpha: 1),
-    ] as CFArray
-    let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors, locations: [0, 1])!
-    g.drawLinearGradient(gradient, start: CGPoint(x: 512, y: board.maxY), end: CGPoint(x: 512, y: board.minY), options: [])
+    // 与界面侧栏的品牌块同一组渐变（window.slint），左上到右下
+    let colors = [0x1a5cff, 0x8e2fc4, 0x0093a8].map { (rgb: Int) in
+        CGColor(
+            srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 0xff) / 255,
+            blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
+    } as CFArray
+    let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors, locations: [0, 0.5, 1])!
+    g.drawLinearGradient(gradient, start: CGPoint(x: board.minX, y: board.maxY), end: CGPoint(x: board.maxX, y: board.minY), options: [])
     g.restoreGState()
 
     // 图形按 824 的底板定坐标，随底板缩放
