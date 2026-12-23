@@ -1,0 +1,161 @@
+import { Theme } from "theme.slint";
+
+/// 鼠标点击、回车/空格；焦点框只在键盘聚焦时出现（点击落在上层 TouchArea，不给 FocusScope 焦点）。
+/// 读屏属性由外层控件给（角色各不相同）。
+export component Pressable inherits Rectangle {
+    in property <bool> enabled: true;
+    out property <bool> hovered: touch.has-hover && root.enabled;
+    callback activated();
+    forward-focus: focus;
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+    @children
+    Rectangle {
+        border-radius: root.border-radius;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Theme.primary;
+    }
+}
+
+export component Label inherits Text { color: Theme.fg; }
+export component Muted inherits Text { color: Theme.muted; font-size: 12px; }
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: Theme.radius-card;
+}
+
+/// 24×24 视框的描边图标
+export component Icon inherits Path {
+    in property <color> tint: Theme.muted;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: root.tint;
+    stroke-width: 1.75px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+export component AppButton inherits Rectangle {
+    in property <string> text;
+    /// 读屏名称；同名按钮多时用来区分（如“删除 备用机场”）
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> plain;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 30px;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: press;
+
+    press := Pressable {
+        enabled: root.enabled;
+        activated => { root.clicked(); }
+        border-radius: Theme.radius;
+        border-width: root.primary || root.plain ? 0px : 1px;
+        border-color: root.danger ? Theme.bad : Theme.line;
+        background: root.primary ? (self.hovered ? Theme.primary.brighter(10%) : Theme.primary)
+            : (self.hovered ? Theme.raised : transparent);
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            Text {
+                text: root.text;
+                color: root.primary ? Theme.on-primary : root.danger ? Theme.bad : Theme.fg;
+                font-weight: root.primary ? 700 : 400;
+                opacity: root.enabled ? 1 : 0.5;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component Switch inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback toggled(bool);
+    width: 40px;
+    height: 24px;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.toggled(!root.checked); } }
+    forward-focus: press;
+
+    press := Pressable {
+        enabled: root.enabled;
+        activated => { root.toggled(!root.checked); }
+        border-radius: 12px;
+        background: root.checked ? Theme.primary : Theme.raised;
+        opacity: root.enabled ? 1 : 0.6;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            y: 3px;
+            x: root.checked ? parent.width - self.width - 3px : 3px;
+            background: root.checked ? Theme.on-primary : Theme.muted;
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> current;
+    in property <int> index;
+    callback clicked();
+    height: 36px;
+    // 照自带 TabWidget 的标法；用 button + checkable 的话读屏会念成复选框
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.current;
+    accessible-item-index: root.index;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: press;
+
+    press := Pressable {
+        activated => { root.clicked(); }
+        border-radius: Theme.radius;
+        background: root.current ? Theme.raised : self.hovered ? Theme.card : transparent;
+        HorizontalLayout {
+            padding-left: 10px;
+            spacing: 10px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                Icon { commands: root.icon; tint: root.current ? Theme.primary : Theme.muted; }
+            }
+            Label { text: root.text; vertical-alignment: center; font-weight: root.current ? 700 : 400; }
+        }
+    }
+}

@@ -1,0 +1,40 @@
+#!/bin/sh
+# 在隔离的 HOME 里起托盘和窗口看界面：假订阅，混合端口 17890，不碰真实数据目录。关窗即结束。
+# 注意：“系统代理”“TUN”开关改的是整台机器，这里挡不住。
+# 路径放 /tmp 下是因为 macOS 的套接字路径上限 104 字节。
+set -e
+root=$(cd "$(dirname "$0")/.." && pwd)
+H=${DEV_HOME:-/tmp/cbx-dev}
+D="$H/Library/Application Support/cantabox-gui"
+mkdir -p "$D/subs"
+if [ -n "$DEV_EMPTY" ]; then settings='{"mixed_port":17890}'; else settings='{"mixed_port":17890,"active":"demo"}'; fi
+[ -f "$D/settings.json" ] || echo "$settings" > "$D/settings.json"
+if [ -z "$DEV_EMPTY" ] && [ ! -f "$D/subs/demo.json" ]; then
+  cat > "$D/demo-source.yaml" <<'YAML'
+proxies:
+  - {name: 香港 01, type: socks5, server: 127.0.0.1, port: 9}
+  - {name: 香港 IEPL 专线 03 · 流媒体解锁 · 倍率 1.5x, type: socks5, server: 127.0.0.1, port: 9}
+  - {name: 日本 01, type: socks5, server: 127.0.0.1, port: 9}
+  - {name: 本机直出, type: direct}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [自动选择, DIRECT, 本机直出, 香港 01, 香港 IEPL 专线 03 · 流媒体解锁 · 倍率 1.5x, 日本 01]}
+  - {name: 流媒体, type: select, proxies: [PROXY, 日本 01]}
+  - {name: 自动选择, type: url-test, proxies: [本机直出, 日本 01], url: "http://127.0.0.1:9/", interval: 3600}
+rules:
+  - MATCH,PROXY
+YAML
+  cp "$D/demo-source.yaml" "$D/subs/demo.yaml"
+  printf '{"id":"demo","name":"示例订阅","url":"%s","kind":"mihomo","used":41019000000,"total":214748364800,"expire":1803859200,"updated_at":%s}\n' \
+    "$D/demo-source.yaml" "$(date +%s)" > "$D/subs/demo.json"
+fi
+# 要在改 HOME 之前编译，否则找不到 cargo 的缓存
+cargo build --release --manifest-path "$root/Cargo.toml"
+export CANTABOX_MIHOMO="${CANTABOX_MIHOMO:-$root/spikes/relay/bin/mihomo}"
+export CANTABOX_SINGBOX="${CANTABOX_SINGBOX:-$root/spikes/relay/bin/sing-box}"
+export HOME="$H"
+"$root/target/release/cantabox-gui" &
+tray=$!
+# 托盘收到 SIGTERM 不会停内核（已知欠账），一起结束。只匹配内核进程：单按目录匹配会误杀命令行里带这个路径的其他进程
+trap 'kill $tray 2>/dev/null; pkill -f "/(mihomo|sing-box) .*$H/" 2>/dev/null || true' EXIT INT TERM
+sleep 2
+"$root/target/release/cantabox-gui" ui

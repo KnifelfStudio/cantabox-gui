@@ -1,0 +1,17 @@
+export struct SubRow { id: string, name: string, host: string, kind: string, usage: string, active: bool }
+export struct GroupRow { name: string, now: string, all: [string] }
+
+/// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
+export global Bridge {
+    in property <bool> running;
+    in property <string> compat;
+    in property <string> message;
+    in property <string> status;
+    in property <[SubRow]> subs;
+    in property <[GroupRow]> groups;
+    callback add-sub(string, string, string);
+    callback update-sub(string);
+    callback activate-sub(string);
+    callback remove-sub(string);
+    callback select-proxy(string, string);
+}

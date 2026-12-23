@@ -1,0 +1,25 @@
+/// 颜色沿用 CantaBox 面板的暗色主题（4a 设计 §3）。亮色主题在 4c 加
+export global Theme {
+    out property <color> bg: #090a10;
+    out property <color> side: #0f1017;
+    out property <color> card: #15161f;
+    out property <color> raised: #242530;
+    out property <color> fg: #fafafc;
+    out property <color> muted: #9ea0b1;
+    out property <color> line: #ffffff1a;
+    out property <color> input: #ffffff26;
+    out property <color> primary: #7699fb;
+    out property <color> on-primary: #0d1023;
+    out property <color> up: #68e4ea;
+    out property <color> ok: #67d283;
+    out property <color> warn: #e9b452;
+    out property <color> bad: #ff6468;
+    out property <length> radius-card: 12px;
+    out property <length> radius: 8px;
+    out property <length> radius-chip: 6px;
+
+    /// 延迟等级：0 次要、1 快、2 慢、3 超时
+    public pure function level(l: int) -> color {
+        return l == 1 ? self.ok : l == 2 ? self.warn : l == 3 ? self.bad : self.muted;
+    }
+}

@@ -1,78 +1,138 @@
-import { TabWidget, Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
-
-export struct SubRow { id: string, name: string, host: string, kind: string, usage: string, active: bool }
-export struct GroupRow { name: string, now: string, all: [string] }
+import { Palette, Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { NavItem, Label, Muted } from "widgets.slint";
+import { Bridge } from "bridge.slint";
 
 export component MainWindow inherits Window {
     title: "CantaBox";
-    preferred-width: 720px;
-    preferred-height: 480px;
-    in property <[SubRow]> subs;
-    in property <[GroupRow]> groups;
-    in property <string> status;
-    in property <string> message;
-    callback add-sub(string, string, string);
-    callback update-sub(string);
-    callback activate-sub(string);
-    callback remove-sub(string);
-    callback select-proxy(string, string);
+    preferred-width: 920px;
+    preferred-height: 620px;
+    min-width: 760px;
+    min-height: 520px;
+    background: Theme.bg;
+    default-font-size: 13px;
+    /// 0 首页、1 代理、2 订阅
+    in-out property <int> page;
 
-    VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
-        Text { text: root.status; font-size: 13px; }
-        TabWidget {
-            Tab {
-                title: "订阅";
-                VerticalLayout {
+    // 自带控件（输入框、下拉框）跟着用暗色
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 176px;
+            background: Theme.side;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-bottom: 12px;
                     spacing: 8px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        name := LineEdit { placeholder-text: "名称（可空）"; horizontal-stretch: 1; }
-                        url := LineEdit { placeholder-text: "订阅地址或本地文件路径"; horizontal-stretch: 3; }
-                        kind := ComboBox { model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
-                        Button { text: "添加"; clicked => { root.add-sub(name.text, url.text, kind.current-value); } }
-                    }
-                    ListView {
-                        for s in root.subs: Rectangle {
-                            height: 48px;
-                            HorizontalLayout {
-                                padding: 4px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    Text { text: (s.active ? "● " : "") + s.name; font-weight: 600; overflow: elide; }
-                                    Text { text: s.kind + " · " + s.host + (s.usage != "" ? " · " + s.usage : ""); font-size: 11px; color: #888; overflow: elide; }
-                                }
-                                Button { text: "更新"; clicked => { root.update-sub(s.id); } }
-                                Button { text: "设为当前"; enabled: !s.active; clicked => { root.activate-sub(s.id); } }
-                                Button { text: "删除"; enabled: !s.active; clicked => { root.remove-sub(s.id); } }
-                            }
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 6px;
+                            background: @linear-gradient(135deg, #1a5cff 0%, #8e2fc4 50%, #0093a8 100%);
                         }
                     }
+                    Label { text: "CantaBox"; font-size: 15px; font-weight: 700; vertical-alignment: center; }
                 }
-            }
-            Tab {
-                title: "代理";
-                ListView {
-                    for g in root.groups: Rectangle {
-                        height: 44px;
-                        HorizontalLayout {
-                            padding: 4px;
-                            spacing: 8px;
-                            Text { text: g.name; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            ComboBox {
-                                model: g.all;
-                                current-value: g.now;
-                                horizontal-stretch: 1;
-                                selected(v) => { root.select-proxy(g.name, v); }
-                            }
-                        }
+                NavItem {
+                    text: @tr("首页");
+                    icon: "M4 11L12 4L20 11M6 10V20H18V10";
+                    index: 0;
+                    current: root.page == 0;
+                    clicked => { root.page = 0; }
+                }
+                NavItem {
+                    text: @tr("代理");
+                    icon: "M12 4A8 8 0 1 0 12 20A8 8 0 1 0 12 4M4 12H20M12 4C14.5 6.5 14.5 17.5 12 20M12 4C9.5 6.5 9.5 17.5 12 20";
+                    index: 1;
+                    current: root.page == 1;
+                    clicked => { root.page = 1; }
+                }
+                NavItem {
+                    text: @tr("订阅");
+                    icon: "M5 7H19M5 12H19M5 17H14";
+                    index: 2;
+                    current: root.page == 2;
+                    clicked => { root.page = 2; }
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    spacing: 8px;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Bridge.running ? Theme.ok : Theme.muted; }
                     }
+                    Label { text: Bridge.running ? @tr("内核运行中") : @tr("内核未运行"); font-size: 12px; }
+                }
+                if Bridge.compat != "": HorizontalLayout {
+                    padding-left: 10px;
+                    Muted { text: @tr("兼容模式 · {}", Bridge.compat); overflow: elide; }
                 }
             }
         }
-        Text { text: root.message; font-size: 12px; wrap: word-wrap; }
+        Rectangle { width: 1px; background: Theme.line; }
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            if root.page == 0: VerticalLayout {
+                alignment: start;
+                Label { text: Bridge.status; wrap: word-wrap; }
+            }
+            if root.page == 1: ListView {
+                vertical-stretch: 1;
+                for g in Bridge.groups: Rectangle {
+                    height: 44px;
+                    HorizontalLayout {
+                        padding: 4px;
+                        spacing: 8px;
+                        Label { text: g.name; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        ComboBox {
+                            model: g.all;
+                            current-value: g.now;
+                            horizontal-stretch: 1;
+                            selected(v) => { Bridge.select-proxy(g.name, v); }
+                        }
+                    }
+                }
+            }
+            if root.page == 2: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    name := LineEdit { placeholder-text: "名称（可空）"; horizontal-stretch: 1; }
+                    url := LineEdit { placeholder-text: "订阅地址或本地文件路径"; horizontal-stretch: 3; }
+                    kind := ComboBox { model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
+                    Button { text: "添加"; clicked => { Bridge.add-sub(name.text, url.text, kind.current-value); } }
+                }
+                ListView {
+                    for s in Bridge.subs: Rectangle {
+                        height: 48px;
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Label { text: (s.active ? "● " : "") + s.name; font-weight: 600; overflow: elide; }
+                                Muted { text: s.kind + " · " + s.host + (s.usage != "" ? " · " + s.usage : ""); overflow: elide; }
+                            }
+                            Button { text: "更新"; clicked => { Bridge.update-sub(s.id); } }
+                            Button { text: "设为当前"; enabled: !s.active; clicked => { Bridge.activate-sub(s.id); } }
+                            Button { text: "删除"; enabled: !s.active; clicked => { Bridge.remove-sub(s.id); } }
+                        }
+                    }
+                }
+            }
+            Muted { text: Bridge.message; wrap: word-wrap; }
+        }
     }
 }

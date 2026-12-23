@@ -98,6 +98,8 @@ struct View {
     /// 内容指纹：没变就不重设模型，否则每 5 秒刷新会把正在展开的下拉框关掉
     key: String,
     status: String,
+    running: bool,
+    compat: String,
     subs: Vec<crate::SubRow>,
     groups: Vec<GroupData>,
 }
@@ -120,7 +122,7 @@ fn status_text(st: &crate::engine::Status) -> String {
     }
 }
 
-/// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 window.slint 里
+/// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 .slint 里
 const KINDS: [(&str, &str); 3] = [
     ("mihomo", "mihomo"),
     ("singbox", "sing-box"),
@@ -176,6 +178,8 @@ fn load(l: &Link) -> Result<View, String> {
     );
     Ok(View {
         key,
+        running: st.running,
+        compat: st.compat.unwrap_or_default(),
         status,
         subs,
         groups,
@@ -189,16 +193,19 @@ fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>)
         let v = load(&l);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = w.upgrade() else { return };
+            let b = w.global::<crate::Bridge>();
             match v {
                 Ok(v) => {
                     if let Some(m) = message {
-                        w.set_message(m.into());
+                        b.set_message(m.into());
                     }
                     if LAST.with(|l| l.replace(v.key.clone())) == v.key {
                         return;
                     }
-                    w.set_status(v.status.into());
-                    w.set_subs(ModelRc::new(VecModel::from(v.subs)));
+                    b.set_running(v.running);
+                    b.set_compat(v.compat.into());
+                    b.set_status(v.status.into());
+                    b.set_subs(ModelRc::new(VecModel::from(v.subs)));
                     let rows: Vec<crate::GroupRow> = v
                         .groups
                         .into_iter()
@@ -213,12 +220,13 @@ fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>)
                             )),
                         })
                         .collect();
-                    w.set_groups(ModelRc::new(VecModel::from(rows)));
+                    b.set_groups(ModelRc::new(VecModel::from(rows)));
                 }
                 Err(e) => {
-                    w.set_status(e.into());
-                    w.set_subs(ModelRc::default());
-                    w.set_groups(ModelRc::default());
+                    b.set_running(false);
+                    b.set_status(e.into());
+                    b.set_subs(ModelRc::default());
+                    b.set_groups(ModelRc::default());
                 }
             }
         });
@@ -255,7 +263,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     macro_rules! hook {
         ($on:ident, |$($a:ident),*| $req:expr, $ok:expr) => {{
             let (wk, l) = (wk.clone(), link.clone());
-            w.$on(move |$($a),*| act(&wk, &l, $req, $ok));
+            w.global::<crate::Bridge>()
+                .$on(move |$($a),*| act(&wk, &l, $req, $ok));
         }};
     }
     hook!(
@@ -297,6 +306,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             move || reload(&wk, &l, None),
         );
     }
+    slint::Timer::single_shot(Duration::ZERO, crate::macos::set_dark_chrome);
     w.run()?;
     Ok(())
 }
