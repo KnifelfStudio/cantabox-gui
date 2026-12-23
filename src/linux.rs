@@ -61,7 +61,7 @@ fn copy_user_home_cmd(user_home: &str, dest: &str) -> String {
 /// 以 root 执行的安装脚本（POSIX sh）。重复执行 = 升级/重装。
 /// 凡是插进脚本的路径与内容都过 `sh_quote`，用户目录里有空格、引号也不会破。
 // ponytail: 信任前提同 macOS（3a 设计 §4.1）：复制来源都在用户可写路径上，用户点授权时那里是什么就以 root 装什么，
-// 第六阶段签名之前挡不住；装好后由 root 所有的 `bin/` 守住边界。
+// 没有签名挡不住（6a 决定暂不签名）；装好后由 root 所有的 `bin/` 守住边界。
 // 复制地理数据是尽力而为：管道里前一段失败看不见（POSIX sh 没有 pipefail），空目录会让 tar 报错，所以整条 `|| true`——
 // 内核缺了数据会自己下载。只复制普通文件（`find -type f` 不跟符号链接），与 macOS 的 `rsync --no-links` 同一用意。
 pub fn install_script(a: &InstallArgs) -> String {

@@ -157,7 +157,7 @@ const PS_TAIL: &str = r"  exit 0
 /// 所以没有“用户预先建好同名目录、自己是属主”的路径（放 ProgramData 就有，属主随时能改回 ACL）。
 /// `mihomo\`、`singbox\` 是内核家目录，去掉继承、只留 SYSTEM 与 Administrators；`bin\` 沿用 Program Files 的默认（人人可读、仅管理员可写）。
 // ponytail: 信任前提同 macOS（3a 设计 §4.1）：复制来源都在用户可写路径上，用户点授权时那里是什么就以管理员装什么，
-// 第六阶段签名之前挡不住。应用若装在 `%ProgramFiles%\CantaBox\bin\`，`Copy-Item` 会拷到自己头上而失败，打包阶段一并处理。
+// 没有签名挡不住（6a 决定暂不签名）。应用若装在 `%ProgramFiles%\CantaBox\bin\`，`Copy-Item` 会拷到自己头上而失败，打包阶段一并处理。
 pub fn install_script(a: &InstallArgs) -> String {
     let (exe, mihomo, singbox, home) = (
         ps_str(&a.exe.to_string_lossy()),

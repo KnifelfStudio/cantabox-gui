@@ -218,10 +218,10 @@ pub fn launch_agent(exe: &str) -> String {
 // （current_exe）、内核（`CANTABOX_MIHOMO`/`CANTABOX_SINGBOX` 指的——同用户进程用 `launchctl setenv` 就能设——
 // 或数据目录的 `bin/`）、用户的 mihomo 家目录。用不着抢时间窗：用户点授权时这些路径上是什么，就以 root 装进去、
 // 以 root 运行，每次重装都重新打开这个口子。这与同用户恶意程序自己弹一个一模一样的管理员授权框等价，
-// 第六阶段代码签名之前什么也挡不住；装好之后由 root 所有的 `bin/` 守住边界（服务只运行那里的内核）。
+// 没有代码签名什么也挡不住（6a 决定暂不签名）；装好之后由 root 所有的 `bin/` 守住边界（服务只运行那里的内核）。
 // 同一前提下：家目录本身若是符号链接，rsync 会跟进去，把任意 root 可读的目录复制进服务家目录
 // （`--no-links` 只丢掉目录“里面”的符号链接，管不到源目录自己）。
-// 升级路径：第六阶段随包附带并签名后，只从签名过的包里复制（或安装前校验摘要）。
+// 升级路径：有了签名后只从签名过的包里复制（6a 起内核随包，但包在用户可写的位置，不签名校验了也没用）。
 pub fn install_script(a: &InstallArgs) -> String {
     let p = |s: &str| sh_quote(&format!("{SERVICE_DIR}/{s}"));
     let (dir, bin, mihomo_home, singbox_home) =
