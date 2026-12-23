@@ -45,6 +45,16 @@ export global Bridge {
     in property <int> current-level;
     /// name 空 = 没有当前订阅
     in property <SubRow> active-sub;
+    /// 速度数值和单位、纵轴刻度、曲线的 SVG 路径（视框 600×150），都由 Rust 算好
+    in property <string> down-value: "0";
+    in property <string> down-unit: "B/s";
+    in property <string> up-value: "0";
+    in property <string> up-unit: "B/s";
+    in property <string> axis-top;
+    in property <string> axis-mid;
+    in property <string> down-line;
+    in property <string> down-area;
+    in property <string> up-line;
     in property <[SubRow]> subs;
     in property <[GroupRow]> groups;
     /// 代理页选中的组

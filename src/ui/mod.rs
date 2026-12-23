@@ -1,4 +1,5 @@
 mod model;
+mod traffic;
 
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
@@ -13,6 +14,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error;
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -300,6 +302,62 @@ fn set_tun(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
     });
 }
 
+/// 内核重启后端口和密钥会变：读断了就重新问托盘要
+fn watch_traffic(w: slint::Weak<crate::MainWindow>, l: Link) {
+    std::thread::spawn(move || {
+        let mut samples = traffic::Samples::default();
+        loop {
+            if let Ok(Resp::Status(st)) = l.call(Req::Status)
+                && let Some(api) = api_of(&st)
+                && let Ok(stream) = api.traffic()
+            {
+                for line in stream.lines().map_while(Result::ok) {
+                    let Some((up, down)) = traffic::parse(&line) else {
+                        continue;
+                    };
+                    samples.push(up, down);
+                    if show_traffic(&w, &samples, up, down).is_err() {
+                        return;
+                    }
+                }
+            }
+            samples.clear();
+            if show_traffic(&w, &samples, 0, 0).is_err() {
+                return; // 事件循环没了
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+/// 字符串在后台算好，UI 线程只写属性
+fn show_traffic(
+    w: &slint::Weak<crate::MainWindow>,
+    samples: &traffic::Samples,
+    up: u64,
+    down: u64,
+) -> Result<(), slint::EventLoopError> {
+    let top = samples.ceiling();
+    let (down_line, down_area, up_line) = samples.paths(top);
+    let (down_value, down_unit) = traffic::speed(down);
+    let (up_value, up_unit) = traffic::speed(up);
+    let (axis_top, axis_mid) = (traffic::axis_label(top), traffic::axis_label(top / 2));
+    let w = w.clone();
+    slint::invoke_from_event_loop(move || {
+        let Some(w) = w.upgrade() else { return };
+        let b = w.global::<crate::Bridge>();
+        b.set_down_value(down_value.into());
+        b.set_down_unit(down_unit.into());
+        b.set_up_value(up_value.into());
+        b.set_up_unit(up_unit.into());
+        b.set_axis_top(axis_top.into());
+        b.set_axis_mid(axis_mid.into());
+        b.set_down_line(down_line.into());
+        b.set_down_area(down_area.into());
+        b.set_up_line(up_line.into());
+    })
+}
+
 /// 套接字调用都放后台线程，结果回到 UI 线程再写属性（Slint 的模型不是 Send）。
 fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>) {
     let (w, l) = (w.clone(), l.clone());
@@ -426,6 +484,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         bridge.on_test_group(move || test_group(&wk));
     }
     reload(&wk, &link, None);
+    watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();
     {
         let (wk, l) = (wk.clone(), link.clone());

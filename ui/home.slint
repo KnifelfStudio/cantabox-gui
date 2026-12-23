@@ -60,6 +60,80 @@ component SwitchRow inherits HorizontalLayout {
     }
 }
 
+component Speed inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> value;
+    in property <string> unit;
+    in property <color> tint;
+    /// 上传用虚线样例，和曲线对应
+    in property <bool> dashed;
+    spacing: 8px;
+    horizontal-stretch: 0;
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 16px;
+            height: 2px;
+            Rectangle { x: 0; width: root.dashed ? 6px : 16px; background: root.tint; }
+            if root.dashed: Rectangle { x: 10px; width: 6px; background: root.tint; }
+        }
+    }
+    Muted { text: root.title; vertical-alignment: center; }
+    Label { text: root.value; font-size: 20px; font-weight: 700; vertical-alignment: center; }
+    Muted { text: root.unit; vertical-alignment: center; }
+}
+
+component Curve inherits Path {
+    viewbox-width: 600;
+    viewbox-height: 150;
+    fit: ImageFit.fill;
+    stroke-width: 2px;
+    width: 100%;
+    height: 100%;
+}
+
+component TrafficCard inherits Card {
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 24px;
+            vertical-stretch: 0;
+            Label { text: @tr("流量"); font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+            Speed { title: @tr("下载"); value: Bridge.down-value; unit: Bridge.down-unit; tint: Theme.primary; }
+            Speed { title: @tr("上传"); value: Bridge.up-value; unit: Bridge.up-unit; tint: Theme.up; dashed: true; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: 56px;
+                alignment: space-between;
+                Muted { text: Bridge.axis-top; horizontal-alignment: right; }
+                Muted { text: Bridge.axis-mid; horizontal-alignment: right; }
+                Muted { text: "0"; horizontal-alignment: right; }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                accessible-role: image;
+                accessible-label: @tr("最近 60 秒的速度曲线：下载 {} {}，上传 {} {}", Bridge.down-value, Bridge.down-unit, Bridge.up-value, Bridge.up-unit);
+                for i in [0.0, 0.5, 1.0]: Rectangle { y: (parent.height - 1px) * i; height: 1px; background: Theme.line; }
+                Curve { commands: Bridge.down-area; fill: Theme.primary.with-alpha(0.14); stroke: transparent; }
+                Curve { commands: Bridge.down-line; fill: transparent; stroke: Theme.primary; }
+                Curve { commands: Bridge.up-line; fill: transparent; stroke: Theme.up; stroke-dash-array: [5px, 4px]; }
+            }
+        }
+        HorizontalLayout {
+            vertical-stretch: 0;
+            padding-left: 64px;
+            Muted { text: @tr("60 秒前"); horizontal-stretch: 1; }
+            Muted { text: @tr("现在"); }
+        }
+    }
+}
+
 export component HomePage inherits VerticalLayout {
     callback open-proxies();
     callback open-subs();
@@ -182,7 +256,11 @@ export component HomePage inherits VerticalLayout {
         }
     }
 
-    Rectangle { vertical-stretch: 1; }
+    if !root.empty: TrafficCard {
+        vertical-stretch: 1;
+        min-height: 130px;
+    }
+    if root.empty: Rectangle { vertical-stretch: 1; }
 
     if !root.empty && Bridge.active-sub.name != "": Card {
         vertical-stretch: 0;
