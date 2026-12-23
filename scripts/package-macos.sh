@@ -44,5 +44,10 @@ dmg=dist/CantaBox-$version-macos-$arch.dmg
 mkdir "$tmp/dmg"
 cp -Rp "$app" "$tmp/dmg/"
 ln -s /Applications "$tmp/dmg/Applications"
-hdiutil create -volname CantaBox -srcfolder "$tmp/dmg" -ov -format UDZO "$dmg" >/dev/null
+# 托管 runner 上系统扫描进程偶尔占着 hdiutil 的临时卷，create 报 Resource busy（actions/runner-images#7522）
+for try in 1 2 3 4 5; do
+  hdiutil create -volname CantaBox -srcfolder "$tmp/dmg" -ov -format UDZO "$dmg" >/dev/null && break
+  [ "$try" -lt 5 ] || exit 1
+  sleep $((try * 5))
+done
 echo "$dmg"
