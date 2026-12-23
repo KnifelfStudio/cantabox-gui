@@ -4,6 +4,7 @@
 //! 所以在一台 macOS 上就能测 Linux 的安装脚本与 Windows 的 PowerShell 引号；只有真正调系统的几行才用 `cfg`。
 //! 每个平台模块对外只需提供：`SERVICE_SOCKET`、`install(&InstallArgs)`、`uninstall()`、`registered()`。
 //! 其余（找安装者、起服务、把内核绑在服务生命期上）Unix 两个平台共用，写在这里。
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -41,11 +42,26 @@ pub struct InstallArgs {
 // ---- 开机启动（5b 设计 §1）：当前用户级，不需要管理员 ----
 
 /// 启动项指向的就是当前这个可执行文件
-// ponytail: AppImage 里 current_exe 是临时挂载点里的路径，打包（第六阶段）时改读 `$APPIMAGE`
 fn own_exe() -> Result<String, String> {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .map_err(|e| trf!("找不到自己的路径：{e}", "Cannot find my own path: {e}"))
+    let exe = std::env::current_exe()
+        .map_err(|e| trf!("找不到自己的路径：{e}", "Cannot find my own path: {e}"))?;
+    let (appdir, appimage) = (std::env::var_os("APPDIR"), std::env::var_os("APPIMAGE"));
+    Ok(launch_path(exe, appdir, appimage)
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// AppImage 里 `current_exe` 在临时挂载点上（`$APPDIR` 里），下次就没了，要指向 `$APPIMAGE` 那个文件。
+/// 两个变量会被子进程继承，程序不在 `$APPDIR` 里时不能信
+fn launch_path(exe: PathBuf, appdir: Option<OsString>, appimage: Option<OsString>) -> PathBuf {
+    match (appdir, appimage) {
+        (Some(dir), Some(file))
+            if !file.is_empty() && Path::new(&dir).has_root() && exe.starts_with(&dir) =>
+        {
+            file.into()
+        }
+        _ => exe,
+    }
 }
 
 /// macOS、Linux 上启动项是一个文件：（路径，应有的内容）
@@ -294,6 +310,33 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AppImage 里的当前程序在临时挂载点上，启动项要指向那个文件本身。
+    /// 两个变量会被子进程继承（从别的 AppImage 里的终端启动我们），所以要核对程序确实在挂载点里
+    #[test]
+    fn appimage_launch_path() {
+        const EXE: &str = "/tmp/.mount_Ab/usr/lib/cantabox-gui/cantabox-gui";
+        const FILE: &str = "/home/u/CantaBox.AppImage";
+        for (exe, appdir, appimage, want) in [
+            (EXE, Some("/tmp/.mount_Ab"), Some(FILE), FILE),
+            // 继承来的变量：程序不在那个挂载点里
+            (
+                "/usr/bin/cantabox-gui",
+                Some("/tmp/.mount_Ab"),
+                Some(FILE),
+                "/usr/bin/cantabox-gui",
+            ),
+            // 前缀按路径分段比
+            (EXE, Some("/tmp/.mount_A"), Some(FILE), EXE),
+            (EXE, None, Some(FILE), EXE),
+            (EXE, Some("/tmp/.mount_Ab"), None, EXE),
+            (EXE, Some("/tmp/.mount_Ab"), Some(""), EXE),
+            (EXE, Some(""), Some(FILE), EXE),
+        ] {
+            let got = launch_path(exe.into(), appdir.map(Into::into), appimage.map(Into::into));
+            assert_eq!(got, PathBuf::from(want), "{appdir:?} {appimage:?} {exe}");
+        }
+    }
 
     /// 没拖进“应用程序”就打开的下载件跑在临时路径上，写进启动项下次就找不到了
     #[test]
