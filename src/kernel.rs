@@ -29,12 +29,21 @@ impl Flavor {
             Flavor::SingBox => "sing-box",
         }
     }
-    fn env_var(self) -> &'static str {
+    pub fn env_var(self) -> &'static str {
         match self {
             Flavor::Mihomo => "CANTABOX_MIHOMO",
             Flavor::SingBox => "CANTABOX_SINGBOX",
         }
     }
+}
+
+/// 除环境变量外的查找顺序。更新装在数据目录里，要排在随程序附带的前面（5c 设计 §1.1）。
+/// ponytail: 应用升级后带了更新的内核，数据目录里的旧版本会盖住它；第六阶段随包时按版本号取新的
+fn candidates(exe_dir: Option<&Path>, data: &Path, exe: &str) -> Vec<PathBuf> {
+    [data.join("bin").join(exe)]
+        .into_iter()
+        .chain(exe_dir.map(|d| d.join(exe)))
+        .collect()
 }
 
 /// ponytail: 随包附带在第六阶段，现在只靠这三处找内核
@@ -43,13 +52,10 @@ pub fn find_binary(f: Flavor, store: &Store) -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os(f.env_var()) {
         tried.push(PathBuf::from(p));
     }
-    if let Some(d) = std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    {
-        tried.push(d.join(f.exe()));
-    }
-    tried.push(store.dir().join("bin").join(f.exe()));
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    tried.extend(candidates(exe_dir.as_deref(), store.dir(), f.exe()));
     tried.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
         trf!(
             "找不到 {}。已查找：{}（可用环境变量 {} 指定）",
@@ -728,6 +734,16 @@ mod tests {
             params,
             settings,
         }
+    }
+
+    /// 更新装在数据目录里，要盖过随程序附带的那份
+    #[test]
+    fn updated_kernel_wins_over_bundled() {
+        let got = candidates(Some(Path::new("/app")), Path::new("/data"), "mihomo");
+        assert_eq!(
+            got,
+            [Path::new("/data/bin/mihomo"), Path::new("/app/mihomo")]
+        );
     }
 
     #[test]

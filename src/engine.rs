@@ -11,6 +11,7 @@ use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private};
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
+use crate::update::{self, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,13 +32,9 @@ pub struct ServiceCfg {
 
 impl ServiceCfg {
     /// 生产用：系统套接字；安装、卸载弹系统授权框（会阻塞到用户操作完）
-    pub fn system(
-        store: &Store,
-        bin: &Result<PathBuf, String>,
-        singbox: &Result<PathBuf, String>,
-    ) -> ServiceCfg {
+    pub fn system(store: &Store) -> ServiceCfg {
         let (dir, home) = (store.dir().to_path_buf(), store.mihomo_dir());
-        let (bin, singbox) = (bin.clone(), singbox.clone());
+        let store = store.clone();
         ServiceCfg {
             socket: crate::platform::SERVICE_SOCKET.into(),
             install: Box::new(move || {
@@ -45,9 +42,10 @@ impl ServiceCfg {
                     exe: std::env::current_exe().map_err(|e| {
                         trf!("找不到本程序：{e}", "Cannot locate this program: {e}")
                     })?,
-                    mihomo: bin.clone()?,
+                    // 装的时候才找：内核可能刚更新过
+                    mihomo: kernel::find_binary(Flavor::Mihomo, &store)?,
                     // 安装脚本总是复制两个内核（sing-box 订阅与兼容模式都要它）
-                    singbox: singbox.clone().map_err(|e| {
+                    singbox: kernel::find_binary(Flavor::SingBox, &store).map_err(|e| {
                         trf!(
                             "安装 TUN 服务需要 sing-box：{e}",
                             "Installing the TUN service needs sing-box: {e}"
@@ -167,18 +165,46 @@ struct Inner {
     retry_apply_at: Option<Instant>,
 }
 
+/// 内核从哪下载。测试换成本机的假下载源
+pub struct Releases {
+    pub source: Source,
+    /// 由环境变量指定的内核（按 `Flavor` 排）：装进数据目录也用不上，不给更新
+    pub pinned: [bool; 2],
+}
+
+/// 一个内核的检查结果
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UpdateCheck {
+    pub name: String,
+    /// 和本地版本不同的最新版；None = 已是最新或没查成
+    pub newer: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Releases {
+    fn github() -> Releases {
+        Releases {
+            source: Source::github(),
+            pinned: [Flavor::Mihomo, Flavor::SingBox]
+                .map(|f| std::env::var_os(f.env_var()).is_some()),
+        }
+    }
+}
+
 pub struct Engine {
+    releases: OnceLock<Releases>,
+    /// 一次只更新一个内核
+    updating: Mutex<()>,
     store: Store,
-    bin: Result<PathBuf, String>,
-    singbox: Result<PathBuf, String>,
+    /// 两个内核的位置与版本（按 `Flavor` 排）：更新内核后会变
+    bins: Mutex<[Result<PathBuf, String>; 2]>,
+    versions: Mutex<[Option<String>; 2]>,
     proxy: ProxyFn,
     svc: ServiceCfg,
     /// 开关 TUN、卸载服务一次只做一个：托盘菜单与窗口 IPC 可能同时来，不能弹两个授权框
     toggling: Mutex<()>,
     /// 托盘注册热键时回报的错误。单独一把锁：UI 线程写它，不能去等引擎锁
     hotkey_errors: Mutex<BTreeMap<String, String>>,
-    version: OnceLock<String>,
-    singbox_version: OnceLock<String>,
     inner: Mutex<Inner>,
 }
 
@@ -313,7 +339,7 @@ impl Engine {
         let bin = kernel::find_binary(Flavor::Mihomo, &store);
         // 找不到 sing-box 不算错：只有订阅里真有中转节点时才需要它
         let singbox = kernel::find_binary(Flavor::SingBox, &store);
-        let svc = ServiceCfg::system(&store, &bin, &singbox);
+        let svc = ServiceCfg::system(&store);
         Self::with(store, bin, singbox, Box::new(crate::sysproxy::set), svc)
     }
 
@@ -340,15 +366,15 @@ impl Engine {
             retry_apply_at: None,
         };
         Arc::new(Engine {
+            releases: OnceLock::new(),
+            updating: Mutex::new(()),
             store,
-            bin,
-            singbox,
+            bins: Mutex::new([bin, singbox]),
+            versions: Mutex::default(),
             proxy,
             svc,
             toggling: Mutex::new(()),
             hotkey_errors: Mutex::default(),
-            version: OnceLock::new(),
-            singbox_version: OnceLock::new(),
             inner: Mutex::new(inner),
         })
     }
@@ -357,23 +383,26 @@ impl Engine {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn bin(&self) -> Result<&Path, String> {
-        self.bin.as_deref().map_err(|e| e.clone())
+    fn path(&self, f: Flavor) -> Result<PathBuf, String> {
+        self.bins.lock().unwrap_or_else(|e| e.into_inner())[f as usize].clone()
+    }
+
+    fn set_path(&self, f: Flavor, p: Result<PathBuf, String>) {
+        self.bins.lock().unwrap_or_else(|e| e.into_inner())[f as usize] = p;
+        self.versions.lock().unwrap_or_else(|e| e.into_inner())[f as usize] = None;
     }
 
     /// 内核版本，只问一次；空 = 找不到或问不出
     fn kernel_version(&self, f: Flavor) -> String {
-        let (cell, bin) = match f {
-            Flavor::Mihomo => (&self.version, &self.bin),
-            Flavor::SingBox => (&self.singbox_version, &self.singbox),
-        };
-        cell.get_or_init(|| {
-            bin.as_ref()
-                .ok()
-                .and_then(|b| kernel::version(f, b).ok())
-                .unwrap_or_default()
-        })
-        .clone()
+        let mut v = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+        v[f as usize]
+            .get_or_insert_with(|| {
+                self.path(f)
+                    .ok()
+                    .and_then(|b| kernel::version(f, &b).ok())
+                    .unwrap_or_default()
+            })
+            .clone()
     }
 
     fn ua(&self, sub: &SubMeta) -> String {
@@ -391,21 +420,183 @@ impl Engine {
         }
     }
 
+    fn latest_release(&self, f: Flavor) -> Result<update::Release, String> {
+        let r = self.releases.get_or_init(Releases::github);
+        if r.pinned[f as usize] {
+            return Err(trf!(
+                "{} 由环境变量 {} 指定，不在这里更新",
+                "{} is set by the {} environment variable; it is not updated here",
+                f.label(),
+                f.env_var()
+            ));
+        }
+        update::latest(&r.source, f, self.proxy_port())
+    }
+
+    pub fn check_updates(&self) -> Vec<UpdateCheck> {
+        [Flavor::Mihomo, Flavor::SingBox]
+            .map(|f| {
+                let (newer, error) = match self.latest_release(f) {
+                    Ok(r) => (
+                        (r.version != self.kernel_version(f)).then_some(r.version),
+                        None,
+                    ),
+                    Err(e) => (None, Some(e)),
+                };
+                UpdateCheck {
+                    name: f.label().into(),
+                    newer,
+                    error,
+                }
+            })
+            .into()
+    }
+
+    /// 下载并换上最新版（5c 设计 §1）。下载、解包在各种锁外
+    pub fn update_kernel(&self, name: &str) -> Result<(), String> {
+        let f = [Flavor::Mihomo, Flavor::SingBox]
+            .into_iter()
+            .find(|f| f.label() == name)
+            .ok_or_else(|| trf!("未知内核：{name}", "Unknown core: {name}"))?;
+        let _u = self
+            .updating
+            .try_lock()
+            .map_err(|_| tr!("正在更新内核", "A core update is already running"))?;
+        let rel = self.latest_release(f)?;
+        if rel.version == self.kernel_version(f) {
+            return Ok(());
+        }
+        let bin = self.store.dir().join("bin");
+        let staging = bin.join(".staging");
+        let r = update::fetch(&rel, f, &staging, self.proxy_port()).and_then(|files| {
+            let exe = staging.join(f.exe());
+            let got = kernel::version(f, &exe)?;
+            if got != rel.version {
+                return Err(trf!(
+                    "下载的内核自报版本是 {got}，不是 {}",
+                    "The downloaded core reports version {got}, not {}",
+                    rel.version
+                ));
+            }
+            // 换内核与开关 TUN、卸载服务不能交叠：都可能弹授权框
+            let _t = self.toggle_guard()?;
+            self.install_kernel(f, &exe, &bin, &staging, &files)
+        });
+        let _ = std::fs::remove_dir_all(&staging);
+        r
+    }
+
+    /// 用新内核自检现在的可用配置：不认的话什么都不动
+    fn check_with(&self, f: Flavor, exe: &Path) -> Result<(), String> {
+        let (home, configs): (PathBuf, &[&str]) = match f {
+            Flavor::Mihomo => (self.store.mihomo_dir(), &["good.yaml"]),
+            Flavor::SingBox => (self.store.singbox_dir(), &[SB_GOOD, "good.json"]),
+        };
+        for config in configs.iter().map(|c| home.join(c)) {
+            if config.is_file() {
+                kernel::check(f, exe, &home, &config)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pids(g: &Inner) -> (Option<u32>, Option<u32>) {
+        (
+            g.kernel.as_ref().map(Kernel::pid),
+            g.relay.as_ref().map(Kernel::pid),
+        )
+    }
+
+    /// 换过内核文件后停掉内核、按上一份可用配置重起。原来有中转的，中转也得起来
+    fn restart_good(&self, g: &mut Inner, relay: bool) -> Result<(), String> {
+        Self::stop_kernels(g);
+        self.restore_good(g);
+        if Self::running(g) && (!relay || g.relay.is_some()) {
+            g.error = None;
+            g.retry_apply_at = None;
+            Ok(())
+        } else {
+            Err(tr!("内核起不来", "The core did not start").into())
+        }
+    }
+
+    /// 自检 → 就位 → 重装服务 → 重起；后两步失败都撤回原来的文件
+    fn install_kernel(
+        &self,
+        f: Flavor,
+        exe: &Path,
+        bin: &Path,
+        staging: &Path,
+        files: &[String],
+    ) -> Result<(), String> {
+        // TUN 服务运行的是它自己目录里的内核（主设计 §8），要一起换
+        let reinstall = !matches!(
+            service::state(&self.svc.socket),
+            ServiceState::NotInstalled | ServiceState::OtherUser
+        );
+        let old = self.path(f);
+        let (swapped, before, used) = {
+            let g = self.g(); // 自检读的可用配置不能中途换掉
+            self.check_with(f, exe)?;
+            let swapped = update::swap(staging, bin, files)?;
+            self.set_path(f, Ok(bin.join(f.exe())));
+            let used = Self::main_is(&g, f) || f == Flavor::SingBox && g.relay.is_some();
+            (swapped, Self::pids(&g), used)
+        };
+        let relay = before.1.is_some();
+        // 授权框可能一直开着，在引擎锁外装
+        if reinstall && let Err(e) = (self.svc.install)() {
+            swapped.undo();
+            self.set_path(f, old);
+            // 等授权的时候看护可能已经用新内核重起过
+            let mut g = self.g();
+            if used && Self::pids(&g) != before {
+                let _ = self.restart_good(&mut g, relay);
+            }
+            return Err(trf!("内核没有更新：{e}", "The core was not updated: {e}"));
+        }
+        let e = {
+            let mut g = self.g();
+            if !used {
+                // 本来就没在用；之前因为缺内核没起来的话现在应用一次
+                if !Self::running(&mut g) && self.store.load_settings().active.is_some() {
+                    let _ = self.apply_locked(&mut g);
+                }
+                return Ok(());
+            }
+            match self.restart_good(&mut g, relay) {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            }
+        };
+        swapped.undo();
+        self.set_path(f, old);
+        if reinstall {
+            // 服务里的也要换回去，要再授权一次
+            let _ = (self.svc.install)();
+        }
+        let mut g = self.g();
+        if self.restart_good(&mut g, relay).is_err() {
+            let _ = self.apply_locked(&mut g);
+        }
+        Err(trf!(
+            "新内核起不来，已换回原来的：{e}",
+            "The new core did not start; the old one is back: {e}"
+        ))
+    }
+
     pub fn about(&self) -> Vec<KernelInfo> {
-        [
-            ("mihomo", Flavor::Mihomo, &self.bin),
-            ("sing-box", Flavor::SingBox, &self.singbox),
-        ]
-        .into_iter()
-        .map(|(name, f, bin)| KernelInfo {
-            name: name.into(),
-            version: self.kernel_version(f),
-            path: match bin {
-                Ok(p) => p.display().to_string(),
-                Err(e) => e.clone(),
-            },
-        })
-        .collect()
+        [("mihomo", Flavor::Mihomo), ("sing-box", Flavor::SingBox)]
+            .into_iter()
+            .map(|(name, f)| KernelInfo {
+                name: name.into(),
+                version: self.kernel_version(f),
+                path: match self.path(f) {
+                    Ok(p) => p.display().to_string(),
+                    Err(e) => e,
+                },
+            })
+            .collect()
     }
 
     /// 当前在用的配置（可用配置文件），口令遮盖后给窗口
@@ -677,7 +868,7 @@ impl Engine {
             return self.apply_singbox(g, &s, &id, &body);
         }
         let body = self.scripted(g, &s, &sub, body)?;
-        let bin = self.bin()?.to_path_buf();
+        let bin = self.path(Flavor::Mihomo)?;
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
         let alive = Self::running(g) && Self::main_is(g, Flavor::Mihomo);
@@ -738,7 +929,7 @@ impl Engine {
         }
         // 需要新的中转却没有 sing-box：在动任何东西之前报错，旧配置原样继续
         let sb_bin = match &relay {
-            Some(_) if !reuse => Some(self.singbox.clone().map_err(|e| {
+            Some(_) if !reuse => Some(self.path(Flavor::SingBox).map_err(|e| {
                 trf!(
                     "订阅含 naive/snell 节点，需要 sing-box：{e}",
                     "The subscription has naive/snell nodes, which need sing-box: {e}"
@@ -892,7 +1083,7 @@ impl Engine {
         id: &str,
         body: &str,
     ) -> Result<(), String> {
-        let bin = self.singbox.clone().map_err(|e| {
+        let bin = self.path(Flavor::SingBox).map_err(|e| {
             trf!(
                 "这个订阅需要 sing-box：{e}",
                 "This subscription needs sing-box: {e}"
@@ -947,7 +1138,8 @@ impl Engine {
 
     fn restore_singbox(&self, g: &mut Inner, good: &Path) {
         let s = self.store.load_settings();
-        let (Ok(bin), Some(params)) = (&self.singbox, singbox_run_params(good)) else {
+        let (Ok(bin), Some(params)) = (&self.path(Flavor::SingBox), singbox_run_params(good))
+        else {
             return;
         };
         if !placement_ok(Flavor::SingBox, good, &s) {
@@ -982,7 +1174,9 @@ impl Engine {
         if sb_good.exists() {
             return self.restore_singbox(g, &sb_good);
         }
-        let Ok(bin) = self.bin() else { return };
+        let Ok(bin) = &self.path(Flavor::Mihomo) else {
+            return;
+        };
         let s = self.store.load_settings();
         let (home, sdir) = (self.store.mihomo_dir(), self.store.singbox_dir());
         let (good, sgood) = (home.join("good.yaml"), sdir.join("good.json"));
@@ -994,7 +1188,8 @@ impl Engine {
         }
         let mut relay = None;
         if sgood.exists() {
-            let (Ok(sb), Some(p)) = (&self.singbox, singbox_run_params(&sgood)) else {
+            let (Ok(sb), Some(p)) = (&self.path(Flavor::SingBox), singbox_run_params(&sgood))
+            else {
                 return;
             };
             match Kernel::spawn(
@@ -1522,8 +1717,8 @@ impl Engine {
             Ok(t) => Ok(t),
             Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => Err(tr!(
-                "正在处理上一次 TUN 操作",
-                "The previous TUN operation is still running"
+                "正在处理上一次 TUN 操作或内核更新",
+                "A TUN operation or a core update is still running"
             )
             .into()),
         }
@@ -1617,8 +1812,8 @@ impl Engine {
                 .as_deref()
                 .and_then(|id| self.find_sub(id))
                 .is_some_and(|m| match m.kind.as_str() {
-                    "singbox" => self.singbox.is_ok(),
-                    _ => self.bin.is_ok(),
+                    "singbox" => self.path(Flavor::SingBox).is_ok(),
+                    _ => self.path(Flavor::Mihomo).is_ok(),
                 });
             if has_bin {
                 // 位置与设置不符也算不健康：一个 tick 内停旧起新；重试仍受 retry_apply_at 节制，
@@ -3566,10 +3761,13 @@ mod tests {
         let first = std::thread::spawn(move || e2.set_tun(true));
         entered_rx.recv_timeout(wait).expect("第一次开关应进入安装");
         assert!(eng.inner.try_lock().is_ok(), "授权框期间不能持引擎锁");
-        assert_eq!(eng.set_tun(true).unwrap_err(), "正在处理上一次 TUN 操作");
+        assert_eq!(
+            eng.set_tun(true).unwrap_err(),
+            "正在处理上一次 TUN 操作或内核更新"
+        );
         assert_eq!(
             eng.uninstall_service().unwrap_err(),
-            "正在处理上一次 TUN 操作"
+            "正在处理上一次 TUN 操作或内核更新"
         );
         // 第一次还在进行：拒绝第二次不能往状态头写错误
         assert!(eng.status().error.is_none());
@@ -3652,5 +3850,183 @@ mod tests {
         let s = t.store.load_settings();
         assert_eq!(s.active, None);
         assert_eq!(s.mode, "global", "期间别处改的设置不能被冲掉");
+    }
+
+    /// 扮演新版内核的脚本。`version_arg` 是问版本时的第一个参数，`rest` 处理别的调用
+    #[cfg(unix)]
+    fn fake_kernel(version_arg: &str, banner: &str, rest: &str) -> String {
+        format!("#!/bin/sh\n[ \"$1\" = {version_arg} ] && {{ echo '{banner}'; exit 0; }}\n{rest}\n")
+    }
+
+    #[cfg(unix)]
+    fn publish(e: &Engine, f: Flavor, script: &str) {
+        use crate::update::testing;
+        let archive = match f {
+            Flavor::Mihomo => testing::gz(script.as_bytes()),
+            Flavor::SingBox => testing::tar_gz("sing-box-9.9.9-x", &[("sing-box", script)]),
+        };
+        let source = testing::serve(testing::release(f, "9.9.9", archive, None));
+        let pinned = [false; 2];
+        assert!(e.releases.set(Releases { source, pinned }).is_ok());
+    }
+
+    #[cfg(unix)]
+    fn new_mihomo(t: &T, rest: &str) -> String {
+        let real = format!(
+            "exec {} \"$@\"",
+            crate::platform::sh_quote(&t.bin.to_string_lossy())
+        );
+        fake_kernel("-v", "Mihomo Meta v9.9.9", &rest.replace("REAL", &real))
+    }
+
+    fn main_pid(e: &Engine) -> Option<u32> {
+        e.inner.lock().unwrap().kernel.as_ref().map(|k| k.pid())
+    }
+
+    fn version_of(e: &Engine, i: usize) -> String {
+        e.about()[i].version.clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_installs_and_restarts() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.select("PROXY", "b").unwrap();
+        publish(&t.eng, Flavor::Mihomo, &new_mihomo(&t, "REAL"));
+        let before = main_pid(&t.eng);
+        let checks = t.eng.check_updates();
+        assert_eq!(checks[0].newer.as_deref(), Some("9.9.9"), "{checks:?}");
+        // 下载源里没有 sing-box：一个查不成不挡另一个
+        assert!(checks[1].error.is_some(), "{checks:?}");
+
+        t.eng.update_kernel("mihomo").unwrap();
+        let installed = t.store.dir().join("bin").join("mihomo");
+        assert_eq!(t.eng.about()[0].path, installed.display().to_string());
+        assert_eq!(version_of(&t.eng, 0), "9.9.9");
+        assert!(t.eng.status().running);
+        assert_ne!(main_pid(&t.eng), before);
+        assert_eq!(now_of(&t, "PROXY"), "b");
+        assert_eq!(t.eng.check_updates()[0].newer, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_rolls_back_a_broken_kernel() {
+        for (case, rest, want, untouched) in [
+            ("自检不过", "exit 1", "自检", true),
+            ("起不来", "[ \"$1\" = -t ] && exit 0\nexit 1", "换回", false),
+        ] {
+            let Some(t) = t() else { return };
+            let (url, _) = serve(GOOD);
+            t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+            publish(&t.eng, Flavor::Mihomo, &new_mihomo(&t, rest));
+            let (before, old) = (main_pid(&t.eng), version_of(&t.eng, 0));
+            let e = t.eng.update_kernel("mihomo").unwrap_err();
+            assert!(e.contains(want), "{case}: {e}");
+            assert!(t.eng.status().running, "{case}");
+            assert_eq!(version_of(&t.eng, 0), old, "{case}");
+            assert_eq!(t.eng.about()[0].path, t.bin.display().to_string(), "{case}");
+            assert!(!t.store.dir().join("bin").join("mihomo").exists(), "{case}");
+            assert_eq!(main_pid(&t.eng) == before, untouched, "{case}");
+        }
+    }
+
+    /// 装了 TUN 服务的要重装服务；取消授权则整个更新撤销
+    #[cfg(unix)]
+    #[test]
+    fn update_reinstalls_the_service_or_does_nothing() {
+        for allow in [false, true] {
+            let Some(mut t) = t() else { return };
+            // 有文件但没人听：装过服务、服务没起来
+            let socket = t.store.dir().join("stale.sock");
+            std::fs::write(&socket, "").unwrap();
+            let asked = Arc::new(Mutex::new(0));
+            let n = asked.clone();
+            let mut svc = ServiceCfg::noop(socket);
+            svc.install = Box::new(move || {
+                *n.lock().unwrap() += 1;
+                if allow {
+                    Ok(())
+                } else {
+                    Err("用户取消了授权".into())
+                }
+            });
+            let sb = Err("测试里不用 sing-box".into());
+            t.eng = engine_at(&t.store, &t.bin, sb, &t.calls, svc);
+            let (url, _) = serve(GOOD);
+            t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+            publish(&t.eng, Flavor::Mihomo, &new_mihomo(&t, "REAL"));
+            let before = main_pid(&t.eng);
+            let r = t.eng.update_kernel("mihomo");
+            assert_eq!(*asked.lock().unwrap(), 1, "allow={allow}");
+            assert_eq!(r.is_ok(), allow, "{r:?}");
+            assert_eq!(main_pid(&t.eng) == before, !allow);
+            assert_eq!(t.store.dir().join("bin").join("mihomo").exists(), allow);
+            if let Err(e) = r {
+                assert!(e.contains("授权"), "{e}");
+            }
+        }
+    }
+
+    /// 第一次下载：之前因为没有内核起不来，装完就起
+    #[cfg(unix)]
+    #[test]
+    fn update_downloads_a_missing_kernel() {
+        let Some(mut t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.shutdown();
+        let socket = t.store.dir().join("no-service.sock");
+        t.eng = Engine::with(
+            t.store.clone(),
+            Err("找不到 mihomo".into()),
+            Err("找不到 sing-box".into()),
+            Box::new(|_, _| Ok(())),
+            ServiceCfg::noop(socket),
+        );
+        assert!(t.eng.start().is_err());
+        publish(&t.eng, Flavor::Mihomo, &new_mihomo(&t, "REAL"));
+        t.eng.update_kernel("mihomo").unwrap();
+        let st = t.eng.status();
+        assert!(st.running && st.error.is_none(), "{:?}", st.error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_swaps_the_relay_singbox() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SUPERSET);
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let real = test_singbox().unwrap();
+        let rest = format!(
+            "exec {} \"$@\"",
+            crate::platform::sh_quote(&real.to_string_lossy())
+        );
+        publish(
+            &t.eng,
+            Flavor::SingBox,
+            &fake_kernel("version", "sing-box version 9.9.9", &rest),
+        );
+        let before = relay_pid(&t);
+        t.eng.update_kernel("sing-box").unwrap();
+        assert!(t.eng.status().running);
+        assert!(relay_pid(&t).is_some() && relay_pid(&t) != before);
+        assert_eq!(version_of(&t.eng, 1), "9.9.9");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_kernel_is_not_updated() {
+        let Some(t) = t() else { return };
+        let source = crate::update::testing::serve(Default::default());
+        let pinned = [true, false];
+        assert!(t.eng.releases.set(Releases { source, pinned }).is_ok());
+        let e = t.eng.update_kernel("mihomo").unwrap_err();
+        assert!(e.contains("CANTABOX_MIHOMO"), "{e}");
+        let c = t.eng.check_updates();
+        assert!(c[0].error.as_deref().unwrap().contains("CANTABOX_MIHOMO"));
+        assert!(t.eng.update_kernel("clash").is_err(), "未知内核名");
     }
 }
