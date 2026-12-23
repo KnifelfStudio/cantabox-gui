@@ -27,6 +27,7 @@ fn run_limited(s: &Script, config: &Value, time: Duration, memory: usize) -> Res
     let fail = |e: String| trf!("全局脚本出错：{e}", "Global script failed: {e}");
     let engine = |e: rquickjs::Error| fail(e.to_string());
     // 配置走 JSON 进出：按映射原有顺序写出、按脚本给的顺序读回
+    // ponytail: 超过 2^53 的整数经 JS 会丢精度，`.nan`、`.inf` 变成 null；Clash 配置里没有这种值
     let input = serde_json::to_string(config).map_err(|e| fail(e.to_string()))?;
 
     let rt = Runtime::new().map_err(engine)?;
@@ -75,10 +76,12 @@ fn call(ctx: &Ctx<'_>, source: &str, input: &str, profile: &str) -> Result<Strin
             .catch(ctx)
             .map_err(describe)
     };
-    // QuickJS 不带 console；单独求值，不挤占脚本的行号
+    // QuickJS 不带 console；单独求值，不挤占脚本的行号。挂在 globalThis 上而不用 `var`：
+    // 脚本自己 `const console = …` 时能盖过去，不报重复声明
+    // ponytail: 输出直接丢弃；要看脚本日志再接到日志页
     eval(
         "console.js",
-        "var console = { log() {}, info() {}, warn() {}, error() {}, debug() {} };",
+        "globalThis.console = { log() {}, info() {}, warn() {}, error() {}, debug() {} };",
     )?;
     eval("script.js", source)?;
     // `const main = …` 不挂在 globalThis 上，要按名字求值
@@ -166,6 +169,10 @@ mod tests {
                 "{total: 2}",
             ),
             (
+                "const console = { log() {} }; function main() { console.log(1); return { ok: 1 } }",
+                "{ok: 1}",
+            ),
+            (
                 "function main(c, name) { return { name } }",
                 r#"{name: "a'b\"c\\d"}"#,
             ),
@@ -203,6 +210,12 @@ mod tests {
                 "内存",
             ),
             ("function main(c) { return main(c) }", "stack"),
+            // 序列化阶段的错误也只能是报错，不能让托盘崩掉
+            ("function main(c) { c.self = c; return c }", "circular"),
+            (
+                "function main(c) { let o = {}; for (let i = 0; i < 100000; i++) o = { o }; return o }",
+                "",
+            ),
         ] {
             let e = go(source, "s").expect_err(source);
             assert!(e.starts_with("全局脚本"), "{source}: {e}");

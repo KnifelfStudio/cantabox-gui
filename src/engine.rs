@@ -1342,8 +1342,9 @@ impl Engine {
         if !s.script || !self.script_applies(&s) {
             return false;
         }
-        let now = std::fs::read_to_string(self.store.script_path()).ok();
+        // 锁内读：等锁期间别的应用可能刚读过更新的内容
         let mut g = self.g();
+        let now = std::fs::read_to_string(self.store.script_path()).ok();
         if now == g.script_seen {
             return false;
         }
