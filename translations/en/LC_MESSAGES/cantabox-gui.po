@@ -420,7 +420,7 @@ msgid "内核运行中"
 msgstr "Core running"
 
 msgid "兼容模式 · {}"
-msgstr "Compatibility mode · {}"
+msgstr "Compat · {}"
 
 msgid "启动中…"
 msgstr "Starting…"
