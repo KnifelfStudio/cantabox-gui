@@ -12,7 +12,7 @@ pub const SERVICE_SOCKET: &str = r"\\.\pipe\cantabox-gui.service";
 pub const SERVICE_NAME: &str = "CantaBoxTun";
 
 /// 开机启动的注册表项（`HKCU` 下），值名 `CantaBox`
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Run 项的值是一条命令行，路径要带引号（Windows 路径里不会有 `"`）
@@ -589,6 +589,23 @@ mod scm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 安装程序是静态脚本：卸载应用要删的服务与开机启动项得和这里一致；
+    /// 应用不能装进服务目录（卸载服务会整个删掉它）
+    #[test]
+    fn nsis_installer_agrees_with_the_service_layout() {
+        let nsi = include_str!("../packaging/windows/installer.nsi");
+        for line in [
+            format!("!define SERVICE \"{SERVICE_NAME}\""),
+            r#"!define SERVICE_DIR "$PROGRAMFILES64\CantaBox""#.into(),
+            r#"InstallDir "$PROGRAMFILES64\CantaBox GUI""#.into(),
+            format!("DeleteRegValue HKCU \"{RUN_KEY}\" \"CantaBox\""),
+        ] {
+            assert!(nsi.lines().any(|l| l.trim() == line), "缺: {line}");
+        }
+        // 服务目录的名字来自安装脚本
+        assert!(uninstall_script().contains("Join-Path $env:ProgramFiles 'CantaBox'"));
+    }
 
     /// Run 项的值是一条命令行：带空格的路径不加引号会被截断
     #[test]
