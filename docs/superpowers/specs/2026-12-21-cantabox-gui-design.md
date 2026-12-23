@@ -77,7 +77,7 @@ B 的短板这样补 **[提]**：
                                                               └ 失败：保留或换回上一份能用的配置，提示原因
 ```
 
-- **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]**
+- **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存（5 秒、64 MiB；细节见 `specs/2026-12-23-phase5a-script-design.md`）。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]**
 - **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本和订阅都改不了它们。
 - **sing-box 订阅**的 `inbounds` 整个换成客户端的（本地端口，加上开启时的 TUN；订阅自带 TUN 入站时沿用它的地址等参数），并写入 `experimental.clash_api`。订阅是不可信内容，顶层只取 `dns`、`ntp`、`certificate`、`http_clients`、`endpoints`、`outbounds`、`route`，另留日志级别和不带 `path` 的 `cache_file`；`tor` 出站与 wireguard 以外的端点报错。sing-box 解析键名不区分大小写（实测 1.14.10），所以带大写或非 ASCII 字段名的订阅整份拒绝（`headers`、`predefined` 里的键除外）。`cache_id` 固定为订阅 id。
 - **DNS 缺省值**：开 TUN 而 Clash 配置没有启用 `dns` 时，写入一份缺省的 fake-ip DNS，否则 TUN 下域名解析会出问题。配置自带 DNS 时不动它。
@@ -233,7 +233,7 @@ proxies:
 2. **内核与订阅**：三种订阅、处理流程、兼容模式、系统代理，加一个最简单的订阅页和托盘菜单。做完就能不开 TUN 日常使用。拆成 2a（mihomo 订阅、处理流程、内核看护、系统代理；已在 macOS 完成，见 `docs/superpowers/phase2/report.md`）与 2b。2b 再拆成 2b-A（CantaBox 订阅类型与兼容模式；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-a.md`）和 2b-B（sing-box 作为主内核的订阅类型；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-b.md`）。
 3. **TUN 服务**：三平台的安装、卸载、授权与 §8 的检查。拆成 3a（macOS：LaunchDaemon + Unix 套接字 + osascript 授权；已在 macOS 完成，见 `docs/superpowers/phase3/report-3a.md`）与 3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC；代码已写完，但只在 macOS 上编译验证，真机验证见 `docs/superpowers/phase3/report-3b.md`）。
 4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。拆成 4a（外壳与暗色主题、首页、代理、订阅，见 `specs/2026-12-23-phase4a-main-window-design.md`）、4b（连接、日志、规则）、4c（设置页、订阅页补全、亮色主题、英文、§8 控制接口过滤代理；已在 macOS 完成，见 `docs/superpowers/phase4/report-4c.md`）。
-5. **补齐功能**：脚本、热键、开机启动、测试页、内核更新、备份。
+5. **补齐功能**：拆成 5a（全局脚本，见 `specs/2026-12-23-phase5a-script-design.md`）、5b（开机启动、静默启动、托盘切节点、热键）、5c（内核更新、备份恢复）、5d（测试页）。
 6. **打包发布**：三平台安装包、签名、更新检查。
 
 另一个独立项目：在 `cantabox` 仓库里输出超集格式，格式定稿后在那边单独设计。在此之前用手写的本地文件测试兼容模式。
