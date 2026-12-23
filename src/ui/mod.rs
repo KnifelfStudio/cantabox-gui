@@ -238,8 +238,8 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_banner_detail(detail.into());
     b.set_banner_retry(retry);
     // 连不上托盘：别的内容保持上次的样子
+    b.set_offline(v.is_err());
     let Ok(v) = v else {
-        b.set_running(false);
         return;
     };
     let st = v.status;

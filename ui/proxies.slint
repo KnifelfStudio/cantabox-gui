@@ -74,7 +74,7 @@ export component ProxiesPage inherits VerticalLayout {
 
     if !Bridge.running: VerticalLayout {
         alignment: start;
-        Muted { text: @tr("内核未运行"); }
+        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
     }
 
     if Bridge.running: HorizontalLayout {

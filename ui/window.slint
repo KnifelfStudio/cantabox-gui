@@ -71,9 +71,9 @@ export component MainWindow inherits Window {
                     alignment: start;
                     VerticalLayout {
                         alignment: center;
-                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Bridge.running ? Theme.ok : Theme.muted; }
+                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Bridge.running && !Bridge.offline ? Theme.ok : Theme.muted; }
                     }
-                    Label { text: Bridge.running ? @tr("内核运行中") : @tr("内核未运行"); font-size: 12px; }
+                    Label { text: Bridge.offline ? @tr("内核状态未知") : Bridge.running ? @tr("内核运行中") : @tr("内核未运行"); font-size: 12px; }
                 }
                 if Bridge.compat != "": HorizontalLayout {
                     padding-left: 10px;
