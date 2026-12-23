@@ -20,7 +20,9 @@ jobs:
         include:
           - { os: ubuntu-24.04, platform: linux-x64, exe: '' }
           - { os: windows-2025, platform: windows-x64, exe: '.exe' }
-          - { os: macos-26, platform: macos-arm64, exe: '' }
+          # arm64 的 macOS runner 长时间领不到（GitHub 容量不足，2026-12 连续几次排 15 分钟后取消），
+          # 用 Intel 机器跑；arm64 在开发机上一直有跑。Intel 镜像 2027-08 下线，到时换回
+          - { os: macos-15-intel, platform: macos-x64, exe: '' }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
