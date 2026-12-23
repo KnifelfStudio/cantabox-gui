@@ -7,6 +7,7 @@ mod config;
 mod engine;
 mod guard;
 mod harden;
+mod hotkey;
 mod ipc;
 mod kernel;
 mod mask;
