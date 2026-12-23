@@ -1,0 +1,19 @@
+# 第三方组件 / Third-party components
+
+CantaBox GUI 以 GPL-3.0 发布（见 `LICENSE`）。安装包里另带以下组件，均未修改。
+CantaBox GUI is released under GPL-3.0 (see `LICENSE`). The package also contains the unmodified components below.
+
+| 组件 / Component | 许可证 / License | 源码 / Source |
+|---|---|---|
+| mihomo | GPL-3.0 | https://github.com/MetaCubeX/mihomo |
+| sing-box（含 Cronet，BSD-3-Clause / includes Cronet） | GPL-3.0-or-later | https://github.com/SagerNet/sing-box |
+| meta-rules-dat（`geo/`） | GPL-3.0 | https://github.com/MetaCubeX/meta-rules-dat |
+| Slint | GPL-3.0 | https://github.com/slint-ui/slint |
+
+版本与下载地址见本项目的 `packaging/kernels.lock`。
+Versions and download URLs are in `packaging/kernels.lock` of this project.
+
+This product includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.
+
+解锁检测的判定方法移植自 Clash Verge Rev（GPL-3.0）。
+The unlock checks are ported from Clash Verge Rev (GPL-3.0): https://github.com/clash-verge-rev/clash-verge-rev

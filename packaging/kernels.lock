@@ -1,0 +1,6 @@
+# 随包内核：名字 架构 sha256（GitHub Release 给的摘要） 下载地址
+# 升级版本时改这里；x64 的 mihomo 挑 compatible（其余变体要求较新的指令集）
+mihomo arm64 82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-arm64-v1.19.35.gz
+mihomo x64 59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-amd64-compatible-v1.19.35.gz
+sing-box arm64 d0a70b99f597a6c8fdda1e74f3d378f534dea04c2ca43517f25717545b33f01a https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-darwin-arm64.tar.gz
+sing-box x64 b279108c39f7ad7c5c949e41abf451277df2ef6b09c5561739d2df63eb53607b https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-darwin-amd64.tar.gz
