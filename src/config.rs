@@ -440,6 +440,10 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
     if !m.contains_key("log-level") {
         m.insert("log-level".into(), "warning".into());
     }
+    // 内核缺省关：延迟会算上建连和握手，是开着它的 Clash Verge Rev 的两倍多
+    if !m.contains_key("unified-delay") {
+        m.insert("unified-delay".into(), true.into());
+    }
     if s.tun {
         let t = clean_tun(
             m.get("tun")
@@ -503,6 +507,17 @@ mod tests {
         assert_eq!(out["tun"]["enable"], false);
         assert_eq!(out["tun"]["stack"], "gvisor");
         assert_eq!(out["log-level"], "warning");
+    }
+
+    #[test]
+    fn unified_delay_defaults_to_on() {
+        for (input, want) in [
+            ("proxies: []", true),
+            ("unified-delay: false\nproxies: []", false),
+        ] {
+            let out = built(input, &Settings::default());
+            assert_eq!(out["unified-delay"], want, "{input}");
+        }
     }
 
     /// 这些字段都按订阅选的地址开监听，不受 `bind-address`/`allow-lan` 约束：
