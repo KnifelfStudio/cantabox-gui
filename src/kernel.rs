@@ -90,11 +90,21 @@ pub fn find_binary(f: Flavor, store: &Store) -> Result<PathBuf, String> {
     })
 }
 
-/// 安装包随带的地理数据（`CantaBox.app/Contents/Resources/geo`）；直接跑编译产物时没有
+/// 安装包随带的地理数据；直接跑编译产物时没有
 pub fn bundled_geo_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.parent()?.join("Resources/geo");
-    dir.is_dir().then_some(dir)
+    geo_dir_for(&std::env::current_exe().ok()?)
+}
+
+/// Linux、Windows 放在程序旁的 `geo/`，macOS 放在 `CantaBox.app/Contents/Resources/geo`
+fn geo_dir_for(exe: &Path) -> Option<PathBuf> {
+    let bin = exe.parent()?;
+    [
+        Some(bin.join("geo")),
+        bin.parent().map(|p| p.join("Resources/geo")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|d| d.is_dir())
 }
 
 /// 把 `from` 里的地理数据放进 mihomo 家目录：缺了，或 `from` 的更新才放（6a 设计 §3.2）。
@@ -1025,6 +1035,25 @@ mod tests {
                 want,
                 "{data:?} {bundled:?}"
             );
+        }
+    }
+
+    /// Linux、Windows 包里地理数据就在程序旁边，macOS 在 `Contents/Resources`
+    #[test]
+    fn geo_dir_beside_exe() {
+        for (dirs, want) in [
+            (&["app/bin/geo"][..], Some("app/bin/geo")),
+            (&["app/Resources/geo"], Some("app/Resources/geo")),
+            (&["app/bin/geo", "app/Resources/geo"], Some("app/bin/geo")),
+            (&[], None),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("app/bin")).unwrap();
+            for dir in dirs {
+                std::fs::create_dir_all(d.path().join(dir)).unwrap();
+            }
+            let got = geo_dir_for(&d.path().join("app/bin/cantabox-gui"));
+            assert_eq!(got, want.map(|w| d.path().join(w)), "{dirs:?}");
         }
     }
 
