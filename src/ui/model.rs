@@ -493,6 +493,7 @@ mod tests {
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
+            silent_start: false,
         }
     }
 

@@ -9,6 +9,8 @@ D="$H/Library/Application Support/cantabox-gui"
 mkdir -p "$D/subs"
 if [ -n "$DEV_EMPTY" ]; then settings='{"mixed_port":17890}'; else settings='{"mixed_port":17890,"active":"demo"}'; fi
 [ -f "$D/settings.json" ] || echo "$settings" > "$D/settings.json"
+# 窗口由本脚本起，让托盘别再开一个（设置里没有这个键就补上静默启动）
+grep -q '"silent_start"' "$D/settings.json" || sed -i.bak '1s/^{/{"silent_start":true,/' "$D/settings.json"
 if [ -z "$DEV_EMPTY" ] && [ ! -f "$D/subs/demo.json" ]; then
   cat > "$D/demo-source.yaml" <<'YAML'
 proxies:

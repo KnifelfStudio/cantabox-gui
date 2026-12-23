@@ -35,6 +35,9 @@ pub enum Req {
     UninstallService,
     SetMixedPort(u16),
     SetTestUrl(String),
+    SetSilentStart(bool),
+    /// 再次启动应用时发给在跑的托盘
+    ShowWindow,
     SetTheme(String),
     SetLang(String),
     /// 当前配置（口令已遮盖）
@@ -58,6 +61,23 @@ pub enum Resp {
     Id(String),
     Config(ConfigView),
     About(Vec<KernelInfo>),
+}
+
+/// 请求处理完托盘还要做什么
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum After {
+    Nothing,
+    /// 改过东西：刷新菜单（语言、节点、开关都可能变了）
+    Changed,
+    ShowWindow,
+}
+
+fn after(req: &Req) -> After {
+    match req {
+        Req::Status | Req::Subs | Req::Config | Req::About => After::Nothing,
+        Req::ShowWindow => After::ShowWindow,
+        _ => After::Changed,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +129,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::UninstallService => unit(e.uninstall_service()),
         Req::SetMixedPort(p) => unit(e.set_mixed_port(p)),
         Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
+        Req::SetSilentStart(on) => unit(e.set_silent_start(on)),
+        // 开窗是托盘的事，见 `After::ShowWindow`
+        Req::ShowWindow => Resp::Ok,
         Req::SetTheme(t) => unit(e.set_theme(&t)),
         // 全局语言在这里换而不在引擎里：引擎单测设英文时不能影响并行断言中文的测试
         Req::SetLang(l) => unit(e.set_lang(&l).inspect(|()| crate::i18n::set(&l))),
@@ -118,7 +141,12 @@ fn handle(e: &Engine, req: Req) -> Resp {
     }
 }
 
-fn serve_conn(engine: &Engine, token: &str, on_lang: &dyn Fn(), conn: Stream) -> io::Result<()> {
+fn serve_conn(
+    engine: &Engine,
+    token: &str,
+    on_after: &dyn Fn(After),
+    conn: Stream,
+) -> io::Result<()> {
     let mut line = String::new();
     BufReader::new(&conn).read_line(&mut line)?;
     let Ok(env) = serde_json::from_str::<Envelope>(&line) else {
@@ -127,22 +155,20 @@ fn serve_conn(engine: &Engine, token: &str, on_lang: &dyn Fn(), conn: Stream) ->
     if env.token != token {
         return Ok(());
     }
-    let lang = matches!(env.req, Req::SetLang(_));
+    let then = after(&env.req);
     let resp = handle(engine, env.req);
-    if lang {
-        on_lang();
-    }
+    on_after(then);
     let mut out = serde_json::to_vec(&resp)?;
     out.push(b'\n');
     (&conn).write_all(&out)
 }
 
-/// `on_lang`：换了语言后调，让托盘菜单马上跟着换（否则要等下一次定时刷新）
+/// `on_after`：每个请求处理完、应答发出之前调
 pub fn serve(
     engine: Arc<Engine>,
     dir: &Path,
     token: String,
-    on_lang: impl Fn() + Send + Sync + 'static,
+    on_after: impl Fn(After) + Send + Sync + 'static,
 ) -> io::Result<()> {
     let listener = ListenerOptions::new()
         .name(name(dir)?)
@@ -153,12 +179,12 @@ pub fn serve(
         dir.join("tray.sock"),
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )?;
-    let on_lang = Arc::new(on_lang);
+    let on_after = Arc::new(on_after);
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let (e, t, on_lang) = (engine.clone(), token.clone(), on_lang.clone());
+            let (e, t, on_after) = (engine.clone(), token.clone(), on_after.clone());
             std::thread::spawn(move || {
-                let _ = serve_conn(&e, &t, &*on_lang, conn);
+                let _ = serve_conn(&e, &t, &*on_after, conn);
             });
         }
     });
@@ -196,6 +222,13 @@ mod tests {
     fn setup_with(
         svc: impl FnOnce(&Path) -> ServiceCfg,
     ) -> (tempfile::TempDir, Store, Arc<Engine>, String) {
+        setup_hooked(svc, |_| {})
+    }
+
+    fn setup_hooked(
+        svc: impl FnOnce(&Path) -> ServiceCfg,
+        on_after: impl Fn(After) + Send + Sync + 'static,
+    ) -> (tempfile::TempDir, Store, Arc<Engine>, String) {
         let d = tempfile::tempdir().unwrap();
         let store = Store::new(d.path().to_path_buf()).unwrap();
         store.save_settings(&Settings::default()).unwrap();
@@ -207,7 +240,7 @@ mod tests {
             svc(d.path()),
         );
         let token = store.token().unwrap();
-        serve(eng.clone(), d.path(), token.clone(), || {}).unwrap();
+        serve(eng.clone(), d.path(), token.clone(), on_after).unwrap();
         (d, store, eng, token)
     }
 
@@ -218,6 +251,25 @@ mod tests {
             Resp::Status(s) => assert!(!s.running),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// 托盘靠这个决定要不要刷新菜单、开窗
+    #[test]
+    fn requests_report_what_they_changed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let svc = |d: &Path| ServiceCfg::noop(d.join("no-service.sock"));
+        let (d, store, _e, token) = setup_hooked(svc, move |a| tx.send(a).unwrap());
+        for (req, want) in [
+            (Req::Status, After::Nothing),
+            (Req::Subs, After::Nothing),
+            (Req::SetSilentStart(true), After::Changed),
+            (Req::ShowWindow, After::ShowWindow),
+        ] {
+            call(d.path(), &token, &req).unwrap();
+            // 应答发出之前就调过回调
+            assert_eq!(rx.try_recv(), Ok(want), "{req:?}");
+        }
+        assert!(store.load_settings().silent_start);
     }
 
     #[test]

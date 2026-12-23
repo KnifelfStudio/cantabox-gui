@@ -6,6 +6,8 @@ BIN=${BIN:-./target/release/cantabox-gui}
 M=$(dirname "$0")/measure.sh
 $BIN & TRAY=$!
 sleep 5
+# 静默启动关着时托盘会自己开窗：先关掉，量的才是“仅托盘”
+pkill -P $TRAY -f ' ui$' && sleep 5 || true
 echo "tray_only      $($M $TRAY)"
 osascript -e 'tell application "System Events" to tell process "cantabox-gui" to click menu item "打开窗口" of menu 1 of menu bar item 1 of menu bar 1' >/dev/null
 sleep 30

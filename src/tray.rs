@@ -1,4 +1,5 @@
 use crate::engine::{Engine, Status};
+use crate::ipc::{After, Req};
 use crate::service::ServiceState;
 use crate::store::Store;
 use std::cell::RefCell;
@@ -118,7 +119,9 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
 pub fn run() -> Result<(), Box<dyn Error>> {
     let dir = crate::store::data_dir();
     let Some(_lock) = acquire_lock(&dir)? else {
-        eprintln!("cantabox-gui: 托盘已在运行");
+        // 用户又启动了一次：让在跑的那个托盘开窗（主设计 §10）
+        let token = Store::new(dir.clone())?.token()?;
+        crate::ipc::call(&dir, &token, &Req::ShowWindow)?;
         return Ok(());
     };
     let store = Store::new(dir.clone())?;
@@ -131,9 +134,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     slint::Timer::single_shot(std::time::Duration::ZERO, crate::macos::set_accessory);
     let weak = tray.as_weak();
     let (e, w) = (engine.clone(), weak.clone());
-    crate::ipc::serve(engine.clone(), &dir, store.token()?, move || {
-        refresh(&e, &w)
-    })?;
+    crate::ipc::serve(
+        engine.clone(),
+        &dir,
+        store.token()?,
+        move |then| match then {
+            After::Nothing => {}
+            After::Changed => refresh(&e, &w),
+            After::ShowWindow => {
+                let _ = w.upgrade_in_event_loop(|t| t.invoke_open_window());
+            }
+        },
+    )?;
 
     // 启动用本地上一份订阅，不等网络；之后每 10 秒看护内核、按间隔更新订阅。
     // 中间每 2 秒看一次全局脚本有没有改过：要在同一个线程里，免得抢在 `start` 接管旧内核之前去应用
@@ -172,6 +184,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             eprintln!("cantabox-gui: 打开窗口失败: {e}");
         }
     });
+    // 静默启动关着：顺带开窗（5b 设计 §2）
+    if !store.load_settings().silent_start {
+        tray.invoke_open_window();
+    }
     // 动作在线程里做，做完刷新菜单
     let action = move |f: Action| {
         let (e, w) = (engine.clone(), weak.clone());
@@ -244,6 +260,7 @@ mod tests {
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
+            silent_start: false,
         }
     }
 

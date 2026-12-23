@@ -118,6 +118,7 @@ pub struct Status {
     pub theme: String,
     pub lang: String,
     pub test_url: String,
+    pub silent_start: bool,
 }
 
 /// 给窗口看的当前配置，口令已遮盖
@@ -1301,6 +1302,10 @@ impl Engine {
         self.set_pref(|s| s.lang = lang.into())
     }
 
+    pub fn set_silent_start(&self, on: bool) -> Result<(), String> {
+        self.set_pref(|s| s.silent_start = on)
+    }
+
     pub fn set_test_url(&self, url: &str) -> Result<(), String> {
         let url = url.trim();
         let ok = url.is_empty()
@@ -1427,6 +1432,7 @@ impl Engine {
             theme: s.theme,
             lang: s.lang,
             test_url: s.test_url,
+            silent_start: s.silent_start,
         }
     }
 

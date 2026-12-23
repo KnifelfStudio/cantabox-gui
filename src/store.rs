@@ -43,6 +43,8 @@ pub struct Settings {
     pub lang: String,
     /// 测速地址；空 = 缺省的 gstatic `generate_204`
     pub test_url: String,
+    /// 静默启动：托盘启动后不顺带开窗（5b 设计 §2）
+    pub silent_start: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +59,7 @@ impl Default for Settings {
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
+            silent_start: false,
         }
     }
 }
@@ -286,6 +289,8 @@ mod tests {
             (def.mixed_port, def.mode.as_str(), def.system_proxy),
             (7890, "rule", false)
         );
+        // 缺省启动时开窗；旧设置文件没有这个键
+        assert!(!def.silent_start);
         let mut m = def.clone();
         m.mixed_port = 7000;
         m.active = Some("ab".into());
