@@ -82,7 +82,11 @@ export component SubsPage inherits VerticalLayout {
                                 }
                             }
                         }
-                        Muted { text: s.kind + " · " + s.host + (s.updated != "" ? " · " + s.updated : ""); overflow: elide; }
+                        Muted {
+                            text: root.confirming == s.id ? @tr("删除后本地保存的订阅内容和节点选择一并清除")
+                                : s.kind + " · " + s.host + (s.updated != "" ? " · " + s.updated : "");
+                            overflow: elide;
+                        }
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
