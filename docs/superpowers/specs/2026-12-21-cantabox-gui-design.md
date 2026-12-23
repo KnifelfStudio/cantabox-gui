@@ -232,7 +232,7 @@ proxies:
 1. **验证与骨架**：托盘加窗口双进程；三平台实测内存；中文显示与输入法；用真实 naive 服务器验证 §6 的三点和 Snell v6（TUN 用管理员权限手动启动内核，不等服务）；macOS 下托盘进程不占 Dock、窗口进程正常显示。
 2. **内核与订阅**：三种订阅、处理流程、兼容模式、系统代理，加一个最简单的订阅页和托盘菜单。做完就能不开 TUN 日常使用。拆成 2a（mihomo 订阅、处理流程、内核看护、系统代理；已在 macOS 完成，见 `docs/superpowers/phase2/report.md`）与 2b。2b 再拆成 2b-A（CantaBox 订阅类型与兼容模式；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-a.md`）和 2b-B（sing-box 作为主内核的订阅类型；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-b.md`）。
 3. **TUN 服务**：三平台的安装、卸载、授权与 §8 的检查。拆成 3a（macOS：LaunchDaemon + Unix 套接字 + osascript 授权；已在 macOS 完成，见 `docs/superpowers/phase3/report-3a.md`）与 3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC；代码已写完，但只在 macOS 上编译验证，真机验证见 `docs/superpowers/phase3/report-3b.md`）。
-4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。
+4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。拆成 4a（外壳与暗色主题、首页、代理、订阅，见 `specs/2026-12-23-phase4a-main-window-design.md`）、4b（连接、日志、规则）、4c（设置页、订阅页补全、亮色主题、英文、§8 控制接口代理评估）。
 5. **补齐功能**：脚本、热键、开机启动、测试页、内核更新、备份。
 6. **打包发布**：三平台安装包、签名、更新检查。
 
