@@ -20,8 +20,7 @@ component NodeCard inherits Rectangle {
     forward-focus: press;
 
     press := Pressable {
-        visible: root.node.name != "";
-        enabled: root.selectable && root.node.name != "";
+        enabled: root.selectable;
         activated => { root.picked(root.node.name); }
         border-radius: Theme.radius;
         border-width: 1px;
@@ -126,11 +125,13 @@ export component ProxiesPage inherits VerticalLayout {
                         selectable: Bridge.group-manual;
                         picked(name) => { Bridge.select-node(name); }
                     }
-                    NodeCard {
+                    if row.right.name != "": NodeCard {
                         node: row.right;
                         selectable: Bridge.group-manual;
                         picked(name) => { Bridge.select-node(name); }
                     }
+                    // 奇数个时只占位：建一张空卡片会被读屏读成没有名字的单选按钮
+                    if row.right.name == "": Rectangle { preferred-width: 100px; horizontal-stretch: 1; }
                 }
             }
         }
