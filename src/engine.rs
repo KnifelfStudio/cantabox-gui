@@ -81,17 +81,28 @@ impl ServiceCfg {
 /// 否则装完紧接着的第一次开 TUN 会失败
 fn wait_ready(mut state: impl FnMut() -> ServiceState, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    while state() != ServiceState::Ready {
+    loop {
+        let now = state();
+        if now == ServiceState::Ready {
+            return Ok(());
+        }
         if Instant::now() >= deadline {
-            return Err(tr!(
-                "TUN 服务已安装但没有应答，请稍后再试",
-                "The TUN service is installed but not responding; try again shortly"
-            )
+            // 刚装的服务版本不对，只会是磁盘上的程序比正在跑的托盘新（运行时被覆盖升级）
+            return Err(if now == ServiceState::Outdated {
+                tr!(
+                    "装好的 TUN 服务和正在运行的 CantaBox 版本不一致，请从托盘菜单退出 CantaBox 再打开",
+                    "The installed TUN service does not match the running CantaBox. Quit CantaBox from the tray menu and open it again"
+                )
+            } else {
+                tr!(
+                    "TUN 服务已安装但没有应答，请稍后再试",
+                    "The TUN service is installed but not responding; try again shortly"
+                )
+            }
             .into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -3805,6 +3816,9 @@ mod tests {
         let e = wait_ready(|| ServiceState::Unavailable, Duration::from_millis(300)).unwrap_err();
         assert!(e.contains("没有应答"), "{e}");
         assert!(t0.elapsed() >= Duration::from_millis(300));
+        // 程序在托盘运行时被换掉：装上去的是新服务，旧托盘对不上版本。不是“没应答”，要说怎么办
+        let e = wait_ready(|| ServiceState::Outdated, Duration::ZERO).unwrap_err();
+        assert!(e.contains("版本不一致") && e.contains("退出"), "{e}");
     }
 
     /// 卸载失败（或取消授权）：错误要进状态头，而不是只在 stderr
