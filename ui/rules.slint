@@ -1,0 +1,116 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, Muted, Placeholder, SearchBox } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 表头和数据行用同一套列宽
+component Columns inherits HorizontalLayout {
+    in property <string> order;
+    in property <string> kind;
+    in property <string> payload;
+    in property <string> count;
+    in property <string> target;
+    /// 表头整行用次要色小字
+    in property <bool> header;
+    padding-left: 14px;
+    padding-right: 14px;
+    spacing: 12px;
+    Muted { accessible-role: none; text: root.order; width: 40px; horizontal-alignment: right; vertical-alignment: center; }
+    Muted { accessible-role: none; text: root.kind; width: 112px; font-size: root.header ? 12px : 13px; vertical-alignment: center; overflow: elide; }
+    HorizontalLayout {
+        horizontal-stretch: 1;
+        spacing: 8px;
+        alignment: start;
+        Text {
+            accessible-role: none;
+            text: root.payload;
+            color: root.header ? Theme.muted : Theme.fg;
+            font-size: root.header ? 12px : 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.count != "": Muted { accessible-role: none; text: root.count; vertical-alignment: center; }
+    }
+    Text {
+        accessible-role: none;
+        text: root.target;
+        width: 128px;
+        color: root.header ? Theme.muted : Theme.fg;
+        font-size: root.header ? 12px : 13px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component RulesPage inherits VerticalLayout {
+    spacing: 12px;
+
+    HorizontalLayout {
+        height: 36px;
+        vertical-stretch: 0;
+        spacing: 12px;
+        Label { text: @tr("规则"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        if Bridge.running && Bridge.rules-state == 1: Muted { text: Bridge.rules-summary; vertical-alignment: center; }
+    }
+
+    if !Bridge.running: VerticalLayout {
+        alignment: start;
+        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
+    }
+
+    if Bridge.running: SearchBox {
+        vertical-stretch: 0;
+        placeholder: @tr("筛选类型、内容或出站");
+        label: @tr("筛选规则");
+        text <=> Bridge.rules-filter;
+        edited => { Bridge.rules-filtered(); }
+    }
+
+    if Bridge.running: Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 1px;
+            Columns {
+                height: 30px;
+                vertical-stretch: 0;
+                header: true;
+                order: @tr("顺序");
+                kind: @tr("类型");
+                payload: @tr("内容");
+                target: @tr("出站");
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            if Bridge.rules-state == 1 && Bridge.rules.length > 0: ListView {
+                vertical-stretch: 1;
+                for r in Bridge.rules: Rectangle {
+                    height: 34px;
+                    accessible-role: list-item;
+                    accessible-label: r.index + " " + r.kind + " " + r.payload + " " + r.count + " " + r.target;
+                    Columns {
+                        width: 100%;
+                        height: parent.height - 1px;
+                        order: r.index;
+                        kind: r.kind;
+                        payload: r.payload;
+                        count: r.count;
+                        target: r.target;
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                }
+            }
+            if Bridge.rules-state != 1 || Bridge.rules.length == 0: Placeholder {
+                vertical-stretch: 1;
+                text: Bridge.rules-state == 0 ? @tr("正在读取规则…")
+                    : Bridge.rules-state == 2 ? Bridge.rules-error
+                    : Bridge.rules-filter == "" ? @tr("没有规则")
+                    : @tr("没有匹配“{}”的规则", Bridge.rules-filter);
+                if Bridge.rules-state == 2: HorizontalLayout {
+                    alignment: center;
+                    AppButton { text: @tr("重试"); clicked => { Bridge.rules-retry(); } }
+                }
+            }
+        }
+    }
+    if !Bridge.running: Rectangle { vertical-stretch: 1; }
+}

@@ -1,37 +1,6 @@
 import { Theme } from "theme.slint";
-import { AppButton, Card, Icon, Label, Muted, Pressable, Switch } from "widgets.slint";
+import { AppButton, Card, Icon, Label, Muted, Pressable, Segment, Segmented, Switch } from "widgets.slint";
 import { Bridge } from "bridge.slint";
-
-/// 分段控件的一段
-component Segment inherits Rectangle {
-    in property <string> text;
-    in property <bool> current;
-    callback picked();
-    accessible-role: radio-button;
-    accessible-label: root.text;
-    accessible-checkable: true;
-    accessible-checked: root.current;
-    accessible-action-default => { root.picked(); }
-    forward-focus: press;
-
-    press := Pressable {
-        activated => { root.picked(); }
-        border-radius: 7px;
-        background: root.current ? Theme.raised : transparent;
-        HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
-            Text {
-                accessible-role: none;
-                text: root.text;
-                color: root.current || press.hovered ? Theme.fg : Theme.muted;
-                font-weight: root.current ? 700 : 400;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-    }
-}
 
 component SwitchRow inherits HorizontalLayout {
     in property <string> title;
@@ -147,16 +116,10 @@ export component HomePage inherits VerticalLayout {
         Label { text: @tr("首页"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
         if Bridge.loaded && Bridge.mode-switch: VerticalLayout {
             alignment: center;
-            Card {
-                border-radius: 10px;
-                height: 32px;
-                HorizontalLayout {
-                    padding: 3px;
-                    spacing: 2px;
-                    Segment { text: @tr("规则"); current: Bridge.mode == "rule"; picked => { Bridge.set-mode("rule"); } }
-                    Segment { text: @tr("全局"); current: Bridge.mode == "global"; picked => { Bridge.set-mode("global"); } }
-                    Segment { text: @tr("直连"); current: Bridge.mode == "direct"; picked => { Bridge.set-mode("direct"); } }
-                }
+            Segmented {
+                Segment { text: @tr("规则"); current: Bridge.mode == "rule"; picked => { Bridge.set-mode("rule"); } }
+                Segment { text: @tr("全局"); current: Bridge.mode == "global"; picked => { Bridge.set-mode("global"); } }
+                Segment { text: @tr("直连"); current: Bridge.mode == "direct"; picked => { Bridge.set-mode("direct"); } }
             }
         }
     }

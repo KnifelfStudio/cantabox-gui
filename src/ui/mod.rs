@@ -1,4 +1,6 @@
+mod live;
 mod model;
+mod rules;
 mod traffic;
 
 use crate::engine::Status;
@@ -271,6 +273,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         sync(&s.subs, v.subs);
         render(&b, s);
     });
+    live::status(w, api_of(&st));
 }
 
 /// 开关 TUN 单独处理：可能一直停在系统授权框上，期间开关要禁用，定时刷新不能把提示清掉
@@ -481,6 +484,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let wk = wk.clone();
         bridge.on_test_group(move || test_group(&wk));
     }
+    live::wire(&w);
     reload(&wk, &link, None);
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();

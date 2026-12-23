@@ -260,6 +260,11 @@ impl Api {
         self.get_json("/rules")
     }
 
+    /// 规则集的条数在这里（`/rules` 里 mihomo 给 -1）。sing-box 回空表
+    pub fn rule_providers(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/providers/rules")
+    }
+
     /// 不结束的逐行应答，内核停掉时读到结束
     fn stream(&self, path: &str) -> Result<impl std::io::BufRead + use<>, String> {
         let r = self
@@ -947,7 +952,8 @@ mod tests {
             Flavor::Mihomo => build(
                 "proxies: [{name: dead, type: socks5, server: 127.0.0.1, port: 1}]\n\
                  proxy-groups: [{name: G, type: select, proxies: [DIRECT, dead]}]\n\
-                 rules: ['MATCH,G']\n",
+                 rule-providers: {p: {type: inline, behavior: domain, payload: [a.invalid]}}\n\
+                 rules: ['RULE-SET,p,DIRECT', 'MATCH,G']\n",
                 &settings,
                 &params,
             )
@@ -1099,6 +1105,11 @@ mod tests {
             let r = &rules["rules"][0];
             for key in ["type", "payload", "proxy"] {
                 assert!(r[key].is_string(), "{key}: {rules}");
+            }
+            let providers = k.api.rule_providers().unwrap();
+            if flavor == Flavor::Mihomo {
+                assert_eq!(r["type"], "RuleSet", "{rules}");
+                assert_eq!(providers["providers"]["p"]["ruleCount"], 1, "{providers}");
             }
             k.stop();
         }

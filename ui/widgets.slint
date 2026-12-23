@@ -1,3 +1,4 @@
+import { LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 /// 鼠标点击、回车/空格；焦点框只在键盘聚焦时出现（点击落在上层 TouchArea，不给 FocusScope 焦点）。
@@ -169,4 +170,74 @@ export component NavItem inherits Rectangle {
             }
         }
     }
+}
+
+/// 分段控件的一段
+export component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    callback picked();
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.current;
+    accessible-action-default => { root.picked(); }
+    forward-focus: press;
+
+    press := Pressable {
+        activated => { root.picked(); }
+        border-radius: 7px;
+        background: root.current ? Theme.raised : transparent;
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            Text {
+                accessible-role: none;
+                text: root.text;
+                color: root.current || press.hovered ? Theme.fg : Theme.muted;
+                font-weight: root.current ? 700 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+/// 分段控件的外框
+export component Segmented inherits Card {
+    border-radius: 10px;
+    height: 32px;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        @children
+    }
+}
+
+/// 筛选框。前面的图标让它在输入之后也看得出是做什么的；自带输入框里放不进图标，放在外面
+export component SearchBox inherits HorizontalLayout {
+    in property <string> placeholder;
+    in property <string> label;
+    in-out property <string> text <=> edit.text;
+    callback edited();
+    spacing: 8px;
+    VerticalLayout {
+        alignment: center;
+        Icon { commands: "M11 4A7 7 0 1 0 11 18A7 7 0 1 0 11 4M16 16L21 21"; width: 16px; height: 16px; }
+    }
+    edit := LineEdit {
+        horizontal-stretch: 1;
+        placeholder-text: root.placeholder;
+        accessible-label: root.label;
+        edited => { root.edited(); }
+    }
+}
+
+/// 列表区域里居中的一句话（空、读取中、出错）
+export component Placeholder inherits VerticalLayout {
+    in property <string> text;
+    alignment: center;
+    spacing: 8px;
+    Muted { text: root.text; font-size: 13px; horizontal-alignment: center; wrap: word-wrap; }
+    @children
 }
