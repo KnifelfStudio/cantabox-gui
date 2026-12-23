@@ -1083,7 +1083,8 @@ mod tests {
         serve(other.clone()).unwrap();
         // 普通用户 chown 不出去，套接字仍归自己，连得上；服务按对端 euid 不回应直接断开
         let e = call(&other.socket, &Req::Hello).unwrap_err();
-        assert!(e.contains("断开"), "{e}");
+        // 服务端没读就关：macOS 上对端拿到 EOF，Linux 上是 ECONNRESET
+        assert!(e.contains("断开") || e.contains("reset"), "{e}");
         assert!(call(&o.socket, &Req::Hello).is_ok());
     }
 

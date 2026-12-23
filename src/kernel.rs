@@ -738,6 +738,38 @@ fn terminate(pid: u32) {
     };
 }
 
+/// 测试用。Windows 上不能用 `kill`：runner 上那个是 Git 自带的，不认 Windows 进程号，静默失败
+#[cfg(test)]
+pub(crate) fn kill9(pid: u32) {
+    let pid = pid.to_string();
+    let out = if cfg!(windows) {
+        Command::new("taskkill").args(["/F", "/PID", &pid]).output()
+    } else {
+        Command::new("kill").args(["-9", &pid]).output()
+    }
+    .unwrap();
+    assert!(out.status.success(), "没杀掉 {pid}");
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+#[cfg(test)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    let pid = pid.to_string();
+    if cfg!(windows) {
+        let filter = format!("PID eq {pid}");
+        let out = Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|word| word == pid)
+    } else {
+        let out = Command::new("kill").args(["-0", &pid]).output().unwrap();
+        out.status.success()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1351,7 +1383,17 @@ mod tests {
                     .cloned()
                     .unwrap_or_default()
             };
-            let c = list().into_iter().next().expect("应当有活动连接");
+            // 读到日志不代表连接都登记上了，等齐
+            for _ in 0..50 {
+                if list().len() >= held.len() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let c = list()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("应当有活动连接（{flavor:?}，首行日志 {line}）"));
             for key in ["id", "rule", "start"] {
                 assert!(c[key].is_string(), "{key}: {c}");
             }
