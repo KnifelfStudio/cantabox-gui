@@ -38,6 +38,30 @@ pub struct InstallArgs {
     pub owner: String,
 }
 
+/// 打开脚本用的程序与参数。Windows 不能走默认关联：`.js` 默认交给脚本宿主**执行**
+fn editor(os: &str) -> (&'static str, &'static [&'static str]) {
+    match os {
+        "macos" => ("open", &["-t"]),
+        "windows" => ("notepad.exe", &[]),
+        _ => ("xdg-open", &[]),
+    }
+}
+
+/// 用系统的文本编辑器打开文件
+pub fn edit_file(path: &Path) -> Result<(), String> {
+    let (program, args) = editor(std::env::consts::OS);
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .arg(path)
+        .spawn()
+        .map_err(|e| trf!("运行 {program} 失败：{e}", "Cannot run {program}: {e}"))?;
+    // xdg-open、记事本要等编辑器关掉才退出：另起线程收尸，不挡界面
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// 本地时间 `时:分:秒`，日志页用。标准库只给 UTC，时区问系统
 pub fn now_hms() -> String {
     #[cfg(unix)]
@@ -177,6 +201,18 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows 上 `.js` 的默认关联是脚本宿主，走默认关联就是执行它
+    #[test]
+    fn editor_never_executes_the_script() {
+        for (os, program, args) in [
+            ("macos", "open", &["-t"][..]),
+            ("windows", "notepad.exe", &[]),
+            ("linux", "xdg-open", &[]),
+        ] {
+            assert_eq!(editor(os), (program, args), "{os}");
+        }
+    }
 
     #[test]
     fn now_hms_shape() {

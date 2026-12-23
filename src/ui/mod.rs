@@ -284,6 +284,14 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_system_proxy(st.system_proxy);
     b.set_mixed_port(st.mixed_port.into());
     b.set_tun(st.tun);
+    b.set_script(st.script);
+    b.set_script_error(
+        st.script_error
+            .as_deref()
+            .map(model::headline)
+            .unwrap_or_default()
+            .into(),
+    );
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);

@@ -109,6 +109,7 @@ export component Switch inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
     in property <string> label;
+    out property <bool> focused: press.focused;
     callback toggled(bool);
     width: 40px;
     height: 24px;

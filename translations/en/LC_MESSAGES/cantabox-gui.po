@@ -443,3 +443,15 @@ msgstr "Quit"
 msgctxt "mode"
 msgid "规则"
 msgstr "Rule"
+
+msgid "脚本"
+msgstr "Scripts"
+
+msgid "全局脚本"
+msgstr "Global script"
+
+msgid "改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效"
+msgstr "Rewrites mihomo and CantaBox configs; applies when saved"
+
+msgid "编辑脚本"
+msgstr "Edit script"

@@ -2,6 +2,7 @@
 use super::{Link, act, ask, model, reload};
 use crate::engine::ConfigView;
 use crate::ipc::{Req, Resp};
+use crate::store::Store;
 use model::headline;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -120,6 +121,18 @@ fn set_url(w: &slint::Weak<crate::MainWindow>, l: &Link, url: String) {
     });
 }
 
+/// 编辑器从窗口进程拉起：有界面的进程拉起的才会到前台
+fn edit_script(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let opened = Store::new(l.dir.clone())
+        .and_then(|s| s.ensure_script())
+        .map_err(|e| e.to_string())
+        .and_then(|path| crate::platform::edit_file(&path));
+    if let (Err(e), Some(w)) = (opened, w.upgrade()) {
+        w.global::<crate::Bridge>()
+            .set_message(trf!("打开脚本失败：{e}", "Cannot open the script: {e}").into());
+    }
+}
+
 fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let Some(ui) = w.upgrade() else { return };
     ui.global::<crate::Bridge>().set_uninstall_busy(true);
@@ -164,6 +177,13 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     hook!(on_set_mixed_port, |wk, l, text| set_port(&wk, &l, &text));
     hook!(on_set_test_url, |wk, l, url| set_url(&wk, &l, url.into()));
     hook!(on_uninstall_service, |wk, l| uninstall(&wk, &l));
+    hook!(on_set_script, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_script(on);
+        }
+        act(&wk, &l, Req::SetScript(on), "");
+    });
+    hook!(on_edit_script, |wk, l| edit_script(&wk, &l));
     hook!(on_open_config, |wk, l| open_config(&wk, &l));
     {
         let wk = w.as_weak();
