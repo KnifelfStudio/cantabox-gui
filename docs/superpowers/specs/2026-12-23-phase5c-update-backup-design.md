@@ -28,7 +28,7 @@
 | Windows arm64 | `mihomo-windows-arm64-v{V}.zip` | `sing-box-{V}-windows-arm64.zip` |
 | Windows x64 | `mihomo-windows-amd64-compatible-v{V}.zip` | `sing-box-{V}-windows-amd64.zip` |
 
-- 下载地址必须是 `https://github.com/<仓库>/releases/download/…`。先直连，失败再经本地代理端口（和订阅一样）。
+- 下载地址由客户端按仓库、版本号、文件名自己拼（`https://github.com/<仓库>/releases/download/…`），不用应答里给的。先直连，失败再经本地代理端口（和订阅一样）。
 - 边下边算 sha256，对不上、没有摘要、超过 256 MiB 都拒绝。
 - 解包用系统自带的 `gzip`、`tar`（Windows 10 起自带的 `tar` 能解 zip）。只取认识的文件名：可执行文件，以及 sing-box 的 `libcronet.so`/`.dll`（Linux、Windows 的 naive 靠它 **[验]**：1.14.11 两个平台的包里都有）。
 
@@ -75,7 +75,7 @@
 
 ## 4. 测试
 
-- 更新：本地假下载源（API 与文件都在本机），覆盖摘要不对、地址不在官方仓库、压缩包坏、自检不过、新内核起不来、取消授权。
+- 更新：本地假下载源（API 与文件都在本机），覆盖摘要不对、压缩包坏、自检不过、新内核起不来、取消授权。
 - 备份：往返一致、非法输入表、保持本机开关。
 - macOS 实跑一次 sing-box 1.14.10 → 1.14.11；装了 TUN 服务时的重装由用户在本机确认。Windows、Linux 只能编译检查。
 

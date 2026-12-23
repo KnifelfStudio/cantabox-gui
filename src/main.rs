@@ -20,6 +20,7 @@ mod subscription;
 mod sysproxy;
 mod tray;
 mod ui;
+mod update;
 
 // 三个平台的服务安装模块在所有平台都编译（纯函数带单测，在一台机器上就能测三个平台的脚本），
 // 当前平台以外的那两个在正式构建里用不到，不为它们报 dead_code

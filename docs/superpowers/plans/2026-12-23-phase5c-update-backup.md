@@ -29,7 +29,7 @@ pub fn asset_name(f: Flavor, os: &str, arch: &str, version: &str) -> Option<Stri
 pub fn parse_release(json: &str, f: Flavor, os: &str, arch: &str, src: &Source) -> Result<Release, String>;
 ```
 
-- [ ] 失败测试：`asset_names_per_platform`（设计 §1.2 的表逐格，加一个不支持的架构）、`release_is_validated`（正常；没有这个平台的文件；没有 digest；digest 不是 64 位十六进制；地址不在 `<web>/<仓库>/releases/download/`；版本号含路径字符）
+- [ ] 失败测试：`asset_names_per_platform`（设计 §1.2 的表逐格，加一个不支持的架构）、`release_is_validated`（正常；没有这个平台的文件；没有 digest；digest 不是 64 位十六进制；应答里给别处的地址时不采用；版本号含路径字符）
 - [ ] `cargo test update::` 预期编译失败 → 实现 → 通过
 - [ ] 提交 `feat: pick the kernel release for this platform`
 
