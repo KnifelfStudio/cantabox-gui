@@ -3,6 +3,7 @@ slint::include_modules!();
 // 要排在前面：`tr!`、`trf!` 靠声明顺序对后面的模块可见
 #[macro_use]
 mod i18n;
+mod backup;
 mod config;
 mod engine;
 mod guard;

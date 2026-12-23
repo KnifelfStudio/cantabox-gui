@@ -8,7 +8,9 @@ use crate::mask;
 use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
-use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private};
+use crate::store::{
+    RunInfo, Settings, Store, SubMeta, random_hex, valid_test_url, write_private,
+};
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
 use crate::update::{self, Source};
@@ -1554,12 +1556,7 @@ impl Engine {
 
     pub fn set_test_url(&self, url: &str) -> Result<(), String> {
         let url = url.trim();
-        let ok = url.is_empty()
-            || !url.chars().any(char::is_whitespace)
-                && url
-                    .split_once("://")
-                    .is_some_and(|(s, rest)| matches!(s, "http" | "https") && !rest.is_empty());
-        if !ok {
+        if !valid_test_url(url) {
             return Err(tr!(
                 "测速地址要以 http:// 或 https:// 开头",
                 "The test URL must start with http:// or https://"

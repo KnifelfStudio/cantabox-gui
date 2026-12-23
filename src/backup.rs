@@ -1,0 +1,255 @@
+//! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
+use crate::hotkey;
+use crate::store::{Settings, Store, SubMeta, valid_test_url, write_private};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+const FORMAT: u32 = 1;
+pub const LIMIT: u64 = 64 << 20;
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Backup {
+    cantabox_backup: u32,
+    settings: Settings,
+    subs: Vec<Sub>,
+    script: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Sub {
+    meta: SubMeta,
+    body: String,
+}
+
+fn read_err(e: std::io::Error) -> String {
+    trf!("读取数据失败：{e}", "Cannot read the data: {e}")
+}
+
+fn write_err(e: std::io::Error) -> String {
+    trf!("写入数据失败：{e}", "Cannot write the data: {e}")
+}
+
+pub fn export(store: &Store) -> Result<Vec<u8>, String> {
+    let subs = store
+        .list_subs()
+        .into_iter()
+        .map(|meta| {
+            let body = store.read_body(&meta.id).map_err(read_err)?;
+            Ok(Sub { meta, body })
+        })
+        .collect::<Result<_, String>>()?;
+    let script = match std::fs::read_to_string(store.script_path()) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(read_err(e)),
+    };
+    let b = Backup {
+        cantabox_backup: FORMAT,
+        settings: store.load_settings(),
+        subs,
+        script,
+    };
+    serde_json::to_vec_pretty(&b).map_err(|e| read_err(e.into()))
+}
+
+/// 文件是外来内容：整份校验过了才交给 `write`
+pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
+    let bad = |what: &str| {
+        trf!(
+            "备份文件有问题：{what}",
+            "The backup file is invalid: {what}"
+        )
+    };
+    if bytes.len() as u64 > LIMIT {
+        return Err(bad(tr!("超过 64 MiB", "larger than 64 MiB")));
+    }
+    let v: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| bad(tr!("不是 CantaBox 备份", "not a CantaBox backup")))?;
+    match v["cantabox_backup"].as_u64() {
+        Some(n) if n == u64::from(FORMAT) => {}
+        Some(n) => {
+            return Err(trf!(
+                "不认识备份版本 {n}，请升级应用",
+                "Unknown backup version {n}; upgrade the app"
+            ));
+        }
+        None => return Err(bad(tr!("不是 CantaBox 备份", "not a CantaBox backup"))),
+    }
+    // 报错里不带 serde 的原文：它可能引用订阅地址或节点口令
+    let mut b: Backup =
+        serde_json::from_value(v).map_err(|_| bad(tr!("内容不全", "incomplete content")))?;
+    let mut ids = BTreeSet::new();
+    for s in &b.subs {
+        let id = &s.meta.id;
+        // id 会拼进文件名；只认小写，免得在不分大小写的文件系统上互相覆盖
+        let ok = (1..=32).contains(&id.len())
+            && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        if !ok || !ids.insert(id.clone()) {
+            return Err(bad(tr!("订阅编号", "subscription id")));
+        }
+        if !["mihomo", "singbox", "cantabox"].contains(&s.meta.kind.as_str()) {
+            return Err(bad(tr!("订阅类型", "subscription type")));
+        }
+    }
+    let s = &mut b.settings;
+    let mut combos = BTreeSet::new();
+    let hotkeys_ok = s.hotkeys.iter().all(|(action, keys)| {
+        hotkey::ACTIONS.contains(&action.as_str())
+            && hotkey::parse(keys).is_ok_and(|k| combos.insert(k.id()))
+    });
+    if s.mixed_port < 1024
+        || !["rule", "global", "direct"].contains(&s.mode.as_str())
+        || !["dark", "light"].contains(&s.theme.as_str())
+        || !["zh", "en"].contains(&s.lang.as_str())
+        || !valid_test_url(&s.test_url)
+        || !hotkeys_ok
+    {
+        return Err(bad(tr!("设置", "settings")));
+    }
+    if s.active.as_ref().is_some_and(|a| !ids.contains(a)) {
+        s.active = None;
+    }
+    Ok(b)
+}
+
+/// 整个覆盖数据目录里的订阅、设置、脚本。系统代理与 TUN 改的是整台机器，保持本机现状
+pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
+    for s in &b.subs {
+        store.save_sub(&s.meta, Some(&s.body)).map_err(write_err)?;
+    }
+    for old in store.list_subs() {
+        if !b.subs.iter().any(|s| s.meta.id == old.id) {
+            store.remove_sub(&old.id);
+        }
+    }
+    match &b.script {
+        Some(script) => {
+            write_private(&store.script_path(), script.as_bytes()).map_err(write_err)?
+        }
+        None => match std::fs::remove_file(store.script_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(write_err(e)),
+            _ => {}
+        },
+    }
+    let local = store.load_settings();
+    store
+        .save_settings(&Settings {
+            tun: local.tun,
+            system_proxy: local.system_proxy,
+            ..b.settings.clone()
+        })
+        .map_err(write_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::new(d.path().to_path_buf()).unwrap();
+        (d, s)
+    }
+
+    fn sub(id: &str) -> SubMeta {
+        serde_json::from_value(json!({
+            "id": id, "name": "n", "url": "https://a.example.com/x?token=S",
+            "selected": {"PROXY": "b"}
+        }))
+        .unwrap()
+    }
+
+    fn filled() -> (tempfile::TempDir, Store) {
+        let (d, s) = store();
+        s.save_settings(&Settings {
+            mixed_port: 7001,
+            mode: "global".into(),
+            theme: "light".into(),
+            active: Some("a1".into()),
+            tun: true,
+            system_proxy: true,
+            script: true,
+            hotkeys: [("window".into(), "control+alt+KeyP".into())].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        s.save_sub(&sub("a1"), Some("body a")).unwrap();
+        s.save_sub(&sub("b2"), Some("body b")).unwrap();
+        std::fs::write(s.script_path(), "X").unwrap();
+        (d, s)
+    }
+
+    #[test]
+    fn backup_roundtrip_replaces_everything() {
+        let (_a, from) = filled();
+        let bytes = export(&from).unwrap();
+        let (_b, to) = store();
+        to.save_sub(&sub("c3"), Some("body c")).unwrap();
+        std::fs::write(to.script_path(), "Y").unwrap();
+
+        write(&to, &parse(&bytes).unwrap()).unwrap();
+        let ids: Vec<String> = to.list_subs().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["a1", "b2"], "本机多出来的订阅删掉");
+        assert_eq!(to.read_body("b2").unwrap(), "body b");
+        assert_eq!(to.list_subs()[0].selected["PROXY"], "b");
+        assert_eq!(std::fs::read_to_string(to.script_path()).unwrap(), "X");
+        let s = to.load_settings();
+        assert_eq!(
+            (s.mixed_port, s.mode.as_str(), s.theme.as_str(), s.script),
+            (7001, "global", "light", true)
+        );
+        assert_eq!(s.active.as_deref(), Some("a1"));
+        assert_eq!(s.hotkeys["window"], "control+alt+KeyP");
+        // 这两个改的是整台机器，保持本机现状
+        assert!(!s.tun && !s.system_proxy);
+
+        // 备份里没有脚本：本机的删掉
+        std::fs::remove_file(from.script_path()).unwrap();
+        write(&to, &parse(&export(&from).unwrap()).unwrap()).unwrap();
+        assert!(!to.script_path().exists());
+    }
+
+    #[test]
+    fn parse_rejects_bad_files() {
+        let (_d, s) = filled();
+        let good: Value = serde_json::from_slice(&export(&s).unwrap()).unwrap();
+        let with = |pointer: &str, v: Value| {
+            let mut doc = good.clone();
+            *doc.pointer_mut(pointer).unwrap() = v;
+            serde_json::to_vec(&doc).unwrap()
+        };
+        assert!(parse(&serde_json::to_vec(&good).unwrap()).is_ok());
+        for (case, bytes) in [
+            ("不是 JSON", b"proxies: []".to_vec()),
+            ("别的 JSON", b"{}".to_vec()),
+            ("新版本", with("/cantabox_backup", json!(2))),
+            // id 会拼进文件名
+            ("路径穿越", with("/subs/0/meta/id", json!("../x"))),
+            ("大写 id", with("/subs/0/meta/id", json!("A1"))),
+            ("空 id", with("/subs/0/meta/id", json!(""))),
+            ("重复 id", with("/subs/0/meta/id", json!("b2"))),
+            ("类型", with("/subs/0/meta/kind", json!("clash"))),
+            ("端口", with("/settings/mixed_port", json!(80))),
+            ("模式", with("/settings/mode", json!("x"))),
+            ("主题", with("/settings/theme", json!("blue"))),
+            ("语言", with("/settings/lang", json!("fr"))),
+            ("测速地址", with("/settings/test_url", json!("ftp://x"))),
+            ("热键动作", with("/settings/hotkeys", json!({"boom": "control+KeyP"}))),
+            ("热键按键", with("/settings/hotkeys", json!({"window": "KeyP"}))),
+            (
+                "热键重复",
+                with(
+                    "/settings/hotkeys",
+                    json!({"window": "control+KeyP", "tun": "control+KeyP"}),
+                ),
+            ),
+            ("太大", vec![b' '; LIMIT as usize + 1]),
+        ] {
+            assert!(parse(&bytes).is_err(), "{case}");
+        }
+        // 指向不存在订阅的 active 当作没有，不拒绝整份备份
+        let b = parse(&with("/settings/active", json!("zz"))).unwrap();
+        assert_eq!(b.settings.active, None);
+    }
+}

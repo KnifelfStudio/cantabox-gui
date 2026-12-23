@@ -144,6 +144,15 @@ pub struct Store {
     dir: PathBuf,
 }
 
+/// 测速地址：空（用缺省）或一个 http(s) 地址
+pub fn valid_test_url(url: &str) -> bool {
+    url.is_empty()
+        || !url.chars().any(char::is_whitespace)
+            && url
+                .split_once("://")
+                .is_some_and(|(s, rest)| matches!(s, "http" | "https") && !rest.is_empty())
+}
+
 /// 原子写：先写临时文件再改名；含订阅地址或密钥的文件 Unix 下 0600。
 pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
