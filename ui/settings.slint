@@ -73,7 +73,7 @@ export component SettingsPage inherits VerticalLayout {
     property <bool> confirming;
     /// 取消确认后焦点放回“卸载服务”
     property <bool> refocus;
-    /// 同上，放回“选择文件”
+    /// 恢复确认或取消之后焦点放回“选择文件”
     property <bool> refocus-restore;
     spacing: 12px;
 
@@ -352,7 +352,10 @@ export component SettingsPage inherits VerticalLayout {
                             text: @tr("确认恢复");
                             danger: true;
                             changed focused => { if (self.focused) { restore-row.show-self(); } }
-                            clicked => { Bridge.restore(); }
+                            clicked => {
+                                root.refocus-restore = true;
+                                Bridge.restore();
+                            }
                         }
                     }
                 }
