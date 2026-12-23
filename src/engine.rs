@@ -1874,6 +1874,9 @@ impl Engine {
                 g.error = None; // 同 set_tun
             }
         }
+        // 上面应用失败时 root 内核可能还在跑。卸载会直接杀掉服务、删掉原系统 DNS 的备份，
+        // 所以先让它正常停一次（还原 DNS）。服务已死就算了
+        let _ = service::call(&self.svc.socket, &Req::Stop);
         (self.svc.uninstall)().map_err(|e| self.note_error(e))
     }
 
@@ -3673,6 +3676,59 @@ mod tests {
         let st = eng.status();
         assert!(!st.tun);
         assert!(st.error.is_some_and(|e| e.contains("其他用户")));
+    }
+
+    /// 卸载脚本会杀掉服务并删掉目录（连同原系统 DNS 的备份），所以卸之前服务里的内核必须已经正常停掉。
+    /// 这里直接让服务起一个引擎不知道的内核，模拟关 TUN 时应用失败留下的那个
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_stops_the_service_kernel_first() {
+        let Some((_sd, o)) = service::testing::start() else {
+            return;
+        };
+        let _stop = StopSvc(o.socket.clone());
+        let started = service::call(
+            &o.socket,
+            &Req::Start {
+                flavor: "mihomo".into(),
+                config: crate::config::build(
+                    "proxies: []\nrules: []\n",
+                    &Settings {
+                        mixed_port: free_port(),
+                        tun: true,
+                        ..Default::default()
+                    },
+                    &crate::config::RunParams {
+                        controller_port: free_port(),
+                        secret: "s".into(),
+                    },
+                )
+                .unwrap(),
+                port: free_port(),
+                secret: "s".into(),
+                en: false,
+            },
+        );
+        assert!(matches!(started, Ok(Resp::Started { .. })), "{started:?}");
+        let running = |socket: &Path| {
+            matches!(
+                service::call(socket, &Req::Status),
+                Ok(Resp::Status { running: true, .. })
+            )
+        };
+        let socket = o.socket.clone();
+        let (_d, eng) = bare(ServiceCfg {
+            socket: o.socket.clone(),
+            install: Box::new(|| Ok(())),
+            uninstall: Box::new(move || {
+                if running(&socket) {
+                    Err("卸载时内核还在跑".into())
+                } else {
+                    Ok(())
+                }
+            }),
+        });
+        eng.uninstall_service().unwrap();
     }
 
     /// 菜单对别人的服务藏起了卸载项，但窗口 IPC 的 UninstallService 直接到引擎：引擎自己也要拒绝，且什么都不动

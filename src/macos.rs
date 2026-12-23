@@ -250,6 +250,29 @@ pub fn uninstall() -> Result<(), String> {
     run_privileged(&uninstall_script(), uninstall_prompt())
 }
 
+/// 服务改系统 DNS 用（`sysdns`）。写绝对路径：这是 root 进程，不认 PATH
+#[cfg(target_os = "macos")]
+pub fn dns_tool() -> Option<crate::sysdns::Run> {
+    Some(std::sync::Arc::new(|args: &[&str]| {
+        let o = std::process::Command::new("/usr/sbin/networksetup")
+            .args(args)
+            .output()
+            .map_err(|e| trf!("无法运行 networksetup：{e}", "Cannot run networksetup: {e}"))?;
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        if o.status.success() {
+            Ok(out)
+        } else {
+            // networksetup 把错误写在标准输出
+            let err = String::from_utf8_lossy(&o.stderr);
+            Err(trf!(
+                "networksetup 失败：{}",
+                "networksetup failed: {}",
+                format!("{out}{err}").trim()
+            ))
+        }
+    }))
+}
+
 /// plist 或服务目录在就算注册过（安装失败会留下空目录，见 `platform::registered`）。两处都是 root 建的、人人可读
 pub fn registered() -> bool {
     std::path::Path::new(SERVICE_PLIST).exists() || std::path::Path::new(SERVICE_DIR).exists()

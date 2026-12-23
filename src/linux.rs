@@ -206,6 +206,12 @@ pub fn uninstall() -> Result<(), String> {
     run_privileged(&uninstall_script())
 }
 
+/// 服务不改系统 DNS
+// ponytail: TUN 下发往局域网 DNS 的查询在 Linux 上是否绕过 TUN 没验证过，有机器时测（macOS 上会，见 `sysdns`）
+pub fn dns_tool() -> Option<crate::sysdns::Run> {
+    None
+}
+
 /// 单元文件或服务目录在就算注册过（`platform::registered`）。两处都是 root 建的、人人可读
 pub fn registered() -> bool {
     std::path::Path::new(SERVICE_UNIT).exists() || std::path::Path::new(SERVICE_DIR).exists()

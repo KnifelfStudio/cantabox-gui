@@ -18,6 +18,7 @@ mod script;
 mod service;
 mod store;
 mod subscription;
+mod sysdns;
 mod sysproxy;
 mod tray;
 mod ui;

@@ -479,6 +479,7 @@ pub fn run_service(owner: String) -> Result<(), String> {
         dir,
         owner,
         no_tun: false,
+        dns: None,
     };
     scm::start(opts)
 }

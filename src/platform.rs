@@ -267,6 +267,7 @@ pub fn run_service(owner: String) -> Result<(), String> {
         dir,
         owner,
         no_tun: false,
+        dns: imp::dns_tool(),
     })
     .map_err(|e| e.to_string())
 }

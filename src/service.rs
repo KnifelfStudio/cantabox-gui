@@ -9,6 +9,7 @@ use crate::guard::Guard;
 use crate::harden::{check_control, harden};
 use crate::kernel::{self, Flavor, Kernel};
 use crate::store::write_private;
+use crate::sysdns;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -20,11 +21,14 @@ use std::time::Duration;
 /// `harden` 有任何改动也要加一：在跑的服务是安装时复制的那份程序，不提示重装的话修复永远到不了 root 那边。
 /// `Status`、`Stop` 的形状永远保持兼容：新托盘读不懂旧服务的 Status 会把它的 TUN 内核当成已退出，再也不去停它
 /// 2：控制接口改经过滤代理（4c 设计 §2）
-pub const PROTO: u32 = 2;
+/// 3：开 TUN 时服务改系统 DNS（不升级的话旧服务照样起内核，域名全是污染结果）
+pub const PROTO: u32 = 3;
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
 /// 单份配置上限：`harden` 解析 YAML 时别名展开会放大内存，先挡住大块输入
 const CONFIG_LIMIT: usize = 16 << 20;
+/// 原系统 DNS 的备份，放服务目录里
+const DNS_BACKUP: &str = "dns.json";
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {
@@ -70,7 +74,7 @@ pub enum Resp {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Opts {
     pub socket: PathBuf,
     /// 内核家目录的上级：`<dir>/mihomo`、`<dir>/singbox`
@@ -82,6 +86,17 @@ pub struct Opts {
     pub owner: String,
     /// 测试用：普通用户建不了 utun，`harden` 之后、自检之前去掉 tun。生产恒为 false
     pub no_tun: bool,
+    /// 改系统 DNS 用（`platform::dns_tool`）；None = 这个平台不改
+    pub dns: Option<sysdns::Run>,
+}
+
+impl std::fmt::Debug for Opts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opts")
+            .field("socket", &self.socket)
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,6 +187,15 @@ fn private_secret() -> Result<String, String> {
 }
 
 impl Server {
+    /// 内核没了，系统 DNS 还回去（见 `sysdns`）。失败只记日志：备份还在，下次停内核或服务启动时再试
+    fn restore_dns(&self) {
+        if let Some(run) = &self.o.dns
+            && let Err(e) = sysdns::restore(run, &self.o.dir.join(DNS_BACKUP))
+        {
+            eprintln!("cantabox-gui service: 系统 DNS 没能还原：{e}");
+        }
+    }
+
     fn handle(&self, req: Req) -> Resp {
         // Hello 不拿锁：Start 可能要几十秒，托盘查服务状态不该跟着等
         if let Req::Hello = req {
@@ -188,6 +212,7 @@ impl Server {
             && let Some(mut old) = k.take()
         {
             old.kernel.stop();
+            self.restore_dns();
         }
         if let Req::Start { en, .. } | Req::Reload { en, .. } = &req {
             crate::i18n::set(if *en { "en" } else { "zh" });
@@ -199,9 +224,14 @@ impl Server {
                 port,
                 secret,
                 en: _,
-            } => self
-                .start(&mut k, &flavor, &config, port, &secret)
-                .map_or_else(Resp::Err, |pid| Resp::Started { pid }),
+            } => {
+                let r = self.start(&mut k, &flavor, &config, port, &secret);
+                // 停了旧的、新的没起成：没有内核在劫持了
+                if k.is_none() {
+                    self.restore_dns();
+                }
+                r.map_or_else(Resp::Err, |pid| Resp::Started { pid })
+            }
             Req::Reload { config, en: _ } => self
                 .reload(k.as_ref(), &config)
                 .map_or_else(Resp::Err, |()| Resp::Ok),
@@ -209,6 +239,8 @@ impl Server {
                 if let Some(mut old) = k.take() {
                     old.kernel.stop();
                 }
+                // 没有内核时也试一次：上回可能没还原成
+                self.restore_dns();
                 Resp::Ok
             }
             // Hello 上面已返回
@@ -310,6 +342,16 @@ impl Server {
                 ));
             }
         };
+        // 内核起来之后再换：先换的话这一小段查询既没被劫持、也不是原来的服务器
+        if let Some(run) = &self.o.dns
+            && let Err(e) = sysdns::set(run, &self.o.dir.join(DNS_BACKUP))
+        {
+            new.stop();
+            return Err(trf!(
+                "无法修改系统 DNS：{e}",
+                "Cannot change the system DNS: {e}"
+            ));
+        }
         let pid = new.pid();
         *k = Some(Running {
             kernel: new,
@@ -429,6 +471,7 @@ impl Handle {
         if let Some(mut r) = old {
             r.kernel.stop();
         }
+        self.0.restore_dns();
     }
 }
 
@@ -459,6 +502,8 @@ pub fn serve(o: Opts) -> io::Result<Handle> {
         kernel: Mutex::new(None),
     });
     let handle = Handle(s.clone());
+    // 重启、重装、服务被杀时内核没走正常停止，这里补还原
+    s.restore_dns();
     std::thread::Builder::new().spawn(move || {
         for conn in listener.incoming() {
             match conn {
@@ -580,6 +625,13 @@ pub mod testing {
 
     /// 在临时目录起一个服务（普通用户身份、`no_tun`）。`bin_dir` 里没有内核也能起，只是 Start 会报错
     pub fn serve_in(bin_dir: PathBuf) -> (tempfile::TempDir, Opts) {
+        let (d, o) = opts(bin_dir);
+        serve(o.clone()).unwrap();
+        (d, o)
+    }
+
+    /// 只备好目录和选项，不起服务
+    pub fn opts(bin_dir: PathBuf) -> (tempfile::TempDir, Opts) {
         let d = tempfile::tempdir().unwrap();
         let socket = d.path().join("s.sock");
         // macOS 的 sun_path 只有 104 字节，TMPDIR 太长时在这里报清楚
@@ -594,8 +646,8 @@ pub mod testing {
             bin_dir,
             owner: std::fs::metadata(d.path()).unwrap().uid().to_string(),
             no_tun: true,
+            dns: None,
         };
-        serve(o.clone()).unwrap();
         (d, o)
     }
 
@@ -625,6 +677,7 @@ mod tests {
     use crate::config::{self, RunParams};
     use crate::kernel::{Api, free_port};
     use crate::store::Settings;
+    use crate::sysdns::testing::Fake;
     use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -693,6 +746,56 @@ mod tests {
     /// 不起内核的测试用：bin_dir 里没有内核
     fn bare() -> (tempfile::TempDir, Opts) {
         testing::serve_in(PathBuf::from("/nonexistent"))
+    }
+
+    /// 上次没还原（重启、重装、服务被杀）就在服务启动时还原
+    #[test]
+    fn leftover_dns_is_restored_on_start() {
+        let (d, mut o) = testing::opts(PathBuf::from("/nonexistent"));
+        let net = Fake::new(&[("Wi-Fi", &[sysdns::HIJACKED])]);
+        std::fs::write(d.path().join(DNS_BACKUP), r#"{"Wi-Fi":[]}"#).unwrap();
+        o.dns = Some(net.run());
+        serve(o).unwrap();
+        assert!(net.get("Wi-Fi").is_empty());
+    }
+
+    /// 系统 DNS 跟着内核走：起来就换，停了、自己退出了、没起成都要还原
+    #[test]
+    fn system_dns_follows_the_kernel() {
+        let Some((_d, mut o)) = testing::start().map(|(_, o)| testing::opts(o.bin_dir)) else {
+            return;
+        };
+        let net = Fake::new(&[("Wi-Fi", &["192.168.1.1"])]);
+        o.dns = Some(net.run());
+        serve(o.clone()).unwrap();
+        let _stop = StopOnDrop(o.socket.clone());
+        let run = |port: u16| start(&o.socket, "mihomo", &mihomo_cfg(port, SECRET, true), port);
+        let dns = || net.get("Wi-Fi");
+
+        let Resp::Started { .. } = run(free_port()) else {
+            panic!("起不来")
+        };
+        assert_eq!(dns(), [sysdns::HIJACKED], "起来就换");
+        call(&o.socket, &Req::Stop).unwrap();
+        assert_eq!(dns(), ["192.168.1.1"], "停了还原");
+
+        let Resp::Started { pid } = run(free_port()) else {
+            panic!("起不来")
+        };
+        std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap();
+        let t = std::time::Instant::now();
+        while status(&o.socket).0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "内核没退出");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(dns(), ["192.168.1.1"], "内核自己退出也还原");
+
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        err(run(busy.local_addr().unwrap().port()));
+        assert_eq!(dns(), ["192.168.1.1"], "没起成不能留着");
     }
 
     #[test]
