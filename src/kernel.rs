@@ -46,7 +46,7 @@ fn candidates(exe_dir: Option<&Path>, data: &Path, exe: &str) -> Vec<PathBuf> {
 }
 
 /// 版本号里的数字段，`-beta.1` 之类的后缀不比（应用内更新只装正式版）
-fn version_key(v: &str) -> Vec<u64> {
+pub(crate) fn version_key(v: &str) -> Vec<u64> {
     let release = v.split('-').next().unwrap_or("");
     release.split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
