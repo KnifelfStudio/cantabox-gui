@@ -202,8 +202,15 @@ impl Api {
             .header("Authorization", self.auth())
             .call()
             .map_err(|e| e.to_string())?;
-        serde_json::from_str(&r.body_mut().read_to_string().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+        // 缺省只读 10 MiB，几万条规则就超了。应答来自自己起的内核
+        // ponytail: 上限 64 MiB（约三十万条规则）；再大要改成边读边解析
+        let body = r
+            .body_mut()
+            .with_config()
+            .limit(64 << 20)
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
     pub fn proxies(&self) -> Result<serde_json::Value, String> {
@@ -1013,6 +1020,32 @@ mod tests {
             assert!(v["up"].is_u64() && v["down"].is_u64(), "{line}");
             k.stop();
         }
+    }
+
+    /// 订阅带几万条规则时 `/rules` 应答超过 10 MiB（HTTP 库的缺省上限），规则页整页读不出来
+    #[test]
+    fn large_responses_are_read_whole() {
+        use std::io::{Read, Write};
+        const LEN: usize = 11 << 20;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 1024]);
+            let body = format!(r#"{{"payload":"{}"}}"#, "a".repeat(LEN));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(body.as_bytes());
+        });
+        let api = Api {
+            port,
+            secret: "s".into(),
+        };
+        let v = api.rules().unwrap();
+        assert_eq!(v["payload"].as_str().unwrap().len(), LEN);
     }
 
     #[test]
