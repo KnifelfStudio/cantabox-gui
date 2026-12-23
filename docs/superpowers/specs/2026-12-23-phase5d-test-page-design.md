@@ -33,7 +33,7 @@
 
 | 项目 | 请求 | 可用 | 不可用 | 地区取自 |
 |---|---|---|---|---|
-| Netflix | `netflix.com/title/81280792`、`/70143836`（两部非自制剧） | 任一 200 | 任一 403 | 页面的 `requestCountry.id` |
+| Netflix | `netflix.com/title/81280792`、`/70143836`（两部非自制剧） | 任一 200 且页面里认得出 `requestCountry`（拦截页之类的 200 不算） | 任一 403 | 页面的 `requestCountry.id` |
 | Disney+ | 注册设备 → 换令牌 → GraphQL，另取首页 | `inSupportedLocation` 为真（地区是 JP 直接算可用） | 被 403；首页跳到 preview/unavailable；`inSupportedLocation` 为假 | GraphQL 的 `countryCode` |
 | YouTube Premium | `youtube.com/premium?hl=en` | 页面有 Premium 的内容 | 页面说本国/本地区不可用 | 页面的 `GL` |
 | ChatGPT | `api.openai.com/compliance/cookie_requirements` | 200 且有 `cookie_consent_required` | 应答含 `unsupported_country` | `chat.openai.com/cdn-cgi/trace` |

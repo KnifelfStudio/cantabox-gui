@@ -40,10 +40,296 @@ pub fn latency(port: u16, url: &str, timeout: Duration) -> Latency {
     }
 }
 
+// —— 解锁检测 ——
+// 判定方法移植自 Clash Verge Rev（GPL-3.0，crates/clash-verge-media-unlock，提交 903451e6fc9a），
+// 和它不一样的地方见 5d 设计 §4。应答认不出来一律算检测失败，不猜。
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Service {
+    Netflix,
+    DisneyPlus,
+    YouTube,
+    ChatGpt,
+    Claude,
+    Gemini,
+}
+
+impl Service {
+    pub const ALL: [Service; 6] = [
+        Service::Netflix,
+        Service::DisneyPlus,
+        Service::YouTube,
+        Service::ChatGpt,
+        Service::Claude,
+        Service::Gemini,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Service::Netflix => "Netflix",
+            Service::DisneyPlus => "Disney+",
+            Service::YouTube => "YouTube Premium",
+            Service::ChatGpt => "ChatGPT",
+            Service::Claude => "Claude",
+            Service::Gemini => "Gemini",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    Yes,
+    /// 只有 Netflix：只能看它的自制剧
+    OriginalsOnly,
+    No,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Verdict {
+    pub state: State,
+    pub region: Option<String>,
+}
+
+/// 判定要发的一个请求；有 `body` 就是 POST
+pub struct Request<'a> {
+    pub url: &'a str,
+    pub auth: Option<&'static str>,
+    pub body: Option<Body>,
+}
+
+#[derive(Debug)]
+pub enum Body {
+    Json(String),
+    Form(Vec<(&'static str, String)>),
+}
+
+/// 跟完重定向的应答
+#[derive(Clone)]
+pub struct Page {
+    pub status: u16,
+    pub url: String,
+    pub body: String,
+}
+
+/// Disney+ 网页客户端公开的密钥（所有解锁检测脚本都用它）
+const DISNEY_AUTH: &str =
+    "Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84";
+const CLAUDE_BLOCKED: [&str; 10] = ["AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY"];
+const GEMINI_BLOCKED: [&str; 7] = ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR"];
+
+fn verdict(state: State, region: Option<String>) -> Option<Verdict> {
+    Some(Verdict { state, region })
+}
+
+/// `fetch` 发一个请求，拿不到应答给 None
+pub fn check(service: Service, fetch: &dyn Fn(&Request) -> Option<Page>) -> Verdict {
+    let get = |url| {
+        fetch(&Request {
+            url,
+            auth: None,
+            body: None,
+        })
+    };
+    let found = match service {
+        Service::Netflix => netflix(&get),
+        Service::DisneyPlus => disney(fetch),
+        Service::YouTube => youtube(&get),
+        Service::ChatGpt => chatgpt(&get),
+        Service::Claude => claude(&get),
+        Service::Gemini => gemini(&get),
+    };
+    found.unwrap_or(Verdict {
+        state: State::Failed,
+        region: None,
+    })
+}
+
+type Get<'a> = dyn Fn(&'static str) -> Option<Page> + 'a;
+
+/// 页面里 `"key": "值"` 的值
+fn quoted<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = body.split_once(&format!("\"{key}\""))?;
+    let value = rest.split_once(':')?.1.trim_start().strip_prefix('"')?;
+    Some(value.split_once('"')?.0)
+}
+
+/// Cloudflare 的 `cdn-cgi/trace` 里的 `loc=`
+fn trace_loc(p: &Page) -> Option<String> {
+    let loc = p.body.lines().find_map(|l| l.strip_prefix("loc="))?.trim();
+    let known = p.status == 200 && loc.len() == 2 && loc.bytes().all(|c| c.is_ascii_uppercase());
+    known.then(|| loc.into())
+}
+
+/// 两部非自制剧：都没有 = 这个出口只能看自制剧
+fn netflix(get: &Get) -> Option<Verdict> {
+    let pages = [
+        get("https://www.netflix.com/title/81280792")?,
+        get("https://www.netflix.com/title/70143836")?,
+    ];
+    if pages.iter().any(|p| p.status == 403) {
+        return verdict(State::No, None);
+    }
+    if pages.iter().all(|p| p.status == 404) {
+        return verdict(State::OriginalsOnly, None);
+    }
+    // 认得出 `requestCountry` 才算数：别的 200 页面（拦截页之类）不能当成能看
+    let region = pages.iter().filter(|p| p.status == 200).find_map(|p| {
+        let (_, rest) = p.body.split_once("\"requestCountry\":{")?;
+        quoted(rest, "id").map(str::to_string)
+    })?;
+    verdict(State::Yes, Some(region))
+}
+
+/// JSON 里任意一层的第一个 `key`
+fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match v {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|v| find(v, key))),
+        serde_json::Value::Array(all) => all.iter().find_map(|v| find(v, key)),
+        _ => None,
+    }
+}
+
+/// 注册设备 → 换令牌 → 查会话所在地区，另看首页有没有把人挡在外面
+fn disney(fetch: &dyn Fn(&Request) -> Option<Page>) -> Option<Verdict> {
+    use serde_json::{Value, json};
+    let post = |url, body| {
+        fetch(&Request {
+            url,
+            auth: Some(DISNEY_AUTH),
+            body: Some(body),
+        })
+    };
+    let parse = |p: &Page| serde_json::from_str::<Value>(&p.body).ok();
+    let device = post(
+        "https://disney.api.edge.bamgrid.com/devices",
+        Body::Json(
+            json!({
+                "deviceFamily": "browser",
+                "applicationRuntime": "chrome",
+                "deviceProfile": "windows",
+                "attributes": {}
+            })
+            .to_string(),
+        ),
+    )?;
+    if device.status == 403 {
+        return verdict(State::No, None);
+    }
+    let assertion = parse(&device)?["assertion"].as_str()?.to_string();
+    let token = post(
+        "https://disney.api.edge.bamgrid.com/token",
+        Body::Form(vec![
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange".into(),
+            ),
+            ("latitude", "0".into()),
+            ("longitude", "0".into()),
+            ("platform", "browser".into()),
+            ("subject_token", assertion),
+            (
+                "subject_token_type",
+                "urn:bamtech:params:oauth:token-type:device".into(),
+            ),
+        ]),
+    )?;
+    if token.status == 403
+        || token.body.contains("forbidden-location")
+        || token.body.contains("403 ERROR")
+    {
+        return verdict(State::No, None);
+    }
+    let refresh = parse(&token)?["refresh_token"].as_str()?.to_string();
+    let session = post(
+        "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql",
+        Body::Json(
+            json!({
+                "query": "mutation refreshToken($input: RefreshTokenInput!) { \
+                    refreshToken(refreshToken: $input) { activeSession { sessionId } } }",
+                "variables": { "input": { "refreshToken": refresh } }
+            })
+            .to_string(),
+        ),
+    )?;
+    if session.status != 200 {
+        return None;
+    }
+    let data = parse(&session)?;
+    let region = find(&data, "countryCode")?.as_str()?.to_string();
+    // 日本的首页本来就跳到别处
+    if region == "JP" {
+        return verdict(State::Yes, Some(region));
+    }
+    let home = fetch(&Request {
+        url: "https://disneyplus.com",
+        auth: None,
+        body: None,
+    })?;
+    if home.url.contains("preview") || home.url.contains("unavailable") {
+        return verdict(State::No, Some(region));
+    }
+    let supported = find(&data, "inSupportedLocation")?.as_bool()?;
+    let state = if supported { State::Yes } else { State::No };
+    verdict(state, Some(region))
+}
+
+fn youtube(get: &Get) -> Option<Verdict> {
+    let p = get("https://www.youtube.com/premium?hl=en")?;
+    let region = quoted(&p.body, "GL")
+        .or_else(|| quoted(&p.body, "countryCode"))
+        .map(str::to_string);
+    let body = p.body.to_ascii_lowercase();
+    if body.contains("premium is not available in your country")
+        || body.contains("premium is not available in your region")
+    {
+        return verdict(State::No, region);
+    }
+    let marks = ["youtube premium", "ad-free", r#""browseid":"spunlimited""#];
+    if p.status != 200 || !marks.iter().any(|m| body.contains(m)) {
+        return None;
+    }
+    verdict(State::Yes, region)
+}
+
+fn chatgpt(get: &Get) -> Option<Verdict> {
+    let p = get("https://api.openai.com/compliance/cookie_requirements")?;
+    // 地区只是附带信息，拿不到不影响结论
+    let region = get("https://chat.openai.com/cdn-cgi/trace").and_then(|t| trace_loc(&t));
+    if p.body.to_ascii_lowercase().contains("unsupported_country") {
+        return verdict(State::No, region);
+    }
+    if p.status != 200 || !p.body.contains("cookie_consent_required") {
+        return None;
+    }
+    verdict(State::Yes, region)
+}
+
+/// 只按出口地区推断
+fn claude(get: &Get) -> Option<Verdict> {
+    let loc = trace_loc(&get("https://claude.ai/cdn-cgi/trace")?)?;
+    let blocked = CLAUDE_BLOCKED.contains(&loc.as_str());
+    let state = if blocked { State::No } else { State::Yes };
+    verdict(state, Some(loc))
+}
+
+fn gemini(get: &Get) -> Option<Verdict> {
+    let p = get("https://gemini.google.com")?;
+    let (_, rest) = p.body.split_once(",2,1,200,\"")?;
+    let code = rest
+        .get(..3)
+        .filter(|c| c.bytes().all(|b| b.is_ascii_uppercase()))?;
+    let blocked = GEMINI_BLOCKED.contains(&code);
+    let state = if blocked { State::No } else { State::Yes };
+    verdict(state, Some(code.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{Receiver, channel};
 
@@ -130,5 +416,262 @@ mod tests {
             .unwrap()
             .port();
         assert_eq!(latency(closed, "http://a.invalid/", long), Latency::Failed);
+    }
+
+    /// 假应答：按请求的网址取，没给的网址算请求失败
+    type Pages = Vec<(&'static str, Page)>;
+
+    fn at(url: &'static str, status: u16, body: &str) -> (&'static str, Page) {
+        landed(url, status, url, body)
+    }
+
+    /// 跟过重定向后落在 `to`
+    fn landed(url: &'static str, status: u16, to: &str, body: &str) -> (&'static str, Page) {
+        let page = Page {
+            status,
+            url: to.into(),
+            body: body.into(),
+        };
+        (url, page)
+    }
+
+    const ORIGINAL_1: &str = "https://www.netflix.com/title/81280792";
+    const ORIGINAL_2: &str = "https://www.netflix.com/title/70143836";
+    const DEVICES: &str = "https://disney.api.edge.bamgrid.com/devices";
+    const TOKEN: &str = "https://disney.api.edge.bamgrid.com/token";
+    const GRAPHQL: &str = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql";
+    const HOME: &str = "https://disneyplus.com";
+    const PREMIUM: &str = "https://www.youtube.com/premium?hl=en";
+    const COOKIES: &str = "https://api.openai.com/compliance/cookie_requirements";
+    const GPT_TRACE: &str = "https://chat.openai.com/cdn-cgi/trace";
+    const CLAUDE_TRACE: &str = "https://claude.ai/cdn-cgi/trace";
+    const GEMINI: &str = "https://gemini.google.com";
+
+    /// 一条走得通的 Disney+ 流程，`graphql` 是最后一步的应答
+    fn disney(graphql: &str) -> Pages {
+        vec![
+            at(DEVICES, 201, r#"{"assertion":"a1"}"#),
+            at(TOKEN, 200, r#"{"refresh_token":"r1"}"#),
+            at(GRAPHQL, 200, graphql),
+            at(HOME, 200, ""),
+        ]
+    }
+
+    fn session(country: &str, supported: bool) -> String {
+        format!(
+            r#"{{"extensions":{{"sdk":{{"session":{{"inSupportedLocation":{supported},"location":{{"countryCode":"{country}"}}}}}}}}}}"#
+        )
+    }
+
+    fn with(mut pages: Pages, page: (&'static str, Page)) -> Pages {
+        pages.retain(|p| p.0 != page.0);
+        pages.push(page);
+        pages
+    }
+
+    #[test]
+    fn verdicts() {
+        use Service::*;
+        use State::{Failed, No, OriginalsOnly, Yes};
+        let netflix = |a: u16, b: u16| -> Pages {
+            let body =
+                r#"{"requestCountry":{"supportedLocales":["en"],"id":"CA","status":"ALLOW"}}"#;
+            vec![at(ORIGINAL_1, a, body), at(ORIGINAL_2, b, body)]
+        };
+        let premium = |status, body| vec![at(PREMIUM, status, body)];
+        let gpt = |status, body| {
+            vec![
+                at(COOKIES, status, body),
+                at(GPT_TRACE, 200, "ip=x\nloc=CA\n"),
+            ]
+        };
+        let claude = |status, body| vec![at(CLAUDE_TRACE, status, body)];
+        let gemini = |body| vec![at(GEMINI, 200, body)];
+        let consent = r#"{"cookie_consent_required": false}"#;
+        let cases: Vec<(&str, Service, Pages, State, Option<&str>)> = vec![
+            ("两部都能看", Netflix, netflix(200, 200), Yes, Some("CA")),
+            ("一部能看", Netflix, netflix(404, 200), Yes, Some("CA")),
+            ("仅自制剧", Netflix, netflix(404, 404), OriginalsOnly, None),
+            ("被拒", Netflix, netflix(403, 404), No, None),
+            ("别的状态", Netflix, netflix(500, 500), Failed, None),
+            (
+                "不是 Netflix 的页面",
+                Netflix,
+                vec![at(ORIGINAL_1, 200, "<html>"), at(ORIGINAL_2, 200, "<html>")],
+                Failed,
+                None,
+            ),
+            ("请求失败", Netflix, vec![], Failed, None),
+            (
+                "可用",
+                DisneyPlus,
+                disney(&session("CA", true)),
+                Yes,
+                Some("CA"),
+            ),
+            (
+                "未上线",
+                DisneyPlus,
+                disney(&session("TR", false)),
+                No,
+                Some("TR"),
+            ),
+            (
+                "首页跳走",
+                DisneyPlus,
+                with(
+                    disney(&session("CA", true)),
+                    landed(HOME, 200, "https://www.disneyplus.com/unavailable", ""),
+                ),
+                No,
+                Some("CA"),
+            ),
+            (
+                "日本不看首页",
+                DisneyPlus,
+                with(
+                    disney(&session("JP", false)),
+                    landed(HOME, 200, "https://disneyplus.com/preview", ""),
+                ),
+                Yes,
+                Some("JP"),
+            ),
+            ("注册被拒", DisneyPlus, vec![at(DEVICES, 403, "")], No, None),
+            (
+                "地区被拒",
+                DisneyPlus,
+                with(
+                    disney(""),
+                    at(TOKEN, 400, r#"{"error_description":"forbidden-location"}"#),
+                ),
+                No,
+                None,
+            ),
+            (
+                "注册应答认不出",
+                DisneyPlus,
+                vec![at(DEVICES, 200, "<html>")],
+                Failed,
+                None,
+            ),
+            ("没给地区", DisneyPlus, disney("{}"), Failed, None),
+            (
+                "没说支不支持",
+                DisneyPlus,
+                disney(r#"{"countryCode":"CA"}"#),
+                Failed,
+                None,
+            ),
+            (
+                "首页打不开",
+                DisneyPlus,
+                disney(&session("CA", true))
+                    .into_iter()
+                    .filter(|p| p.0 != HOME)
+                    .collect(),
+                Failed,
+                None,
+            ),
+            (
+                "可用",
+                YouTube,
+                premium(200, r#"Ad-free "GL":"CA""#),
+                Yes,
+                Some("CA"),
+            ),
+            (
+                "本国不可用",
+                YouTube,
+                premium(200, r#"Premium is not available in your country "GL":"CN""#),
+                No,
+                Some("CN"),
+            ),
+            (
+                "认不出",
+                YouTube,
+                premium(200, "before you continue"),
+                Failed,
+                None,
+            ),
+            ("出错页", YouTube, premium(500, "ad-free"), Failed, None),
+            ("请求失败", YouTube, vec![], Failed, None),
+            ("可用", ChatGpt, gpt(200, consent), Yes, Some("CA")),
+            (
+                "地区不支持",
+                ChatGpt,
+                gpt(403, r#"{"code":"unsupported_country"}"#),
+                No,
+                Some("CA"),
+            ),
+            ("认不出", ChatGpt, gpt(200, "<html>"), Failed, None),
+            ("出错", ChatGpt, gpt(500, consent), Failed, None),
+            (
+                "没有地区",
+                ChatGpt,
+                vec![at(COOKIES, 200, consent)],
+                Yes,
+                None,
+            ),
+            ("请求失败", ChatGpt, vec![], Failed, None),
+            ("可用", Claude, claude(200, "loc=CA\n"), Yes, Some("CA")),
+            ("受限", Claude, claude(200, "loc=CN\n"), No, Some("CN")),
+            ("没有地区行", Claude, claude(200, "<html>"), Failed, None),
+            ("人机验证", Claude, claude(403, "loc=CA\n"), Failed, None),
+            (
+                "可用",
+                Gemini,
+                gemini(r#"x,2,1,200,"CAN",y"#),
+                Yes,
+                Some("CAN"),
+            ),
+            (
+                "受限",
+                Gemini,
+                gemini(r#"x,2,1,200,"CHN",y"#),
+                No,
+                Some("CHN"),
+            ),
+            ("没有地区码", Gemini, gemini("<html>"), Failed, None),
+            (
+                "地区码不像",
+                Gemini,
+                gemini(r#",2,1,200,"ab1""#),
+                Failed,
+                None,
+            ),
+        ];
+        for (case, service, pages, state, region) in cases {
+            let got = check(service, &|req| {
+                pages.iter().find(|p| p.0 == req.url).map(|p| p.1.clone())
+            });
+            let want = Verdict {
+                state,
+                region: region.map(Into::into),
+            };
+            assert_eq!(got, want, "{} {case}", service.name());
+        }
+    }
+
+    /// Disney+ 三步之间要把上一步的令牌带下去，都带网页客户端的密钥
+    #[test]
+    fn disney_hands_tokens_along() {
+        let pages = disney(&session("CA", true));
+        let sent = std::cell::RefCell::new(Vec::new());
+        check(Service::DisneyPlus, &|req| {
+            sent.borrow_mut()
+                .push(format!("{:?} {:?}", req.auth, req.body));
+            pages.iter().find(|p| p.0 == req.url).map(|p| p.1.clone())
+        });
+        let sent = sent.into_inner();
+        assert!(
+            sent[1].contains(r#"("subject_token", "a1")"#),
+            "{}",
+            sent[1]
+        );
+        assert!(sent[2].contains("r1"), "{}", sent[2]);
+        assert!(
+            sent[..3].iter().all(|r| r.starts_with("Some(\"Bearer ")),
+            "{sent:?}"
+        );
     }
 }
