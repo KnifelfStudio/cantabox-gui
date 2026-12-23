@@ -18,8 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, family: macos, arch: arm64, target: aarch64-apple-darwin }
-          - { os: macos-15, family: macos, arch: x64, target: x86_64-apple-darwin }
+          - { os: macos-26, family: macos, arch: arm64, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, family: macos, arch: x64, target: x86_64-apple-darwin }
           - { os: windows-2025, family: windows, arch: x64, target: x86_64-pc-windows-msvc }
           - { os: windows-11-arm, family: windows, arch: arm64, target: aarch64-pc-windows-msvc }
           # 用较旧的发行版编译，glibc 要求低一些
