@@ -326,6 +326,40 @@ fn gemini(get: &Get) -> Option<Verdict> {
     verdict(state, Some(code.into()))
 }
 
+/// 解锁检测真正的 `fetch`：经混合端口、跟重定向、每个请求 15 秒
+pub fn fetcher(port: u16) -> impl Fn(&Request) -> Option<Page> {
+    use ureq::ResponseExt;
+    move |req| {
+        // 同一项检测里的几个请求也各用各的连接，和量延迟一样简单
+        let agent = agent(port, Duration::from_secs(15), 10)?;
+        let response = match &req.body {
+            None => {
+                let mut b = agent.get(req.url).header("accept-language", "en");
+                if let Some(auth) = req.auth {
+                    b = b.header("authorization", auth);
+                }
+                b.call()
+            }
+            Some(body) => {
+                let mut b = agent.post(req.url).header("accept-language", "en");
+                if let Some(auth) = req.auth {
+                    b = b.header("authorization", auth);
+                }
+                match body {
+                    Body::Json(json) => b.header("content-type", "application/json").send(json),
+                    Body::Form(form) => b.send_form(form.iter().map(|(k, v)| (*k, v.as_str()))),
+                }
+            }
+        };
+        let mut response = response.ok()?;
+        Some(Page {
+            status: response.status().as_u16(),
+            url: response.get_uri().to_string(),
+            body: response.body_mut().read_to_string().ok()?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +707,54 @@ mod tests {
             sent[..3].iter().all(|r| r.starts_with("Some(\"Bearer ")),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn fetcher_sends_through_the_proxy() {
+        let wait = Duration::from_millis(500);
+        let (port, seen) = proxy(|req| {
+            if req.contains("GET /old ") {
+                answer("302 Found", "location: http://b.invalid/new\r\n", "")
+            } else if req.contains("GET /new ") {
+                answer("404 Not Found", "", "没有")
+            } else {
+                answer("200 OK", "", "ok")
+            }
+        });
+        let fetch = fetcher(port);
+        let get = |url| Request {
+            url,
+            auth: None,
+            body: None,
+        };
+        // 跟随重定向，给出落脚的网址；4xx 照样是应答
+        let p = fetch(&get("http://a.invalid/old")).unwrap();
+        let got = (p.status, p.url.as_str(), p.body.as_str());
+        assert_eq!(got, (404, "http://b.invalid/new", "没有"));
+        let post = |body| Request {
+            url: "http://a.invalid/p",
+            auth: Some("Bearer k"),
+            body: Some(body),
+        };
+        fetch(&post(Body::Json(r#"{"a":1}"#.into()))).unwrap();
+        fetch(&post(Body::Form(vec![("k", "a:b".into())]))).unwrap();
+        let sent: Vec<String> = std::iter::from_fn(|| seen.recv_timeout(wait).ok()).collect();
+        assert!(sent[1].starts_with("CONNECT b.invalid:80"), "{sent:?}");
+        for (req, kind, body) in [
+            (&sent[2], "application/json", r#"{"a":1}"#),
+            (&sent[3], "application/x-www-form-urlencoded", "k=a%3Ab"),
+        ] {
+            let lower = req.to_ascii_lowercase();
+            assert!(req.contains("POST /p "), "{req}");
+            assert!(lower.contains("authorization: bearer k"), "{req}");
+            assert!(lower.contains(&format!("content-type: {kind}")), "{req}");
+            assert!(req.ends_with(body), "{req}");
+        }
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(fetcher(closed)(&get("http://a.invalid/")).is_none());
     }
 }
