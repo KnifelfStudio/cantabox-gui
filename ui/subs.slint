@@ -1,0 +1,151 @@
+import { LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, Muted } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+component Field inherits VerticalLayout {
+    in property <string> title;
+    spacing: 4px;
+    Muted { text: root.title; }
+    @children
+}
+
+export component SubsPage inherits VerticalLayout {
+    /// 正在等删除确认的订阅
+    property <string> confirming;
+    spacing: 12px;
+
+    Label { text: @tr("订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; }
+
+    HorizontalLayout {
+        spacing: 8px;
+        vertical-stretch: 0;
+        Field {
+            title: @tr("名称（可不填）");
+            horizontal-stretch: 1;
+            name := LineEdit { accessible-label: @tr("订阅名称"); }
+        }
+        Field {
+            title: @tr("订阅地址或本地文件");
+            horizontal-stretch: 3;
+            url := LineEdit { accessible-label: @tr("订阅地址或本地文件"); placeholder-text: "https://…"; }
+        }
+        Field {
+            title: @tr("类型");
+            kind := ComboBox { accessible-label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
+        }
+        VerticalLayout {
+            alignment: end;
+            AppButton {
+                text: @tr("添加");
+                primary: true;
+                height: 32px;
+                clicked => { Bridge.add-sub(name.text, url.text, kind.current-value); }
+            }
+        }
+    }
+
+    if Bridge.subs.length > 0: Card {
+        vertical-stretch: 1000;
+        max-height: Bridge.subs.length * 84px + 2px;
+        ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            for s[i] in Bridge.subs: Rectangle {
+                height: 84px;
+                if i > 0: Rectangle { y: 0; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 16px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Label { text: s.name; font-size: 15px; font-weight: 700; overflow: elide; max-width: 320px; }
+                            if s.active: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    border-width: 1px;
+                                    border-color: Theme.primary;
+                                    border-radius: Theme.radius-chip;
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        Text { text: @tr("当前"); color: Theme.primary; font-size: 12px; }
+                                    }
+                                }
+                            }
+                        }
+                        Muted { text: s.kind + " · " + s.host + (s.updated != "" ? " · " + s.updated : ""); overflow: elide; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            if s.ratio >= 0: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 160px;
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: Theme.raised;
+                                    Rectangle { x: 0; width: parent.width * s.ratio; border-radius: 2px; background: Theme.primary; }
+                                }
+                            }
+                            Muted { text: s.usage; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        if root.confirming != s.id: HorizontalLayout {
+                            spacing: 8px;
+                            if !s.active: AppButton {
+                                text: @tr("设为当前");
+                                label: @tr("把 {} 设为当前", s.name);
+                                clicked => { Bridge.activate-sub(s.id); }
+                            }
+                            AppButton {
+                                text: @tr("更新");
+                                label: @tr("更新 {}", s.name);
+                                clicked => { Bridge.update-sub(s.id); }
+                            }
+                            // 当前订阅不能删（引擎会拒绝），按钮也不给
+                            if !s.active: HorizontalLayout {
+                                padding-left: 8px;
+                                AppButton {
+                                    text: @tr("删除");
+                                    label: @tr("删除 {}", s.name);
+                                    danger: true;
+                                    plain: true;
+                                    clicked => { root.confirming = s.id; }
+                                }
+                            }
+                        }
+                        if root.confirming == s.id: HorizontalLayout {
+                            spacing: 8px;
+                            AppButton {
+                                text: @tr("取消");
+                                label: @tr("取消删除 {}", s.name);
+                                clicked => { root.confirming = ""; }
+                            }
+                            AppButton {
+                                text: @tr("确认删除");
+                                label: @tr("确认删除 {}", s.name);
+                                danger: true;
+                                clicked => {
+                                    root.confirming = "";
+                                    Bridge.remove-sub(s.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}

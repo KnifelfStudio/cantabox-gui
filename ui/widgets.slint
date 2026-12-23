@@ -84,6 +84,8 @@ export component AppButton inherits Rectangle {
             padding-left: 14px;
             padding-right: 14px;
             Text {
+                // 名称已经在按钮上，内部文字不单独给读屏（自带按钮也是这样）
+                accessible-role: none;
                 text: root.text;
                 color: root.primary ? Theme.on-primary : root.danger ? Theme.bad : Theme.fg;
                 font-weight: root.primary ? 700 : 400;
@@ -155,7 +157,12 @@ export component NavItem inherits Rectangle {
                 alignment: center;
                 Icon { commands: root.icon; tint: root.current ? Theme.primary : Theme.muted; }
             }
-            Label { text: root.text; vertical-alignment: center; font-weight: root.current ? 700 : 400; }
+            Label {
+                accessible-role: none;
+                text: root.text;
+                vertical-alignment: center;
+                font-weight: root.current ? 700 : 400;
+            }
         }
     }
 }

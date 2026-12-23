@@ -1,12 +1,37 @@
+mod model;
+
 use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use model::{KINDS, format_usage, kind_label, relative_time, used_ratio};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
 use std::error::Error;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 thread_local! {
-    static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static LAST: RefCell<String> = const { RefCell::new(String::new()) };
+    static STATE: State = State::default();
+}
+
+/// 只在 UI 线程上用。模型建一次、原地更新
+#[derive(Default)]
+struct State {
+    subs: Rc<VecModel<crate::SubRow>>,
+}
+
+/// 原地更新模型：整个换掉会让列表滚回顶部
+fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, new: Vec<T>) {
+    if model.row_count() != new.len() {
+        model.set_vec(new);
+        return;
+    }
+    for (i, v) in new.into_iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(&v) {
+            model.set_row_data(i, v);
+        }
+    }
 }
 
 struct GroupData {
@@ -51,37 +76,6 @@ fn proxy_groups(v: &serde_json::Value) -> Vec<GroupData> {
         .collect()
 }
 
-fn gb(n: u64) -> String {
-    format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
-}
-
-/// 秒 → `YYYY-MM-DD`（UTC）。不为一个日期格式引入日期库。
-fn ymd(secs: u64) -> String {
-    let z = (secs / 86400) as i64 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
-}
-
-fn format_usage(used: Option<u64>, total: Option<u64>, expire: Option<u64>) -> String {
-    let mut parts = Vec::new();
-    match (used, total) {
-        (Some(u), Some(t)) => parts.push(format!("{} / {}", gb(u), gb(t))),
-        (None, Some(t)) => parts.push(format!("总量 {}", gb(t))),
-        (Some(u), None) => parts.push(format!("已用 {}", gb(u))),
-        _ => {}
-    }
-    if let Some(e) = expire.filter(|e| *e > 0) {
-        parts.push(format!("到期 {}", ymd(e)));
-    }
-    parts.join(" · ")
-}
-
 #[derive(Clone)]
 struct Link {
     dir: PathBuf,
@@ -122,17 +116,6 @@ fn status_text(st: &crate::engine::Status) -> String {
     }
 }
 
-/// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 .slint 里
-const KINDS: [(&str, &str); 3] = [
-    ("mihomo", "mihomo"),
-    ("singbox", "sing-box"),
-    ("cantabox", "CantaBox"),
-];
-
-fn kind_label(kind: &str) -> &'static str {
-    KINDS.iter().find(|k| k.0 == kind).map_or("mihomo", |k| k.1)
-}
-
 fn load(l: &Link) -> Result<View, String> {
     let Resp::Status(st) = l.call(Req::Status)? else {
         return Err("托盘返回了意外的内容".into());
@@ -155,9 +138,14 @@ fn load(l: &Link) -> Result<View, String> {
         _ => vec![],
     };
     let status = status_text(&st);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let subs: Vec<crate::SubRow> = subs
         .into_iter()
         .map(|m| crate::SubRow {
+            ratio: used_ratio(m.used, m.total),
+            updated: relative_time(m.updated_at, now).into(),
             active: st.active.as_deref() == Some(&m.id),
             usage: format_usage(m.used, m.total, m.expire).into(),
             host: m.url.into(),
@@ -169,7 +157,10 @@ fn load(l: &Link) -> Result<View, String> {
     let key = format!(
         "{status}|{}|{}",
         subs.iter()
-            .map(|r| format!("{}{}{}{}{}", r.id, r.name, r.usage, r.active, r.kind))
+            .map(|r| format!(
+                "{}{}{}{}{}{}",
+                r.id, r.name, r.usage, r.active, r.kind, r.updated
+            ))
             .collect::<String>(),
         groups
             .iter()
@@ -205,7 +196,7 @@ fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>)
                     b.set_running(v.running);
                     b.set_compat(v.compat.into());
                     b.set_status(v.status.into());
-                    b.set_subs(ModelRc::new(VecModel::from(v.subs)));
+                    STATE.with(|s| sync(&s.subs, v.subs));
                     let rows: Vec<crate::GroupRow> = v
                         .groups
                         .into_iter()
@@ -225,7 +216,6 @@ fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>)
                 Err(e) => {
                     b.set_running(false);
                     b.set_status(e.into());
-                    b.set_subs(ModelRc::default());
                     b.set_groups(ModelRc::default());
                 }
             }
@@ -259,6 +249,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         dir,
     };
     let w = crate::MainWindow::new()?;
+    w.global::<crate::Bridge>()
+        .set_subs(ModelRc::from(STATE.with(|s| s.subs.clone())));
     let wk = w.as_weak();
     macro_rules! hook {
         ($on:ident, |$($a:ident),*| $req:expr, $ok:expr) => {{
@@ -316,6 +308,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sync_keeps_model_in_step() {
+        use slint::Model;
+        let m = VecModel::from(vec![1, 2, 3]);
+        for new in [vec![1, 5, 3], vec![9], vec![], vec![4, 4]] {
+            sync(&m, new.clone());
+            assert_eq!(m.iter().collect::<Vec<_>>(), new);
+        }
+    }
+
+    #[test]
     fn proxy_groups_keeps_config_order_and_global_last() {
         let v: serde_json::Value = serde_json::from_str(
             r#"{"proxies":{
@@ -362,15 +364,5 @@ mod tests {
             status_text(&st).contains("上次应用失败：sing-box 启动失败"),
             "内核在跑时后台出的错也要看得到"
         );
-    }
-
-    #[test]
-    fn usage_formatting() {
-        assert_eq!(
-            format_usage(Some(3 << 29), Some(100 << 30), Some(1798761600)),
-            "1.5 GB / 100.0 GB · 到期 2027-01-01"
-        );
-        assert_eq!(format_usage(None, Some(1 << 30), None), "总量 1.0 GB");
-        assert_eq!(format_usage(None, None, None), "");
     }
 }

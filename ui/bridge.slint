@@ -1,4 +1,15 @@
-export struct SubRow { id: string, name: string, host: string, kind: string, usage: string, active: bool }
+export struct SubRow {
+    id: string,
+    name: string,
+    host: string,
+    kind: string,
+    usage: string,
+    /// 已用比例 0–1；负数 = 不知道总量，不画条
+    ratio: float,
+    /// “2 小时前更新”这样的说法
+    updated: string,
+    active: bool,
+}
 export struct GroupRow { name: string, now: string, all: [string] }
 
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写

@@ -1,7 +1,8 @@
-import { Palette, Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { Palette, ComboBox, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NavItem, Label, Muted } from "widgets.slint";
 import { Bridge } from "bridge.slint";
+import { SubsPage } from "subs.slint";
 
 export component MainWindow inherits Window {
     title: "CantaBox";
@@ -103,35 +104,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if root.page == 2: VerticalLayout {
-                vertical-stretch: 1;
-                spacing: 8px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    name := LineEdit { placeholder-text: "名称（可空）"; horizontal-stretch: 1; }
-                    url := LineEdit { placeholder-text: "订阅地址或本地文件路径"; horizontal-stretch: 3; }
-                    kind := ComboBox { model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
-                    Button { text: "添加"; clicked => { Bridge.add-sub(name.text, url.text, kind.current-value); } }
-                }
-                ListView {
-                    for s in Bridge.subs: Rectangle {
-                        height: 48px;
-                        HorizontalLayout {
-                            padding: 4px;
-                            spacing: 8px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                alignment: center;
-                                Label { text: (s.active ? "● " : "") + s.name; font-weight: 600; overflow: elide; }
-                                Muted { text: s.kind + " · " + s.host + (s.usage != "" ? " · " + s.usage : ""); overflow: elide; }
-                            }
-                            Button { text: "更新"; clicked => { Bridge.update-sub(s.id); } }
-                            Button { text: "设为当前"; enabled: !s.active; clicked => { Bridge.activate-sub(s.id); } }
-                            Button { text: "删除"; enabled: !s.active; clicked => { Bridge.remove-sub(s.id); } }
-                        }
-                    }
-                }
-            }
+            if root.page == 2: SubsPage { vertical-stretch: 1; }
             Muted { text: Bridge.message; wrap: word-wrap; }
         }
     }
