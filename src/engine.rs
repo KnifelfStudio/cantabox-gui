@@ -243,6 +243,34 @@ fn placement_ok(f: Flavor, good: &Path, s: &Settings) -> bool {
     std::fs::read_to_string(good).is_ok_and(|c| config::wants_tun(f, &c) == s.tun)
 }
 
+/// 编辑订阅时用户给的值（4c 设计 §4）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SubEdit {
+    /// 空 = 不改
+    pub name: String,
+    /// None 或空 = 不改：完整地址不发给窗口，编辑框里是空的
+    pub url: Option<String>,
+    pub kind: String,
+    /// None 或空 = 缺省 UA
+    pub ua: Option<String>,
+    /// None = 跟随订阅下发值，0 = 不自动更新
+    pub interval: Option<u64>,
+}
+
+/// 到期该自动更新了：用户填的间隔优先，0 = 不自动更新
+fn due(m: &SubMeta, now: u64) -> bool {
+    let hours = m.interval_set.unwrap_or(m.interval_h);
+    hours > 0 && m.updated_at.saturating_add(hours.saturating_mul(3600)) < now
+}
+
+fn check_kind(kind: &str) -> Result<(), String> {
+    if ["mihomo", "singbox", "cantabox"].contains(&kind) {
+        Ok(())
+    } else {
+        Err(format!("未知订阅类型：{kind}"))
+    }
+}
+
 fn check_body(kind: &str, body: &str) -> Result<(), String> {
     match kind {
         "cantabox" => subscription::check_superset(body),
@@ -898,9 +926,7 @@ impl Engine {
         kind: &str,
         ua: Option<String>,
     ) -> Result<String, String> {
-        if !["mihomo", "singbox", "cantabox"].contains(&kind) {
-            return Err(format!("未知订阅类型：{kind}"));
-        }
+        check_kind(kind)?;
         let mut m = SubMeta {
             id: random_hex(4),
             name: name.trim().to_string(),
@@ -909,6 +935,8 @@ impl Engine {
             ua,
             updated_at: now(),
             interval_h: 24,
+            interval_set: None,
+            error: None,
             used: None,
             total: None,
             expire: None,
@@ -933,32 +961,102 @@ impl Engine {
         Ok(m.id)
     }
 
-    /// 拉取在锁外进行；任何一步失败都保持本地原样。
+    /// 拉取在锁外进行；任何一步失败都保持本地原样，只把原因记在订阅上
     pub fn update_sub(&self, id: &str) -> Result<(), String> {
+        let r = self.try_update(id);
+        if let Err(e) = &r {
+            let _g = self.g();
+            if let Some(mut m) = self.find_sub(id) {
+                m.error = Some(e.clone());
+                let _ = self.store.save_sub(&m, None);
+            }
+        }
+        r
+    }
+
+    fn try_update(&self, id: &str) -> Result<(), String> {
         let old = self.find_sub(id).ok_or("订阅不存在")?;
-        let old_body = self.store.read_body(id).ok();
         let f = subscription::fetch(&old.url, &self.ua(&old), self.proxy_port())?;
         check_body(&old.kind, &f.body)?;
-        let mut m = old.clone();
+        let mut g = self.g();
+        // 拉取期间可能被改过或删掉：以现在的为准
+        let cur = self.find_sub(id).ok_or("订阅不存在")?;
+        if (&cur.url, &cur.kind, &cur.ua) != (&old.url, &old.kind, &old.ua) {
+            return Err("订阅在更新期间被改过，请重新更新".into());
+        }
+        let mut m = cur.clone();
         m.updated_at = now();
         m.interval_h = f.interval_h.unwrap_or(m.interval_h);
+        m.error = None;
         (m.used, m.total, m.expire) = (
             f.used.or(m.used),
             f.total.or(m.total),
             f.expire.or(m.expire),
         );
+        self.save_and_apply(&mut g, &cur, &m, &f.body)
+    }
+
+    /// 存下新的元数据和正文；是当前订阅就应用，内核不接受则换回原来的
+    fn save_and_apply(
+        &self,
+        g: &mut Inner,
+        old: &SubMeta,
+        new: &SubMeta,
+        body: &str,
+    ) -> Result<(), String> {
+        let old_body = self.store.read_body(&old.id).ok();
         self.store
-            .save_sub(&m, Some(&f.body))
+            .save_sub(new, Some(body))
             .map_err(|e| format!("保存订阅失败：{e}"))?;
-        if self.store.load_settings().active.as_deref() == Some(id) {
-            let mut g = self.g();
-            if let Err(e) = self.apply_locked(&mut g) {
-                // 新内容内核不接受：换回更新前的订阅
-                let _ = self.store.save_sub(&old, old_body.as_deref());
-                return Err(e);
-            }
+        if self.store.load_settings().active.as_deref() == Some(&new.id)
+            && let Err(e) = self.apply_locked(g)
+        {
+            let _ = self.store.save_sub(old, old_body.as_deref());
+            return Err(e);
         }
         Ok(())
+    }
+
+    /// 改订阅。只改名称和间隔时不联网；地址、类型、UA 有改动就按新值拉取并检查，任何一步失败什么都不改
+    pub fn edit_sub(&self, id: &str, edit: SubEdit) -> Result<(), String> {
+        check_kind(&edit.kind)?;
+        let filled = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let old = self.find_sub(id).ok_or("订阅不存在")?;
+        let (url, ua) = (filled(edit.url), filled(edit.ua));
+        let apply_meta = |m: &mut SubMeta| {
+            if let Some(name) = filled(Some(edit.name.clone())) {
+                m.name = name;
+            }
+            m.interval_set = edit.interval;
+        };
+        let mut wanted = old.clone();
+        if let Some(url) = url {
+            wanted.url = url;
+        }
+        (wanted.kind, wanted.ua) = (edit.kind.clone(), ua);
+        if (&wanted.url, &wanted.kind, &wanted.ua) == (&old.url, &old.kind, &old.ua) {
+            let _g = self.g();
+            let mut m = self.find_sub(id).ok_or("订阅不存在")?;
+            apply_meta(&mut m);
+            return self
+                .store
+                .save_sub(&m, None)
+                .map_err(|e| format!("保存订阅失败：{e}"));
+        }
+        let f = subscription::fetch(&wanted.url, &self.ua(&wanted), self.proxy_port())?;
+        check_body(&wanted.kind, &f.body)?;
+        let mut g = self.g();
+        // 节点选择等以现在的为准
+        let cur = self.find_sub(id).ok_or("订阅不存在")?;
+        let mut m = cur.clone();
+        (m.url, m.kind, m.ua) = (wanted.url, wanted.kind, wanted.ua);
+        apply_meta(&mut m);
+        m.updated_at = now();
+        m.error = None;
+        // 换了来源，下发值和用量重新算
+        m.interval_h = f.interval_h.unwrap_or(24);
+        (m.used, m.total, m.expire) = (f.used, f.total, f.expire);
+        self.save_and_apply(&mut g, &cur, &m, &f.body)
     }
 
     /// 用户操作失败时改回一项设置。重新读一遍再改，不写回操作开头读到的那份：只改回这一项，
@@ -988,6 +1086,7 @@ impl Engine {
     }
 
     pub fn remove_sub(&self, id: &str) -> Result<(), String> {
+        let _g = self.g(); // 更新和编辑在锁里落盘：删掉的不能又被写回来
         if self.store.load_settings().active.as_deref() == Some(id) {
             return Err("正在使用的订阅不能删除，请先切换到别的订阅".into());
         }
@@ -1278,7 +1377,7 @@ impl Engine {
             s.active
                 .as_deref()
                 .and_then(|id| self.find_sub(id))
-                .filter(|m| retry_ok && m.updated_at + m.interval_h * 3600 < now())
+                .filter(|m| retry_ok && due(m, now()))
                 .map(|m| m.id)
         };
         if let Some(id) = due
@@ -1997,6 +2096,126 @@ mod tests {
             ("", "")
         );
         assert_eq!(about[1].path, "找不到 sing-box");
+    }
+
+    #[test]
+    fn due_cases() {
+        let m = |updated_at, interval_h, interval_set| {
+            let mut m: SubMeta =
+                serde_json::from_str(r#"{"id":"a","name":"n","url":"u"}"#).unwrap();
+            (m.updated_at, m.interval_h, m.interval_set) = (updated_at, interval_h, interval_set);
+            m
+        };
+        let now = 100 * 3600;
+        for (sub, want) in [
+            (m(now - 3600, 1, None), false),
+            (m(now - 3601, 1, None), true),
+            // 0 = 不自动更新，不管是下发的还是用户填的
+            (m(0, 0, None), false),
+            (m(0, 24, Some(0)), false),
+            // 用户填的优先于下发的
+            (m(now - 7200, 1, Some(24)), false),
+            (m(now - 7200, 24, Some(1)), true),
+            (m(1, 24, Some(u64::MAX)), false),
+        ] {
+            assert_eq!(due(&sub, now), want, "{sub:?}");
+        }
+    }
+
+    #[test]
+    fn update_failure_is_recorded_and_cleared() {
+        let Some(t) = t() else { return };
+        let (url, body) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let error = || t.eng.subs()[0].error.clone();
+        // 拉回来的类型不对、内核不接受，两种失败都记
+        for (bad, want) in [
+            ("{\"outbounds\":[]}", "换订阅类型"),
+            ("proxies:\n  - {name: n, type: naive}\n", "naive"),
+        ] {
+            *body.lock().unwrap() = bad.into();
+            assert!(t.eng.update_sub(&id).is_err());
+            assert!(error().is_some_and(|e| e.contains(want)), "{:?}", error());
+        }
+        *body.lock().unwrap() = GOOD.into();
+        t.eng.update_sub(&id).unwrap();
+        assert_eq!(error(), None);
+    }
+
+    /// 只改名称和间隔不拉取：订阅服务连不上也能改
+    #[test]
+    fn edit_name_and_interval_without_fetching() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let mut m = t.eng.subs().remove(0);
+        m.url = "http://127.0.0.1:1/sub".into();
+        t.store.save_sub(&m, None).unwrap();
+        let edit = SubEdit {
+            name: " 新名字 ".into(),
+            url: None,
+            kind: "mihomo".into(),
+            ua: Some("  ".into()),
+            interval: Some(0),
+        };
+        t.eng.edit_sub(&id, edit).unwrap();
+        let got = t.eng.subs().remove(0);
+        assert_eq!(
+            (got.name.as_str(), got.ua, got.interval_set, got.url),
+            ("新名字", None, Some(0), m.url)
+        );
+        // 名称留空 = 不改
+        let edit = SubEdit {
+            name: "".into(),
+            url: Some("".into()),
+            kind: "mihomo".into(),
+            ua: None,
+            interval: None,
+        };
+        t.eng.edit_sub(&id, edit).unwrap();
+        assert_eq!(t.eng.subs()[0].name, "新名字");
+    }
+
+    #[test]
+    fn edit_url_applies_or_changes_nothing() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let edit = |url: &str, kind: &str| SubEdit {
+            name: "y".into(),
+            url: Some(url.into()),
+            kind: kind.into(),
+            ua: None,
+            interval: None,
+        };
+        let snapshot = || {
+            let m = t.eng.subs().remove(0);
+            (m.name, m.url, m.kind, t.store.read_body(&id).unwrap())
+        };
+        let before = snapshot();
+        // 连不上、类型不对、内核自检不过：什么都不改
+        let (broken, _) =
+            serve("proxies: []\nproxy-groups:\n  - {name: P, type: select, proxies: [nope]}\n");
+        for e in [
+            edit("http://127.0.0.1:1/x", "mihomo"),
+            edit(&url, "singbox"),
+            edit(&broken, "mihomo"),
+            edit(&url, "v2ray"),
+        ] {
+            assert!(t.eng.edit_sub(&id, e).is_err());
+            assert_eq!(snapshot(), before);
+            assert_eq!(t.eng.subs()[0].error, None, "编辑失败不算更新失败");
+            assert!(t.eng.status().running);
+        }
+        let (url2, _) = serve(&GOOD.replace("PROXY", "NEWGROUP"));
+        t.eng.edit_sub(&id, edit(&url2, "mihomo")).unwrap();
+        assert_eq!(snapshot().1, url2);
+        let g = t.eng.inner.lock().unwrap();
+        let proxies = g.kernel.as_ref().unwrap().api.proxies().unwrap();
+        assert!(
+            proxies["proxies"].get("NEWGROUP").is_some(),
+            "应已应用到内核"
+        );
     }
 
     #[test]

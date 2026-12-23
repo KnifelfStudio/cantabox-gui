@@ -77,8 +77,15 @@ pub struct SubMeta {
     pub ua: Option<String>,
     #[serde(default)]
     pub updated_at: u64,
+    /// 订阅下发的更新间隔（小时）
     #[serde(default = "interval_default")]
     pub interval_h: u64,
+    /// 用户填的更新间隔；None = 跟随下发值，0 = 不自动更新
+    #[serde(default)]
+    pub interval_set: Option<u64>,
+    /// 上次更新失败的原因，成功后清掉
+    #[serde(default)]
+    pub error: Option<String>,
     #[serde(default)]
     pub used: Option<u64>,
     #[serde(default)]

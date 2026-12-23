@@ -1,6 +1,6 @@
 //! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
-use crate::engine::{ConfigView, Engine, KernelInfo, Status};
+use crate::engine::{ConfigView, Engine, KernelInfo, Status, SubEdit};
 use crate::store::SubMeta;
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
@@ -22,6 +22,10 @@ pub enum Req {
         ua: Option<String>,
     },
     UpdateSub(String),
+    EditSub {
+        id: String,
+        edit: SubEdit,
+    },
     Activate(String),
     RemoveSub(String),
     SetMode(String),
@@ -94,6 +98,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
             .add_sub(&name, &url, &kind, ua)
             .map_or_else(Resp::Err, Resp::Id),
         Req::UpdateSub(id) => unit(e.update_sub(&id)),
+        Req::EditSub { id, edit } => unit(e.edit_sub(&id, edit)),
         Req::Activate(id) => unit(e.activate(&id)),
         Req::RemoveSub(id) => unit(e.remove_sub(&id)),
         Req::SetMode(m) => unit(e.set_mode(&m)),
