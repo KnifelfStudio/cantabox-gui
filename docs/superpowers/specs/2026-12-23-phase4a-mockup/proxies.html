@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>代理</title>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+:root{--bg:#090A10;--side:#0F1017;--card:#15161F;--raised:#242530;--fg:#FAFAFC;--muted:#9EA0B1;--line:rgba(255,255,255,.1);--primary:#7699FB;--ok:#67D283;--warn:#E9B452;--bad:#FF6468}
+a{color:var(--fg);text-decoration:none}a:hover{color:var(--primary)}
+button{cursor:pointer}button:hover{filter:brightness(1.15)}a:focus-visible,button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+</style>
+</helmet>
+<div style="display: flex; flex-wrap: wrap; min-height: 620px; background: var(--bg); color: var(--fg); font-family: -apple-system, system-ui, 'PingFang SC', sans-serif; font-size: 13px; line-height: 1.5">
+  <nav aria-label="页面" style="flex: 1 0 176px; display: flex; flex-direction: column; gap: 4px; padding: 16px 12px; box-sizing: border-box; background: var(--side); border-right: 1px solid var(--line)">
+    <div style="display: flex; align-items: center; gap: 8px; padding: 0 8px 16px; font-size: 15px; font-weight: 700">
+      <span aria-hidden="true" style="width: 20px; height: 20px; border-radius: 6px; background: linear-gradient(135deg, oklch(0.55 0.23 264), oklch(0.52 0.22 315), oklch(0.6 0.15 210))"></span>CantaBox
+    </div>
+    <a href="home.html" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 8px">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" style="fill: none; stroke: var(--muted); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round"><path d="M4 11l8-7 8 7"></path><path d="M6 10v10h12V10"></path></svg>首页</a>
+    <a href="proxies.html" aria-current="page" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 8px; background: var(--raised); font-weight: 600">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" style="fill: none; stroke: var(--primary); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round"><circle cx="12" cy="12" r="8"></circle><path d="M4 12h16M12 4c2.5 2.5 2.5 13.5 0 16M12 4c-2.5 2.5-2.5 13.5 0 16"></path></svg>代理</a>
+    <a href="subs.html" style="display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border-radius: 8px">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" style="fill: none; stroke: var(--muted); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round"><path d="M5 7h14M5 12h14M5 17h9"></path></svg>订阅</a>
+    <div style="margin-top: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted)">
+      <div style="display: flex; align-items: center; gap: 8px; color: var(--fg)"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 4px; background: var(--ok)"></span>内核运行中</div>
+      <div>兼容模式 · naive ×1</div>
+    </div>
+  </nav>
+  <main style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 20px; box-sizing: border-box">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px">
+      <h1 style="margin: 0; font-size: 20px; font-weight: 700">代理</h1>
+      <button style="height: 30px; padding: 0 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit">全部测速</button>
+    </div>
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+      <div aria-label="策略组" style="flex: 1 0 184px; display: flex; flex-direction: column; gap: 2px; padding: 6px; background: var(--card); border: 1px solid var(--line); border-radius: 12px">
+        <button aria-pressed="true" style="display: flex; flex-direction: column; align-items: flex-start; padding: 8px 10px; border: 0; border-radius: 8px; background: var(--raised); color: var(--fg); font: inherit; text-align: left"><span style="font-weight: 700">PROXY</span><span style="font-size: 12px; color: var(--muted)">手动 · 香港 naive</span></button>
+        <button aria-pressed="false" style="display: flex; flex-direction: column; align-items: flex-start; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg); font: inherit; text-align: left"><span>流媒体</span><span style="font-size: 12px; color: var(--muted)">手动 · 新加坡 01</span></button>
+        <button aria-pressed="false" style="display: flex; flex-direction: column; align-items: flex-start; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg); font: inherit; text-align: left"><span>自动选择</span><span style="font-size: 12px; color: var(--muted)">自动测速 · 香港 01</span></button>
+        <button aria-pressed="false" style="display: flex; flex-direction: column; align-items: flex-start; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--fg); font: inherit; text-align: left"><span>GLOBAL</span><span style="font-size: 12px; color: var(--muted)">手动 · PROXY</span></button>
+      </div>
+      <div aria-label="PROXY 的节点" style="flex: 999 1 420px; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; font-variant-numeric: tabular-nums">
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">自动选择</span><span style="font-size: 12px; color: var(--muted)">香港 01</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">DIRECT</span><span style="font-size: 12px; color: var(--muted)">直连</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">香港 01</span><span style="font-size: 12px; color: var(--ok)">42 ms</span></button>
+        <button aria-pressed="true" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--primary); border-radius: 8px; background: var(--raised); color: var(--fg); font: inherit; text-align: left"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" style="flex: none; fill: none; stroke: var(--primary); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round"><path d="M5 12l5 5 9-11"></path></svg><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700">香港 naive</span><span style="font-size: 12px; color: var(--ok)">86 ms</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">香港 IEPL 专线 03 · 流媒体解锁 · 倍率 1.5x</span><span style="font-size: 12px; color: var(--ok)">58 ms</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">日本 snell</span><span style="font-size: 12px; color: var(--ok)">95 ms</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">日本 02</span><span style="font-size: 12px; color: var(--bad)">超时</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">新加坡 01</span><span style="font-size: 12px; color: var(--ok)">128 ms</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">新加坡 02</span><span style="font-size: 12px; color: var(--muted)">测速中…</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">美国 01</span><span style="font-size: 12px; color: var(--warn)">212 ms</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">美国 02</span><span style="font-size: 12px; color: var(--warn)">340 ms</span></button>
+        <button aria-pressed="false" style="display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); font: inherit; text-align: left"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">德国 01</span><span style="font-size: 12px; color: var(--muted)">未测</span></button>
+      </div>
+    </div>
+  </main>
+</div>
+</x-dc>
+</body>
+</html>
