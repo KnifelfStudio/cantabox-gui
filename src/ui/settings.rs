@@ -1,5 +1,5 @@
 //! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
-use super::{Link, act, model, reload};
+use super::{Link, act, ask, model, reload};
 use crate::engine::ConfigView;
 use crate::ipc::{Req, Resp};
 use model::headline;
@@ -23,27 +23,6 @@ fn show_lines(b: &crate::Bridge<'_>, relay: bool) {
     b.set_config_show_relay(relay);
     b.set_config_columns(i32::try_from(columns).unwrap_or(i32::MAX));
     b.set_config_lines(ModelRc::new(VecModel::from(lines)));
-}
-
-/// 后台问托盘要一样东西，回 UI 线程处理
-fn ask(
-    w: &slint::Weak<crate::MainWindow>,
-    l: &Link,
-    req: Req,
-    done: impl FnOnce(&crate::MainWindow, Result<Resp, String>) + Send + 'static,
-) {
-    let (w, l) = (w.clone(), l.clone());
-    std::thread::spawn(move || {
-        let resp = match l.call(req) {
-            Ok(Resp::Err(e)) => Err(e),
-            r => r,
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(w) = w.upgrade() {
-                done(&w, resp);
-            }
-        });
-    });
 }
 
 fn open_config(w: &slint::Weak<crate::MainWindow>, l: &Link) {

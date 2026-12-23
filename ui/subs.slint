@@ -1,38 +1,238 @@
-import { LineEdit, ComboBox, ListView } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Icon, Label, Muted } from "widgets.slint";
-import { Bridge } from "bridge.slint";
+import { AppButton, Card, FormItem, Icon, Label, Muted } from "widgets.slint";
+import { Bridge, SubRow } from "bridge.slint";
+import { SubEditor } from "subedit.slint";
 
-component Field inherits VerticalLayout {
-    in property <string> title;
-    spacing: 4px;
-    Muted { text: root.title; }
-    @children
+component SubItem inherits Rectangle {
+    in property <SubRow> sub;
+    in property <bool> divider;
+    /// 正在等这一条的删除确认
+    in property <bool> confirming;
+    /// 从编辑页回来时焦点放回这一条的“编辑”
+    in property <bool> refocus;
+    /// 整批更新时所有行的“更新”都禁用
+    in property <bool> locked;
+    callback edit();
+    callback ask-remove();
+    callback cancel-remove();
+    callback confirm-remove();
+    callback refocused();
+    callback reveal(length, length);
+    public function show-self() { root.reveal(self.absolute-position.y, self.height); }
+
+    VerticalLayout {
+        if root.divider: Rectangle { height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 16px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Label { text: root.sub.name; font-size: 15px; font-weight: 700; overflow: elide; max-width: 320px; }
+                    if root.sub.active: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            border-width: 1px;
+                            border-color: Theme.primary;
+                            border-radius: Theme.radius-chip;
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 3px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 12px; height: 12px; stroke-width: 2px; }
+                                }
+                                Text { text: @tr("当前"); color: Theme.primary; font-size: 12px; }
+                            }
+                        }
+                    }
+                }
+                Muted {
+                    text: root.confirming ? @tr("删除后本地保存的订阅内容和节点选择一并清除")
+                        : root.sub.kind + " · " + root.sub.host + (root.sub.updated != "" ? " · " + root.sub.updated : "");
+                    overflow: elide;
+                }
+                if root.sub.ratio >= 0 || root.sub.usage != "": HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    if root.sub.ratio >= 0: VerticalLayout {
+                        alignment: center;
+                        // 窄窗口下让进度条缩，文字不截断
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            min-width: 24px;
+                            preferred-width: 160px;
+                            max-width: 160px;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: Theme.raised;
+                            Rectangle { x: 0; width: parent.width * root.sub.ratio; border-radius: 2px; background: Theme.primary; }
+                        }
+                    }
+                    Muted { text: root.sub.usage; }
+                }
+                if root.sub.error != "": Text {
+                    text: @tr("上次更新失败：{}", root.sub.error);
+                    color: Theme.bad;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    max-lines: 2;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                if !root.confirming: HorizontalLayout {
+                    spacing: 8px;
+                    if !root.sub.active: AppButton {
+                        text: @tr("设为当前");
+                        label: @tr("把 {} 设为当前", root.sub.name);
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { Bridge.activate-sub(root.sub.id); }
+                    }
+                    AppButton {
+                        text: root.sub.busy ? @tr("更新中…") : @tr("更新");
+                        label: @tr("更新 {}", root.sub.name);
+                        enabled: !root.sub.busy && !root.locked;
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { Bridge.update-sub(root.sub.id); }
+                    }
+                    AppButton {
+                        text: @tr("编辑");
+                        label: @tr("编辑 {}", root.sub.name);
+                        init => { if (root.refocus) { root.refocused(); self.focus(); } }
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { root.edit(); }
+                    }
+                    // 当前订阅不能删（引擎会拒绝），按钮也不给
+                    if !root.sub.active: HorizontalLayout {
+                        padding-left: 8px;
+                        AppButton {
+                            text: @tr("删除");
+                            label: @tr("删除 {}", root.sub.name);
+                            danger: true;
+                            plain: true;
+                            changed focused => { if (self.focused) { root.show-self(); } }
+                            clicked => { root.ask-remove(); }
+                        }
+                    }
+                }
+                if root.confirming: HorizontalLayout {
+                    spacing: 8px;
+                    AppButton {
+                        text: @tr("取消");
+                        label: @tr("取消删除 {}", root.sub.name);
+                        // “删除”按钮已经销毁，不接住焦点键盘用户就得从头 Tab
+                        init => { self.focus(); }
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { root.cancel-remove(); }
+                    }
+                    AppButton {
+                        text: @tr("确认删除");
+                        label: @tr("确认删除 {}", root.sub.name);
+                        danger: true;
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { root.confirm-remove(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 订阅列表。单独成组件：滚动区在条件元素里，页面的函数够不着它
+component SubList inherits Card {
+    /// 正在等删除确认的订阅
+    in-out property <string> confirming;
+    /// 刚编辑过的订阅：回到列表时焦点放回它的“编辑”
+    in-out property <string> edited;
+    max-height: list.preferred-height + 2px;
+
+    function show(top: length, height: length) {
+        if (top - scroll.absolute-position.y < 0px) {
+            scroll.content-y += scroll.absolute-position.y - top;
+        } else if (top + height > scroll.absolute-position.y + scroll.visible-height) {
+            scroll.content-y -= top + height - scroll.absolute-position.y - scroll.visible-height;
+        }
+    }
+
+    scroll := ScrollView {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        list := VerticalLayout {
+            alignment: start;
+            for s[i] in Bridge.subs: SubItem {
+                sub: s;
+                divider: i > 0;
+                confirming: root.confirming == s.id;
+                refocus: root.edited == s.id;
+                locked: Bridge.updating-all;
+                refocused => { root.edited = ""; }
+                edit => {
+                    root.edited = s.id;
+                    Bridge.edit-sub(s);
+                }
+                ask-remove => { root.confirming = s.id; }
+                cancel-remove => { root.confirming = ""; }
+                confirm-remove => {
+                    root.confirming = "";
+                    Bridge.remove-sub(s.id);
+                }
+                reveal(y, h) => { root.show(y, h); }
+            }
+        }
+    }
 }
 
 export component SubsPage inherits VerticalLayout {
-    /// 正在等删除确认的订阅
     property <string> confirming;
+    property <string> edited;
     spacing: 12px;
 
-    Label { text: @tr("订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; }
+    if Bridge.editing.id != "": SubEditor {
+        vertical-stretch: 1;
+    }
 
-    HorizontalLayout {
+    if Bridge.editing.id == "": HorizontalLayout {
+        vertical-stretch: 0;
+        Label { text: @tr("订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; horizontal-stretch: 1; }
+        if Bridge.subs.length > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: Bridge.updating-all ? @tr("更新中…") : @tr("全部更新");
+                enabled: !Bridge.updating-all;
+                clicked => { Bridge.update-all(); }
+            }
+        }
+    }
+
+    if Bridge.editing.id == "": HorizontalLayout {
         spacing: 8px;
         vertical-stretch: 0;
-        Field {
-            title: @tr("名称（可不填）");
+        FormItem {
+            title: @tr("名称");
             horizontal-stretch: 1;
-            name := LineEdit { accessible-label: @tr("订阅名称"); }
+            name := LineEdit { min-width: 100px; accessible-label: @tr("订阅名称"); placeholder-text: @tr("可不填"); }
         }
-        Field {
+        FormItem {
             title: @tr("订阅地址或本地文件");
             horizontal-stretch: 3;
-            url := LineEdit { accessible-label: @tr("订阅地址或本地文件"); placeholder-text: "https://…"; }
+            url := LineEdit { min-width: 120px; accessible-label: @tr("订阅地址或本地文件"); placeholder-text: "https://…"; }
         }
-        Field {
+        FormItem {
             title: @tr("类型");
-            kind := ComboBox { accessible-label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
+            kind := ComboBox { width: 124px; accessible-label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
         }
         VerticalLayout {
             alignment: end;
@@ -45,118 +245,10 @@ export component SubsPage inherits VerticalLayout {
         }
     }
 
-    if Bridge.subs.length > 0: Card {
+    if Bridge.editing.id == "" && Bridge.subs.length > 0: SubList {
         vertical-stretch: 1000;
-        max-height: Bridge.subs.length * 84px + 2px;
-        ListView {
-            x: 1px;
-            y: 1px;
-            width: parent.width - 2px;
-            height: parent.height - 2px;
-            for s[i] in Bridge.subs: Rectangle {
-                height: 84px;
-                if i > 0: Rectangle { y: 0; height: 1px; background: Theme.line; }
-                HorizontalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    spacing: 16px;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            Label { text: s.name; font-size: 15px; font-weight: 700; overflow: elide; max-width: 320px; }
-                            if s.active: VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    border-width: 1px;
-                                    border-color: Theme.primary;
-                                    border-radius: Theme.radius-chip;
-                                    HorizontalLayout {
-                                        padding-left: 6px;
-                                        padding-right: 6px;
-                                        spacing: 3px;
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 12px; height: 12px; stroke-width: 2px; }
-                                        }
-                                        Text { text: @tr("当前"); color: Theme.primary; font-size: 12px; }
-                                    }
-                                }
-                            }
-                        }
-                        Muted {
-                            text: root.confirming == s.id ? @tr("删除后本地保存的订阅内容和节点选择一并清除")
-                                : s.kind + " · " + s.host + (s.updated != "" ? " · " + s.updated : "");
-                            overflow: elide;
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            alignment: start;
-                            if s.ratio >= 0: VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 160px;
-                                    height: 4px;
-                                    border-radius: 2px;
-                                    background: Theme.raised;
-                                    Rectangle { x: 0; width: parent.width * s.ratio; border-radius: 2px; background: Theme.primary; }
-                                }
-                            }
-                            Muted { text: s.usage; }
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        if root.confirming != s.id: HorizontalLayout {
-                            spacing: 8px;
-                            if !s.active: AppButton {
-                                text: @tr("设为当前");
-                                label: @tr("把 {} 设为当前", s.name);
-                                clicked => { Bridge.activate-sub(s.id); }
-                            }
-                            AppButton {
-                                text: @tr("更新");
-                                label: @tr("更新 {}", s.name);
-                                clicked => { Bridge.update-sub(s.id); }
-                            }
-                            // 当前订阅不能删（引擎会拒绝），按钮也不给
-                            if !s.active: HorizontalLayout {
-                                padding-left: 8px;
-                                AppButton {
-                                    text: @tr("删除");
-                                    label: @tr("删除 {}", s.name);
-                                    danger: true;
-                                    plain: true;
-                                    clicked => { root.confirming = s.id; }
-                                }
-                            }
-                        }
-                        if root.confirming == s.id: HorizontalLayout {
-                            spacing: 8px;
-                            AppButton {
-                                text: @tr("取消");
-                                label: @tr("取消删除 {}", s.name);
-                                // “删除”按钮已经销毁，不接住焦点键盘用户就得从头 Tab
-                                init => { self.focus(); }
-                                clicked => { root.confirming = ""; }
-                            }
-                            AppButton {
-                                text: @tr("确认删除");
-                                label: @tr("确认删除 {}", s.name);
-                                danger: true;
-                                clicked => {
-                                    root.confirming = "";
-                                    Bridge.remove-sub(s.id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        confirming <=> root.confirming;
+        edited <=> root.edited;
     }
-    Rectangle { vertical-stretch: 1; }
+    if Bridge.editing.id == "": Rectangle { vertical-stretch: 1; }
 }

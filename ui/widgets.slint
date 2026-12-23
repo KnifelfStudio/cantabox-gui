@@ -248,6 +248,14 @@ export component Placeholder inherits VerticalLayout {
     @children
 }
 
+/// 带小标题的表单项
+export component FormItem inherits VerticalLayout {
+    in property <string> title;
+    spacing: 4px;
+    Muted { text: root.title; }
+    @children
+}
+
 /// 只有图标的小按钮；读屏名称必填
 export component IconButton inherits Rectangle {
     in property <string> icon;

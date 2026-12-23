@@ -4,6 +4,7 @@ mod logs;
 mod model;
 mod rules;
 mod settings;
+mod subs;
 mod traffic;
 
 use crate::engine::Status;
@@ -11,13 +12,13 @@ use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
 use crate::service::ServiceState;
 use model::{
-    Delay, KINDS, banner, current_node, delay_from_history, effective_mode, format_usage, headline,
-    keep_group, kind_label, node_detail, proxy_groups, relative_time, used_ratio,
+    Delay, banner, current_node, delay_from_history, effective_mode, format_usage, headline,
+    keep_group, kind_id, kind_label, node_detail, proxy_groups, relative_time, used_ratio,
 };
 use serde_json::Value;
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -45,6 +46,8 @@ struct State {
     /// 这次打开窗口后测过的结果，按节点名记
     delays: HashMap<String, Delay>,
     testing: bool,
+    /// 正在更新的订阅
+    updating: HashSet<SharedString>,
     /// 设置页填的测速地址，空 = 缺省
     test_url: String,
     /// 当前订阅，换了就清掉上一份的测速结果和选中组
@@ -229,6 +232,15 @@ fn load(l: &Link) -> Result<Snapshot, String> {
             updated: relative_time(m.updated_at, now).into(),
             active: status.active.as_deref() == Some(&m.id),
             usage: format_usage(m.used, m.total, m.expire).into(),
+            error: m.error.as_deref().map(headline).unwrap_or_default().into(),
+            busy: false,
+            ua: m.ua.unwrap_or_default().into(),
+            interval: m
+                .interval_set
+                .map(|h| h.to_string())
+                .unwrap_or_default()
+                .into(),
+            interval_default: i32::try_from(m.interval_h).unwrap_or(i32::MAX),
             host: m.url.into(),
             kind: kind_label(&m.kind).into(),
             name: m.name.into(),
@@ -251,7 +263,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_banner_retry(retry);
     // 连不上托盘：别的内容保持上次的样子
     b.set_offline(v.is_err());
-    let Ok(v) = v else {
+    let Ok(mut v) = v else {
         return;
     };
     let st = v.status;
@@ -289,6 +301,9 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         s.service = Some(st.service);
         s.test_url = st.test_url.clone();
         s.proxies = v.proxies;
+        for row in &mut v.subs {
+            row.busy = s.updating.contains(&row.id);
+        }
         sync(&s.subs, v.subs);
         render(&b, s);
     });
@@ -405,6 +420,27 @@ fn act(w: &slint::Weak<crate::MainWindow>, l: &Link, req: Req, ok: &'static str)
     });
 }
 
+/// 后台问托盘要一样东西，回 UI 线程处理
+fn ask(
+    w: &slint::Weak<crate::MainWindow>,
+    l: &Link,
+    req: Req,
+    done: impl FnOnce(&crate::MainWindow, Result<Resp, String>) + Send + 'static,
+) {
+    let (w, l) = (w.clone(), l.clone());
+    std::thread::spawn(move || {
+        let resp = match l.call(req) {
+            Ok(Resp::Err(e)) => Err(e),
+            r => r,
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = w.upgrade() {
+                done(&w, resp);
+            }
+        });
+    });
+}
+
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
 pub fn run() -> Result<(), Box<dyn Error>> {
     // 软件渲染比 femtovg 省约 70 MB（见 docs/superpowers/phase1/report.md）；SLINT_BACKEND 可覆盖
@@ -447,16 +483,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         |n, u, k| Req::AddSub {
             name: n.to_string(),
             url: u.to_string(),
-            kind: KINDS
-                .iter()
-                .find(|x| k == x.1)
-                .map_or("mihomo", |x| x.0)
-                .into(),
+            kind: kind_id(&k).into(),
             ua: None
         },
         "已添加订阅"
     );
-    hook!(on_update_sub, |id| Req::UpdateSub(id.to_string()), "已更新");
     hook!(
         on_activate_sub,
         |id| Req::Activate(id.to_string()),
@@ -514,6 +545,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     live::wire(&w);
     settings::wire(&w, &link);
+    subs::wire(&w, &link);
     reload(&wk, &link, None);
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();

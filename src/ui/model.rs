@@ -207,6 +207,14 @@ pub fn kind_label(kind: &str) -> &'static str {
     KINDS.iter().find(|k| k.0 == kind).map_or("mihomo", |k| k.1)
 }
 
+/// 下拉框里的名字换回订阅类型
+pub fn kind_id(label: &str) -> &'static str {
+    KINDS
+        .iter()
+        .find(|x| x.1 == label)
+        .map_or("mihomo", |x| x.0)
+}
+
 /// 订阅上次更新时间的说法；0 = 没更新过
 pub fn relative_time(updated_at: u64, now: u64) -> String {
     if updated_at == 0 {
@@ -261,6 +269,26 @@ pub fn parse_port(s: &str) -> Result<u16, String> {
         .ok()
         .filter(|p| *p >= 1024)
         .ok_or_else(|| "端口要在 1024–65535 之间".into())
+}
+
+/// 更新间隔输入框：空 = 跟随订阅，0 = 不自动更新
+pub fn parse_interval(s: &str) -> Result<Option<u64>, String> {
+    match s.trim() {
+        "" => Ok(None),
+        t => t
+            .parse()
+            .map(Some)
+            .map_err(|_| "要填整数小时；留空跟随订阅，0 不自动更新".into()),
+    }
+}
+
+/// “全部更新”做完的提示
+pub fn update_summary(ok: usize, failed: usize) -> String {
+    match (ok, failed) {
+        (_, 0) => format!("已更新 {ok} 个订阅"),
+        (0, _) => format!("{failed} 个订阅更新失败"),
+        _ => format!("已更新 {ok} 个，{failed} 个失败"),
+    }
 }
 
 /// 配置查看页：按行拆开，并给出最长行占多少列（定横向滚动范围）。
@@ -498,6 +526,36 @@ mod tests {
         ] {
             assert_eq!(parse_port(input).ok(), want, "{input:?}");
         }
+    }
+
+    #[test]
+    fn kind_names_round_trip() {
+        for (id, label) in KINDS {
+            assert_eq!((kind_id(label), kind_label(id)), (id, label));
+        }
+    }
+
+    #[test]
+    fn parse_interval_cases() {
+        for (input, want) in [
+            ("", Ok(None)),
+            ("  ", Ok(None)),
+            ("0", Ok(Some(0))),
+            (" 24 ", Ok(Some(24))),
+            ("-1", Err(())),
+            ("1.5", Err(())),
+            ("abc", Err(())),
+            ("99999999999999999999999", Err(())),
+        ] {
+            assert_eq!(parse_interval(input).map_err(|_| ()), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn update_summary_cases() {
+        assert_eq!(update_summary(2, 0), "已更新 2 个订阅");
+        assert_eq!(update_summary(0, 3), "3 个订阅更新失败");
+        assert_eq!(update_summary(2, 1), "已更新 2 个，1 个失败");
     }
 
     #[test]

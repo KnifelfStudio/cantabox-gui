@@ -1,0 +1,101 @@
+import { LineEdit, ComboBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, FormItem, Label } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 编辑一份订阅。打开时的值来自 `Bridge.editing`；地址框留空表示不改（完整地址不发给窗口）
+export component SubEditor inherits VerticalLayout {
+    spacing: 12px;
+    function save() {
+        Bridge.save-sub(Bridge.editing.id, name.text, url.text, kind.current-value, ua.text, interval.text);
+    }
+    function back() { Bridge.editing = { }; }
+
+    init => { name.focus(); }
+
+    HorizontalLayout {
+        vertical-stretch: 0;
+        Label { text: @tr("编辑订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            AppButton { text: @tr("返回订阅"); clicked => { root.back(); } }
+        }
+    }
+
+    if Bridge.editing.error != "": Text {
+        text: @tr("上次更新失败：{}", Bridge.editing.error);
+        color: Theme.bad;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    Card {
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            FormItem {
+                title: @tr("名称");
+                name := LineEdit {
+                    accessible-label: @tr("订阅名称");
+                    text: Bridge.editing.name;
+                    accepted => { root.save(); }
+                }
+            }
+            FormItem {
+                title: @tr("订阅地址或本地文件（留空不改）");
+                url := LineEdit {
+                    accessible-label: @tr("订阅地址或本地文件");
+                    placeholder-text: @tr("现为：{}", Bridge.editing.host);
+                    accepted => { root.save(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                FormItem {
+                    title: @tr("类型");
+                    kind := ComboBox {
+                        accessible-label: @tr("订阅类型");
+                        model: ["mihomo", "sing-box", "CantaBox"];
+                        current-value: Bridge.editing.kind;
+                    }
+                }
+                FormItem {
+                    title: @tr("User-Agent（留空用默认）");
+                    horizontal-stretch: 1;
+                    ua := LineEdit {
+                        accessible-label: "User-Agent";
+                        text: Bridge.editing.ua;
+                        accepted => { root.save(); }
+                    }
+                }
+            }
+            FormItem {
+                title: @tr("更新间隔（小时）");
+                interval := LineEdit {
+                    accessible-label: @tr("更新间隔（小时）");
+                    text: Bridge.editing.interval;
+                    placeholder-text: @tr("留空 = 跟随订阅（现为 {}）；0 = 不自动更新", Bridge.editing.interval-default);
+                    accepted => { root.save(); }
+                }
+                if Bridge.interval-error != "": Text { text: Bridge.interval-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+            }
+        }
+    }
+
+    if Bridge.edit-error != "": Text { text: Bridge.edit-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        vertical-stretch: 0;
+        AppButton { text: @tr("取消"); clicked => { root.back(); } }
+        AppButton {
+            text: Bridge.edit-busy ? @tr("保存中…") : @tr("保存");
+            primary: true;
+            enabled: !Bridge.edit-busy;
+            clicked => { root.save(); }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}

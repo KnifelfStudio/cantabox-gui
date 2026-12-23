@@ -9,6 +9,14 @@ export struct SubRow {
     /// “2 小时前更新”这样的说法
     updated: string,
     active: bool,
+    /// 上次更新失败的原因（内核自检的长输出已挑成一行）
+    error: string,
+    /// 正在更新
+    busy: bool,
+    /// 编辑页用：User-Agent、用户填的更新间隔（空 = 跟随）、订阅下发的间隔
+    ua: string,
+    interval: string,
+    interval-default: int,
 }
 export struct GroupRow { name: string, detail: string }
 export struct Node {
@@ -110,6 +118,17 @@ export global Bridge {
     callback update-sub(string);
     callback activate-sub(string);
     callback remove-sub(string);
+    /// 正在编辑的订阅；id 空 = 在列表
+    in-out property <SubRow> editing;
+    /// 打开编辑页：清掉上次留下的错误
+    callback edit-sub(SubRow);
+    /// id、名称、地址、类型、UA、间隔
+    callback save-sub(string, string, string, string, string, string);
+    in property <bool> edit-busy;
+    in property <string> edit-error;
+    in property <string> interval-error;
+    callback update-all();
+    in property <bool> updating-all;
     callback pick-group(string);
     callback select-node(string);
     callback test-group();

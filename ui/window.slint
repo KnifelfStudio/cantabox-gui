@@ -29,6 +29,7 @@ export component MainWindow inherits Window {
         if (root.show-config) { Bridge.close-config(); }
         root.show-config = false;
         root.from-config = false;
+        Bridge.editing = { };
         Bridge.page-changed(root.page);
     }
 
