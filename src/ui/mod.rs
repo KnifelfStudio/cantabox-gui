@@ -308,6 +308,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_service_note(note.into());
     b.set_service_level(level);
     b.set_service_removable(removable);
+    b.set_service_outdated(st.service == ServiceState::Outdated);
     b.set_active_sub(
         v.subs
             .iter()

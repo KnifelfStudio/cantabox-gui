@@ -302,6 +302,9 @@ msgstr "Uninstalling…"
 msgid "卸载服务"
 msgstr "Uninstall service"
 
+msgid "更新服务"
+msgstr "Update service"
+
 msgid "取消卸载服务"
 msgstr "Cancel uninstalling the service"
 

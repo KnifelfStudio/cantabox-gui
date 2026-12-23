@@ -234,6 +234,10 @@ export global Bridge {
     /// 颜色等级，见 `Theme.level`
     in property <int> service-level;
     in property <bool> service-removable;
+    /// 服务是别的版本装的
+    in property <bool> service-outdated;
+    in property <bool> service-update-busy;
+    callback update-service();
     in property <[KernelRow]> kernels;
     /// 正在查更新
     in property <bool> update-checking;

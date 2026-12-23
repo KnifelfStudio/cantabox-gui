@@ -256,7 +256,7 @@ export component SettingsPage inherits VerticalLayout {
                                 toggled(on) => { Bridge.set-script(on); }
                             }
                         }
-                        AppButton {
+                        edit-script := AppButton {
                             height: 32px;
                             text: @tr("编辑脚本");
                             changed focused => { if (self.focused) { script.show-self(); } }
@@ -271,10 +271,23 @@ export component SettingsPage inherits VerticalLayout {
                 VerticalLayout {
                     padding: 1px;
                     tun := SettingRow {
+                        property <bool> outdated: Bridge.service-outdated;
+                        property <bool> had-focus;
+                        // 更新完按钮会消失：焦点交给上面的“编辑脚本”，否则键盘用户得从头 Tab
+                        changed outdated => { if (!self.outdated && self.had-focus) { edit-script.focus(); } }
                         title: Bridge.service-title;
                         note: root.confirming ? @tr("会先关掉 TUN，经 TUN 的连接中断") : Bridge.service-note;
                         dot: Bridge.service-level;
                         reveal(y, h) => { root.show(y, h); }
+                        // 更新中不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡掉
+                        if Bridge.service-outdated && !Bridge.uninstall-busy && !root.confirming: AppButton {
+                            text: Bridge.service-update-busy ? @tr("更新中…") : @tr("更新服务");
+                            changed focused => {
+                                tun.had-focus = self.focused;
+                                if (self.focused) { tun.show-self(); }
+                            }
+                            clicked => { Bridge.update-service(); }
+                        }
                         if Bridge.uninstall-busy: AppButton { text: @tr("卸载中…"); enabled: false; }
                         if !Bridge.uninstall-busy && Bridge.service-removable && !root.confirming: AppButton {
                             text: @tr("卸载服务");

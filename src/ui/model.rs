@@ -304,8 +304,8 @@ pub fn service_text(s: ServiceState) -> (&'static str, &'static str, i32, bool) 
         ServiceState::Outdated => (
             tr!("需要更新", "Needs an update"),
             tr!(
-                "在首页重新打开 TUN 开关时重装",
-                "Turn TUN on again on the home page to reinstall"
+                "服务里的程序和内核是别的版本装的；更新要管理员授权",
+                "The service still runs another version of the app and cores. Updating needs administrator approval"
             ),
             2,
             true,

@@ -304,6 +304,25 @@ fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
+fn update_service(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_service_update_busy() {
+        return;
+    }
+    b.set_service_update_busy(true);
+    let (wk, link) = (w.clone(), l.clone());
+    // 可能一直停在系统授权框上
+    ask(w, l, Req::UpdateService, move |w, resp| {
+        w.global::<crate::Bridge>().set_service_update_busy(false);
+        let message = match resp {
+            Ok(_) => tr!("TUN 服务已更新", "TUN service updated").into(),
+            Err(e) => headline(&e),
+        };
+        reload(&wk, &link, Some(message));
+    });
+}
+
 /// 开机启动不经托盘：写的是当前用户的启动项，指向的就是本程序
 fn set_autostart(w: &slint::Weak<crate::MainWindow>, on: bool) {
     let Some(ui) = w.upgrade() else { return };
@@ -427,6 +446,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     hook!(on_set_mixed_port, |wk, l, text| set_port(&wk, &l, &text));
     hook!(on_set_test_url, |wk, l, url| set_url(&wk, &l, url.into()));
     hook!(on_uninstall_service, |wk, l| uninstall(&wk, &l));
+    hook!(on_update_service, |wk, l| update_service(&wk, &l));
     hook!(on_set_script, |wk, l, on| {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_script(on);
