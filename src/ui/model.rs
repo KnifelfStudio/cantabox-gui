@@ -326,10 +326,10 @@ pub fn parse_interval(s: &str) -> Result<Option<u64>, String> {
 /// “全部更新”做完的提示
 pub fn update_summary(ok: usize, failed: usize) -> String {
     match (ok, failed) {
-        (_, 0) => trf!("已更新 {ok} 个订阅", "Updated {ok} subscriptions"),
+        (_, 0) => trf!("已更新 {ok} 个订阅", "Subscriptions updated: {ok}"),
         (0, _) => trf!(
             "{failed} 个订阅更新失败",
-            "{failed} subscriptions failed to update"
+            "Subscriptions that failed to update: {failed}"
         ),
         _ => trf!(
             "已更新 {ok} 个，{failed} 个失败",

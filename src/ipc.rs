@@ -116,7 +116,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
     }
 }
 
-fn serve_conn(engine: &Engine, token: &str, conn: Stream) -> io::Result<()> {
+fn serve_conn(engine: &Engine, token: &str, on_lang: &dyn Fn(), conn: Stream) -> io::Result<()> {
     let mut line = String::new();
     BufReader::new(&conn).read_line(&mut line)?;
     let Ok(env) = serde_json::from_str::<Envelope>(&line) else {
@@ -125,12 +125,23 @@ fn serve_conn(engine: &Engine, token: &str, conn: Stream) -> io::Result<()> {
     if env.token != token {
         return Ok(());
     }
-    let mut out = serde_json::to_vec(&handle(engine, env.req))?;
+    let lang = matches!(env.req, Req::SetLang(_));
+    let resp = handle(engine, env.req);
+    if lang {
+        on_lang();
+    }
+    let mut out = serde_json::to_vec(&resp)?;
     out.push(b'\n');
     (&conn).write_all(&out)
 }
 
-pub fn serve(engine: Arc<Engine>, dir: &Path, token: String) -> io::Result<()> {
+/// `on_lang`：换了语言后调，让托盘菜单马上跟着换（否则要等下一次定时刷新）
+pub fn serve(
+    engine: Arc<Engine>,
+    dir: &Path,
+    token: String,
+    on_lang: impl Fn() + Send + Sync + 'static,
+) -> io::Result<()> {
     let listener = ListenerOptions::new()
         .name(name(dir)?)
         .try_overwrite(true)
@@ -140,11 +151,12 @@ pub fn serve(engine: Arc<Engine>, dir: &Path, token: String) -> io::Result<()> {
         dir.join("tray.sock"),
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )?;
+    let on_lang = Arc::new(on_lang);
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let (e, t) = (engine.clone(), token.clone());
+            let (e, t, on_lang) = (engine.clone(), token.clone(), on_lang.clone());
             std::thread::spawn(move || {
-                let _ = serve_conn(&e, &t, conn);
+                let _ = serve_conn(&e, &t, &*on_lang, conn);
             });
         }
     });
@@ -193,7 +205,7 @@ mod tests {
             svc(d.path()),
         );
         let token = store.token().unwrap();
-        serve(eng.clone(), d.path(), token.clone()).unwrap();
+        serve(eng.clone(), d.path(), token.clone(), || {}).unwrap();
         (d, store, eng, token)
     }
 

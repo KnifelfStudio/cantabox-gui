@@ -46,7 +46,7 @@ pub fn parse(v: &Value, providers: &Value) -> Vec<Rule> {
                 text("payload")
             };
             Rule {
-                count: size.map_or_else(String::new, |n| trf!("{} 条", "{} entries", grouped(n))),
+                count: size.map_or_else(String::new, |n| trf!("{} 条", "Entries: {}", grouped(n))),
                 kind,
                 payload,
                 target,

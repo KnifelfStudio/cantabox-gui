@@ -287,6 +287,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);
+    crate::i18n::select_ui();
     b.set_test_url(st.test_url.as_str().into());
     let (title, note, level, removable) = model::service_text(st.service);
     b.set_service_title(title.into());
@@ -470,6 +471,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         dir,
     };
     let w = crate::MainWindow::new()?;
+    crate::i18n::select_ui();
     let bridge = w.global::<crate::Bridge>();
     bridge.set_theme(settings.theme.into());
     bridge.set_lang(settings.lang.into());

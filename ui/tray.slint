@@ -1,7 +1,7 @@
 export component TrayApp inherits SystemTrayIcon {
     icon: @image-url("../assets/icon.png");
     tooltip: "CantaBox";
-    in property <string> status-text: "启动中…";
+    in property <string> status-text: @tr("启动中…");
     in property <bool> sysproxy;
     in property <string> mode: "rule";
     in property <bool> mode-switch: true;
@@ -16,17 +16,17 @@ export component TrayApp inherits SystemTrayIcon {
     callback update-active();
     Menu {
         MenuItem { title: root.status-text; enabled: false; }
-        MenuItem { title: "打开窗口"; activated => { root.open-window(); } }
-        MenuItem { title: root.sysproxy ? "✓ 系统代理" : "系统代理"; activated => { root.toggle-sysproxy(); } }
-        MenuItem { title: root.tun ? "✓ TUN 模式" : "TUN 模式"; activated => { root.toggle-tun(); } }
+        MenuItem { title: @tr("打开窗口"); activated => { root.open-window(); } }
+        MenuItem { title: (root.sysproxy ? "✓ " : "") + @tr("系统代理"); activated => { root.toggle-sysproxy(); } }
+        MenuItem { title: (root.tun ? "✓ " : "") + @tr("TUN 模式"); activated => { root.toggle-tun(); } }
         Menu {
-            title: "模式";
-            MenuItem { title: root.mode == "rule" ? "✓ 规则" : "规则"; enabled: root.mode-switch; activated => { root.set-mode("rule"); } }
-            MenuItem { title: root.mode == "global" ? "✓ 全局" : "全局"; enabled: root.mode-switch; activated => { root.set-mode("global"); } }
-            MenuItem { title: root.mode == "direct" ? "✓ 直连" : "直连"; enabled: root.mode-switch; activated => { root.set-mode("direct"); } }
+            title: @tr("模式");
+            MenuItem { title: (root.mode == "rule" ? "✓ " : "") + @tr("mode" => "规则"); enabled: root.mode-switch; activated => { root.set-mode("rule"); } }
+            MenuItem { title: (root.mode == "global" ? "✓ " : "") + @tr("全局"); enabled: root.mode-switch; activated => { root.set-mode("global"); } }
+            MenuItem { title: (root.mode == "direct" ? "✓ " : "") + @tr("直连"); enabled: root.mode-switch; activated => { root.set-mode("direct"); } }
         }
-        MenuItem { title: "更新当前订阅"; activated => { root.update-active(); } }
-        MenuItem { title: "卸载 TUN 服务"; enabled: root.service-installed; activated => { root.uninstall-service(); } }
-        MenuItem { title: "退出"; activated => { root.quit(); } }
+        MenuItem { title: @tr("更新当前订阅"); activated => { root.update-active(); } }
+        MenuItem { title: @tr("卸载 TUN 服务"); enabled: root.service-installed; activated => { root.uninstall-service(); } }
+        MenuItem { title: @tr("退出"); activated => { root.quit(); } }
     }
 }

@@ -155,8 +155,11 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_lang(lang.clone());
             crate::i18n::set(&lang);
+            crate::i18n::select_ui();
         }
         act(&wk, &l, Req::SetLang(lang.into()), "");
+        // 内核与关于那几行是进页面时拼好的文字，重取一遍
+        open_settings(&wk, &l);
     });
     hook!(on_set_mixed_port, |wk, l, text| set_port(&wk, &l, &text));
     hook!(on_set_test_url, |wk, l, url| set_url(&wk, &l, url.into()));

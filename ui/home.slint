@@ -117,7 +117,7 @@ export component HomePage inherits VerticalLayout {
         if Bridge.loaded && Bridge.mode-switch: VerticalLayout {
             alignment: center;
             Segmented {
-                Segment { text: @tr("规则"); current: Bridge.mode == "rule"; picked => { Bridge.set-mode("rule"); } }
+                Segment { text: @tr("mode" => "规则"); current: Bridge.mode == "rule"; picked => { Bridge.set-mode("rule"); } }
                 Segment { text: @tr("全局"); current: Bridge.mode == "global"; picked => { Bridge.set-mode("global"); } }
                 Segment { text: @tr("直连"); current: Bridge.mode == "direct"; picked => { Bridge.set-mode("direct"); } }
             }

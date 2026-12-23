@@ -103,6 +103,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
         let text = status_text(&s, name.as_deref());
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(t) = w.upgrade() {
+                crate::i18n::select_ui();
                 t.set_status_text(text.into());
                 t.set_sysproxy(s.system_proxy);
                 t.set_mode(s.mode.into());
@@ -124,11 +125,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // 要在引擎起内核之前：启动时的报错也按选的语言
     crate::i18n::set(&store.load_settings().lang);
     let engine = Engine::new(store.clone());
-    crate::ipc::serve(engine.clone(), &dir, store.token()?)?;
     let tray = crate::TrayApp::new()?;
+    crate::i18n::select_ui();
     // winit 在 didFinishLaunching 里把策略设回 Regular，所以要在事件循环起来之后再设
     slint::Timer::single_shot(std::time::Duration::ZERO, crate::macos::set_accessory);
     let weak = tray.as_weak();
+    let (e, w) = (engine.clone(), weak.clone());
+    crate::ipc::serve(engine.clone(), &dir, store.token()?, move || {
+        refresh(&e, &w)
+    })?;
 
     // 启动用本地上一份订阅，不等网络；之后每 10 秒看护内核、按间隔更新订阅
     {

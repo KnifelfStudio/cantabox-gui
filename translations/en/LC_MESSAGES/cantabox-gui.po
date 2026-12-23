@@ -1,0 +1,445 @@
+# 源语言是中文；改 .slint 里的 @tr 时同步改这里（i18n.rs 的单测会查缺漏）
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: en\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "最终配置"
+msgstr "Final config"
+
+msgid "返回设置"
+msgstr "Back to settings"
+
+msgid "sing-box 中转"
+msgstr "sing-box relay"
+
+msgid "只读 · 密码与密钥已遮盖 · 方向键、翻页键滚动"
+msgstr "Read only · passwords and keys masked · scroll with arrows and page keys"
+
+msgid "最终配置内容"
+msgstr "Final config content"
+
+msgid "读取中…"
+msgstr "Loading…"
+
+msgid "内核未运行，没有可看的配置"
+msgstr "The core is not running; there is no config to show"
+
+msgid "读取失败：{}"
+msgstr "Cannot read: {}"
+
+msgid "重试"
+msgstr "Retry"
+
+msgid "已关闭 · {}"
+msgstr "Closed · {}"
+
+msgid "下载 {} 上传 {}"
+msgstr "Down {} Up {}"
+
+msgid "{} 已关闭"
+msgstr "{} closed"
+
+msgid "断开 {}"
+msgstr "Close {}"
+
+msgid "连接"
+msgstr "Connections"
+
+msgid "已暂停 · 新增 {} 条"
+msgstr "Paused · {} new"
+
+msgid "已暂停"
+msgstr "Paused"
+
+msgid "顺序已定住 · 新增 {} 条"
+msgstr "Order held · {} new"
+
+msgid "活动 {}"
+msgstr "Active {}"
+
+msgid "已关闭 {}"
+msgstr "Closed {}"
+
+msgid "内核状态未知"
+msgstr "Core status unknown"
+
+msgid "内核未运行"
+msgstr "Core not running"
+
+msgid "筛选主机、规则或节点"
+msgstr "Filter by host, rule or node"
+
+msgid "筛选连接"
+msgstr "Filter connections"
+
+msgid "继续"
+msgstr "Resume"
+
+msgid "暂停"
+msgstr "Pause"
+
+msgid "断开这 {} 条"
+msgstr "Close shown ({})"
+
+msgid "全部断开"
+msgstr "Close all"
+
+msgid "取消"
+msgstr "Cancel"
+
+msgid "确认断开 {} 条"
+msgstr "Confirm close ({})"
+
+msgid "清空"
+msgstr "Clear"
+
+msgid "没有匹配“{}”的连接"
+msgstr "No connections match “{}”"
+
+msgid "没有已关闭的连接"
+msgstr "No closed connections"
+
+msgid "没有活动连接"
+msgstr "No active connections"
+
+msgid "流量"
+msgstr "Traffic"
+
+msgid "下载"
+msgstr "Download"
+
+msgid "上传"
+msgstr "Upload"
+
+msgid "最近 60 秒的速度曲线：下载 {} {}，上传 {} {}"
+msgstr "Speed over the last 60 seconds: download {} {}, upload {} {}"
+
+msgid "60 秒前"
+msgstr "60 s ago"
+
+msgid "现在"
+msgstr "Now"
+
+msgid "首页"
+msgstr "Home"
+
+msgid "规则"
+msgstr "Rules"
+
+msgid "全局"
+msgstr "Global"
+
+msgid "直连"
+msgstr "Direct"
+
+msgid "还没有订阅"
+msgstr "No subscriptions yet"
+
+msgid "添加一个订阅地址或本地配置文件，内核随即启动。"
+msgstr "Add a subscription address or a local config file and the core starts."
+
+msgid "添加订阅"
+msgstr "Add subscription"
+
+msgid "当前节点"
+msgstr "Current node"
+
+msgid "当前节点 · {}"
+msgstr "Current node · {}"
+
+msgid "切换节点 ›"
+msgstr "Change node ›"
+
+msgid "切换节点"
+msgstr "Change node"
+
+msgid "系统代理"
+msgstr "System proxy"
+
+msgid "TUN 模式"
+msgstr "TUN mode"
+
+msgid "接管全部流量"
+msgstr "Route all traffic"
+
+msgid "更新"
+msgstr "Update"
+
+msgid "更新 {}"
+msgstr "Update {}"
+
+msgid "复制"
+msgstr "Copy"
+
+msgid "复制当前显示的日志"
+msgstr "Copy the logs shown"
+
+msgid "日志"
+msgstr "Logs"
+
+msgid "显示此级别及以上"
+msgstr "Show this level and above"
+
+msgid "调试"
+msgstr "Debug"
+
+msgid "信息"
+msgstr "Info"
+
+msgid "警告"
+msgstr "Warn"
+
+msgid "错误"
+msgstr "Error"
+
+msgid "筛选日志"
+msgstr "Filter logs"
+
+msgid "清空日志"
+msgstr "Clear logs"
+
+msgid "还没有日志"
+msgstr "No logs yet"
+
+msgid "没有匹配“{}”的日志"
+msgstr "No logs match “{}”"
+
+msgid "没有这个级别的日志"
+msgstr "No logs at this level"
+
+msgid "代理"
+msgstr "Proxies"
+
+msgid "测速中…"
+msgstr "Testing…"
+
+msgid "全部测速"
+msgstr "Test all"
+
+msgid "筛选类型、内容或出站"
+msgstr "Filter by type, payload or outbound"
+
+msgid "筛选规则"
+msgstr "Filter rules"
+
+msgid "顺序"
+msgstr "#"
+
+msgid "类型"
+msgstr "Type"
+
+msgid "内容"
+msgstr "Payload"
+
+msgid "出站"
+msgstr "Outbound"
+
+msgid "正在读取规则…"
+msgstr "Loading rules…"
+
+msgid "没有规则"
+msgstr "No rules"
+
+msgid "没有匹配“{}”的规则"
+msgstr "No rules match “{}”"
+
+msgid "设置"
+msgstr "Settings"
+
+msgid "通用"
+msgstr "General"
+
+msgid "外观"
+msgstr "Appearance"
+
+msgid "暗色"
+msgstr "Dark"
+
+msgid "亮色"
+msgstr "Light"
+
+msgid "语言 / Language"
+msgstr "Language / 语言"
+
+msgid "网络"
+msgstr "Network"
+
+msgid "混合端口"
+msgstr "Mixed port"
+
+msgid "系统代理与其他程序连 127.0.0.1 的这个端口"
+msgstr "The system proxy and other apps connect to this port on 127.0.0.1"
+
+msgid "应用中…"
+msgstr "Applying…"
+
+msgid "应用"
+msgstr "Apply"
+
+msgid "应用混合端口"
+msgstr "Apply mixed port"
+
+msgid "测速地址"
+msgstr "Test URL"
+
+msgid "代理页“全部测速”访问它；留空用默认"
+msgstr "“Test all” on the Proxies page fetches it; empty uses the default"
+
+msgid "应用测速地址"
+msgstr "Apply test URL"
+
+msgid "TUN 服务"
+msgstr "TUN service"
+
+msgid "会先关掉 TUN，经 TUN 的连接中断"
+msgstr "TUN is turned off first; connections through it will drop"
+
+msgid "卸载中…"
+msgstr "Uninstalling…"
+
+msgid "卸载服务"
+msgstr "Uninstall service"
+
+msgid "取消卸载服务"
+msgstr "Cancel uninstalling the service"
+
+msgid "确认卸载"
+msgstr "Uninstall"
+
+msgid "内核与关于"
+msgstr "Cores and about"
+
+msgid "实际交给内核的配置（密码与密钥已遮盖）"
+msgstr "The config actually given to the core (passwords and keys masked)"
+
+msgid "查看"
+msgstr "View"
+
+msgid "查看最终配置"
+msgstr "View final config"
+
+msgid "数据目录"
+msgstr "Data directory"
+
+msgid "编辑订阅"
+msgstr "Edit subscription"
+
+msgid "返回订阅"
+msgstr "Back to subscriptions"
+
+msgid "上次更新失败：{}"
+msgstr "Last update failed: {}"
+
+msgid "名称"
+msgstr "Name"
+
+msgid "订阅名称"
+msgstr "Subscription name"
+
+msgid "订阅地址或本地文件（留空不改）"
+msgstr "Address or local file (empty keeps it)"
+
+msgid "订阅地址或本地文件"
+msgstr "Address or local file"
+
+msgid "现为：{}"
+msgstr "Now: {}"
+
+msgid "选择本地文件"
+msgstr "Choose a local file"
+
+msgid "订阅类型"
+msgstr "Subscription type"
+
+msgid "User-Agent（留空用默认）"
+msgstr "User-Agent (empty for default)"
+
+msgid "更新间隔（小时）"
+msgstr "Update interval (hours)"
+
+msgid "留空 = 跟随订阅（现为 {}）；0 = 不自动更新"
+msgstr "Empty follows the subscription (now {}); 0 disables auto update"
+
+msgid "保存中…"
+msgstr "Saving…"
+
+msgid "保存"
+msgstr "Save"
+
+msgid "当前"
+msgstr "Current"
+
+msgid "删除后本地保存的订阅内容和节点选择一并清除"
+msgstr "The saved subscription and node choices are removed too"
+
+msgid "设为当前"
+msgstr "Use"
+
+msgid "把 {} 设为当前"
+msgstr "Use {}"
+
+msgid "更新中…"
+msgstr "Updating…"
+
+msgid "编辑"
+msgstr "Edit"
+
+msgid "编辑 {}"
+msgstr "Edit {}"
+
+msgid "删除"
+msgstr "Delete"
+
+msgid "删除 {}"
+msgstr "Delete {}"
+
+msgid "取消删除 {}"
+msgstr "Cancel deleting {}"
+
+msgid "确认删除"
+msgstr "Delete"
+
+msgid "确认删除 {}"
+msgstr "Confirm deleting {}"
+
+msgid "订阅"
+msgstr "Subscriptions"
+
+msgid "全部更新"
+msgstr "Update all"
+
+msgid "可不填"
+msgstr "Optional"
+
+msgid "添加"
+msgstr "Add"
+
+msgid "内核运行中"
+msgstr "Core running"
+
+msgid "兼容模式 · {}"
+msgstr "Compatibility mode · {}"
+
+msgid "启动中…"
+msgstr "Starting…"
+
+msgid "打开窗口"
+msgstr "Open window"
+
+msgid "模式"
+msgstr "Mode"
+
+msgid "更新当前订阅"
+msgstr "Update current subscription"
+
+msgid "卸载 TUN 服务"
+msgstr "Uninstall TUN service"
+
+msgid "退出"
+msgstr "Quit"
+
+msgctxt "mode"
+msgid "规则"
+msgstr "Rule"

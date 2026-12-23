@@ -223,7 +223,7 @@ fn render_rules(b: &crate::Bridge<'_>, v: &View) {
         .collect();
     let total = rules::grouped(v.all_rules.len() as u64);
     b.set_rules_summary(if needle.is_empty() {
-        trf!("共 {total} 条", "{total} rules").into()
+        trf!("共 {total} 条", "Rules: {total}").into()
     } else {
         trf!(
             "匹配 {} / 共 {total} 条",
@@ -390,7 +390,7 @@ fn disconnect(w: &crate::MainWindow, ids: Vec<String>) {
         if let Some(e) = failed.first() {
             let message = trf!(
                 "有 {} 条没断开：{e}",
-                "{} connections could not be closed: {e}",
+                "Connections not closed: {}. {e}",
                 failed.len()
             );
             let _ = slint::invoke_from_event_loop(move || {
@@ -558,7 +558,7 @@ fn wire_logs(w: &crate::MainWindow) {
         VIEW.with_borrow(|v| {
             let shown: Vec<&logs::Line> = v.shown_logs.iter().collect();
             if !shown.is_empty() {
-                b.set_message(trf!("已复制 {} 行", "Copied {} lines", shown.len()).into());
+                b.set_message(trf!("已复制 {} 行", "Lines copied: {}", shown.len()).into());
             }
             logs::copy_text(&shown, b.get_logs_sources()).into()
         })
