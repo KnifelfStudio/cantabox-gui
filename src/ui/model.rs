@@ -1,5 +1,5 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
-use crate::engine::Status;
+use crate::engine::{KernelInfo, Status, UpdateCheck};
 use crate::service::ServiceState;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -337,6 +337,31 @@ pub fn kernel_title(name: &str, version: &str) -> String {
     }
 }
 
+/// 设置页的内核行：`check` 是这个内核上次查更新的结果
+pub fn kernel_row(k: &KernelInfo, check: Option<&UpdateCheck>, busy: bool) -> crate::KernelRow {
+    let newer = check.and_then(|c| c.newer.as_deref());
+    let error = check.and_then(|c| c.error.as_deref());
+    let action = match newer {
+        _ if busy => tr!("更新中…", "Updating…").into(),
+        Some(v) if k.version.is_empty() => trf!("下载 {v}", "Download {v}"),
+        Some(v) => trf!("更新到 {v}", "Update to {v}"),
+        None => String::new(),
+    };
+    let current = check.is_some() && newer.is_none() && error.is_none() && !busy;
+    crate::KernelRow {
+        id: k.name.as_str().into(),
+        title: kernel_title(&k.name, &k.version).into(),
+        path: k.path.as_str().into(),
+        action: action.into(),
+        status: if current {
+            tr!("已是最新", "Up to date").into()
+        } else {
+            Default::default()
+        },
+        error: error.map(headline).unwrap_or_default().into(),
+    }
+}
+
 /// 混合端口输入框。和引擎用同一个范围，当场就能说清
 pub fn parse_port(s: &str) -> Result<u16, String> {
     s.trim().parse().ok().filter(|p| *p >= 1024).ok_or_else(|| {
@@ -613,6 +638,57 @@ mod tests {
             let (title, note, l, r) = service_text(state);
             assert_eq!((l, r), (level, removable), "{state:?}");
             assert!(!title.is_empty() && !note.is_empty());
+        }
+    }
+
+    #[test]
+    fn kernel_row_offers_updates() {
+        let info = |version: &str| KernelInfo {
+            name: "mihomo".into(),
+            version: version.into(),
+            path: "/p".into(),
+        };
+        let check = |newer: Option<&str>, error: Option<&str>| UpdateCheck {
+            name: "mihomo".into(),
+            newer: newer.map(Into::into),
+            error: error.map(Into::into),
+        };
+        for (version, check, busy, want) in [
+            ("1.0", None, false, ("", "", "")),
+            ("1.0", Some(check(None, None)), false, ("", "已是最新", "")),
+            (
+                "1.0",
+                Some(check(Some("2.0"), None)),
+                false,
+                ("更新到 2.0", "", ""),
+            ),
+            (
+                "",
+                Some(check(Some("2.0"), None)),
+                false,
+                ("下载 2.0", "", ""),
+            ),
+            (
+                "1.0",
+                Some(check(Some("2.0"), None)),
+                true,
+                ("更新中…", "", ""),
+            ),
+            // 更新失败：按钮留着能重试；长报错只给要紧的一行
+            (
+                "1.0",
+                Some(check(Some("2.0"), Some("换不了\n细节"))),
+                false,
+                ("更新到 2.0", "", "换不了"),
+            ),
+        ] {
+            let r = kernel_row(&info(version), check.as_ref(), busy);
+            assert_eq!(
+                (r.action.as_str(), r.status.as_str(), r.error.as_str()),
+                want,
+                "{version} {busy}"
+            );
+            assert_eq!((r.id.as_str(), r.path.as_str()), ("mihomo", "/p"));
         }
     }
 

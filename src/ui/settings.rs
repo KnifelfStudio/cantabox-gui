@@ -1,6 +1,6 @@
 //! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
-use super::{Link, act, ask, model, reload};
-use crate::engine::ConfigView;
+use super::{Link, act, ask, model, reload, sync};
+use crate::engine::{ConfigView, KernelInfo, UpdateCheck};
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
 use crate::store::Store;
@@ -10,10 +10,109 @@ use slint::winit_030::winit::keyboard::{ModifiersState, PhysicalKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::rc::Rc;
+
+/// 内核行的数据。更新要几分钟，设置页离开再进来会重建，所以放在这里
+#[derive(Default)]
+struct Kernels {
+    info: Vec<KernelInfo>,
+    checks: Vec<UpdateCheck>,
+    /// 正在更新的那个
+    busy: Option<String>,
+    /// 原地更新：整个换掉会让键盘焦点丢失
+    rows: Rc<VecModel<crate::KernelRow>>,
+}
 
 thread_local! {
     /// 取回来的配置，切换“主内核 / 中转”时不用再问托盘
     static CONFIG: RefCell<Option<ConfigView>> = const { RefCell::new(None) };
+    static KERNELS: RefCell<Kernels> = RefCell::default();
+}
+
+fn render_kernels(b: &crate::Bridge<'_>) {
+    let rows = KERNELS.with_borrow(|k| {
+        let rows = k.info.iter().map(|i| {
+            let check = k.checks.iter().find(|c| c.name == i.name);
+            model::kernel_row(i, check, k.busy.as_deref() == Some(&i.name))
+        });
+        sync(&k.rows, rows.collect());
+        k.rows.clone()
+    });
+    b.set_kernels(ModelRc::from(rows));
+}
+
+fn load_kernels(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    ask(w, l, Req::About, |w, resp| {
+        let Ok(Resp::About(info)) = resp else {
+            return;
+        };
+        KERNELS.with_borrow_mut(|k| k.info = info);
+        render_kernels(&w.global::<crate::Bridge>());
+    });
+}
+
+fn check_updates(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_update_checking() {
+        return;
+    }
+    b.set_update_checking(true);
+    ask(w, l, Req::CheckUpdates, |w, resp| {
+        let b = w.global::<crate::Bridge>();
+        b.set_update_checking(false);
+        match resp {
+            Ok(Resp::Updates(checks)) => {
+                KERNELS.with_borrow_mut(|k| k.checks = checks);
+                render_kernels(&b);
+            }
+            Ok(_) => {}
+            Err(e) => b.set_message(headline(&e).into()),
+        }
+    });
+}
+
+fn update_kernel(w: &slint::Weak<crate::MainWindow>, l: &Link, name: String) {
+    let Some(ui) = w.upgrade() else { return };
+    let started = KERNELS.with_borrow_mut(|k| {
+        if k.busy.is_some() {
+            return false;
+        }
+        k.busy = Some(name.clone());
+        if let Some(c) = k.checks.iter_mut().find(|c| c.name == name) {
+            c.error = None;
+        }
+        true
+    });
+    if !started {
+        return;
+    }
+    render_kernels(&ui.global::<crate::Bridge>());
+    let (wk, link) = (w.clone(), l.clone());
+    // 装了 TUN 服务的话可能一直停在系统授权框上
+    ask(w, l, Req::UpdateKernel(name.clone()), move |w, resp| {
+        let message = KERNELS.with_borrow_mut(|k| {
+            k.busy = None;
+            let check = k.checks.iter_mut().find(|c| c.name == name);
+            match resp {
+                Ok(_) => {
+                    if let Some(c) = check {
+                        c.newer = None;
+                    }
+                    trf!("{name} 已更新", "{name} updated")
+                }
+                Err(e) => {
+                    if let Some(c) = check {
+                        c.error = Some(e.clone());
+                    }
+                    headline(&e)
+                }
+            }
+        });
+        render_kernels(&w.global::<crate::Bridge>());
+        load_kernels(&wk, &link);
+        reload(&wk, &link, Some(message));
+    });
 }
 
 fn show_lines(b: &crate::Bridge<'_>, relay: bool) {
@@ -64,20 +163,7 @@ fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_url_error("".into());
     b.set_recording("".into());
     b.set_autostart(crate::platform::autostart_enabled());
-    ask(w, l, Req::About, |w, resp| {
-        let Ok(Resp::About(kernels)) = resp else {
-            return;
-        };
-        let rows: Vec<crate::KernelRow> = kernels
-            .into_iter()
-            .map(|k| crate::KernelRow {
-                title: model::kernel_title(&k.name, &k.version).into(),
-                path: k.path.into(),
-            })
-            .collect();
-        w.global::<crate::Bridge>()
-            .set_kernels(ModelRc::new(VecModel::from(rows)));
-    });
+    load_kernels(w, l);
 }
 
 fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
@@ -248,6 +334,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }};
     }
     hook!(on_open_settings, |wk, l| open_settings(&wk, &l));
+    hook!(on_check_updates, |wk, l| check_updates(&wk, &l));
+    hook!(on_update_kernel, |wk, l, name| update_kernel(
+        &wk,
+        &l,
+        name.into()
+    ));
     // 外观和语言先在界面上生效，再让托盘记下
     hook!(on_set_theme, |wk, l, theme| {
         if let Some(w) = wk.upgrade() {

@@ -1,6 +1,6 @@
 //! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
-use crate::engine::{ConfigView, Engine, KernelInfo, Status, SubEdit};
+use crate::engine::{ConfigView, Engine, KernelInfo, Status, SubEdit, UpdateCheck};
 use crate::store::SubMeta;
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
@@ -49,6 +49,10 @@ pub enum Req {
     Config,
     /// 两个内核的版本与路径
     About,
+    /// 查两个内核有没有新版本（联网，只在用户点时）
+    CheckUpdates,
+    /// "mihomo" | "sing-box"。下载加替换，可能要几分钟
+    UpdateKernel(String),
     Select {
         group: String,
         name: String,
@@ -66,6 +70,7 @@ pub enum Resp {
     Id(String),
     Config(ConfigView),
     About(Vec<KernelInfo>),
+    Updates(Vec<UpdateCheck>),
 }
 
 /// 请求处理完托盘还要做什么
@@ -81,7 +86,7 @@ pub enum After {
 
 fn after(req: &Req) -> After {
     match req {
-        Req::Status | Req::Subs | Req::Config | Req::About => After::Nothing,
+        Req::Status | Req::Subs | Req::Config | Req::About | Req::CheckUpdates => After::Nothing,
         Req::ShowWindow => After::ShowWindow,
         Req::SetHotkey { .. } => After::Hotkeys,
         _ => After::Changed,
@@ -146,6 +151,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetLang(l) => unit(e.set_lang(&l).inspect(|()| crate::i18n::set(&l))),
         Req::Config => e.config().map_or_else(Resp::Err, Resp::Config),
         Req::About => Resp::About(e.about()),
+        Req::CheckUpdates => Resp::Updates(e.check_updates()),
+        Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
         Req::Select { group, name } => unit(e.select(&group, &name)),
     }
 }
@@ -260,6 +267,13 @@ mod tests {
             Resp::Status(s) => assert!(!s.running),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// 查更新什么都不改，不用刷新菜单。走套接字会真的联网，这里只看分类
+    #[test]
+    fn checking_for_updates_changes_nothing() {
+        assert_eq!(after(&Req::CheckUpdates), After::Nothing);
+        assert_eq!(after(&Req::UpdateKernel("mihomo".into())), After::Changed);
     }
 
     /// 托盘靠这个决定要不要刷新菜单、开窗

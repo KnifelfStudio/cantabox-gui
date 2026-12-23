@@ -53,9 +53,17 @@ export struct LogRow {
     text: string,
 }
 export struct KernelRow {
+    /// 托盘认的名字："mihomo" | "sing-box"
+    id: string,
     /// 名字和版本，如 “mihomo 1.19.35”
     title: string,
     path: string,
+    /// 更新按钮的文字，空 = 没有按钮
+    action: string,
+    /// “已是最新”
+    status: string,
+    /// 查询或更新失败的原因
+    error: string,
 }
 export struct RuleRow {
     /// 匹配顺序，从 1 起
@@ -208,6 +216,10 @@ export global Bridge {
     in property <int> service-level;
     in property <bool> service-removable;
     in property <[KernelRow]> kernels;
+    /// 正在查更新
+    in property <bool> update-checking;
+    callback check-updates();
+    callback update-kernel(string);
     in property <string> data-dir;
     in property <string> app-version;
     /// 当前平台的等宽字体

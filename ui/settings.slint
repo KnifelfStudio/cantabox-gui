@@ -319,9 +319,43 @@ export component SettingsPage inherits VerticalLayout {
                             clicked => { root.open-config(); }
                         }
                     }
+                    Divider { }
+                    updates := SettingRow {
+                        title: @tr("内核更新");
+                        note: @tr("从 GitHub 官方发布下载，校验后替换");
+                        reveal(y, h) => { root.show(y, h); }
+                        check := AppButton {
+                            height: 32px;
+                            text: Bridge.update-checking ? @tr("检查中…") : @tr("检查更新");
+                            changed focused => { if (self.focused) { updates.show-self(); } }
+                            clicked => { Bridge.check-updates(); }
+                        }
+                    }
                     for k in Bridge.kernels: VerticalLayout {
                         Divider { }
-                        SettingRow { title: k.title; note: k.path; mono-note: true; }
+                        kernel := SettingRow {
+                            property <bool> offering: k.action != "";
+                            property <bool> had-focus;
+                            // 更新完按钮会消失：焦点交给“检查更新”，否则键盘用户得从头 Tab
+                            changed offering => { if (!self.offering && self.had-focus) { check.focus(); } }
+                            title: k.title;
+                            note: k.path;
+                            mono-note: true;
+                            error: k.error;
+                            reveal(y, h) => { root.show(y, h); }
+                            if k.status != "": Muted { text: k.status; vertical-alignment: center; }
+                            // 更新中不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡掉
+                            if k.action != "": AppButton {
+                                height: 32px;
+                                text: k.action;
+                                label: k.title + " " + k.action;
+                                changed focused => {
+                                    kernel.had-focus = self.focused;
+                                    if (self.focused) { kernel.show-self(); }
+                                }
+                                clicked => { Bridge.update-kernel(k.id); }
+                            }
+                        }
                     }
                     Divider { }
                     SettingRow { title: @tr("数据目录"); note: Bridge.data-dir; mono-note: true; }
