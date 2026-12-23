@@ -20,6 +20,19 @@ export struct Node {
 }
 /// 节点网格一行两个（两列固定，行才能交给 ListView 虚拟化）
 export struct NodeRow { left: Node, right: Node }
+export struct ConnRow {
+    id: string,
+    host: string,
+    /// 策略组到节点
+    chain: string,
+    /// 命中的规则 · 协议
+    rest: string,
+    /// 右侧第一行：活动连接是两个速度，已关闭的是累计量
+    summary: string,
+    down: string,
+    up: string,
+    sub: string,
+}
 export struct RuleRow {
     /// 匹配顺序，从 1 起
     index: int,
@@ -87,6 +100,26 @@ export global Bridge {
 
     /// 进了哪一页：规则页按需读取，连接页和日志页要立刻画一次
     callback page-changed(int);
+
+    /// 连接页。`conns` 是当前页签里筛过的行
+    in property <[ConnRow]> conns;
+    in property <int> conns-active-count;
+    in property <int> conns-closed-count;
+    in-out property <bool> conns-closed-tab;
+    in-out property <string> conns-filter;
+    in property <bool> conns-paused;
+    /// 暂停之后当前页签里多了几条
+    in property <int> conns-added;
+    /// 大于 0 时在等确认断开这么多条
+    in property <int> conns-confirm;
+    /// 页签或筛选词变了
+    callback conns-changed();
+    callback conns-pause();
+    callback conns-disconnect();
+    callback conns-confirm-disconnect();
+    callback conns-cancel();
+    callback conns-close(string);
+    callback conns-clear();
 
     /// 规则页。state：0 读取中、1 就绪、2 失败
     in property <int> rules-state;

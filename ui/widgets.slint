@@ -241,3 +241,23 @@ export component Placeholder inherits VerticalLayout {
     Muted { text: root.text; font-size: 13px; horizontal-alignment: center; wrap: word-wrap; }
     @children
 }
+
+/// 只有图标的小按钮；读屏名称必填
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: press;
+
+    press := Pressable {
+        activated => { root.clicked(); }
+        border-radius: Theme.radius;
+        background: self.hovered ? Theme.raised : transparent;
+        Icon { commands: root.icon; width: 14px; height: 14px; }
+    }
+}

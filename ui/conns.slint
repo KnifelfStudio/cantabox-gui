@@ -1,0 +1,166 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, IconButton, Label, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
+import { Bridge, ConnRow } from "bridge.slint";
+
+/// 定宽的速度列，只给箭头上色
+component Speed inherits HorizontalLayout {
+    in property <string> arrow;
+    in property <color> tint;
+    in property <string> value;
+    width: 88px;
+    alignment: end;
+    spacing: 4px;
+    Text { accessible-role: none; text: root.arrow; color: root.tint; }
+    Text { accessible-role: none; text: root.value; color: Theme.fg; }
+}
+
+component ConnItem inherits Rectangle {
+    in property <ConnRow> conn;
+    in property <bool> closable;
+    height: 54px;
+    accessible-role: list-item;
+    accessible-label: conn.host + " " + conn.chain + " " + conn.rest + " "
+        + (conn.down == "" ? conn.summary : @tr("下载 {} 上传 {}", conn.down, conn.up)) + " " + conn.sub;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { accessible-role: none; text: conn.host; color: Theme.fg; overflow: elide; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 12px;
+                // 线路在前；放不下时先截后面的规则
+                Text { accessible-role: none; horizontal-stretch: 0; text: conn.chain; color: Theme.fg; font-size: 12px; overflow: elide; }
+                Text { accessible-role: none; horizontal-stretch: 1; text: conn.rest; color: Theme.muted; font-size: 12px; overflow: elide; }
+            }
+        }
+        VerticalLayout {
+            width: 176px;
+            alignment: center;
+            spacing: 2px;
+            if conn.down != "": HorizontalLayout {
+                alignment: end;
+                Speed { arrow: "↓"; tint: Theme.primary; value: conn.down; }
+                Speed { arrow: "↑"; tint: Theme.up; value: conn.up; }
+            }
+            if conn.down == "": Text { accessible-role: none; text: conn.summary; color: Theme.fg; horizontal-alignment: right; }
+            Muted { accessible-role: none; text: conn.sub; horizontal-alignment: right; }
+        }
+        if root.closable: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: "M6 6L18 18M18 6L6 18";
+                label: @tr("断开 {}", root.conn.host);
+                clicked => { Bridge.conns-close(root.conn.id); }
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+}
+
+export component ConnsPage inherits VerticalLayout {
+    spacing: 12px;
+
+    HorizontalLayout {
+        height: 36px;
+        vertical-stretch: 0;
+        spacing: 12px;
+        Label { text: @tr("连接"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        if Bridge.running && Bridge.conns-paused: Muted {
+            text: Bridge.conns-added > 0 ? @tr("已暂停 · 新增 {} 条", Bridge.conns-added) : @tr("已暂停");
+            vertical-alignment: center;
+        }
+        if Bridge.running: VerticalLayout {
+            alignment: center;
+            Segmented {
+                Segment {
+                    text: @tr("活动 {}", Bridge.conns-active-count);
+                    current: !Bridge.conns-closed-tab;
+                    picked => { Bridge.conns-closed-tab = false; Bridge.conns-changed(); }
+                }
+                Segment {
+                    text: @tr("已关闭 {}", Bridge.conns-closed-count);
+                    current: Bridge.conns-closed-tab;
+                    picked => { Bridge.conns-closed-tab = true; Bridge.conns-changed(); }
+                }
+            }
+        }
+    }
+
+    if !Bridge.running: VerticalLayout {
+        alignment: start;
+        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
+    }
+
+    if Bridge.running: HorizontalLayout {
+        vertical-stretch: 0;
+        spacing: 8px;
+        SearchBox {
+            horizontal-stretch: 1;
+            placeholder: @tr("筛选主机、规则或节点");
+            label: @tr("筛选连接");
+            text <=> Bridge.conns-filter;
+            edited => { Bridge.conns-changed(); }
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton { text: Bridge.conns-paused ? @tr("继续") : @tr("暂停"); clicked => { Bridge.conns-pause(); } }
+        }
+        // 断开和暂停拉开距离，免得手滑
+        Rectangle { width: 8px; }
+        if !Bridge.conns-closed-tab && Bridge.conns-confirm == 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                danger: true;
+                enabled: Bridge.conns.length > 0;
+                text: Bridge.conns-filter != "" || Bridge.conns-paused
+                    ? @tr("断开这 {} 条", Bridge.conns.length) : @tr("全部断开");
+                clicked => { Bridge.conns-disconnect(); }
+            }
+        }
+        if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("取消");
+                init => { self.focus(); }
+                clicked => { Bridge.conns-cancel(); }
+            }
+        }
+        if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                danger: true;
+                text: @tr("确认断开 {} 条", Bridge.conns-confirm);
+                clicked => { Bridge.conns-confirm-disconnect(); }
+            }
+        }
+        if Bridge.conns-closed-tab: VerticalLayout {
+            alignment: center;
+            AppButton { text: @tr("清空"); enabled: Bridge.conns-closed-count > 0; clicked => { Bridge.conns-clear(); } }
+        }
+    }
+
+    if Bridge.running: Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 1px;
+            if Bridge.conns.length > 0: ListView {
+                vertical-stretch: 1;
+                for r in Bridge.conns: ConnItem { conn: r; closable: !Bridge.conns-closed-tab; }
+            }
+            if Bridge.conns.length == 0: Placeholder {
+                vertical-stretch: 1;
+                text: Bridge.conns-filter != "" ? @tr("没有匹配“{}”的连接", Bridge.conns-filter)
+                    : Bridge.conns-closed-tab ? @tr("没有已关闭的连接") : @tr("没有活动连接");
+            }
+        }
+    }
+    if !Bridge.running: Rectangle { vertical-stretch: 1; }
+}

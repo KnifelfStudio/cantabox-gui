@@ -1,3 +1,4 @@
+mod conns;
 mod live;
 mod model;
 mod rules;
@@ -158,14 +159,15 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
     });
 }
 
-/// 原地更新模型：整个换掉会让列表滚回顶部
+/// 原地更新模型：整个换掉会让列表滚回顶部，行数变了也只在末尾增删
 fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, new: Vec<T>) {
-    if model.row_count() != new.len() {
-        model.set_vec(new);
-        return;
+    while model.row_count() > new.len() {
+        model.remove(model.row_count() - 1);
     }
     for (i, v) in new.into_iter().enumerate() {
-        if model.row_data(i).as_ref() != Some(&v) {
+        if i >= model.row_count() {
+            model.push(v);
+        } else if model.row_data(i).as_ref() != Some(&v) {
             model.set_row_data(i, v);
         }
     }
