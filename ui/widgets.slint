@@ -62,6 +62,8 @@ export component AppButton inherits Rectangle {
     in property <bool> primary;
     in property <bool> danger;
     in property <bool> plain;
+    /// 文字链接：没有边框和底色，左对齐上面的内容
+    in property <bool> link;
     in property <bool> enabled: true;
     callback clicked();
     height: 30px;
@@ -76,18 +78,20 @@ export component AppButton inherits Rectangle {
         enabled: root.enabled;
         activated => { root.clicked(); }
         border-radius: Theme.radius;
-        border-width: root.primary || root.plain ? 0px : 1px;
+        border-width: root.primary || root.plain || root.link ? 0px : 1px;
         border-color: root.danger ? Theme.bad : Theme.line;
         background: root.primary ? (self.hovered ? Theme.primary.brighter(10%) : Theme.primary)
-            : (self.hovered ? Theme.raised : transparent);
+            : (self.hovered && !root.link ? Theme.raised : transparent);
         HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 14px;
+            // 链接只留焦点框需要的空隙
+            padding-left: root.link ? 4px : 14px;
+            padding-right: root.link ? 4px : 14px;
             Text {
                 // 名称已经在按钮上，内部文字不单独给读屏（自带按钮也是这样）
                 accessible-role: none;
                 text: root.text;
-                color: root.primary ? Theme.on-primary : root.danger ? Theme.bad : Theme.fg;
+                color: root.primary ? Theme.on-primary : root.danger ? Theme.bad
+                    : root.link ? (press.hovered ? Theme.primary.brighter(20%) : Theme.primary) : Theme.fg;
                 font-weight: root.primary ? 700 : 400;
                 opacity: root.enabled ? 1 : 0.5;
                 horizontal-alignment: center;

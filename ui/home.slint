@@ -229,7 +229,15 @@ export component HomePage inherits VerticalLayout {
                 }
                 HorizontalLayout {
                     alignment: start;
-                    AppButton { text: @tr("切换节点"); height: 26px; clicked => { root.open-proxies(); } }
+                    // 抵消链接内边距，文字和节点名左对齐
+                    padding-left: -4px;
+                    AppButton {
+                        text: @tr("切换节点 ›");
+                        label: @tr("切换节点");
+                        link: true;
+                        height: 28px;
+                        clicked => { root.open-proxies(); }
+                    }
                 }
             }
             Rectangle { width: 1px; background: Theme.line; }

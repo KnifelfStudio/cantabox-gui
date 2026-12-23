@@ -1,6 +1,6 @@
 import { LineEdit, ComboBox, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, Muted } from "widgets.slint";
+import { AppButton, Card, Icon, Label, Muted } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 component Field inherits VerticalLayout {
@@ -77,6 +77,11 @@ export component SubsPage inherits VerticalLayout {
                                     HorizontalLayout {
                                         padding-left: 6px;
                                         padding-right: 6px;
+                                        spacing: 3px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 12px; height: 12px; stroke-width: 2px; }
+                                        }
                                         Text { text: @tr("当前"); color: Theme.primary; font-size: 12px; }
                                     }
                                 }
@@ -134,6 +139,8 @@ export component SubsPage inherits VerticalLayout {
                             AppButton {
                                 text: @tr("取消");
                                 label: @tr("取消删除 {}", s.name);
+                                // “删除”按钮已经销毁，不接住焦点键盘用户就得从头 Tab
+                                init => { self.focus(); }
                                 clicked => { root.confirming = ""; }
                             }
                             AppButton {

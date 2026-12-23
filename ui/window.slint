@@ -87,7 +87,11 @@ export component MainWindow inherits Window {
             spacing: 12px;
             if root.page == 0: HomePage {
                 vertical-stretch: 1;
-                open-proxies => { root.page = 1; }
+                open-proxies => {
+                    // 落在首页显示的那个组上：全局模式要换的是 GLOBAL
+                    if (Bridge.current-group != "") { Bridge.pick-group(Bridge.current-group); }
+                    root.page = 1;
+                }
                 open-subs => { root.page = 2; }
             }
             if root.page == 1: ProxiesPage { vertical-stretch: 1; }
