@@ -213,10 +213,10 @@ proxies:
 
 - 平台：macOS、Windows、Linux，各 x64 与 arm64。安装包：dmg、exe、deb 与 AppImage。
 - 两个内核随包附带固定版本，装完离线可用。Windows 与 Linux 的 sing-box 要连同 `libcronet` 一起放在同一目录，否则 naive 不可用。
-- mihomo 的 GEOIP、GEOSITE 规则要用地理数据文件，也随包附带（Clash Verge 和 Clash Party 都这样做）。否则首次启动要从 GitHub 下载，而这时代理还没起来。更新跟随内核更新（5c 只更新内核本身，地理数据的更新放到第六阶段随包附带时做）。
+- mihomo 的 GEOIP、GEOSITE 规则要用地理数据文件，也随包附带（Clash Verge 和 Clash Party 都这样做）。否则首次启动要从 GitHub 下载，而这时代理还没起来。地理数据只随应用升级更新，应用内不单独下载（6a，2026-12-23 **[定]**）。
 - 许可证 GPL-3.0，与 CantaBox、两个内核以及 Slint 的 GPL 选项一致。
 - Linux 托盘依赖 StatusNotifierItem，GNOME 要装扩展。没有托盘时，再次启动应用即打开窗口。
-- 代码签名留到第六阶段再定，在那之前 macOS 与 Windows 会弹未知开发者提示。
+- 第六阶段决定公开发到 GitHub、暂不签名公证（2026-12-23 **[定]**）：macOS 与 Windows 首次打开会提示未知开发者。
 
 ## 11. 测试
 
@@ -236,7 +236,7 @@ proxies:
 3. **TUN 服务**：三平台的安装、卸载、授权与 §8 的检查。拆成 3a（macOS：LaunchDaemon + Unix 套接字 + osascript 授权；已在 macOS 完成，见 `docs/superpowers/phase3/report-3a.md`）与 3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC；代码已写完，但只在 macOS 上编译验证，真机验证见 `docs/superpowers/phase3/report-3b.md`）。
 4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。拆成 4a（外壳与暗色主题、首页、代理、订阅，见 `specs/2026-12-23-phase4a-main-window-design.md`）、4b（连接、日志、规则）、4c（设置页、订阅页补全、亮色主题、英文、§8 控制接口过滤代理；已在 macOS 完成，见 `docs/superpowers/phase4/report-4c.md`）。
 5. **补齐功能**：拆成 5a（全局脚本，见 `specs/2026-12-23-phase5a-script-design.md`）、5b（开机启动、静默启动、托盘切节点、热键，见 `specs/2026-12-23-phase5b-startup-tray-hotkey-design.md`）、5c（内核更新、备份恢复，见 `specs/2026-12-23-phase5c-update-backup-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5c.md`）、5d（测试页，见 `specs/2026-12-23-phase5d-test-page-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5d.md`）。
-6. **打包发布**：三平台安装包、签名、更新检查。
+6. **打包发布**：三平台安装包、签名、更新检查。拆成 6a（macOS 安装包，见 `specs/2026-12-23-phase6a-macos-package-design.md`；已完成，见 `docs/superpowers/phase6/report-6a.md`）、6b（GitHub 仓库与 Actions，Windows、Linux 包）、6c（应用内检查更新，以及应用升级后更换 TUN 服务里的旧副本）。
 
 另一个独立项目：在 `cantabox` 仓库里输出超集格式，格式定稿后在那边单独设计。在此之前用手写的本地文件测试兼容模式。
 
