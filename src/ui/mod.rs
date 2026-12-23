@@ -6,8 +6,8 @@ use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
 use crate::service::ServiceState;
 use model::{
-    Delay, KINDS, banner, current_node, delay_from_history, format_usage, headline, kind_label,
-    node_detail, proxy_groups, relative_time, used_ratio,
+    Delay, KINDS, banner, current_node, delay_from_history, effective_mode, format_usage, headline,
+    keep_group, kind_label, node_detail, proxy_groups, relative_time, used_ratio,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -75,9 +75,7 @@ fn render(b: &crate::Bridge<'_>, s: &mut State) {
 
 fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
     let groups = proxy_groups(&s.proxies);
-    if !groups.iter().any(|g| g.name == s.group) {
-        s.group = groups.first().map(|g| g.name.clone()).unwrap_or_default();
-    }
+    s.group = keep_group(&s.group, &groups);
     let selected = groups.iter().find(|g| g.name == s.group);
     let nodes: Vec<crate::Node> = selected.map_or(vec![], |g| {
         g.all
@@ -248,7 +246,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_loaded(true);
     b.set_running(st.running);
     b.set_compat(st.compat.clone().unwrap_or_default().into());
-    b.set_mode(st.mode.as_str().into());
+    b.set_mode(effective_mode(&st).into());
     b.set_mode_switch(st.mode_switch);
     b.set_system_proxy(st.system_proxy);
     b.set_mixed_port(st.mixed_port.into());
@@ -267,7 +265,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             s.group.clear();
         }
         s.api = api_of(&st);
-        s.mode = st.mode;
+        s.mode = effective_mode(&st).into();
         s.service = Some(st.service);
         s.proxies = v.proxies;
         sync(&s.subs, v.subs);

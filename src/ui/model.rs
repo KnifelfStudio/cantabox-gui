@@ -79,13 +79,21 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
     out
 }
 
-/// (组名, 节点名)。规则模式取第一个手动组，全局模式走 GLOBAL，沿 `now` 走到叶子（限 16 层防环）
+/// 内核不支持切模式（sing-box 订阅没有 clash_mode 规则）时，设置里残留的模式不作数
+pub fn effective_mode(st: &Status) -> &str {
+    if st.mode_switch { &st.mode } else { "rule" }
+}
+
+/// (组名, 节点名)。规则模式取第一个手动组，全局模式走 GLOBAL，沿 `now` 走到叶子（限 16 层防环）。
+/// sing-box 的 GLOBAL 是合成的，全局模式实际走哪由 clash_mode 规则定，这种按规则模式显示
 pub fn current_node(v: &Value, mode: &str) -> Option<(String, String)> {
+    let groups = proxy_groups(v);
     let start = match mode {
         "direct" => return Some((String::new(), "直连".into())),
-        "global" => v["proxies"].get("GLOBAL").map(|_| "GLOBAL".to_string())?,
+        // GLOBAL 只有能手动选时才在列表里
+        "global" if groups.iter().any(|g| g.name == "GLOBAL") => "GLOBAL".to_string(),
         _ => {
-            proxy_groups(v)
+            groups
                 .into_iter()
                 .find(|g| g.manual && g.name != "GLOBAL")?
                 .name
@@ -135,6 +143,15 @@ pub fn banner(st: Result<&Status, &str>) -> Option<(&'static str, String, bool)>
         "内核未运行"
     };
     Some((title, headline(e), st.active.is_some()))
+}
+
+/// 代理页该选中哪个组。一时取不到节点列表时保持原样
+pub fn keep_group(selected: &str, groups: &[Group]) -> String {
+    if groups.is_empty() || groups.iter().any(|g| g.name == selected) {
+        selected.into()
+    } else {
+        groups[0].name.clone()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -298,6 +315,39 @@ mod tests {
             current_node(&ring, "rule"),
             Some(("环".into(), "环".into()))
         );
+    }
+
+    /// sing-box 合成的 GLOBAL 反映不了全局模式的实际出站，按规则模式显示
+    #[test]
+    fn current_node_ignores_a_synthetic_global() {
+        let sb = v(
+            r#"{"proxies":{"P":{"type":"Selector","now":"d","all":["d"]},
+          "GLOBAL":{"type":"Fallback","now":"x","all":["P"]}}}"#,
+        );
+        assert_eq!(current_node(&sb, "global"), Some(("P".into(), "d".into())));
+    }
+
+    /// 内核不支持切模式时，设置里残留的模式不作数
+    #[test]
+    fn effective_mode_needs_mode_switch() {
+        let mut st = status(true, None, None);
+        st.mode = "direct".into();
+        assert_eq!(effective_mode(&st), "direct");
+        st.mode_switch = false;
+        assert_eq!(effective_mode(&st), "rule");
+    }
+
+    #[test]
+    fn keep_group_cases() {
+        let groups = proxy_groups(&v(r#"{"proxies":{
+          "A":{"type":"Selector","now":"x","all":["x"]},
+          "B":{"type":"Selector","now":"x","all":["x"]},
+          "GLOBAL":{"type":"Selector","now":"A","all":["A","B"]}}}"#));
+        assert_eq!(keep_group("B", &groups), "B");
+        assert_eq!(keep_group("", &groups), "A");
+        assert_eq!(keep_group("没有了", &groups), "A");
+        // 一时取不到节点列表（内核重启中）不能丢掉选中的组
+        assert_eq!(keep_group("B", &[]), "B");
     }
 
     fn status(running: bool, error: Option<&str>, active: Option<&str>) -> Status {
