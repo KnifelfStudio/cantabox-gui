@@ -38,6 +38,86 @@ pub struct InstallArgs {
     pub owner: String,
 }
 
+// ---- 开机启动（5b 设计 §1）：当前用户级，不需要管理员 ----
+
+/// 启动项指向的就是当前这个可执行文件
+// ponytail: AppImage 里 current_exe 是临时挂载点里的路径，打包（第六阶段）时改读 `$APPIMAGE`
+fn own_exe() -> Result<String, String> {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| trf!("找不到自己的路径：{e}", "Cannot find my own path: {e}"))
+}
+
+/// macOS、Linux 上启动项是一个文件：（路径，应有的内容）
+#[cfg(not(windows))]
+fn autostart_entry() -> Result<(PathBuf, String), String> {
+    let exe = own_exe()?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| tr!("读不到 HOME", "HOME is not set").to_string())?;
+    Ok(if cfg!(target_os = "macos") {
+        let name = format!("{}.plist", crate::macos::AGENT_LABEL);
+        (
+            home.join("Library/LaunchAgents").join(name),
+            crate::macos::launch_agent(&exe),
+        )
+    } else {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        (
+            config.join("autostart/cantabox-gui.desktop"),
+            crate::linux::desktop_entry(&exe),
+        )
+    })
+}
+
+/// `content` 为 None = 删掉启动项（本来就没有也算成功）
+#[cfg_attr(windows, allow(dead_code))]
+fn set_entry(path: &Path, content: Option<&str>) -> std::io::Result<()> {
+    let Some(content) = content else {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, content)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    Ok(())
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn entry_matches(path: &Path, content: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|s| s == content)
+}
+
+/// 开机启动开没开：直接看系统里那一项在不在、是否指向当前程序，不另存设置
+pub fn autostart_enabled() -> bool {
+    #[cfg(not(windows))]
+    return autostart_entry().is_ok_and(|(path, content)| entry_matches(&path, &content));
+    #[cfg(windows)]
+    return own_exe().is_ok_and(|exe| imp::autostart_enabled(&exe));
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    #[cfg(not(windows))]
+    return autostart_entry().and_then(|(path, content)| {
+        set_entry(&path, on.then_some(content.as_str())).map_err(|e| {
+            trf!(
+                "写开机启动项失败：{e}",
+                "Cannot write the start-at-login entry: {e}"
+            )
+        })
+    });
+    #[cfg(windows)]
+    return own_exe().and_then(|exe| imp::set_autostart(&exe, on));
+}
+
 /// 打开脚本用的程序与参数。Windows 不能走默认关联：`.js` 默认交给脚本宿主**执行**
 fn editor(os: &str) -> (&'static str, &'static [&'static str]) {
     match os {
@@ -201,6 +281,29 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 开关状态 = 启动项在且指向当前程序
+    #[test]
+    fn autostart_entry_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        // 上级目录可能还不存在（新账户没有 LaunchAgents、autostart）
+        let p = d.path().join("LaunchAgents/x.plist");
+        assert!(!entry_matches(&p, "mine"));
+        set_entry(&p, Some("mine")).unwrap();
+        assert!(entry_matches(&p, "mine"));
+        // launchd 不加载组或其他人可写的 plist（umask 为 002 的机器上会写成这样）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+            assert_eq!(mode & 0o022, 0, "{mode:o}");
+        }
+        // 程序挪了位置：旧项还在，但指向别处，算关
+        assert!(!entry_matches(&p, "moved"));
+        set_entry(&p, None).unwrap();
+        assert!(!p.exists());
+        set_entry(&p, None).unwrap();
+    }
 
     /// Windows 上 `.js` 的默认关联是脚本宿主，走默认关联就是执行它
     #[test]

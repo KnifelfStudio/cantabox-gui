@@ -32,6 +32,24 @@ WantedBy=multi-user.target
     )
 }
 
+/// XDG 开机启动项（5b 设计 §1）。桌面项规范：Exec 的参数先按引号规则转义（`" \` $ \\` 前加反斜杠，`%` 写两个），
+/// 整个值再按字符串规则解读一遍，所以反斜杠要再翻一倍
+pub fn desktop_entry(exe: &str) -> String {
+    let mut quoted = String::new();
+    for c in exe.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '%' => quoted.push_str("%%"),
+            c => quoted.push(c),
+        }
+    }
+    let quoted = quoted.replace('\\', r"\\");
+    format!("[Desktop Entry]\nType=Application\nName=CantaBox\nExec=\"{quoted}\"\nTerminal=false\n")
+}
+
 /// 把用户 mihomo 家目录里的地理数据与 provider 缓存复制进服务的家目录（参数都已过 `sh_quote`）。
 /// 排除清单与 macOS 的 rsync 一致；`find -type f` 只取普通文件，不跟符号链接
 fn copy_user_home_cmd(user_home: &str, dest: &str) -> String {
@@ -196,6 +214,23 @@ pub fn registered() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 桌面项规范：Exec 里的参数先按引号规则转义，整个值再按字符串规则把反斜杠翻倍，`%` 写两个
+    #[test]
+    fn desktop_entry_quotes_exec() {
+        for (exe, line) in [
+            ("/opt/a b/cantabox-gui", r#"Exec="/opt/a b/cantabox-gui""#),
+            (
+                r#"/x/$d/\e/"q"/`t`/100%"#,
+                r#"Exec="/x/\\$d/\\\\e/\\"q\\"/\\`t\\`/100%%""#,
+            ),
+        ] {
+            let d = desktop_entry(exe);
+            assert!(d.lines().any(|l| l == line), "{exe:?} 应得 {line}\n{d}");
+            assert!(d.starts_with("[Desktop Entry]\n"), "{d}");
+            assert!(d.contains("\nType=Application\n"), "{d}");
+        }
+    }
 
     fn args() -> InstallArgs {
         InstallArgs {

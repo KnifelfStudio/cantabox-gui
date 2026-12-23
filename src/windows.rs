@@ -11,6 +11,75 @@ use std::path::Path;
 pub const SERVICE_SOCKET: &str = r"\\.\pipe\cantabox-gui.service";
 pub const SERVICE_NAME: &str = "CantaBoxTun";
 
+/// 开机启动的注册表项（`HKCU` 下），值名 `CantaBox`
+#[cfg(windows)]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Run 项的值是一条命令行，路径要带引号（Windows 路径里不会有 `"`）
+pub fn run_value(exe: &str) -> String {
+    format!("\"{exe}\"")
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// 直接调注册表 API 而不是 `reg.exe`：它的输出是本地代码页，中文用户名的路径读回来是乱码
+#[cfg(windows)]
+pub fn autostart_enabled(exe: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let (key, name) = (wide(RUN_KEY), wide("CantaBox"));
+    let mut buf = vec![0u16; 32768];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: 名字都以 0 结尾；`bytes` 是 `buf` 的字节长度，函数最多写这么多
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    code == 0 && String::from_utf16_lossy(&buf[..len]) == run_value(exe)
+}
+
+#[cfg(windows)]
+pub fn set_autostart(exe: &str, on: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+    };
+    let (key, name, value) = (wide(RUN_KEY), wide("CantaBox"), wide(&run_value(exe)));
+    // SAFETY: 三个字符串都以 0 结尾；长度是含结尾 0 的字节数
+    let code = unsafe {
+        if on {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr())
+        }
+    };
+    // 2 = ERROR_FILE_NOT_FOUND：关的时候本来就没有
+    if code == 0 || (!on && code == 2) {
+        Ok(())
+    } else {
+        Err(trf!(
+            "写开机启动项失败：错误 {code}",
+            "Cannot write the start-at-login entry: error {code}"
+        ))
+    }
+}
+
 fn install_steps() -> [&'static str; 6] {
     [
         tr!("停掉旧服务", "stopping the old service"),
@@ -519,6 +588,15 @@ mod scm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run 项的值是一条命令行：带空格的路径不加引号会被截断
+    #[test]
+    fn run_value_is_quoted() {
+        assert_eq!(
+            run_value(r"C:\Program Files\CantaBox\cantabox-gui.exe"),
+            r#""C:\Program Files\CantaBox\cantabox-gui.exe""#
+        );
+    }
 
     fn args() -> InstallArgs {
         InstallArgs {

@@ -125,6 +125,39 @@ pub fn launchd_plist(owner: &str) -> String {
     )
 }
 
+/// 开机启动的 LaunchAgent 标签（和 TUN 服务的不是一个）
+pub const AGENT_LABEL: &str = "io.cantabox.gui";
+
+/// 用户级开机启动项（5b 设计 §1）。`AbandonProcessGroup`：launchd 默认在任务退出时杀掉整个进程组，
+/// 托盘一崩内核就跟着没了。`ProcessType=Interactive`：缺省会限制 CPU 和读写，代理内核吃亏
+pub fn launch_agent(exe: &str) -> String {
+    let exe = exe
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{AGENT_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{exe}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
 /// 以 root 执行的安装脚本（POSIX sh）。重复执行 = 升级/重装。
 /// 凡是插进脚本的路径与内容都过 `sh_quote`，用户目录里有空格、引号也不会破。
 // ponytail: 信任前提是“安装那一刻用户账户是干净的”（3a 设计 §4.1）。复制来源都在用户可写路径上：本程序
@@ -225,6 +258,38 @@ pub fn registered() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_agent_fields() {
+        let p = launch_agent("/A & B/<x>/cantabox-gui");
+        for want in [
+            "<string>io.cantabox.gui</string>",
+            "<string>/A &amp; B/&lt;x&gt;/cantabox-gui</string>",
+            "<key>RunAtLoad</key>",
+            // 不写这个键，launchd 会在托盘退出时连内核一起杀掉（§7：托盘崩溃内核留着）
+            "<key>AbandonProcessGroup</key>\n\t<true/>",
+            "<key>ProcessType</key>\n\t<string>Interactive</string>",
+        ] {
+            assert!(p.contains(want), "缺 {want}\n{p}");
+        }
+        assert!(!p.contains("KeepAlive"), "退出后不能被拉起来\n{p}");
+        // 让系统解析一遍：语法对，而且路径原样读得回来
+        #[cfg(target_os = "macos")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let f = dir.path().join("x.plist");
+            std::fs::write(&f, p).unwrap();
+            let out = std::process::Command::new("plutil")
+                .args(["-extract", "ProgramArguments.0", "raw", "-o", "-"])
+                .arg(&f)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "/A & B/<x>/cantabox-gui"
+            );
+        }
+    }
 
     fn args() -> InstallArgs {
         InstallArgs {
