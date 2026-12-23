@@ -192,7 +192,7 @@ proxies:
 - 服务只运行自己目录里的内核，目录仅管理员可写；配置以内容传入，写进服务自己的目录。
 - 服务端再次强制覆盖会写文件或对外监听的字段（日志输出路径、缓存路径、外部界面目录、控制接口地址等），不信任调用方已经处理过。sing-box 配置要按 §4 的同一套规则复查（含字段名大小写）。
 - 控制接口只监听 127.0.0.1，密钥每次启动随机。开 TUN 时重载也交给服务做，配置同样先过上一条的检查。
-- 控制接口过滤代理（4c）：3a 实测 mihomo 1.19.35 的 `PUT /configs` 能用 `payload` 塞进整份新配置、绕过上面的检查（额外监听任意地址、让 `ntp.write-to-system` 生效）。所以服务让内核在自己挑的端口上用自己生成的密钥听，托盘给的端口上是服务的代理，只认托盘给的密钥，只放行：`GET` `/version` `/configs` `/proxies` `/rules` `/providers/rules` `/connections` `/traffic` `/logs` `/group/{组}/delay`；`PUT /proxies/{组}`（体只有 `name`）；`DELETE /connections/{id}`；`PATCH /configs`（体只有 `mode`，值是 `rule`、`global`、`direct`）。其余一律 403。实现与解析限制见 `specs/2026-12-23-phase4c-settings-subs-design.md` §2 和 `src/guard.rs`。**还没有在装好的 root 服务里跑过。**
+- 控制接口过滤代理（4c）：3a 实测 mihomo 1.19.35 的 `PUT /configs` 能用 `payload` 塞进整份新配置、绕过上面的检查（额外监听任意地址、让 `ntp.write-to-system` 生效）。所以服务让内核在自己挑的端口上用自己生成的密钥听，托盘给的端口上是服务的代理，只认托盘给的密钥，只放行：`GET` `/version` `/configs` `/proxies` `/rules` `/providers/rules` `/connections` `/traffic` `/logs` `/group/{组}/delay`；`PUT /proxies/{组}`（体只有 `name`）；`DELETE /connections/{id}`；`PATCH /configs`（体只有 `mode`，值是 `rule`、`global`、`direct`）。其余一律 403。实现与解析限制见 `specs/2026-12-23-phase4c-settings-subs-design.md` §2 和 `src/guard.rs`。2026-12-23 用户在本机开 TUN 确认可用（macOS）。
 - 开 TUN 期间内核被杀或服务重启时没有 kill switch：实测 sing-box 被 `kill -9` 后约 4 秒、服务被 `kill -9` 后至少 8 秒才恢复，期间流量回落到原来的路径。
 - 订阅地址等同密码：文件权限 0600，日志与报错里只显示域名。
 - 内核更新只从官方 GitHub Release 下载，校验摘要后再替换；新内核起不来就换回旧的。装了服务的，替换服务目录里的内核要再次请求管理员授权，不让服务自己接收可执行文件。
