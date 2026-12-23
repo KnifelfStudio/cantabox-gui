@@ -906,12 +906,14 @@ impl Engine {
         // 走到这里手上没有主内核：服务里若还有一个（run.json 丢了、接管不上），就是孤儿，
         // 可能还占着 TUN；用户态杀不了 root 进程，经服务停（3a 设计 §4.3）
         let sock = &self.svc.socket;
-        if service::state(sock) == ServiceState::Ready
-            && matches!(
-                service::call(sock, &Req::Status),
-                Ok(Resp::Status { running: true, .. })
-            )
-        {
+        // 过期的服务也能应答 `Status`、`Stop`（这两个的形状永远兼容）
+        if matches!(
+            service::state(sock),
+            ServiceState::Ready | ServiceState::Outdated
+        ) && matches!(
+            service::call(sock, &Req::Status),
+            Ok(Resp::Status { running: true, .. })
+        ) {
             let _ = service::call(sock, &Req::Stop);
         }
         if s.active.is_none() {
@@ -3398,6 +3400,18 @@ mod tests {
         assert!(!old.alive());
         assert!(!svc_status(&t.socket).0, "服务里不该再有内核");
         assert!(!main_in_service(&e3));
+    }
+
+    /// 应用升级后服务算过期，但里面的孤儿内核还是要停（6c 设计 §2）
+    #[cfg(unix)]
+    #[test]
+    fn orphan_kernel_in_outdated_service_is_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let socket = d.path().join("s.sock");
+        let seen = service::testing::fake(&socket, "0.0.0");
+        let (_d, eng) = bare(ServiceCfg::noop(socket));
+        eng.start().unwrap();
+        assert!(seen.lock().unwrap().contains(&"Stop"), "{seen:?}");
     }
 
     /// 托盘在开关 TUN 的半路被杀（设置已存、内核还没换）：重启时不能接管位置不对的内核就算完，
