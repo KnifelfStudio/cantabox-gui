@@ -13,6 +13,9 @@ CantaBox GUI is released under GPL-3.0 (see `LICENSE`). The package also contain
 版本与下载地址见本项目的 `packaging/kernels.lock`。
 Versions and download URLs are in `packaging/kernels.lock` of this project.
 
+Rust 依赖的清单与许可证原文见同目录的 `THIRD-PARTY-RUST.txt`。
+Rust dependencies and their license texts are in `THIRD-PARTY-RUST.txt` next to this file.
+
 This product includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.
 
 解锁检测的判定方法移植自 Clash Verge Rev（GPL-3.0）。
