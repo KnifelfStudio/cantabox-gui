@@ -2,6 +2,7 @@
 use crate::config::RunParams;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{ProcRef, Store};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -140,8 +141,13 @@ pub struct Api {
 
 impl Api {
     fn agent(&self) -> ureq::Agent {
+        self.agent_with(Some(Duration::from_secs(3)))
+    }
+    /// `total` 为 None 时只限连接时间（流量接口是不结束的流）
+    fn agent_with(&self, total: Option<Duration>) -> ureq::Agent {
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(3)))
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(total)
             .proxy(None)
             .build()
             .into()
@@ -208,22 +214,65 @@ impl Api {
         self.get_json("/configs")
     }
 
+    /// 整组测速：返回测通的节点和毫秒数，没出现的成员就是超时。
+    /// 整组超时时 mihomo 回 504、sing-box 回 200 `{}`，这里都给空表（4a 设计 §4 实测）
+    pub fn group_delay(
+        &self,
+        group: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<HashMap<String, u32>, String> {
+        let wait = Duration::from_millis(timeout_ms.into()) + Duration::from_secs(3);
+        let path = format!(
+            "/group/{}/delay?url={}&timeout={timeout_ms}",
+            escape(group),
+            escape(url)
+        );
+        let req = self
+            .agent_with(Some(wait))
+            .get(&self.url(&path))
+            .header("Authorization", self.auth());
+        match req.call() {
+            Ok(mut r) => {
+                let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                serde_json::from_str(&body).map_err(|e| e.to_string())
+            }
+            Err(ureq::Error::StatusCode(504)) => Ok(HashMap::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// `/traffic`：内核每秒写一行 `{"up":..,"down":..}`，内核停掉时读到结束
+    pub fn traffic(&self) -> Result<impl std::io::BufRead + use<>, String> {
+        let r = self
+            .agent_with(None)
+            .get(&self.url("/traffic"))
+            .header("Authorization", self.auth())
+            .call()
+            .map_err(|e| e.to_string())?;
+        Ok(std::io::BufReader::new(r.into_body().into_reader()))
+    }
+
     pub fn select(&self, group: &str, name: &str) -> Result<(), String> {
-        let enc: String = group
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
         self.send(
-            self.agent().put(&self.url(&format!("/proxies/{enc}"))),
+            self.agent()
+                .put(&self.url(&format!("/proxies/{}", escape(group)))),
             &serde_json::json!({ "name": name }).to_string(),
         )
     }
+}
+
+/// 路径段与查询值的百分号编码
+fn escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 pub struct Kernel {
@@ -783,6 +832,137 @@ mod tests {
                 msg.contains("sing-box") && msg.contains("CANTABOX_SINGBOX"),
                 "{msg}"
             );
+        }
+    }
+
+    /// 假内核接口：按顺序回固定应答，把请求行发回给测试
+    fn fake_api(replies: Vec<(u16, &'static str)>) -> (Api, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut c, _) = l.accept().unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                // 读完请求头再关，否则对端可能收到 RST
+                let mut h = String::new();
+                while r.read_line(&mut h).unwrap() > 2 {
+                    h.clear();
+                }
+                tx.send(first).unwrap();
+                write!(
+                    c,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let api = Api {
+            port,
+            secret: "sek".into(),
+        };
+        (api, rx)
+    }
+
+    #[test]
+    fn group_delay_cases() {
+        let (api, rx) = fake_api(vec![
+            (200, r#"{"a":12,"组 b":0}"#),
+            (200, "{}"),
+            (504, r#"{"message":"get delay: all proxies timeout"}"#),
+            (404, r#"{"message":"Resource not found"}"#),
+        ]);
+        let d = api.group_delay("香港/组", "http://x/204", 5000).unwrap();
+        assert_eq!((d.get("a"), d.get("组 b")), (Some(&12), Some(&0)));
+        let line = rx.recv().unwrap();
+        assert!(
+            line.starts_with(
+                "GET /group/%E9%A6%99%E6%B8%AF%2F%E7%BB%84/delay?url=http%3A%2F%2Fx%2F204&timeout=5000 "
+            ),
+            "{line}"
+        );
+        // 整组超时：sing-box 回 200 {}，mihomo 回 504
+        assert!(api.group_delay("g", "u", 1).unwrap().is_empty());
+        assert!(api.group_delay("g", "u", 1).unwrap().is_empty());
+        assert!(api.group_delay("g", "u", 1).is_err());
+    }
+
+    #[test]
+    fn traffic_streams_lines() {
+        use std::io::BufRead;
+        let (api, rx) = fake_api(vec![(
+            200,
+            "{\"up\":1,\"down\":2}\n{\"up\":3,\"down\":4}\n",
+        )]);
+        let lines: Vec<String> = api.traffic().unwrap().lines().map(Result::unwrap).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(rx.recv().unwrap().starts_with("GET /traffic "));
+    }
+
+    /// 两个内核“整组测速”和“流量”的应答形状（4a 设计 §4）。测速目标是本机假服务，不访问外网
+    #[test]
+    fn group_delay_and_traffic_against_real_kernels() {
+        use std::io::{BufRead, Read, Write};
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/", web.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut c in web.incoming().flatten() {
+                let _ = c.read(&mut [0u8; 1024]);
+                let _ = c.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            }
+        });
+        for (flavor, bin, direct) in [
+            (Flavor::Mihomo, bin(), "DIRECT"),
+            (Flavor::SingBox, singbox(), "direct"),
+        ] {
+            let Some(bin) = bin else { continue };
+            let d = tempfile::tempdir().unwrap();
+            let params = RunParams {
+                controller_port: free_port(),
+                secret: "sek".into(),
+            };
+            let settings = Settings {
+                mixed_port: free_port(),
+                ..Default::default()
+            };
+            let text = match flavor {
+                Flavor::Mihomo => build(
+                    "proxies: [{name: dead, type: socks5, server: 127.0.0.1, port: 1}]\n\
+                     proxy-groups: [{name: G, type: select, proxies: [DIRECT, dead]}]\n\
+                     rules: ['MATCH,G']\n",
+                    &settings,
+                    &params,
+                )
+                .unwrap(),
+                Flavor::SingBox => serde_json::json!({
+                    "log": {"level": "warn"},
+                    "experimental": {"clash_api": {
+                        "external_controller": format!("127.0.0.1:{}", params.controller_port),
+                        "secret": "sek",
+                    }},
+                    "outbounds": [
+                        {"type": "selector", "tag": "G", "outbounds": ["direct", "dead"]},
+                        {"type": "direct", "tag": "direct"},
+                        {"type": "socks", "tag": "dead", "server": "127.0.0.1", "server_port": 1},
+                    ],
+                })
+                .to_string(),
+            };
+            let cfg = d.path().join("c.conf");
+            std::fs::write(&cfg, text).unwrap();
+            let log = d.path().join("k.log");
+            let mut k = Kernel::spawn(flavor, &bin, d.path(), &cfg, &params, &log).unwrap();
+            let delays = k.api.group_delay("G", &url, 2000).unwrap();
+            assert!(delays.contains_key(direct), "{delays:?}");
+            assert!(!delays.contains_key("dead"), "{delays:?}");
+            let line = k.api.traffic().unwrap().lines().next().unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(v["up"].is_u64() && v["down"].is_u64(), "{line}");
+            k.stop();
         }
     }
 
