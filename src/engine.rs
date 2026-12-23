@@ -3,6 +3,7 @@
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 use crate::config::{self, RunParams};
 use crate::kernel::{self, Flavor, Kernel};
+use crate::mask;
 use crate::relay::RelayParams;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private};
@@ -104,6 +105,25 @@ pub struct Status {
     pub theme: String,
     pub lang: String,
     pub test_url: String,
+}
+
+/// 给窗口看的当前配置，口令已遮盖
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ConfigView {
+    /// 主内核："mihomo" | "sing-box"
+    pub kernel: String,
+    pub main: String,
+    /// 兼容模式下的 sing-box 中转配置
+    pub relay: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct KernelInfo {
+    pub name: String,
+    /// 空 = 找不到或问不出版本
+    pub version: String,
+    /// 找不到内核时是原因
+    pub path: String,
 }
 
 struct Inner {
@@ -281,28 +301,77 @@ impl Engine {
         self.bin.as_deref().map_err(|e| e.clone())
     }
 
+    /// 内核版本，只问一次；空 = 找不到或问不出
+    fn kernel_version(&self, f: Flavor) -> String {
+        let (cell, bin) = match f {
+            Flavor::Mihomo => (&self.version, &self.bin),
+            Flavor::SingBox => (&self.singbox_version, &self.singbox),
+        };
+        cell.get_or_init(|| {
+            bin.as_ref()
+                .ok()
+                .and_then(|b| kernel::version(f, b).ok())
+                .unwrap_or_default()
+        })
+        .clone()
+    }
+
     fn ua(&self, sub: &SubMeta) -> String {
         if let Some(ua) = &sub.ua {
             return ua.clone();
         }
-        let version = |cell: &OnceLock<String>, f: Flavor, bin: &Result<PathBuf, String>| {
-            cell.get_or_init(|| {
-                bin.as_ref()
-                    .ok()
-                    .and_then(|b| kernel::version(f, b).ok())
-                    .unwrap_or_else(|| "0.0.0".into())
-            })
-            .clone()
+        let version = |f| {
+            let v = self.kernel_version(f);
+            if v.is_empty() { "0.0.0".into() } else { v }
         };
         match sub.kind.as_str() {
             "cantabox" => subscription::cantabox_ua(),
-            "singbox" => subscription::singbox_ua(&version(
-                &self.singbox_version,
-                Flavor::SingBox,
-                &self.singbox,
-            )),
-            _ => subscription::default_ua(&version(&self.version, Flavor::Mihomo, &self.bin)),
+            "singbox" => subscription::singbox_ua(&version(Flavor::SingBox)),
+            _ => subscription::default_ua(&version(Flavor::Mihomo)),
         }
+    }
+
+    pub fn about(&self) -> Vec<KernelInfo> {
+        [
+            ("mihomo", Flavor::Mihomo, &self.bin),
+            ("sing-box", Flavor::SingBox, &self.singbox),
+        ]
+        .into_iter()
+        .map(|(name, f, bin)| KernelInfo {
+            name: name.into(),
+            version: self.kernel_version(f),
+            path: match bin {
+                Ok(p) => p.display().to_string(),
+                Err(e) => e.clone(),
+            },
+        })
+        .collect()
+    }
+
+    /// 当前在用的配置（可用配置文件），口令遮盖后给窗口
+    pub fn config(&self) -> Result<ConfigView, String> {
+        // 持锁读：读的过程中不能换配置
+        let mut g = self.g();
+        Self::running(&mut g);
+        let flavor = g.kernel.as_ref().ok_or("内核未运行")?.flavor;
+        let read =
+            |p: PathBuf| std::fs::read_to_string(p).map_err(|e| format!("读取配置失败：{e}"));
+        let sdir = self.store.singbox_dir();
+        Ok(match flavor {
+            Flavor::Mihomo => ConfigView {
+                kernel: "mihomo".into(),
+                main: mask::mihomo(&read(self.store.mihomo_dir().join("good.yaml"))?)?,
+                relay: match g.relay {
+                    Some(_) => Some(mask::singbox(&read(sdir.join("good.json"))?)?),
+                    None => None,
+                },
+            },
+            Flavor::SingBox => ConfigView {
+                kernel: "sing-box".into(),
+                main: mask::singbox(&read(sdir.join(SB_GOOD))?)?,
+                relay: None,
+            },
+        })
     }
 
     fn find_sub(&self, id: &str) -> Option<SubMeta> {
@@ -1878,6 +1947,56 @@ mod tests {
         assert_eq!(t.store.load_settings().mixed_port, new);
         assert!(listening(new));
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
+    }
+
+    /// 给窗口看的配置里不能有任何口令：节点的、中转的、控制接口的
+    #[test]
+    fn config_view_hides_secrets() {
+        let Some(t) = t2() else { return };
+        assert!(t.eng.config().unwrap_err().contains("未运行"));
+        let (url, _) = serve(&SUPERSET.replace("password: p", "password: NODEPASS"));
+        t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let (_, pw) = relay_creds(&t);
+        let st = t.eng.status();
+        let relay_secret = st.relay.clone().unwrap().1;
+        let v = t.eng.config().unwrap();
+        assert_eq!(v.kernel, "mihomo");
+        let relay = v.relay.expect("兼容模式应带中转配置");
+        for text in [&v.main, &relay] {
+            for secret in ["NODEPASS", &pw, &st.secret, &relay_secret] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+        assert!(v.main.contains("PROXY") && relay.contains("naive"));
+
+        let about = t.eng.about();
+        assert_eq!(
+            about.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+            ["mihomo", "sing-box"]
+        );
+        assert!(
+            about
+                .iter()
+                .all(|k| !k.version.is_empty() && Path::new(&k.path).is_file())
+        );
+    }
+
+    #[test]
+    fn about_reports_a_missing_kernel() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        let eng = engine_with_sb(
+            &store,
+            Path::new("/nonexistent/mihomo"),
+            Err("找不到 sing-box".into()),
+            &Default::default(),
+        );
+        let about = eng.about();
+        assert_eq!(
+            (about[0].version.as_str(), about[1].version.as_str()),
+            ("", "")
+        );
+        assert_eq!(about[1].path, "找不到 sing-box");
     }
 
     #[test]

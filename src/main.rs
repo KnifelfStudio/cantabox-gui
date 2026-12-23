@@ -6,6 +6,7 @@ mod guard;
 mod harden;
 mod ipc;
 mod kernel;
+mod mask;
 mod platform;
 mod relay;
 mod service;
