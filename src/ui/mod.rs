@@ -3,9 +3,10 @@ mod model;
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
+use crate::service::ServiceState;
 use model::{
-    Delay, KINDS, delay_from_history, format_usage, kind_label, node_detail, proxy_groups,
-    relative_time, used_ratio,
+    Delay, KINDS, banner, current_node, delay_from_history, format_usage, headline, kind_label,
+    node_detail, proxy_groups, relative_time, used_ratio,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -40,9 +41,36 @@ struct State {
     /// 当前订阅，换了就清掉上一份的测速结果和选中组
     active: Option<String>,
     api: Option<Api>,
+    mode: String,
+    /// TUN 服务的状态：决定开 TUN 时提示“等授权”还是“正在切换”
+    service: Option<ServiceState>,
 }
 
-/// 代理页整个按 `State` 重算一遍（测速结果回来、换组、定时刷新都走这里）
+impl State {
+    /// 这次测过的用测的结果，没测过的看内核历史
+    fn delay_of(&self, name: &str, proxy: &Value) -> Delay {
+        let tested = self.delays.get(name).copied();
+        tested.unwrap_or_else(|| delay_from_history(proxy))
+    }
+}
+
+/// 首页的当前节点和代理页整个按 `State` 重算一遍（测速结果回来、换组、定时刷新都走这里）
+fn render(b: &crate::Bridge<'_>, s: &mut State) {
+    render_proxies(b, s);
+    let (group, node) = current_node(&s.proxies, &s.mode).unwrap_or((String::new(), "—".into()));
+    // 直连模式没有组，也就没有延迟可说
+    let (delay, level) = if group.is_empty() {
+        Default::default()
+    } else {
+        let proxy = &s.proxies["proxies"][node.as_str()];
+        node_detail(proxy, s.delay_of(&node, proxy))
+    };
+    b.set_current_group(group.into());
+    b.set_current_node(node.into());
+    b.set_current_delay(delay.into());
+    b.set_current_level(level);
+}
+
 fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
     let groups = proxy_groups(&s.proxies);
     if !groups.iter().any(|g| g.name == s.group) {
@@ -54,9 +82,7 @@ fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
             .iter()
             .map(|name| {
                 let proxy = &s.proxies["proxies"][name.as_str()];
-                let delay = s.delays.get(name).copied();
-                let (detail, level) =
-                    node_detail(proxy, delay.unwrap_or_else(|| delay_from_history(proxy)));
+                let (detail, level) = node_detail(proxy, s.delay_of(name, proxy));
                 crate::Node {
                     name: name.as_str().into(),
                     detail: detail.into(),
@@ -99,7 +125,7 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
             .into_iter()
             .find(|g| g.name == s.group)?;
         s.testing = true;
-        render_proxies(&ui.global::<crate::Bridge>(), s);
+        render(&ui.global::<crate::Bridge>(), s);
         Some((api, g, s.active.clone()))
     });
     let Some((api, group, active)) = job else {
@@ -124,7 +150,7 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
                     Ok(_) => {}
                     Err(e) => b.set_message(format!("测速失败：{e}").into()),
                 }
-                render_proxies(&b, s);
+                render(&b, s);
             });
         });
     });
@@ -171,24 +197,6 @@ struct Snapshot {
     proxies: Value,
 }
 
-fn status_text(st: &crate::engine::Status) -> String {
-    match (st.running, &st.error) {
-        (true, _) => {
-            let compat = st
-                .compat
-                .as_ref()
-                .map_or(String::new(), |c| format!(" · 兼容模式（{c}）"));
-            // 内核在跑但上一次应用失败（如后台重启中转失败）：别让界面看起来一切正常
-            let err = st.error.as_ref().map_or(String::new(), |e| {
-                format!(" · 上次应用失败：{}", e.lines().next().unwrap_or(""))
-            });
-            format!("内核运行中 · 混合端口 {}{compat}{err}", st.mixed_port)
-        }
-        (false, Some(e)) => format!("内核未运行：{e}"),
-        (false, None) => "内核未运行".into(),
-    }
-}
-
 fn load(l: &Link) -> Result<Snapshot, String> {
     let Resp::Status(status) = l.call(Req::Status)? else {
         return Err("托盘返回了意外的内容".into());
@@ -224,27 +232,71 @@ fn load(l: &Link) -> Result<Snapshot, String> {
 
 fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let b = w.global::<crate::Bridge>();
-    let v = match v {
-        Ok(v) => v,
-        Err(e) => {
-            b.set_running(false);
-            b.set_status(e.into());
-            return;
-        }
+    let st = v.as_ref().map(|v| &v.status).map_err(String::as_str);
+    let (title, detail, retry) = banner(st).unwrap_or_default();
+    b.set_banner_title(title.into());
+    b.set_banner_detail(detail.into());
+    b.set_banner_retry(retry);
+    // 连不上托盘：别的内容保持上次的样子
+    let Ok(v) = v else {
+        b.set_running(false);
+        return;
     };
-    b.set_running(v.status.running);
-    b.set_compat(v.status.compat.clone().unwrap_or_default().into());
-    b.set_status(status_text(&v.status).into());
+    let st = v.status;
+    b.set_loaded(true);
+    b.set_running(st.running);
+    b.set_compat(st.compat.clone().unwrap_or_default().into());
+    b.set_mode(st.mode.as_str().into());
+    b.set_mode_switch(st.mode_switch);
+    b.set_system_proxy(st.system_proxy);
+    b.set_mixed_port(st.mixed_port.into());
+    b.set_tun(st.tun);
+    b.set_active_sub(
+        v.subs
+            .iter()
+            .find(|r| r.active)
+            .cloned()
+            .unwrap_or_default(),
+    );
     STATE.with_borrow_mut(|s| {
-        if s.active != v.status.active {
-            s.active = v.status.active.clone();
+        if s.active != st.active {
+            s.active = st.active.clone();
             s.delays.clear();
             s.group.clear();
         }
-        s.api = api_of(&v.status);
+        s.api = api_of(&st);
+        s.mode = st.mode;
+        s.service = Some(st.service);
         s.proxies = v.proxies;
         sync(&s.subs, v.subs);
-        render_proxies(&b, s);
+        render(&b, s);
+    });
+}
+
+/// 开关 TUN 单独处理：可能一直停在系统授权框上，期间开关要禁用，定时刷新不能把提示清掉
+fn set_tun(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let ready = STATE.with_borrow(|s| s.service == Some(ServiceState::Ready));
+    let pending = if on && !ready {
+        "等待管理员授权…"
+    } else {
+        "正在切换…"
+    };
+    ui.global::<crate::Bridge>().set_tun_pending(pending.into());
+    let (w, l) = (w.clone(), l.clone());
+    std::thread::spawn(move || {
+        let msg = match l.call(Req::SetTun(on)) {
+            Ok(Resp::Err(e)) | Err(e) => headline(&e),
+            Ok(_) if on => "已开启 TUN".into(),
+            Ok(_) => "已关闭 TUN".into(),
+        };
+        let ui = w.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<crate::Bridge>().set_tun_pending("".into());
+            }
+        });
+        reload(&w, &l, Some(msg));
     });
 }
 
@@ -267,7 +319,7 @@ fn act(w: &slint::Weak<crate::MainWindow>, l: &Link, req: Req, ok: &'static str)
     let (w, l) = (w.clone(), l.clone());
     std::thread::spawn(move || {
         let msg = match l.call(req) {
-            Ok(Resp::Err(e)) | Err(e) => e,
+            Ok(Resp::Err(e)) | Err(e) => headline(&e),
             Ok(_) => ok.to_string(),
         };
         reload(&w, &l, Some(msg));
@@ -324,6 +376,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "已切换订阅"
     );
     hook!(on_remove_sub, |id| Req::RemoveSub(id.to_string()), "已删除");
+    hook!(on_set_mode, |m| Req::SetMode(m.to_string()), "已切换模式");
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        bridge.on_set_system_proxy(move |on| {
+            let ok = if on {
+                "已开启系统代理"
+            } else {
+                "已关闭系统代理"
+            };
+            act(&wk, &l, Req::SetSystemProxy(on), ok);
+        });
+    }
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        bridge.on_set_tun(move |on| set_tun(&wk, &l, on));
+    }
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        bridge.on_retry(move || {
+            // 重新应用当前订阅
+            if let Some(id) = STATE.with_borrow(|s| s.active.clone()) {
+                act(&wk, &l, Req::Activate(id), "已重试");
+            }
+        });
+    }
     {
         let wk = wk.clone();
         bridge.on_pick_group(move |name| {
@@ -375,31 +452,5 @@ mod tests {
             sync(&m, new.clone());
             assert_eq!(m.iter().collect::<Vec<_>>(), new);
         }
-    }
-
-    #[test]
-    fn status_text_shows_compat() {
-        let mut st = crate::engine::Status {
-            running: true,
-            error: None,
-            controller: String::new(),
-            secret: String::new(),
-            mode: "rule".into(),
-            system_proxy: false,
-            active: None,
-            mixed_port: 7890,
-            compat: Some("naive ×1".into()),
-            mode_switch: true,
-            tun: false,
-            service: crate::service::ServiceState::NotInstalled,
-        };
-        assert!(status_text(&st).contains("兼容模式（naive ×1）"));
-        st.compat = None;
-        assert!(!status_text(&st).contains("兼容模式"));
-        st.error = Some("sing-box 启动失败".into());
-        assert!(
-            status_text(&st).contains("上次应用失败：sing-box 启动失败"),
-            "内核在跑时后台出的错也要看得到"
-        );
     }
 }

@@ -23,10 +23,28 @@ export struct NodeRow { left: Node, right: Node }
 
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
 export global Bridge {
+    /// 至少成功取过一次状态（之前不显示空状态，免得一闪而过）
+    in property <bool> loaded;
     in property <bool> running;
     in property <string> compat;
     in property <string> message;
-    in property <string> status;
+    /// 空 = 不显示横幅
+    in property <string> banner-title;
+    in property <string> banner-detail;
+    in property <bool> banner-retry;
+    in property <string> mode;
+    in property <bool> mode-switch: true;
+    in property <bool> system-proxy;
+    in property <int> mixed-port;
+    in property <bool> tun;
+    /// 非空时 TUN 开关禁用并显示它
+    in property <string> tun-pending;
+    in property <string> current-group;
+    in property <string> current-node;
+    in property <string> current-delay;
+    in property <int> current-level;
+    /// name 空 = 没有当前订阅
+    in property <SubRow> active-sub;
     in property <[SubRow]> subs;
     in property <[GroupRow]> groups;
     /// 代理页选中的组
@@ -34,6 +52,10 @@ export global Bridge {
     in property <bool> group-manual;
     in property <[NodeRow]> nodes;
     in property <bool> testing;
+    callback retry();
+    callback set-mode(string);
+    callback set-system-proxy(bool);
+    callback set-tun(bool);
     callback add-sub(string, string, string);
     callback update-sub(string);
     callback activate-sub(string);

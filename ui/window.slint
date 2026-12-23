@@ -4,6 +4,7 @@ import { NavItem, Label, Muted } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 import { SubsPage } from "subs.slint";
 import { ProxiesPage } from "proxies.slint";
+import { HomePage } from "home.slint";
 
 export component MainWindow inherits Window {
     title: "CantaBox";
@@ -84,9 +85,10 @@ export component MainWindow inherits Window {
         VerticalLayout {
             padding: 20px;
             spacing: 12px;
-            if root.page == 0: VerticalLayout {
-                alignment: start;
-                Label { text: Bridge.status; wrap: word-wrap; }
+            if root.page == 0: HomePage {
+                vertical-stretch: 1;
+                open-proxies => { root.page = 1; }
+                open-subs => { root.page = 2; }
             }
             if root.page == 1: ProxiesPage { vertical-stretch: 1; }
             if root.page == 2: SubsPage { vertical-stretch: 1; }

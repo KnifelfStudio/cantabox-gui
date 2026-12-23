@@ -1,4 +1,5 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
+use crate::engine::Status;
 use serde_json::Value;
 
 fn gb(n: u64) -> String {
@@ -76,6 +77,64 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
         .collect();
     out.extend(group("GLOBAL").filter(|g| g.manual));
     out
+}
+
+/// (组名, 节点名)。规则模式取第一个手动组，全局模式走 GLOBAL，沿 `now` 走到叶子（限 16 层防环）
+pub fn current_node(v: &Value, mode: &str) -> Option<(String, String)> {
+    let start = match mode {
+        "direct" => return Some((String::new(), "直连".into())),
+        "global" => v["proxies"].get("GLOBAL").map(|_| "GLOBAL".to_string())?,
+        _ => {
+            proxy_groups(v)
+                .into_iter()
+                .find(|g| g.manual && g.name != "GLOBAL")?
+                .name
+        }
+    };
+    let mut cur = start.clone();
+    for _ in 0..16 {
+        match v["proxies"][cur.as_str()]["now"].as_str() {
+            Some(n) if !n.is_empty() => cur = n.into(),
+            _ => break,
+        }
+    }
+    Some((start, cur))
+}
+
+/// 错误压成一行。内核自检失败给的是末尾几行日志，原因在 error/fatal 那行，第一行常是启动提示
+pub fn headline(error: &str) -> String {
+    let first = error.lines().next().unwrap_or("");
+    let Some(cause) = error
+        .lines()
+        .find(|l| l.contains("level=error") || l.contains("level=fatal") || l.contains("FATAL["))
+    else {
+        return first.into();
+    };
+    // mihomo: msg="…"；sing-box: FATAL[0000] …
+    let msg = cause
+        .split_once("msg=\"")
+        .map(|(_, m)| m.trim_end_matches('"'))
+        .or_else(|| cause.split_once("] ").map(|(_, m)| m))
+        .unwrap_or(cause);
+    match first.split_once('：') {
+        Some((what, _)) => format!("{what}：{msg}"),
+        None => msg.into(),
+    }
+}
+
+/// 横幅：(标题, 详情, 能否重试)
+pub fn banner(st: Result<&Status, &str>) -> Option<(&'static str, String, bool)> {
+    let st = match st {
+        Err(e) => return Some(("连不上托盘", e.into(), false)),
+        Ok(st) => st,
+    };
+    let e = st.error.as_ref()?;
+    let title = if st.running {
+        "上次应用失败"
+    } else {
+        "内核未运行"
+    };
+    Some((title, headline(e), st.active.is_some()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -215,6 +274,89 @@ mod tests {
             let (text, level) = node_detail(&v(json), delay);
             assert_eq!((text.as_str(), level), want, "{json} {delay:?}");
         }
+    }
+
+    #[test]
+    fn current_node_follows_now() {
+        let m = v(r#"{"proxies":{
+          "P":{"type":"Selector","now":"自动","all":["自动"]},
+          "自动":{"type":"URLTest","now":"hk","all":["hk"]},
+          "hk":{"type":"Socks5"},
+          "GLOBAL":{"type":"Selector","now":"hk","all":["P","自动","hk"]}}}"#);
+        let c = |mode| current_node(&m, mode).map(|(g, n)| format!("{g}/{n}"));
+        assert_eq!(c("rule"), Some("P/hk".into()));
+        assert_eq!(c("global"), Some("GLOBAL/hk".into()));
+        assert_eq!(c("direct"), Some("/直连".into()));
+        assert_eq!(current_node(&Value::Null, "rule"), None);
+        assert_eq!(current_node(&Value::Null, "global"), None);
+        // 组指向自己也要能结束
+        let ring = v(
+            r#"{"proxies":{"环":{"type":"Selector","now":"环","all":["环"]},
+          "GLOBAL":{"type":"Selector","now":"环","all":["环"]}}}"#,
+        );
+        assert_eq!(
+            current_node(&ring, "rule"),
+            Some(("环".into(), "环".into()))
+        );
+    }
+
+    fn status(running: bool, error: Option<&str>, active: Option<&str>) -> Status {
+        Status {
+            running,
+            error: error.map(Into::into),
+            controller: String::new(),
+            secret: String::new(),
+            mode: "rule".into(),
+            system_proxy: false,
+            active: active.map(Into::into),
+            mixed_port: 7890,
+            compat: None,
+            mode_switch: true,
+            tun: false,
+            service: crate::service::ServiceState::NotInstalled,
+        }
+    }
+
+    /// 内核自检的错误是几行日志，横幅只有一行，要挑出说明原因的那行
+    #[test]
+    fn headline_picks_the_cause() {
+        for (error, want) in [
+            (
+                "mihomo 配置自检失败：time=\"T\" level=info msg=\"Start initial configuration in progress\"\n\
+                 time=\"T\" level=error msg=\"proxy group[2]: 坏组: '不存在的节点' not found\"\n\
+                 configuration file /x/demo.yaml test failed",
+                "mihomo 配置自检失败：proxy group[2]: 坏组: '不存在的节点' not found",
+            ),
+            (
+                "sing-box 配置自检失败：FATAL[0000] dependency[nope] not found for outbound[P]",
+                "sing-box 配置自检失败：dependency[nope] not found for outbound[P]",
+            ),
+            // 认不出的格式照旧取第一行
+            ("端口 7890 被占用\n第二行", "端口 7890 被占用"),
+            ("", ""),
+        ] {
+            assert_eq!(headline(error), want, "{error}");
+        }
+    }
+
+    #[test]
+    fn banner_cases() {
+        assert_eq!(
+            banner(Err("连接被拒")),
+            Some(("连不上托盘", "连接被拒".into(), false))
+        );
+        assert_eq!(banner(Ok(&status(true, None, Some("a")))), None);
+        assert_eq!(banner(Ok(&status(false, None, None))), None);
+        assert_eq!(
+            banner(Ok(&status(false, Some("自检失败\n第二行"), Some("a")))),
+            Some(("内核未运行", "自检失败".into(), true))
+        );
+        // 内核在跑但上一次应用失败（如中转起不来）：不能看起来一切正常
+        assert_eq!(
+            banner(Ok(&status(true, Some("sing-box 启动失败"), Some("a")))),
+            Some(("上次应用失败", "sing-box 启动失败".into(), true))
+        );
+        assert!(!banner(Ok(&status(false, Some("x"), None))).unwrap().2);
     }
 
     #[test]

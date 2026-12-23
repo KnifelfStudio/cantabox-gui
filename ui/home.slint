@@ -1,0 +1,213 @@
+import { Theme } from "theme.slint";
+import { AppButton, Card, Icon, Label, Muted, Pressable, Switch } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 分段控件的一段
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    callback picked();
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.current;
+    accessible-action-default => { root.picked(); }
+    forward-focus: press;
+
+    press := Pressable {
+        activated => { root.picked(); }
+        border-radius: 7px;
+        background: root.current ? Theme.raised : transparent;
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            Text {
+                accessible-role: none;
+                text: root.text;
+                color: root.current || press.hovered ? Theme.fg : Theme.muted;
+                font-weight: root.current ? 700 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component SwitchRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> note;
+    /// 正在等结果：说明文字换颜色
+    in property <bool> busy;
+    in property <bool> checked;
+    callback toggled(bool);
+    padding-left: 20px;
+    padding-right: 20px;
+    spacing: 12px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Label { text: root.title; font-weight: 700; }
+        Muted { text: root.note; color: root.busy ? Theme.primary : Theme.muted; overflow: elide; }
+    }
+    VerticalLayout {
+        alignment: center;
+        Switch {
+            label: root.title;
+            checked: root.checked;
+            enabled: !root.busy;
+            toggled(on) => { root.toggled(on); }
+        }
+    }
+}
+
+export component HomePage inherits VerticalLayout {
+    callback open-proxies();
+    callback open-subs();
+    property <bool> empty: Bridge.loaded && Bridge.subs.length == 0;
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        height: 36px;
+        vertical-stretch: 0;
+        Label { text: @tr("首页"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        if Bridge.loaded && Bridge.mode-switch: VerticalLayout {
+            alignment: center;
+            Card {
+                border-radius: 10px;
+                height: 32px;
+                HorizontalLayout {
+                    padding: 3px;
+                    spacing: 2px;
+                    Segment { text: @tr("规则"); current: Bridge.mode == "rule"; picked => { Bridge.set-mode("rule"); } }
+                    Segment { text: @tr("全局"); current: Bridge.mode == "global"; picked => { Bridge.set-mode("global"); } }
+                    Segment { text: @tr("直连"); current: Bridge.mode == "direct"; picked => { Bridge.set-mode("direct"); } }
+                }
+            }
+        }
+    }
+
+    if Bridge.banner-title != "": Card {
+        border-color: Theme.bad;
+        vertical-stretch: 0;
+        accessible-role: banner;
+        accessible-label: Bridge.banner-title + " " + Bridge.banner-detail;
+        HorizontalLayout {
+            padding: 14px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                Icon { commands: "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5M12 8V13M12 16V16.1"; tint: Theme.bad; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Label { accessible-role: none; text: Bridge.banner-title; font-weight: 700; }
+                Muted { accessible-role: none; text: Bridge.banner-detail; overflow: elide; }
+            }
+            if Bridge.banner-retry: VerticalLayout {
+                alignment: center;
+                AppButton { text: @tr("重试"); clicked => { Bridge.retry(); } }
+            }
+        }
+    }
+
+    if root.empty: Card {
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: 24px;
+            spacing: 8px;
+            Label { text: @tr("还没有订阅"); font-size: 20px; font-weight: 700; }
+            Muted { text: @tr("添加一个订阅地址或本地配置文件，内核随即启动。"); font-size: 13px; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: start;
+                padding-top: 4px;
+                AppButton { text: @tr("添加订阅"); primary: true; height: 32px; clicked => { root.open-subs(); } }
+            }
+        }
+    }
+
+    if !root.empty: Card {
+        vertical-stretch: 0;
+        height: 120px;
+        HorizontalLayout {
+            VerticalLayout {
+                padding: 16px;
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 6px;
+                alignment: center;
+                horizontal-stretch: 3;
+                preferred-width: 300px;
+                Muted { text: Bridge.current-group == "" ? @tr("当前节点") : @tr("当前节点 · {}", Bridge.current-group); overflow: elide; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Label { text: Bridge.current-node; font-size: 24px; font-weight: 700; overflow: elide; max-width: 240px; }
+                    // 小字号贴底时基线偏低，垫 3px 对齐节点名
+                    VerticalLayout {
+                        alignment: end;
+                        padding-bottom: 3px;
+                        Text { text: Bridge.current-delay; color: Theme.level(Bridge.current-level); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    AppButton { text: @tr("切换节点"); height: 26px; clicked => { root.open-proxies(); } }
+                }
+            }
+            Rectangle { width: 1px; background: Theme.line; }
+            VerticalLayout {
+                horizontal-stretch: 2;
+                preferred-width: 220px;
+                SwitchRow {
+                    vertical-stretch: 1;
+                    title: @tr("系统代理");
+                    note: "127.0.0.1:" + Bridge.mixed-port;
+                    checked: Bridge.system-proxy;
+                    toggled(on) => { Bridge.set-system-proxy(on); }
+                }
+                Rectangle { height: 1px; background: Theme.line; }
+                SwitchRow {
+                    vertical-stretch: 1;
+                    title: @tr("TUN 模式");
+                    note: Bridge.tun-pending != "" ? Bridge.tun-pending : @tr("接管全部流量");
+                    busy: Bridge.tun-pending != "";
+                    checked: Bridge.tun;
+                    toggled(on) => { Bridge.set-tun(on); }
+                }
+            }
+        }
+    }
+
+    Rectangle { vertical-stretch: 1; }
+
+    if !root.empty && Bridge.active-sub.name != "": Card {
+        vertical-stretch: 0;
+        HorizontalLayout {
+            padding: 10px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 16px;
+            Label { text: Bridge.active-sub.name; font-weight: 700; vertical-alignment: center; overflow: elide; max-width: 180px; }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                if Bridge.active-sub.ratio >= 0: Rectangle {
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.raised;
+                    Rectangle { x: 0; width: parent.width * Bridge.active-sub.ratio; border-radius: 2px; background: Theme.primary; }
+                }
+            }
+            Muted { text: Bridge.active-sub.usage; vertical-alignment: center; }
+            AppButton {
+                text: @tr("更新");
+                label: @tr("更新 {}", Bridge.active-sub.name);
+                clicked => { Bridge.update-sub(Bridge.active-sub.id); }
+            }
+        }
+    }
+}
