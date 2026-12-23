@@ -37,7 +37,7 @@ fn is_local(url: &str) -> bool {
 
 pub fn host_of(url: &str) -> String {
     if is_local(url) {
-        return "本地文件".into();
+        return tr!("本地文件", "Local file").into();
     }
     let rest = url
         .strip_prefix("https://")
@@ -90,8 +90,12 @@ pub fn fetch(url: &str, ua: &str, proxy_port: Option<u16>) -> Result<Fetched, St
         let name = std::path::Path::new(url)
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let body =
-            std::fs::read_to_string(url).map_err(|e| format!("读取本地文件 {name} 失败：{e}"))?;
+        let body = std::fs::read_to_string(url).map_err(|e| {
+            trf!(
+                "读取本地文件 {name} 失败：{e}",
+                "Cannot read local file {name}: {e}"
+            )
+        })?;
         return Ok(Fetched {
             body,
             title: None,
@@ -105,9 +109,13 @@ pub fn fetch(url: &str, ua: &str, proxy_port: Option<u16>) -> Result<Fetched, St
     let resp = match get(url, ua, None) {
         Ok(r) => r,
         Err(e) => match proxy_port {
-            Some(p) => get(url, ua, Some(p))
-                .map_err(|e2| format!("拉取 {host} 失败：{e}；经代理重试也失败：{e2}"))?,
-            None => return Err(format!("拉取 {host} 失败：{e}")),
+            Some(p) => get(url, ua, Some(p)).map_err(|e2| {
+                trf!(
+                    "拉取 {host} 失败：{e}；经代理重试也失败：{e2}",
+                    "Cannot fetch {host}: {e}; retrying through the proxy failed too: {e2}"
+                )
+            })?,
+            None => return Err(trf!("拉取 {host} 失败：{e}", "Cannot fetch {host}: {e}")),
         },
     };
     let h = |n: &str| {
@@ -124,10 +132,12 @@ pub fn fetch(url: &str, ua: &str, proxy_port: Option<u16>) -> Result<Fetched, St
         h("profile-title").as_deref(),
     );
     let interval_h = h("profile-update-interval").and_then(|v| v.trim().parse().ok());
-    let body = resp
-        .into_body()
-        .read_to_string()
-        .map_err(|e| format!("读取 {host} 的响应失败：{e}"))?;
+    let body = resp.into_body().read_to_string().map_err(|e| {
+        trf!(
+            "读取 {host} 的响应失败：{e}",
+            "Cannot read the response from {host}: {e}"
+        )
+    })?;
     Ok(Fetched {
         body,
         title,
@@ -229,7 +239,11 @@ pub fn parse_title(
 pub fn check_clash(body: &str) -> Result<(), String> {
     let v = check_common(body)?;
     if has_naive(&v) {
-        return Err("含 naive 节点，mihomo 不支持，请改用 CantaBox 类型".into());
+        return Err(tr!(
+            "含 naive 节点，mihomo 不支持，请改用 CantaBox 类型",
+            "Contains naive nodes, which mihomo does not support; use the CantaBox type"
+        )
+        .into());
     }
     Ok(())
 }
@@ -239,16 +253,33 @@ pub fn check_singbox(body: &str) -> Result<(), String> {
     let t = body.trim();
     if !t.starts_with('{') {
         return Err(match check_common(t) {
-            Ok(_) => "返回的是 Clash 配置，请改用 mihomo 或 CantaBox 类型".into(),
-            Err(e) if e.contains("链接列表") || e.contains("网页") => e,
-            Err(_) => "不是 sing-box 配置（应为 JSON）".into(),
+            Ok(_) => tr!(
+                "返回的是 Clash 配置，请改用 mihomo 或 CantaBox 类型",
+                "This is a Clash config; use the mihomo or CantaBox type"
+            )
+            .into(),
+            // 网页和链接列表的提示对 sing-box 同样有用，原样给出
+            Err(e) if t.starts_with('<') || is_link_list(t) => e,
+            Err(_) => tr!(
+                "不是 sing-box 配置（应为 JSON）",
+                "Not a sing-box config (JSON expected)"
+            )
+            .into(),
         });
     }
     // ponytail: sing-box 允许 JSON 里写注释，这里不允许；有订阅这么写再换解析器
-    let v: serde_json::Value =
-        serde_json::from_str(t).map_err(|e| format!("不是 sing-box 配置（JSON 解析失败：{e}）"))?;
+    let v: serde_json::Value = serde_json::from_str(t).map_err(|e| {
+        trf!(
+            "不是 sing-box 配置（JSON 解析失败：{e}）",
+            "Not a sing-box config (JSON error: {e})"
+        )
+    })?;
     if !v["outbounds"].is_array() {
-        return Err("不是 sing-box 配置（没有 outbounds）".into());
+        return Err(tr!(
+            "不是 sing-box 配置（没有 outbounds）",
+            "Not a sing-box config (no outbounds)"
+        )
+        .into());
     }
     Ok(())
 }
@@ -264,10 +295,15 @@ pub fn check_version(v: &serde_yaml_ng::Value) -> Result<(), String> {
         None => Ok(()),
         Some(n) => match n.as_u64() {
             Some(n) if n <= SUPERSET_VERSION => Ok(()),
-            Some(n) => Err(format!(
-                "订阅格式版本 {n} 高于本客户端支持的 {SUPERSET_VERSION}，请升级客户端"
+            Some(n) => Err(trf!(
+                "订阅格式版本 {n} 高于本客户端支持的 {SUPERSET_VERSION}，请升级客户端",
+                "Subscription format version {n} is newer than the supported {SUPERSET_VERSION}; update the client"
             )),
-            None => Err("订阅里的 cantabox 键必须是整数版本号".into()),
+            None => Err(tr!(
+                "订阅里的 cantabox 键必须是整数版本号",
+                "The cantabox key in the subscription must be an integer version"
+            )
+            .into()),
         },
     }
 }
@@ -281,25 +317,49 @@ fn has_naive(v: &serde_yaml_ng::Value) -> bool {
         })
 }
 
+// ponytail: 只判断“像不像链接列表”，不解码使用
+fn is_link_list(t: &str) -> bool {
+    let compact: String = t.split_whitespace().collect();
+    compact.len() >= 8
+        && b64_decode(&compact).is_some_and(|b| String::from_utf8_lossy(&b).contains("://"))
+}
+
 fn check_common(body: &str) -> Result<serde_yaml_ng::Value, String> {
     let t = body.trim();
     if t.starts_with('{') || t.starts_with('[') {
-        return Err("返回的是 JSON（可能是 sing-box 格式），请换订阅类型".into());
+        return Err(tr!(
+            "返回的是 JSON（可能是 sing-box 格式），请换订阅类型",
+            "Got JSON (maybe sing-box format); change the subscription type"
+        )
+        .into());
     }
     if t.starts_with('<') {
-        return Err("返回了网页而不是订阅，请检查订阅地址".into());
+        return Err(tr!(
+            "返回了网页而不是订阅，请检查订阅地址",
+            "Got a web page instead of a subscription; check the address"
+        )
+        .into());
     }
-    // ponytail: 只判断“像不像链接列表”，不解码使用
-    let compact: String = t.split_whitespace().collect();
-    if compact.len() >= 8
-        && b64_decode(&compact).is_some_and(|b| String::from_utf8_lossy(&b).contains("://"))
-    {
-        return Err("返回的是链接列表（base64），请换订阅类型".into());
+    if is_link_list(t) {
+        return Err(tr!(
+            "返回的是链接列表（base64），请换订阅类型",
+            "Got a base64 link list; change the subscription type"
+        )
+        .into());
     }
-    let v: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(t).map_err(|_| "不是 Clash 配置（YAML 解析失败）".to_string())?;
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(t).map_err(|_| {
+        tr!(
+            "不是 Clash 配置（YAML 解析失败）",
+            "Not a Clash config (invalid YAML)"
+        )
+        .to_string()
+    })?;
     if v.get("proxies").is_none() && v.get("proxy-providers").is_none() {
-        return Err("不是 Clash 配置（没有 proxies）".into());
+        return Err(tr!(
+            "不是 Clash 配置（没有 proxies）",
+            "Not a Clash config (no proxies)"
+        )
+        .into());
     }
     Ok(v)
 }

@@ -38,12 +38,17 @@ impl ServiceCfg {
             socket: crate::platform::SERVICE_SOCKET.into(),
             install: Box::new(move || {
                 let a = crate::platform::InstallArgs {
-                    exe: std::env::current_exe().map_err(|e| format!("找不到本程序：{e}"))?,
+                    exe: std::env::current_exe().map_err(|e| {
+                        trf!("找不到本程序：{e}", "Cannot locate this program: {e}")
+                    })?,
                     mihomo: bin.clone()?,
                     // 安装脚本总是复制两个内核（sing-box 订阅与兼容模式都要它）
-                    singbox: singbox
-                        .clone()
-                        .map_err(|e| format!("安装 TUN 服务需要 sing-box：{e}"))?,
+                    singbox: singbox.clone().map_err(|e| {
+                        trf!(
+                            "安装 TUN 服务需要 sing-box：{e}",
+                            "Installing the TUN service needs sing-box: {e}"
+                        )
+                    })?,
                     user_mihomo_home: home.clone(),
                     owner: crate::platform::current_owner(&dir)?,
                 };
@@ -75,7 +80,11 @@ fn wait_ready(mut state: impl FnMut() -> ServiceState, timeout: Duration) -> Res
     let deadline = Instant::now() + timeout;
     while state() != ServiceState::Ready {
         if Instant::now() >= deadline {
-            return Err("TUN 服务已安装但没有应答，请稍后再试".into());
+            return Err(tr!(
+                "TUN 服务已安装但没有应答，请稍后再试",
+                "The TUN service is installed but not responding; try again shortly"
+            )
+            .into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -233,7 +242,7 @@ fn relay_summary(path: &Path) -> Option<String> {
             .iter()
             .map(|(l, c)| format!("{l} ×{c}"))
             .collect::<Vec<_>>()
-            .join("、"),
+            .join(tr!("、", ", ")),
     )
 }
 
@@ -267,7 +276,10 @@ fn check_kind(kind: &str) -> Result<(), String> {
     if ["mihomo", "singbox", "cantabox"].contains(&kind) {
         Ok(())
     } else {
-        Err(format!("未知订阅类型：{kind}"))
+        Err(trf!(
+            "未知订阅类型：{kind}",
+            "Unknown subscription type: {kind}"
+        ))
     }
 }
 
@@ -381,9 +393,15 @@ impl Engine {
         // 持锁读：读的过程中不能换配置
         let mut g = self.g();
         Self::running(&mut g);
-        let flavor = g.kernel.as_ref().ok_or("内核未运行")?.flavor;
-        let read =
-            |p: PathBuf| std::fs::read_to_string(p).map_err(|e| format!("读取配置失败：{e}"));
+        let flavor = g
+            .kernel
+            .as_ref()
+            .ok_or(tr!("内核未运行", "The core is not running"))?
+            .flavor;
+        let read = |p: PathBuf| {
+            std::fs::read_to_string(p)
+                .map_err(|e| trf!("读取配置失败：{e}", "Cannot read the config: {e}"))
+        };
         let sdir = self.store.singbox_dir();
         Ok(match flavor {
             Flavor::Mihomo => ConfigView {
@@ -437,7 +455,8 @@ impl Engine {
         p: &RunParams,
         log: &Path,
     ) -> Result<Kernel, String> {
-        let content = std::fs::read_to_string(cfg).map_err(|e| format!("读取配置失败：{e}"))?;
+        let content = std::fs::read_to_string(cfg)
+            .map_err(|e| trf!("读取配置失败：{e}", "Cannot read the config: {e}"))?;
         if config::wants_tun(f, &content) {
             Kernel::spawn_in_service(f, &self.svc.socket, &content, p)
         } else {
@@ -622,12 +641,17 @@ impl Engine {
 
     fn try_apply(&self, g: &mut Inner) -> Result<(), String> {
         let s = self.store.load_settings();
-        let id = s.active.clone().ok_or("没有激活的订阅")?;
-        let sub = self.find_sub(&id).ok_or("订阅不存在")?;
+        let id = s
+            .active
+            .clone()
+            .ok_or(tr!("没有激活的订阅", "No active subscription"))?;
+        let sub = self
+            .find_sub(&id)
+            .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let body = self
             .store
             .read_body(&id)
-            .map_err(|e| format!("读取订阅失败：{e}"))?;
+            .map_err(|e| trf!("读取订阅失败：{e}", "Cannot read the subscription: {e}"))?;
         if sub.kind == "singbox" {
             return self.apply_singbox(g, &s, &id, &body);
         }
@@ -668,7 +692,7 @@ impl Engine {
                     let b = config::build_cantabox(&body, &s, &params, rp)?;
                     Ok((b.mihomo, b.relay))
                 }
-                k => Err(format!("未知订阅类型：{k}")),
+                k => Err(trf!("未知订阅类型：{k}", "Unknown subscription type: {k}")),
             }
         };
         // 中转还活着：先按它现有的端口与密码生成，内容没变就继续用它（换掉会断长连接，如每天一次的自动更新）
@@ -692,21 +716,31 @@ impl Engine {
         }
         // 需要新的中转却没有 sing-box：在动任何东西之前报错，旧配置原样继续
         let sb_bin = match &relay {
-            Some(_) if !reuse => Some(
-                self.singbox
-                    .clone()
-                    .map_err(|e| format!("订阅含 naive/snell 节点，需要 sing-box：{e}"))?,
-            ),
+            Some(_) if !reuse => Some(self.singbox.clone().map_err(|e| {
+                trf!(
+                    "订阅含 naive/snell 节点，需要 sing-box：{e}",
+                    "The subscription has naive/snell nodes, which need sing-box: {e}"
+                )
+            })?),
             _ => None,
         };
-        std::fs::write(&cand, yaml).map_err(|e| format!("写候选配置失败：{e}"))?;
+        std::fs::write(&cand, yaml).map_err(|e| {
+            trf!(
+                "写候选配置失败：{e}",
+                "Cannot write the candidate config: {e}"
+            )
+        })?;
         kernel::check(Flavor::Mihomo, &bin, &home, &cand)?;
         // 先起新 sing-box，再重载/启动 mihomo，最后停旧的：中间不会有指向空端口的节点（设计 §4）
         let new_relay = match (&relay, &sb_bin) {
             (Some(r), Some(b)) => {
                 // 含服务器密码，0600
-                write_private(&scand, r.singbox_json.as_bytes())
-                    .map_err(|e| format!("写 sing-box 配置失败：{e}"))?;
+                write_private(&scand, r.singbox_json.as_bytes()).map_err(|e| {
+                    trf!(
+                        "写 sing-box 配置失败：{e}",
+                        "Cannot write the sing-box config: {e}"
+                    )
+                })?;
                 kernel::check(Flavor::SingBox, b, &sdir, &scand)?;
                 let _ = std::fs::write(&slog, "");
                 let p = RunParams {
@@ -764,12 +798,22 @@ impl Engine {
             stop(old);
         }
         g.relay_spare = None;
-        std::fs::rename(&cand, &good).map_err(|e| format!("保存可用配置失败：{e}"))?;
+        std::fs::rename(&cand, &good).map_err(|e| {
+            trf!(
+                "保存可用配置失败：{e}",
+                "Cannot save the working config: {e}"
+            )
+        })?;
         // 可用配置是一对：good.yaml 与 good.json，回退时要一起恢复
         let _ = std::fs::remove_file(sdir.join(SB_GOOD));
         if !reuse {
             if relay.is_some() {
-                std::fs::rename(&scand, &sgood).map_err(|e| format!("保存可用配置失败：{e}"))?;
+                std::fs::rename(&scand, &sgood).map_err(|e| {
+                    trf!(
+                        "保存可用配置失败：{e}",
+                        "Cannot save the working config: {e}"
+                    )
+                })?;
             } else {
                 let _ = std::fs::remove_file(&sgood);
             }
@@ -787,10 +831,12 @@ impl Engine {
         id: &str,
         body: &str,
     ) -> Result<(), String> {
-        let bin = self
-            .singbox
-            .clone()
-            .map_err(|e| format!("这个订阅需要 sing-box：{e}"))?;
+        let bin = self.singbox.clone().map_err(|e| {
+            trf!(
+                "这个订阅需要 sing-box：{e}",
+                "This subscription needs sing-box: {e}"
+            )
+        })?;
         let dir = self.store.singbox_dir();
         let running = Self::running(g) && Self::main_is(g, Flavor::SingBox) && Self::placed(g, s);
         let params = match (&g.params, running) {
@@ -812,7 +858,12 @@ impl Engine {
             return Ok(());
         }
         // 含服务器密码，0600
-        write_private(&cand, json.as_bytes()).map_err(|e| format!("写候选配置失败：{e}"))?;
+        write_private(&cand, json.as_bytes()).map_err(|e| {
+            trf!(
+                "写候选配置失败：{e}",
+                "Cannot write the candidate config: {e}"
+            )
+        })?;
         kernel::check(Flavor::SingBox, &bin, &dir, &cand)?;
         Self::stop_kernels(g);
         let _ = std::fs::write(&log, "");
@@ -821,7 +872,12 @@ impl Engine {
         // 下次启动时按孤儿经服务停掉
         g.kernel = Some(self.start_kernel(Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
         g.params = Some(params);
-        std::fs::rename(&cand, &good).map_err(|e| format!("保存可用配置失败：{e}"))?;
+        std::fs::rename(&cand, &good).map_err(|e| {
+            trf!(
+                "保存可用配置失败：{e}",
+                "Cannot save the working config: {e}"
+            )
+        })?;
         let _ = std::fs::remove_file(self.store.mihomo_dir().join("good.yaml"));
         let _ = std::fs::remove_file(dir.join("good.json"));
         self.after_start(g, s);
@@ -954,7 +1010,7 @@ impl Engine {
         (m.used, m.total, m.expire) = (f.used, f.total, f.expire);
         self.store
             .save_sub(&m, Some(&f.body))
-            .map_err(|e| format!("保存订阅失败：{e}"))?;
+            .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
         if self.store.load_settings().active.is_none() {
             self.activate(&m.id)?;
         }
@@ -975,14 +1031,22 @@ impl Engine {
     }
 
     fn try_update(&self, id: &str) -> Result<(), String> {
-        let old = self.find_sub(id).ok_or("订阅不存在")?;
+        let old = self
+            .find_sub(id)
+            .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let f = subscription::fetch(&old.url, &self.ua(&old), self.proxy_port())?;
         check_body(&old.kind, &f.body)?;
         let mut g = self.g();
         // 拉取期间可能被改过或删掉：以现在的为准
-        let cur = self.find_sub(id).ok_or("订阅不存在")?;
+        let cur = self
+            .find_sub(id)
+            .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         if (&cur.url, &cur.kind, &cur.ua) != (&old.url, &old.kind, &old.ua) {
-            return Err("订阅在更新期间被改过，请重新更新".into());
+            return Err(tr!(
+                "订阅在更新期间被改过，请重新更新",
+                "The subscription changed while updating; update it again"
+            )
+            .into());
         }
         let mut m = cur.clone();
         m.updated_at = now();
@@ -1007,7 +1071,7 @@ impl Engine {
         let old_body = self.store.read_body(&old.id).ok();
         self.store
             .save_sub(new, Some(body))
-            .map_err(|e| format!("保存订阅失败：{e}"))?;
+            .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
         if self.store.load_settings().active.as_deref() == Some(&new.id)
             && let Err(e) = self.apply_locked(g)
         {
@@ -1021,7 +1085,9 @@ impl Engine {
     pub fn edit_sub(&self, id: &str, edit: SubEdit) -> Result<(), String> {
         check_kind(&edit.kind)?;
         let filled = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let old = self.find_sub(id).ok_or("订阅不存在")?;
+        let old = self
+            .find_sub(id)
+            .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let (url, ua) = (filled(edit.url), filled(edit.ua));
         let apply_meta = |m: &mut SubMeta| {
             if let Some(name) = filled(Some(edit.name.clone())) {
@@ -1036,18 +1102,22 @@ impl Engine {
         (wanted.kind, wanted.ua) = (edit.kind.clone(), ua);
         if (&wanted.url, &wanted.kind, &wanted.ua) == (&old.url, &old.kind, &old.ua) {
             let _g = self.g();
-            let mut m = self.find_sub(id).ok_or("订阅不存在")?;
+            let mut m = self
+                .find_sub(id)
+                .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
             apply_meta(&mut m);
             return self
                 .store
                 .save_sub(&m, None)
-                .map_err(|e| format!("保存订阅失败：{e}"));
+                .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"));
         }
         let f = subscription::fetch(&wanted.url, &self.ua(&wanted), self.proxy_port())?;
         check_body(&wanted.kind, &f.body)?;
         let mut g = self.g();
         // 节点选择等以现在的为准
-        let cur = self.find_sub(id).ok_or("订阅不存在")?;
+        let cur = self
+            .find_sub(id)
+            .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let mut m = cur.clone();
         (m.url, m.kind, m.ua) = (wanted.url, wanted.kind, wanted.ua);
         apply_meta(&mut m);
@@ -1069,7 +1139,8 @@ impl Engine {
     }
 
     pub fn activate(&self, id: &str) -> Result<(), String> {
-        self.find_sub(id).ok_or("订阅不存在")?;
+        self.find_sub(id)
+            .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let mut g = self.g();
         let mut s = self.store.load_settings();
         let prev = s.active.replace(id.to_string());
@@ -1088,7 +1159,11 @@ impl Engine {
     pub fn remove_sub(&self, id: &str) -> Result<(), String> {
         let _g = self.g(); // 更新和编辑在锁里落盘：删掉的不能又被写回来
         if self.store.load_settings().active.as_deref() == Some(id) {
-            return Err("正在使用的订阅不能删除，请先切换到别的订阅".into());
+            return Err(tr!(
+                "正在使用的订阅不能删除，请先切换到别的订阅",
+                "The active subscription cannot be deleted; switch to another one first"
+            )
+            .into());
         }
         self.store.remove_sub(id);
         Ok(())
@@ -1096,7 +1171,7 @@ impl Engine {
 
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
         if !["rule", "global", "direct"].contains(&mode) {
-            return Err(format!("未知模式：{mode}"));
+            return Err(trf!("未知模式：{mode}", "Unknown mode: {mode}"));
         }
         // 读-改-写设置都在引擎锁里（同 set_tun/activate）：锁外读到的旧副本会冲掉并发写的 `tun`，
         // 两个并发的 write_private 还共用 settings.tmp
@@ -1114,7 +1189,11 @@ impl Engine {
     /// 应用失败换回原端口
     pub fn set_mixed_port(&self, port: u16) -> Result<(), String> {
         if port < 1024 {
-            return Err("混合端口要在 1024–65535 之间".into());
+            return Err(tr!(
+                "混合端口要在 1024–65535 之间",
+                "The mixed port must be between 1024 and 65535"
+            )
+            .into());
         }
         let mut g = self.g();
         let mut s = self.store.load_settings();
@@ -1122,8 +1201,12 @@ impl Engine {
         if port == prev {
             return Ok(());
         }
-        std::net::TcpListener::bind(("127.0.0.1", port))
-            .map_err(|_| format!("端口 {port} 被别的程序占用，换一个端口"))?;
+        std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
+            trf!(
+                "端口 {port} 被别的程序占用，换一个端口",
+                "Port {port} is used by another program; pick another port"
+            )
+        })?;
         s.mixed_port = port;
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         if s.active.is_none() {
@@ -1155,14 +1238,14 @@ impl Engine {
 
     pub fn set_theme(&self, theme: &str) -> Result<(), String> {
         if !["dark", "light"].contains(&theme) {
-            return Err(format!("未知外观：{theme}"));
+            return Err(trf!("未知外观：{theme}", "Unknown appearance: {theme}"));
         }
         self.set_pref(|s| s.theme = theme.into())
     }
 
     pub fn set_lang(&self, lang: &str) -> Result<(), String> {
         if !["zh", "en"].contains(&lang) {
-            return Err(format!("未知语言：{lang}"));
+            return Err(trf!("未知语言：{lang}", "Unknown language: {lang}"));
         }
         self.set_pref(|s| s.lang = lang.into())
     }
@@ -1175,7 +1258,11 @@ impl Engine {
                     .split_once("://")
                     .is_some_and(|(s, rest)| matches!(s, "http" | "https") && !rest.is_empty());
         if !ok {
-            return Err("测速地址要以 http:// 或 https:// 开头".into());
+            return Err(tr!(
+                "测速地址要以 http:// 或 https:// 开头",
+                "The test URL must start with http:// or https://"
+            )
+            .into());
         }
         self.set_pref(|s| s.test_url = url.into())
     }
@@ -1198,7 +1285,7 @@ impl Engine {
         let g = self.g();
         g.kernel
             .as_ref()
-            .ok_or("内核未运行")?
+            .ok_or(tr!("内核未运行", "The core is not running"))?
             .api
             .select(group, name)?;
         if let Some(mut m) = self
@@ -1266,7 +1353,11 @@ impl Engine {
         match self.toggling.try_lock() {
             Ok(t) => Ok(t),
             Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => Err("正在处理上一次 TUN 操作".into()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(tr!(
+                "正在处理上一次 TUN 操作",
+                "The previous TUN operation is still running"
+            )
+            .into()),
         }
     }
 
@@ -1280,7 +1371,7 @@ impl Engine {
                 ServiceState::Ready => {}
                 ServiceState::OtherUser => {
                     return Err(
-                        self.note_error("TUN 服务属于其他用户，不能使用，也不能重装".into())
+                        self.note_error(tr!("TUN 服务属于其他用户，不能使用，也不能重装", "The TUN service belongs to another user; it can be neither used nor reinstalled").into())
                     );
                 }
                 // 取消或失败原样返回，设置不变；错误记进状态头
@@ -1316,7 +1407,13 @@ impl Engine {
         let _t = self.toggle_guard()?;
         // 菜单对别人的服务不显示卸载项，但窗口 IPC 直接到这里；在引擎锁外探测（最长 5 秒）
         if service::state(&self.svc.socket) == ServiceState::OtherUser {
-            return Err(self.note_error("TUN 服务属于其他用户，不能卸载".into()));
+            return Err(self.note_error(
+                tr!(
+                    "TUN 服务属于其他用户，不能卸载",
+                    "The TUN service belongs to another user and cannot be uninstalled"
+                )
+                .into(),
+            ));
         }
         {
             let mut g = self.g();

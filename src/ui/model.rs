@@ -24,12 +24,12 @@ pub fn format_usage(used: Option<u64>, total: Option<u64>, expire: Option<u64>) 
     let mut parts = Vec::new();
     match (used, total) {
         (Some(u), Some(t)) => parts.push(format!("{} / {}", gb(u), gb(t))),
-        (None, Some(t)) => parts.push(format!("总量 {}", gb(t))),
-        (Some(u), None) => parts.push(format!("已用 {}", gb(u))),
+        (None, Some(t)) => parts.push(trf!("总量 {}", "Total {}", gb(t))),
+        (Some(u), None) => parts.push(trf!("已用 {}", "Used {}", gb(u))),
         _ => {}
     }
     if let Some(e) = expire.filter(|e| *e > 0) {
-        parts.push(format!("到期 {}", ymd(e)));
+        parts.push(trf!("到期 {}", "Expires {}", ymd(e)));
     }
     parts.join(" · ")
 }
@@ -90,7 +90,7 @@ pub fn effective_mode(st: &Status) -> &str {
 pub fn current_node(v: &Value, mode: &str) -> Option<(String, String)> {
     let groups = proxy_groups(v);
     let start = match mode {
-        "direct" => return Some((String::new(), "直连".into())),
+        "direct" => return Some((String::new(), tr!("直连", "Direct").into())),
         // GLOBAL 只有能手动选时才在列表里
         "global" if groups.iter().any(|g| g.name == "GLOBAL") => "GLOBAL".to_string(),
         _ => {
@@ -125,8 +125,9 @@ pub fn headline(error: &str) -> String {
         .map(|(_, m)| m.trim_end_matches('"'))
         .or_else(|| cause.split_once("] ").map(|(_, m)| m))
         .unwrap_or(cause);
-    match first.split_once('：') {
-        Some((what, _)) => format!("{what}：{msg}"),
+    // 上下文和原因之间：中文报错用全角冒号，英文用 ": "
+    match first.split_once('：').or_else(|| first.split_once(": ")) {
+        Some((what, _)) => trf!("{what}：{msg}", "{what}: {msg}"),
         None => msg.into(),
     }
 }
@@ -134,14 +135,20 @@ pub fn headline(error: &str) -> String {
 /// 横幅：(标题, 详情, 能否重试)
 pub fn banner(st: Result<&Status, &str>) -> Option<(&'static str, String, bool)> {
     let st = match st {
-        Err(e) => return Some(("连不上托盘", e.into(), false)),
+        Err(e) => {
+            return Some((
+                tr!("连不上托盘", "Cannot reach the tray app"),
+                e.into(),
+                false,
+            ));
+        }
         Ok(st) => st,
     };
     let e = st.error.as_ref()?;
     let title = if st.running {
-        "上次应用失败"
+        tr!("上次应用失败", "Last apply failed")
     } else {
-        "内核未运行"
+        tr!("内核未运行", "Core is not running")
     };
     Some((title, headline(e), st.active.is_some()))
 }
@@ -178,8 +185,8 @@ pub fn delay_from_history(proxy: &Value) -> Delay {
 /// (文字, 颜色等级)，等级含义见 `Theme.level`
 pub fn delay_label(d: Delay) -> (String, i32) {
     match d {
-        Delay::Unknown => ("未测".into(), 0),
-        Delay::Timeout => ("超时".into(), 3),
+        Delay::Unknown => (tr!("未测", "Not tested").into(), 0),
+        Delay::Timeout => (tr!("超时", "Timeout").into(), 3),
         Delay::Ms(ms) => (format!("{ms} ms"), if ms <= 200 { 1 } else { 2 }),
     }
 }
@@ -190,8 +197,8 @@ pub fn node_detail(proxy: &Value, delay: Delay) -> (String, i32) {
         return (now.into(), 0);
     }
     match proxy["type"].as_str() {
-        Some("Direct") => ("直连".into(), 0),
-        Some("Reject" | "RejectDrop") => ("拒绝".into(), 0),
+        Some("Direct") => (tr!("直连", "Direct").into(), 0),
+        Some("Reject" | "RejectDrop") => (tr!("拒绝", "Reject").into(), 0),
         _ => delay_label(delay),
     }
 }
@@ -221,10 +228,10 @@ pub fn relative_time(updated_at: u64, now: u64) -> String {
         return String::new();
     }
     match now.saturating_sub(updated_at) {
-        0..60 => "刚刚更新".into(),
-        d @ 60..3600 => format!("{} 分钟前更新", d / 60),
-        d @ 3600..86400 => format!("{} 小时前更新", d / 3600),
-        d => format!("{} 天前更新", d / 86400),
+        0..60 => tr!("刚刚更新", "Updated just now").into(),
+        d @ 60..3600 => trf!("{} 分钟前更新", "Updated {} min ago", d / 60),
+        d @ 3600..86400 => trf!("{} 小时前更新", "Updated {} h ago", d / 3600),
+        d => trf!("{} 天前更新", "Updated {} d ago", d / 86400),
     }
 }
 
@@ -240,23 +247,55 @@ pub fn used_ratio(used: Option<u64>, total: Option<u64>) -> f32 {
 /// 别的用户装的不给卸
 pub fn service_text(s: ServiceState) -> (&'static str, &'static str, i32, bool) {
     match s {
-        ServiceState::NotInstalled => ("未安装", "在首页打开 TUN 开关时安装", 0, false),
+        ServiceState::NotInstalled => (
+            tr!("未安装", "Not installed"),
+            tr!(
+                "在首页打开 TUN 开关时安装",
+                "Installed when you turn on TUN on the home page"
+            ),
+            0,
+            false,
+        ),
         ServiceState::Ready => (
-            "已安装，可用",
-            "开关在首页；卸载会先关掉 TUN，并请求管理员授权",
+            tr!("已安装，可用", "Installed and ready"),
+            tr!(
+                "开关在首页；卸载会先关掉 TUN，并请求管理员授权",
+                "Toggle it on the home page. Uninstalling turns TUN off first and asks for administrator approval"
+            ),
             1,
             true,
         ),
-        ServiceState::Outdated => ("需要更新", "在首页重新打开 TUN 开关时重装", 2, true),
-        ServiceState::OtherUser => ("属于其他用户", "不能使用，也不能在这里卸载", 2, false),
-        ServiceState::Unavailable => ("没有应答", "重开 TUN 开关会重装", 3, true),
+        ServiceState::Outdated => (
+            tr!("需要更新", "Needs an update"),
+            tr!(
+                "在首页重新打开 TUN 开关时重装",
+                "Turn TUN on again on the home page to reinstall"
+            ),
+            2,
+            true,
+        ),
+        ServiceState::OtherUser => (
+            tr!("属于其他用户", "Owned by another user"),
+            tr!(
+                "不能使用，也不能在这里卸载",
+                "It cannot be used or uninstalled here"
+            ),
+            2,
+            false,
+        ),
+        ServiceState::Unavailable => (
+            tr!("没有应答", "Not responding"),
+            tr!("重开 TUN 开关会重装", "Turning TUN on again reinstalls it"),
+            3,
+            true,
+        ),
     }
 }
 
 /// 设置页内核那一行的标题
 pub fn kernel_title(name: &str, version: &str) -> String {
     if version.is_empty() {
-        format!("{name} · 未找到")
+        trf!("{name} · 未找到", "{name} · not found")
     } else {
         format!("{name} {version}")
     }
@@ -264,11 +303,13 @@ pub fn kernel_title(name: &str, version: &str) -> String {
 
 /// 混合端口输入框。和引擎用同一个范围，当场就能说清
 pub fn parse_port(s: &str) -> Result<u16, String> {
-    s.trim()
-        .parse()
-        .ok()
-        .filter(|p| *p >= 1024)
-        .ok_or_else(|| "端口要在 1024–65535 之间".into())
+    s.trim().parse().ok().filter(|p| *p >= 1024).ok_or_else(|| {
+        tr!(
+            "端口要在 1024–65535 之间",
+            "The port must be between 1024 and 65535"
+        )
+        .into()
+    })
 }
 
 /// 更新间隔输入框：空 = 跟随订阅，0 = 不自动更新
@@ -278,16 +319,22 @@ pub fn parse_interval(s: &str) -> Result<Option<u64>, String> {
         t => t
             .parse()
             .map(Some)
-            .map_err(|_| "要填整数小时；留空跟随订阅，0 不自动更新".into()),
+            .map_err(|_| tr!("要填整数小时；留空跟随订阅，0 不自动更新", "Enter whole hours; leave empty to follow the subscription, 0 to disable auto update").into()),
     }
 }
 
 /// “全部更新”做完的提示
 pub fn update_summary(ok: usize, failed: usize) -> String {
     match (ok, failed) {
-        (_, 0) => format!("已更新 {ok} 个订阅"),
-        (0, _) => format!("{failed} 个订阅更新失败"),
-        _ => format!("已更新 {ok} 个，{failed} 个失败"),
+        (_, 0) => trf!("已更新 {ok} 个订阅", "Updated {ok} subscriptions"),
+        (0, _) => trf!(
+            "{failed} 个订阅更新失败",
+            "{failed} subscriptions failed to update"
+        ),
+        _ => trf!(
+            "已更新 {ok} 个，{failed} 个失败",
+            "Updated {ok}, {failed} failed"
+        ),
     }
 }
 
@@ -460,6 +507,12 @@ mod tests {
             (
                 "sing-box 配置自检失败：FATAL[0000] dependency[nope] not found for outbound[P]",
                 "sing-box 配置自检失败：dependency[nope] not found for outbound[P]",
+            ),
+            // 英文报错用半角冒号
+            (
+                "mihomo config check failed: time=\"T\" level=info msg=\"Start: initial\"\n\
+                 time=\"T\" level=error msg=\"boom\"",
+                "mihomo config check failed：boom",
             ),
             // 认不出的格式照旧取第一行
             ("端口 7890 被占用\n第二行", "端口 7890 被占用"),

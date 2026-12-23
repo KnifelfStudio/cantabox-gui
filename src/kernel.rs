@@ -51,14 +51,15 @@ pub fn find_binary(f: Flavor, store: &Store) -> Result<PathBuf, String> {
     }
     tried.push(store.dir().join("bin").join(f.exe()));
     tried.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
-        format!(
+        trf!(
             "找不到 {}。已查找：{}（可用环境变量 {} 指定）",
+            "{} not found. Looked in: {} (set it with the {} environment variable)",
             f.label(),
             tried
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
-                .join("、"),
+                .join(tr!("、", ", ")),
             f.env_var()
         )
     })
@@ -85,9 +86,14 @@ pub fn version(f: Flavor, bin: &Path) -> Result<String, String> {
             Flavor::SingBox => "version",
         })
         .output()
-        .map_err(|e| format!("无法运行 {}：{e}", f.label()))?;
-    parse_version(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| format!("无法识别 {} 版本", f.label()))
+        .map_err(|e| trf!("无法运行 {}：{e}", "Cannot run {}: {e}", f.label()))?;
+    parse_version(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+        trf!(
+            "无法识别 {} 版本",
+            "Cannot read the version of {}",
+            f.label()
+        )
+    })
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -111,7 +117,7 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
     };
     let out = quiet(&mut cmd)
         .output()
-        .map_err(|e| format!("无法运行 {}：{e}", f.label()))?;
+        .map_err(|e| trf!("无法运行 {}：{e}", "Cannot run {}: {e}", f.label()))?;
     if out.status.success() {
         return Ok(());
     }
@@ -120,7 +126,12 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    Err(format!("{} 配置自检失败：{}", f.label(), tail(&text, 3)))
+    Err(trf!(
+        "{} 配置自检失败：{}",
+        "{} config check failed: {}",
+        f.label(),
+        tail(&text, 3)
+    ))
 }
 
 /// ponytail: 先绑 0 端口再释放，到真正监听之间可能被别的程序（或本次 apply 里另一个 free_port）占走；
@@ -182,10 +193,11 @@ impl Api {
     /// `PUT /configs?force=true`。失败时旧配置继续生效。
     pub fn reload(&self, path: &Path) -> Result<(), String> {
         // 不能 canonicalize：mihomo 按 -d 原样的路径比对“是否在家目录下”，macOS 的 /var 会被解析成 /private/var 而被拒
-        let abs = std::path::absolute(path).map_err(|e| format!("配置路径无效：{e}"))?;
+        let abs = std::path::absolute(path)
+            .map_err(|e| trf!("配置路径无效：{e}", "Invalid config path: {e}"))?;
         let body = serde_json::json!({ "path": abs.to_string_lossy() }).to_string();
         self.send(self.agent().put(&self.url("/configs?force=true")), &body)
-            .map_err(|e| format!("重载失败：{e}"))
+            .map_err(|e| trf!("重载失败：{e}", "Reload failed: {e}"))
     }
 
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
@@ -408,17 +420,21 @@ impl Kernel {
                 .create(true)
                 .append(true)
                 .open(log)
-                .map_err(|e| format!("无法写内核日志：{e}"))
+                .map_err(|e| trf!("无法写内核日志：{e}", "Cannot write the core log: {e}"))
         };
         cmd.stdin(Stdio::null()).stdout(logf()?).stderr(logf()?);
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("无法启动 {}：{e}", f.label()))?;
+            .map_err(|e| trf!("无法启动 {}：{e}", "Cannot start {}: {e}", f.label()))?;
         // 绑不上就不留着：没人管的 SYSTEM 内核比 TUN 起不来更糟
         if in_service && let Err(e) = crate::platform::bind_to_service(&child) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("无法把 {} 绑在服务上：{e}", f.label()));
+            return Err(trf!(
+                "无法把 {} 绑在服务上：{e}",
+                "Cannot tie {} to the service: {e}",
+                f.label()
+            ));
         }
         let mut k = Kernel {
             flavor: f,
@@ -447,8 +463,9 @@ impl Kernel {
         }
         k.stop();
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        Err(format!(
+        Err(trf!(
             "{} 启动失败（控制接口无响应）：{}",
+            "{} failed to start (its control API did not respond): {}",
             f.label(),
             tail(&text, 3)
         ))
@@ -464,16 +481,33 @@ impl Kernel {
     ) -> Result<Kernel, String> {
         match service::state(socket) {
             ServiceState::Ready => {}
-            ServiceState::NotInstalled => return Err("TUN 服务未安装".into()),
-            ServiceState::Unavailable => return Err("TUN 服务没有响应".into()),
-            ServiceState::Outdated => return Err("TUN 服务版本过旧，请重新开启 TUN 以重装".into()),
-            ServiceState::OtherUser => return Err("TUN 服务属于其他用户".into()),
+            ServiceState::NotInstalled => {
+                return Err(tr!("TUN 服务未安装", "The TUN service is not installed").into());
+            }
+            ServiceState::Unavailable => {
+                return Err(tr!("TUN 服务没有响应", "The TUN service is not responding").into());
+            }
+            ServiceState::Outdated => {
+                return Err(tr!(
+                    "TUN 服务版本过旧，请重新开启 TUN 以重装",
+                    "The TUN service is outdated; turn TUN on again to reinstall it"
+                )
+                .into());
+            }
+            ServiceState::OtherUser => {
+                return Err(tr!(
+                    "TUN 服务属于其他用户",
+                    "The TUN service belongs to another user"
+                )
+                .into());
+            }
         }
         let req = Req::Start {
             flavor: service::name(f).into(),
             config: config.to_string(),
             port: p.controller_port,
             secret: p.secret.clone(),
+            en: crate::i18n::en(),
         };
         match service::call(socket, &req)? {
             Resp::Started { pid } => Ok(Kernel {
@@ -487,7 +521,11 @@ impl Kernel {
                 svc: Some(socket.to_path_buf()),
             }),
             Resp::Err(e) => Err(e),
-            _ => Err("TUN 服务的应答不符合预期".into()),
+            _ => Err(tr!(
+                "TUN 服务的应答不符合预期",
+                "Unexpected reply from the TUN service"
+            )
+            .into()),
         }
     }
 
@@ -517,11 +555,22 @@ impl Kernel {
         let Some(socket) = &self.svc else {
             return self.api.reload(cand);
         };
-        let config = std::fs::read_to_string(cand).map_err(|e| format!("无法读取配置：{e}"))?;
-        match service::call(socket, &Req::Reload { config })? {
+        let config = std::fs::read_to_string(cand)
+            .map_err(|e| trf!("无法读取配置：{e}", "Cannot read the config: {e}"))?;
+        match service::call(
+            socket,
+            &Req::Reload {
+                config,
+                en: crate::i18n::en(),
+            },
+        )? {
             Resp::Ok => Ok(()),
             Resp::Err(e) => Err(e),
-            _ => Err("TUN 服务的应答不符合预期".into()),
+            _ => Err(tr!(
+                "TUN 服务的应答不符合预期",
+                "Unexpected reply from the TUN service"
+            )
+            .into()),
         }
     }
 

@@ -12,7 +12,12 @@ pub const WARN: u8 = 2;
 pub const ERROR: u8 = 3;
 
 pub fn level_name(level: u8) -> &'static str {
-    ["调试", "信息", "警告", "错误"][level.min(ERROR) as usize]
+    match level.min(ERROR) {
+        DEBUG => tr!("调试", "Debug"),
+        INFO => tr!("信息", "Info"),
+        WARN => tr!("警告", "Warn"),
+        _ => tr!("错误", "Error"),
+    }
 }
 
 /// 内核 `/logs` 的一行 → (级别, 正文)。sing-box 的级别名比 mihomo 多几个，归成同样四档

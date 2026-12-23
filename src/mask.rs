@@ -62,14 +62,16 @@ fn walk(v: &mut Value) {
 }
 
 pub fn mihomo(yaml: &str) -> Result<String, String> {
-    let mut v: Value = serde_yaml_ng::from_str(yaml).map_err(|e| format!("配置无法解析：{e}"))?;
+    let mut v: Value = serde_yaml_ng::from_str(yaml)
+        .map_err(|e| trf!("配置无法解析：{e}", "Cannot parse the config: {e}"))?;
     walk(&mut v);
     serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
 }
 
 pub fn singbox(json: &str) -> Result<String, String> {
     // 读进 YAML 的值类型：映射保持原来的键序，`serde_json::Value` 会重排
-    let mut v: Value = serde_json::from_str(json).map_err(|e| format!("配置无法解析：{e}"))?;
+    let mut v: Value = serde_json::from_str(json)
+        .map_err(|e| trf!("配置无法解析：{e}", "Cannot parse the config: {e}"))?;
     walk(&mut v);
     serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
 }

@@ -96,7 +96,11 @@ fn check_user_home(p: &Path) -> Result<(), String> {
     if p.is_absolute() && p.parent().is_some() {
         Ok(())
     } else {
-        Err(format!("用户 mihomo 目录不合法：{}", p.display()))
+        Err(trf!(
+            "用户 mihomo 目录不合法：{}",
+            "Invalid user mihomo directory: {}",
+            p.display()
+        ))
     }
 }
 
@@ -104,7 +108,11 @@ fn check_user_home(p: &Path) -> Result<(), String> {
 pub fn install_service(a: &InstallArgs) -> Result<(), String> {
     check_user_home(&a.user_mihomo_home)?;
     if !valid_owner(&a.owner) {
-        return Err(format!("安装者标识不合法：{}", a.owner));
+        return Err(trf!(
+            "安装者标识不合法：{}",
+            "Invalid installer id: {}",
+            a.owner
+        ));
     }
     imp::install(a)
 }
@@ -126,7 +134,12 @@ pub fn registered() -> bool {
 pub fn current_owner(dir: &Path) -> Result<String, String> {
     std::fs::metadata(dir)
         .map(|m| std::os::unix::fs::MetadataExt::uid(&m).to_string())
-        .map_err(|e| format!("无法读取数据目录：{e}"))
+        .map_err(|e| {
+            trf!(
+                "无法读取数据目录：{e}",
+                "Cannot read the data directory: {e}"
+            )
+        })
 }
 
 /// 以 root 起 TUN 服务并永久阻塞（macOS 由 launchd、Linux 由 systemd 拉起）。

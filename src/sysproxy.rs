@@ -17,12 +17,15 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
     c.args(args);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
-    let o = c.output().map_err(|e| format!("无法运行 {cmd}：{e}"))?;
+    let o = c
+        .output()
+        .map_err(|e| trf!("无法运行 {cmd}：{e}", "Cannot run {cmd}: {e}"))?;
     if o.status.success() {
         Ok(())
     } else {
-        Err(format!(
+        Err(trf!(
             "{cmd} 失败：{}",
+            "{cmd} failed: {}",
             String::from_utf8_lossy(&o.stderr).trim()
         ))
     }
@@ -43,7 +46,7 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
     let o = Command::new("networksetup")
         .arg("-listallnetworkservices")
         .output()
-        .map_err(|e| format!("无法运行 networksetup：{e}"))?;
+        .map_err(|e| trf!("无法运行 networksetup：{e}", "Cannot run networksetup: {e}"))?;
     let (p, bypass) = (port.to_string(), bypass_list());
     for svc in macos_services(&String::from_utf8_lossy(&o.stdout)) {
         if on {

@@ -90,7 +90,10 @@ fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
         let b = w.global::<crate::Bridge>();
         b.set_port_busy(false);
         let message = match resp {
-            Ok(_) => Some(format!("混合端口已改为 {port}")),
+            Ok(_) => Some(trf!(
+                "混合端口已改为 {port}",
+                "Mixed port changed to {port}"
+            )),
             Err(e) => {
                 b.set_port_error(headline(&e).into());
                 None
@@ -106,7 +109,7 @@ fn set_url(w: &slint::Weak<crate::MainWindow>, l: &Link, url: String) {
     let (wk, link) = (w.clone(), l.clone());
     ask(w, l, Req::SetTestUrl(url), move |w, resp| {
         let message = match resp {
-            Ok(_) => Some("已保存测速地址".into()),
+            Ok(_) => Some(tr!("已保存测速地址", "Test URL saved").into()),
             Err(e) => {
                 w.global::<crate::Bridge>()
                     .set_url_error(headline(&e).into());
@@ -125,7 +128,7 @@ fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     ask(w, l, Req::UninstallService, move |w, resp| {
         w.global::<crate::Bridge>().set_uninstall_busy(false);
         let message = match resp {
-            Ok(_) => "已卸载 TUN 服务".into(),
+            Ok(_) => tr!("已卸载 TUN 服务", "TUN service uninstalled").into(),
             Err(e) => headline(&e),
         };
         reload(&wk, &link, Some(message));
@@ -151,6 +154,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     hook!(on_set_lang, |wk, l, lang| {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_lang(lang.clone());
+            crate::i18n::set(&lang);
         }
         act(&wk, &l, Req::SetLang(lang.into()), "");
     });

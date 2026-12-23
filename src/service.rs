@@ -36,10 +36,15 @@ pub enum Req {
         config: String,
         port: u16,
         secret: String,
+        /// 报错用英文。服务进程读不到用户的设置，随请求带过来
+        #[serde(default)]
+        en: bool,
     },
     /// 仅 mihomo：sing-box 没有可用的热重载，托盘改发 `Start`
     Reload {
         config: String,
+        #[serde(default)]
+        en: bool,
     },
     Stop,
     Status,
@@ -95,7 +100,11 @@ fn flavor_of(s: &str) -> Result<Flavor, String> {
     match s {
         "mihomo" => Ok(Flavor::Mihomo),
         "singbox" => Ok(Flavor::SingBox),
-        _ => Err("未知内核种类，只认 mihomo / singbox".into()),
+        _ => Err(tr!(
+            "未知内核种类，只认 mihomo / singbox",
+            "Unknown core type; expected mihomo or singbox"
+        )
+        .into()),
     }
 }
 
@@ -153,7 +162,12 @@ struct Running {
 /// 内核用的控制密钥。失败要返回错误而不是 panic
 fn private_secret() -> Result<String, String> {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).map_err(|e| format!("系统随机数不可用：{e}"))?;
+    getrandom::fill(&mut b).map_err(|e| {
+        trf!(
+            "系统随机数不可用：{e}",
+            "System randomness is unavailable: {e}"
+        )
+    })?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -175,16 +189,20 @@ impl Server {
         {
             old.kernel.stop();
         }
+        if let Req::Start { en, .. } | Req::Reload { en, .. } = &req {
+            crate::i18n::set(if *en { "en" } else { "zh" });
+        }
         match req {
             Req::Start {
                 flavor,
                 config,
                 port,
                 secret,
+                en: _,
             } => self
                 .start(&mut k, &flavor, &config, port, &secret)
                 .map_or_else(Resp::Err, |pid| Resp::Started { pid }),
-            Req::Reload { config } => self
+            Req::Reload { config, en: _ } => self
                 .reload(k.as_ref(), &config)
                 .map_or_else(Resp::Err, |()| Resp::Ok),
             Req::Stop => {
@@ -222,7 +240,7 @@ impl Server {
         // ponytail: 16 MiB 挡住大块输入，但 harden 解析 YAML 时别名展开仍能把它放大到很多内存。
         // 只是同用户自己打自己（服务被杀后 launchd KeepAlive 会拉起）；要根治就在限内存的子进程里解析
         if config.len() > CONFIG_LIMIT {
-            return Err("配置超过 16 MiB".into());
+            return Err(tr!("配置超过 16 MiB", "The config is larger than 16 MiB").into());
         }
         let mut body = harden(f, config, port, secret)?;
         if self.o.no_tun {
@@ -230,15 +248,26 @@ impl Server {
         }
         let bin = self.o.bin_dir.join(f.exe());
         if !bin.is_file() {
-            return Err(format!("找不到内核 {}", bin.display()));
+            return Err(trf!("找不到内核 {}", "Core not found: {}", bin.display()));
         }
         let home = self.o.dir.join(name(f));
-        std::fs::create_dir_all(&home).map_err(|e| format!("无法创建内核目录：{e}"))?;
+        std::fs::create_dir_all(&home).map_err(|e| {
+            trf!(
+                "无法创建内核目录：{e}",
+                "Cannot create the core directory: {e}"
+            )
+        })?;
         #[cfg(unix)]
         std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .map_err(|e| format!("无法设置内核目录权限：{e}"))?;
+            .map_err(|e| {
+                trf!(
+                    "无法设置内核目录权限：{e}",
+                    "Cannot set permissions on the core directory: {e}"
+                )
+            })?;
         let cand = file(&home, f, "candidate");
-        write_private(&cand, body.as_bytes()).map_err(|e| format!("无法写入配置：{e}"))?;
+        write_private(&cand, body.as_bytes())
+            .map_err(|e| trf!("无法写入配置：{e}", "Cannot write the config: {e}"))?;
         kernel::check(f, &bin, &home, &cand)?;
         Ok((bin, home, cand))
     }
@@ -264,16 +293,21 @@ impl Server {
         }
         // 跑着的配置留在家目录里，内核之后崩了还能查
         let run = file(&home, f, "run");
-        std::fs::rename(&cand, &run).map_err(|e| format!("无法写入配置：{e}"))?;
+        std::fs::rename(&cand, &run)
+            .map_err(|e| trf!("无法写入配置：{e}", "Cannot write the config: {e}"))?;
         let log = home.join("kernel.log");
         // 每次启动清空：启动失败时报错里的日志末尾只属于这一次
-        std::fs::write(&log, "").map_err(|e| format!("无法写内核日志：{e}"))?;
+        std::fs::write(&log, "")
+            .map_err(|e| trf!("无法写内核日志：{e}", "Cannot write the core log: {e}"))?;
         let mut new = Kernel::spawn_service(f, &bin, &home, &run, &p, &log)?;
         let guard = match Guard::start(port, secret, p.controller_port, &p.secret) {
             Ok(g) => g,
             Err(e) => {
                 new.stop();
-                return Err(format!("控制端口 {port} 无法监听：{e}"));
+                return Err(trf!(
+                    "控制端口 {port} 无法监听：{e}",
+                    "Cannot listen on control port {port}: {e}"
+                ));
             }
         };
         let pid = new.pid();
@@ -286,9 +320,18 @@ impl Server {
     }
 
     fn reload(&self, k: Option<&Running>, config: &str) -> Result<(), String> {
-        let k = &k.ok_or("没有在运行的内核，先发 Start")?.kernel;
+        let k = &k
+            .ok_or(tr!(
+                "没有在运行的内核，先发 Start",
+                "No core is running; send Start first"
+            ))?
+            .kernel;
         if k.flavor != Flavor::Mihomo {
-            return Err("sing-box 没有可用的热重载，要用 Start 重启".into());
+            return Err(tr!(
+                "sing-box 没有可用的热重载，要用 Start 重启",
+                "sing-box cannot hot reload; restart it with Start"
+            )
+            .into());
         }
         // 控制接口沿用在跑的内核的，配置里写的不算
         let (_, home, cand) = self.prepare(Flavor::Mihomo, config, k.api.port, &k.api.secret)?;
@@ -339,7 +382,13 @@ fn serve_conn(s: &Server, conn: Stream) -> io::Result<()> {
     }
     let resp = match serde_json::from_slice(&line) {
         Ok(req) => s.handle(req),
-        Err(_) => Resp::Err("请求无法解析（托盘与服务版本不一致？）".into()),
+        Err(_) => Resp::Err(
+            tr!(
+                "请求无法解析（托盘与服务版本不一致？）",
+                "Cannot parse the request (tray and service versions differ?)"
+            )
+            .into(),
+        ),
     };
     let mut out = serde_json::to_vec(&resp)?;
     out.push(b'\n');
@@ -446,17 +495,32 @@ fn connect(socket: &Path) -> io::Result<Stream> {
 fn exchange(conn: Stream, req: &Req) -> Result<Resp, String> {
     let mut msg = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     msg.push(b'\n');
-    (&conn)
-        .write_all(&msg)
-        .map_err(|e| format!("TUN 服务断开了连接：{e}"))?;
+    (&conn).write_all(&msg).map_err(|e| {
+        trf!(
+            "TUN 服务断开了连接：{e}",
+            "The TUN service closed the connection: {e}"
+        )
+    })?;
     let mut line = String::new();
-    BufReader::new(&conn)
-        .read_line(&mut line)
-        .map_err(|e| format!("TUN 服务没有应答：{e}"))?;
+    BufReader::new(&conn).read_line(&mut line).map_err(|e| {
+        trf!(
+            "TUN 服务没有应答：{e}",
+            "No reply from the TUN service: {e}"
+        )
+    })?;
     if line.is_empty() {
-        return Err("TUN 服务断开了连接，没有应答".into());
+        return Err(tr!(
+            "TUN 服务断开了连接，没有应答",
+            "The TUN service closed the connection without replying"
+        )
+        .into());
     }
-    serde_json::from_str(&line).map_err(|e| format!("TUN 服务的应答无法解析：{e}"))
+    serde_json::from_str(&line).map_err(|e| {
+        trf!(
+            "TUN 服务的应答无法解析：{e}",
+            "Cannot parse the reply from the TUN service: {e}"
+        )
+    })
 }
 
 /// 托盘用。ponytail: 没有读超时：Start 可能要几十秒（自检、停旧、sing-box 首次下载规则集）。
@@ -466,7 +530,12 @@ fn exchange(conn: Stream, req: &Req) -> Result<Resp, String> {
 /// 加了超时的话，Status 超时不能当成“内核已退出”（否则又回到探一次慢就停掉 TUN 内核）。
 /// 服务卡死还会挡住 `uninstall_service`：卡住的那次调用持着引擎锁，卸载要先拿这把锁
 pub fn call(socket: &Path, req: &Req) -> Result<Resp, String> {
-    let conn = connect(socket).map_err(|e| format!("连不上 TUN 服务：{e}"))?;
+    let conn = connect(socket).map_err(|e| {
+        trf!(
+            "连不上 TUN 服务：{e}",
+            "Cannot connect to the TUN service: {e}"
+        )
+    })?;
     exchange(conn, req)
 }
 
@@ -590,6 +659,7 @@ mod tests {
             config: config.into(),
             port,
             secret: SECRET.into(),
+            en: false,
         };
         call(socket, &req).unwrap()
     }
@@ -795,6 +865,7 @@ mod tests {
                 &o.socket,
                 &Req::Reload {
                     config: config.into(),
+                    en: false,
                 },
             )
             .unwrap()
@@ -883,6 +954,7 @@ mod tests {
                 config: "proxies: []\n".into(),
                 port,
                 secret: String::new(),
+                en: false,
             },
         )
         .unwrap());

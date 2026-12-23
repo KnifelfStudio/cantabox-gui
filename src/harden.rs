@@ -15,15 +15,18 @@ use std::path::{Component, Path};
 fn user_port(what: &str, p: Option<u64>) -> Result<u64, String> {
     match p {
         Some(p) if (1024..=65535).contains(&p) => Ok(p),
-        _ => Err(format!("{what} 必须是 1024–65535 的整数")),
+        _ => Err(trf!(
+            "{what} 必须是 1024–65535 的整数",
+            "{what} must be an integer between 1024 and 65535"
+        )),
     }
 }
 
 /// 控制接口的端口与密钥：root 不绑特权端口；空密钥 = 本机任何程序都能操作 root 内核的控制接口
 pub fn check_control(port: u16, secret: &str) -> Result<(), String> {
-    user_port("控制端口", Some(port.into()))?;
+    user_port(tr!("控制端口", "Control port"), Some(port.into()))?;
     if secret.is_empty() {
-        return Err("控制密钥不能为空".into());
+        return Err(tr!("控制密钥不能为空", "The control secret must not be empty").into());
     }
     Ok(())
 }
@@ -49,11 +52,18 @@ fn path_inside(p: &str) -> bool {
 // ponytail: 字段清单来自 macOS 实测，Linux/Windows 只按文档补了 `iptables`、`external-controller-pipe`（见 `STRIPPED`），
 // 没在这两个平台上实测过有没有别的会写文件或监听的键；有真机后对着内核文档与源码再过一遍
 fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
-    let mut v: Value =
-        serde_yaml_ng::from_str(config).map_err(|e| format!("配置不是合法 YAML：{e}"))?;
+    let mut v: Value = serde_yaml_ng::from_str(config).map_err(|e| {
+        trf!(
+            "配置不是合法 YAML：{e}",
+            "The config is not valid YAML: {e}"
+        )
+    })?;
     // 托盘生成配置时已做过这一步；服务不信调用方，再做一遍
     expand_merge(&mut v)?;
-    let m = v.as_mapping_mut().ok_or("配置顶层不是映射")?;
+    let m = v.as_mapping_mut().ok_or(tr!(
+        "配置顶层不是映射",
+        "The top level of the config is not a mapping"
+    ))?;
 
     for k in STRIPPED {
         m.remove(*k);
@@ -86,7 +96,10 @@ fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
                     && !path.as_str().is_some_and(path_inside)
                 {
                     let name = name.as_str().unwrap_or("?");
-                    return Err(format!("{k} 里 {name} 的 path 必须是不含 .. 的相对路径"));
+                    return Err(trf!(
+                        "{k} 里 {name} 的 path 必须是不含 .. 的相对路径",
+                        "In {k}, the path of {name} must be a relative path without .."
+                    ));
                 }
             }
         }
@@ -113,7 +126,12 @@ fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
 }
 
 fn singbox(config: &str, port: u16, secret: &str) -> Result<String, String> {
-    let v: J = serde_json::from_str(config).map_err(|e| format!("配置不是合法 JSON：{e}"))?;
+    let v: J = serde_json::from_str(config).map_err(|e| {
+        trf!(
+            "配置不是合法 JSON：{e}",
+            "The config is not valid JSON: {e}"
+        )
+    })?;
     // 与托盘共用：字段名大小写、顶层白名单、tor 与非 wireguard 端点、ntp.write_to_system
     let mut out = sanitize_singbox(&v)?;
 
@@ -123,7 +141,7 @@ fn singbox(config: &str, port: u16, secret: &str) -> Result<String, String> {
     let given = match v.get("inbounds") {
         None | Some(J::Null) => &[][..],
         Some(J::Array(a)) => a,
-        Some(_) => return Err("inbounds 不是数组".into()),
+        Some(_) => return Err(tr!("inbounds 不是数组", "inbounds is not an array").into()),
     };
     for i in given {
         let mut o = match i.get("type").and_then(J::as_str) {
@@ -137,7 +155,10 @@ fn singbox(config: &str, port: u16, secret: &str) -> Result<String, String> {
             Some("mixed") if !has_mixed => {
                 has_mixed = true;
                 let p = user_port(
-                    "mixed 入站的 listen_port",
+                    tr!(
+                        "mixed 入站的 listen_port",
+                        "listen_port of the mixed inbound"
+                    ),
                     i.get("listen_port").and_then(J::as_u64),
                 )?;
                 let mut o = Map::new();
@@ -146,16 +167,28 @@ fn singbox(config: &str, port: u16, secret: &str) -> Result<String, String> {
                 o.insert("listen_port".into(), p.into());
                 o
             }
-            Some(t @ ("tun" | "mixed")) => return Err(format!("{t} 入站最多一个")),
-            Some(t) => return Err(format!("不允许 {t} 入站，只放行 tun 与 mixed")),
-            None => return Err("入站缺少 type".into()),
+            Some(t @ ("tun" | "mixed")) => {
+                return Err(trf!(
+                    "{t} 入站最多一个",
+                    "At most one {t} inbound is allowed"
+                ));
+            }
+            Some(t) => {
+                return Err(trf!(
+                    "不允许 {t} 入站，只放行 tun 与 mixed",
+                    "Inbound {t} is not allowed; only tun and mixed are"
+                ));
+            }
+            None => return Err(tr!("入站缺少 type", "An inbound has no type").into()),
         };
         match i.get("tag") {
             None => {}
             Some(J::String(t)) => {
                 o.insert("tag".into(), t.clone().into());
             }
-            Some(_) => return Err("入站的 tag 不是字符串".into()),
+            Some(_) => {
+                return Err(tr!("入站的 tag 不是字符串", "An inbound tag is not a string").into());
+            }
         }
         inbounds.push(J::Object(o));
     }

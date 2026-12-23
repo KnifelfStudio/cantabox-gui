@@ -11,15 +11,22 @@ use std::path::Path;
 pub const SERVICE_SOCKET: &str = r"\\.\pipe\cantabox-gui.service";
 pub const SERVICE_NAME: &str = "CantaBoxTun";
 
-const INSTALL_STEPS: &[&str] = &[
-    "停掉旧服务",
-    "创建目录与权限",
-    "复制程序与内核",
-    "复制地理数据",
-    "注册服务",
-    "启动服务",
-];
-const UNINSTALL_STEPS: &[&str] = &["停止并删除服务", "删除服务目录"];
+fn install_steps() -> [&'static str; 6] {
+    [
+        tr!("停掉旧服务", "stopping the old service"),
+        tr!("创建目录与权限", "creating directories and permissions"),
+        tr!("复制程序与内核", "copying the program and cores"),
+        tr!("复制地理数据", "copying geo data"),
+        tr!("注册服务", "registering the service"),
+        tr!("启动服务", "starting the service"),
+    ]
+}
+fn uninstall_steps() -> [&'static str; 2] {
+    [
+        tr!("停止并删除服务", "stopping and deleting the service"),
+        tr!("删除服务目录", "deleting the service directory"),
+    ]
+}
 
 // ---- 纯函数：Base64、PowerShell 脚本、SDDL ----
 
@@ -179,17 +186,35 @@ pub fn launcher_script(script: &str) -> String {
 
 /// 提权脚本的退出码 → 给托盘看的文字（`steps` 是脚本里 `$s` 各值对应的步骤名，从 1 数起）
 pub fn exit_error(code: i32, steps: &[&str], what: &str) -> String {
-    let hint = "（详情见事件查看器 → Windows 日志 → 应用程序，来源 CantaBox）";
+    let hint = tr!(
+        "（详情见事件查看器 → Windows 日志 → 应用程序，来源 CantaBox）",
+        " (see Event Viewer → Windows Logs → Application, source CantaBox)"
+    );
     match code {
-        1223 => "用户取消了授权".into(),
-        2 => "无法启动提权的 PowerShell".into(),
-        1 => "PowerShell 无法解析脚本（版本不兼容？）".into(),
+        1223 => tr!("用户取消了授权", "Authorization was cancelled").into(),
+        2 => tr!(
+            "无法启动提权的 PowerShell",
+            "Cannot start an elevated PowerShell"
+        )
+        .into(),
+        1 => tr!(
+            "PowerShell 无法解析脚本（版本不兼容？）",
+            "PowerShell cannot parse the script (incompatible version?)"
+        )
+        .into(),
         c if (101..=109).contains(&c) => match steps.get((c - 101) as usize) {
-            Some(step) => format!("{what}失败：{step}{hint}"),
-            None => format!("{what}失败（步骤 {}）{hint}", c - 100),
+            Some(step) => trf!(
+                "{what}失败：{step}{hint}",
+                "{what} failed while {step}{hint}"
+            ),
+            None => trf!(
+                "{what}失败（步骤 {}）{hint}",
+                "{what} failed (step {}){hint}",
+                c - 100
+            ),
         },
-        0 => "（成功）".into(),
-        c => format!("{what}失败（退出码 {c}）"),
+        0 => tr!("（成功）", "(succeeded)").into(),
+        c => trf!("{what}失败（退出码 {c}）", "{what} failed (exit code {c})"),
     }
 }
 
@@ -209,11 +234,19 @@ pub fn parse_whoami_sid(out: &str) -> Option<String> {
 // ---- 调系统的部分 ----
 
 pub fn install(a: &InstallArgs) -> Result<(), String> {
-    run_privileged(&install_script(a), INSTALL_STEPS, "安装")
+    run_privileged(
+        &install_script(a),
+        &install_steps(),
+        tr!("安装", "Installation"),
+    )
 }
 
 pub fn uninstall() -> Result<(), String> {
-    run_privileged(&uninstall_script(), UNINSTALL_STEPS, "卸载")
+    run_privileged(
+        &uninstall_script(),
+        &uninstall_steps(),
+        tr!("卸载", "Uninstallation"),
+    )
 }
 
 #[cfg(windows)]
@@ -244,17 +277,21 @@ fn run_privileged(script: &str, steps: &[&str], what: &str) -> Result<(), String
     ])
     .arg(&launcher)
     .output()
-    .map_err(|e| format!("无法运行 PowerShell：{e}"))?;
+    .map_err(|e| trf!("无法运行 PowerShell：{e}", "Cannot run PowerShell: {e}"))?;
     match out.status.code() {
         Some(0) => Ok(()),
         Some(c) => Err(exit_error(c, steps, what)),
-        None => Err("PowerShell 异常退出".into()),
+        None => Err(tr!("PowerShell 异常退出", "PowerShell exited abnormally").into()),
     }
 }
 
 #[cfg(not(windows))]
 fn run_privileged(_script: &str, _steps: &[&str], _what: &str) -> Result<(), String> {
-    Err("Windows 的 TUN 服务只能在 Windows 上安装".into())
+    Err(tr!(
+        "Windows 的 TUN 服务只能在 Windows 上安装",
+        "The Windows TUN service can only be installed on Windows"
+    )
+    .into())
 }
 
 /// 安装者 SID：托盘用户的，不是提权后的账户的（标准用户在 UAC 里输入管理员密码时二者不同）。
@@ -264,9 +301,14 @@ pub fn current_owner(_data_dir: &Path) -> Result<String, String> {
     let out = quiet(&mut std::process::Command::new(system32("whoami.exe")))
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
-        .map_err(|e| format!("无法运行 whoami：{e}"))?;
-    parse_whoami_sid(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| "无法确定当前用户的 SID".to_string())
+        .map_err(|e| trf!("无法运行 whoami：{e}", "Cannot run whoami: {e}"))?;
+    parse_whoami_sid(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+        tr!(
+            "无法确定当前用户的 SID",
+            "Cannot determine the SID of the current user"
+        )
+        .to_string()
+    })
 }
 
 /// 服务目录在就算注册过（`platform::registered`）。不去问 SCM：状态刷新很频繁，而没装服务正是多数人的常态，
@@ -320,8 +362,9 @@ pub fn bind_to_service(child: &std::process::Child) -> Result<(), String> {
     let job = JOB.get_or_init(|| unsafe {
         let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if h.is_null() {
-            return Err(format!(
+            return Err(trf!(
                 "CreateJobObject 失败：{}",
+                "CreateJobObject failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -334,8 +377,9 @@ pub fn bind_to_service(child: &std::process::Child) -> Result<(), String> {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok == 0 {
-            return Err(format!(
+            return Err(trf!(
                 "SetInformationJobObject 失败：{}",
+                "SetInformationJobObject failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -344,8 +388,9 @@ pub fn bind_to_service(child: &std::process::Child) -> Result<(), String> {
     let job = job.clone()?;
     let ok = unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) };
     if ok == 0 {
-        return Err(format!(
+        return Err(trf!(
             "AssignProcessToJobObject 失败：{}",
+            "AssignProcessToJobObject failed: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -675,17 +720,17 @@ mod tests {
 
     #[test]
     fn exit_error_cases() {
-        assert_eq!(exit_error(1223, INSTALL_STEPS, "安装"), "用户取消了授权");
-        assert!(exit_error(2, INSTALL_STEPS, "安装").contains("提权"));
-        assert!(exit_error(101, INSTALL_STEPS, "安装").contains("停掉旧服务"));
-        assert!(exit_error(105, INSTALL_STEPS, "安装").contains("注册服务"));
-        assert!(exit_error(106, INSTALL_STEPS, "安装").contains("启动服务"));
-        assert!(exit_error(102, UNINSTALL_STEPS, "卸载").contains("删除服务目录"));
+        assert_eq!(exit_error(1223, &install_steps(), "安装"), "用户取消了授权");
+        assert!(exit_error(2, &install_steps(), "安装").contains("提权"));
+        assert!(exit_error(101, &install_steps(), "安装").contains("停掉旧服务"));
+        assert!(exit_error(105, &install_steps(), "安装").contains("注册服务"));
+        assert!(exit_error(106, &install_steps(), "安装").contains("启动服务"));
+        assert!(exit_error(102, &uninstall_steps(), "卸载").contains("删除服务目录"));
         // 步骤表之外的不 panic
-        assert!(exit_error(109, UNINSTALL_STEPS, "卸载").contains("步骤 9"));
-        assert!(exit_error(100, INSTALL_STEPS, "安装").contains("退出码 100"));
-        assert!(exit_error(5, INSTALL_STEPS, "安装").contains("退出码 5"));
-        assert!(exit_error(101, INSTALL_STEPS, "安装").contains("CantaBox"));
+        assert!(exit_error(109, &uninstall_steps(), "卸载").contains("步骤 9"));
+        assert!(exit_error(100, &install_steps(), "安装").contains("退出码 100"));
+        assert!(exit_error(5, &install_steps(), "安装").contains("退出码 5"));
+        assert!(exit_error(101, &install_steps(), "安装").contains("CantaBox"));
     }
 
     #[test]

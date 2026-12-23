@@ -116,7 +116,16 @@ fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
         .iter()
         .map(|g| crate::GroupRow {
             name: g.name.as_str().into(),
-            detail: format!("{} · {}", if g.manual { "手动" } else { "自动" }, g.now).into(),
+            detail: format!(
+                "{} · {}",
+                if g.manual {
+                    tr!("手动", "Manual")
+                } else {
+                    tr!("自动", "Auto")
+                },
+                g.now
+            )
+            .into(),
         })
         .collect();
     sync(&s.groups, groups);
@@ -162,7 +171,7 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
                         }
                     }
                     Ok(_) => {}
-                    Err(e) => b.set_message(format!("测速失败：{e}").into()),
+                    Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
                 }
                 render(&b, s);
             });
@@ -214,10 +223,10 @@ struct Snapshot {
 
 fn load(l: &Link) -> Result<Snapshot, String> {
     let Resp::Status(status) = l.call(Req::Status)? else {
-        return Err("托盘返回了意外的内容".into());
+        return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
     let Resp::Subs(subs) = l.call(Req::Subs)? else {
-        return Err("托盘返回了意外的内容".into());
+        return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
     let proxies = api_of(&status)
         .and_then(|api| api.proxies().ok())
@@ -277,6 +286,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_tun(st.tun);
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
+    crate::i18n::set(&st.lang);
     b.set_test_url(st.test_url.as_str().into());
     let (title, note, level, removable) = model::service_text(st.service);
     b.set_service_title(title.into());
@@ -316,17 +326,17 @@ fn set_tun(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
     let Some(ui) = w.upgrade() else { return };
     let ready = STATE.with_borrow(|s| s.service == Some(ServiceState::Ready));
     let pending = if on && !ready {
-        "等待管理员授权…"
+        tr!("等待管理员授权…", "Waiting for administrator approval…")
     } else {
-        "正在切换…"
+        tr!("正在切换…", "Switching…")
     };
     ui.global::<crate::Bridge>().set_tun_pending(pending.into());
     let (w, l) = (w.clone(), l.clone());
     std::thread::spawn(move || {
         let msg = match l.call(Req::SetTun(on)) {
             Ok(Resp::Err(e)) | Err(e) => headline(&e),
-            Ok(_) if on => "已开启 TUN".into(),
-            Ok(_) => "已关闭 TUN".into(),
+            Ok(_) if on => tr!("已开启 TUN", "TUN turned on").into(),
+            Ok(_) => tr!("已关闭 TUN", "TUN turned off").into(),
         };
         let ui = w.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -454,6 +464,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let store = crate::store::Store::new(dir.clone())?;
     // 主题和语言直接读设置文件：等托盘应答的话会先闪一下暗色中文
     let settings = store.load_settings();
+    crate::i18n::set(&settings.lang);
     let link = Link {
         token: store.token()?,
         dir,
@@ -486,22 +497,30 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             kind: kind_id(&k).into(),
             ua: None
         },
-        "已添加订阅"
+        tr!("已添加订阅", "Subscription added")
     );
     hook!(
         on_activate_sub,
         |id| Req::Activate(id.to_string()),
-        "已切换订阅"
+        tr!("已切换订阅", "Subscription switched")
     );
-    hook!(on_remove_sub, |id| Req::RemoveSub(id.to_string()), "已删除");
-    hook!(on_set_mode, |m| Req::SetMode(m.to_string()), "已切换模式");
+    hook!(
+        on_remove_sub,
+        |id| Req::RemoveSub(id.to_string()),
+        tr!("已删除", "Deleted")
+    );
+    hook!(
+        on_set_mode,
+        |m| Req::SetMode(m.to_string()),
+        tr!("已切换模式", "Mode switched")
+    );
     {
         let (wk, l) = (wk.clone(), link.clone());
         bridge.on_set_system_proxy(move |on| {
             let ok = if on {
-                "已开启系统代理"
+                tr!("已开启系统代理", "System proxy turned on")
             } else {
-                "已关闭系统代理"
+                tr!("已关闭系统代理", "System proxy turned off")
             };
             act(&wk, &l, Req::SetSystemProxy(on), ok);
         });
@@ -515,7 +534,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         bridge.on_retry(move || {
             // 重新应用当前订阅
             if let Some(id) = STATE.with_borrow(|s| s.active.clone()) {
-                act(&wk, &l, Req::Activate(id), "已重试");
+                act(&wk, &l, Req::Activate(id), tr!("已重试", "Retried"));
             }
         });
     }
@@ -536,7 +555,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 group: STATE.with_borrow(|s| s.group.clone()),
                 name: name.to_string(),
             };
-            act(&wk, &l, req, "已切换节点");
+            act(&wk, &l, req, tr!("已切换节点", "Node switched"));
         });
     }
     {

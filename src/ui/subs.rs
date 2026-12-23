@@ -33,7 +33,7 @@ fn update_one(w: &slint::Weak<crate::MainWindow>, l: &Link, id: SharedString) {
     ask(w, l, Req::UpdateSub(id.to_string()), move |_, resp| {
         mark(&[id], false);
         let message = match resp {
-            Ok(_) => "已更新".into(),
+            Ok(_) => tr!("已更新", "Updated").into(),
             Err(e) => headline(&e),
         };
         reload(&wk, &link, Some(message));
@@ -99,7 +99,7 @@ fn save(w: &slint::Weak<crate::MainWindow>, l: &Link, id: SharedString, edit: Su
                 if here {
                     b.set_editing(Default::default());
                 }
-                Some("已保存".into())
+                Some(tr!("已保存", "Saved").into())
             }
             Err(e) if here => {
                 b.set_edit_error(headline(&e).into());

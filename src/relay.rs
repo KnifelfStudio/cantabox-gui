@@ -42,14 +42,18 @@ fn text(n: &Mapping, k: &str) -> Result<String, String> {
     match n.get(k) {
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
         Some(Value::Number(x)) => Ok(x.to_string()),
-        _ => Err(format!("节点 {} 缺少 {k}", name_of(n))),
+        _ => Err(trf!(
+            "节点 {} 缺少 {k}",
+            "Node {} is missing {k}",
+            name_of(n)
+        )),
     }
 }
 
 fn port(n: &Mapping) -> Result<u64, String> {
     n.get("port")
         .and_then(Value::as_u64)
-        .ok_or_else(|| format!("节点 {} 缺少 port", name_of(n)))
+        .ok_or_else(|| trf!("节点 {} 缺少 port", "Node {} is missing port", name_of(n)))
 }
 
 fn snell_version(n: &Mapping) -> Option<u64> {
@@ -135,8 +139,9 @@ pub fn split(root: &mut Mapping, p: &RelayParams) -> Result<Option<Relay>, Strin
         let Some(m) = n.as_mapping() else { continue };
         if let Some((label, out)) = convert(m)? {
             if m.contains_key("dialer-proxy") {
-                return Err(format!(
+                return Err(trf!(
                     "节点 {} 写了 dialer-proxy，兼容模式的中转节点不支持",
+                    "Node {} uses dialer-proxy, which relay nodes in compatibility mode do not support",
                     name_of(m)
                 ));
             }
@@ -199,7 +204,7 @@ pub fn split(root: &mut Mapping, p: &RelayParams) -> Result<Option<Relay>, Strin
             .iter()
             .map(|(l, c)| format!("{l} ×{c}"))
             .collect::<Vec<_>>()
-            .join("、"),
+            .join(tr!("、", ", ")),
         count: outbounds.len(),
     }))
 }

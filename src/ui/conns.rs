@@ -149,7 +149,7 @@ impl Entry {
                 top: total,
                 down: String::new(),
                 up: String::new(),
-                bottom: age.map_or_else(String::new, |a| format!("持续 {a}")),
+                bottom: age.map_or_else(String::new, |a| trf!("持续 {a}", "Duration {a}")),
             };
         }
         let speed = |b| {
@@ -279,9 +279,9 @@ pub fn size(b: u64) -> String {
 
 pub fn duration(secs: u64) -> String {
     match secs {
-        0..60 => format!("{secs} 秒"),
-        60..3600 => format!("{} 分钟", secs / 60),
-        _ => format!("{} 小时", secs / 3600),
+        0..60 => trf!("{secs} 秒", "{secs} s"),
+        60..3600 => trf!("{} 分钟", "{} min", secs / 60),
+        _ => trf!("{} 小时", "{} h", secs / 3600),
     }
 }
 

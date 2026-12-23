@@ -120,14 +120,21 @@ pub fn uninstall_script() -> String {
 pub fn pkexec_error(code: Option<i32>, stderr: &str) -> String {
     let first = stderr.lines().map(str::trim).find(|l| !l.is_empty());
     match (code, first) {
-        (Some(126), _) => "用户取消了授权".into(),
+        (Some(126), _) => tr!("用户取消了授权", "Authorization was cancelled").into(),
         (Some(127), Some(l)) => {
-            format!("没有获得管理员授权（没有 polkit 认证代理，或密码不对）：{l}")
+            trf!(
+                "没有获得管理员授权（没有 polkit 认证代理，或密码不对）：{l}",
+                "Not authorized (no polkit agent, or wrong password): {l}"
+            )
         }
-        (Some(127), None) => "没有获得管理员授权（没有 polkit 认证代理，或密码不对）".into(),
+        (Some(127), None) => tr!(
+            "没有获得管理员授权（没有 polkit 认证代理，或密码不对）",
+            "Not authorized (no polkit agent, or wrong password)"
+        )
+        .into(),
         (_, Some(l)) => l.into(),
-        (Some(c), None) => format!("pkexec 失败（退出码 {c}）"),
-        (None, None) => "pkexec 被信号终止".into(),
+        (Some(c), None) => trf!("pkexec 失败（退出码 {c}）", "pkexec failed (exit code {c})"),
+        (None, None) => tr!("pkexec 被信号终止", "pkexec was terminated by a signal").into(),
     }
 }
 
@@ -137,14 +144,22 @@ pub fn pkexec_error(code: Option<i32>, stderr: &str) -> String {
 fn run_privileged(script: &str) -> Result<(), String> {
     // sd_booted() 的标准判断：只有以 systemd 为 init 启动时这个目录才在
     if !std::path::Path::new("/run/systemd/system").is_dir() {
-        return Err("TUN 服务需要 systemd（没有检测到正在运行的 systemd）".into());
+        return Err(tr!(
+            "TUN 服务需要 systemd（没有检测到正在运行的 systemd）",
+            "The TUN service needs systemd (no running systemd found)"
+        )
+        .into());
     }
     let out = std::process::Command::new("pkexec")
         .args(["/bin/sh", "-c", script])
         .output()
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "找不到 pkexec（请安装 polkit）".to_string(),
-            _ => format!("无法运行 pkexec：{e}"),
+            std::io::ErrorKind::NotFound => tr!(
+                "找不到 pkexec（请安装 polkit）",
+                "pkexec not found (install polkit)"
+            )
+            .to_string(),
+            _ => trf!("无法运行 pkexec：{e}", "Cannot run pkexec: {e}"),
         })?;
     if out.status.success() {
         Ok(())
@@ -158,7 +173,11 @@ fn run_privileged(script: &str) -> Result<(), String> {
 
 #[cfg(not(target_os = "linux"))]
 fn run_privileged(_script: &str) -> Result<(), String> {
-    Err("Linux 的 TUN 服务只能在 Linux 上安装".into())
+    Err(tr!(
+        "Linux 的 TUN 服务只能在 Linux 上安装",
+        "The Linux TUN service can only be installed on Linux"
+    )
+    .into())
 }
 
 pub fn install(a: &InstallArgs) -> Result<(), String> {

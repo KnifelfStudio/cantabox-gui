@@ -195,7 +195,9 @@ fn fetch_rules(w: &crate::MainWindow) {
                         b.set_rules_state(1);
                     }
                     Err(e) => {
-                        b.set_rules_error(format!("读取规则失败：{e}").into());
+                        b.set_rules_error(
+                            trf!("读取规则失败：{e}", "Cannot read rules: {e}").into(),
+                        );
                         b.set_rules_state(2);
                     }
                 }
@@ -221,9 +223,14 @@ fn render_rules(b: &crate::Bridge<'_>, v: &View) {
         .collect();
     let total = rules::grouped(v.all_rules.len() as u64);
     b.set_rules_summary(if needle.is_empty() {
-        format!("共 {total} 条").into()
+        trf!("共 {total} 条", "{total} rules").into()
     } else {
-        format!("匹配 {} / 共 {total} 条", rules::grouped(rows.len() as u64)).into()
+        trf!(
+            "匹配 {} / 共 {total} 条",
+            "{} of {total} rules",
+            rules::grouped(rows.len() as u64)
+        )
+        .into()
     });
     v.rules.set_vec(rows);
 }
@@ -381,7 +388,11 @@ fn disconnect(w: &crate::MainWindow, ids: Vec<String>) {
             .filter_map(|id| api.close_connection(id).err())
             .collect();
         if let Some(e) = failed.first() {
-            let message = format!("有 {} 条没断开：{e}", failed.len());
+            let message = trf!(
+                "有 {} 条没断开：{e}",
+                "{} connections could not be closed: {e}",
+                failed.len()
+            );
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = w.upgrade() {
                     w.global::<crate::Bridge>().set_message(message.into());
@@ -547,7 +558,7 @@ fn wire_logs(w: &crate::MainWindow) {
         VIEW.with_borrow(|v| {
             let shown: Vec<&logs::Line> = v.shown_logs.iter().collect();
             if !shown.is_empty() {
-                b.set_message(format!("已复制 {} 行", shown.len()).into());
+                b.set_message(trf!("已复制 {} 行", "Copied {} lines", shown.len()).into());
             }
             logs::copy_text(&shown, b.get_logs_sources()).into()
         })

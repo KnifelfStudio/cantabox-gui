@@ -49,19 +49,19 @@ pub(crate) const STRIPPED: &[&str] = &[
 /// 合并键本身不能一刀切拒绝：订阅里常用 `<<: *anchor` 写代理组模板，模板本身也常再 `<<: *base`（链式模板）。
 /// 托盘解析订阅（`parse`）与服务 `harden` 都调它，两边口径一致。
 pub(crate) fn expand_merge(v: &mut Value) -> Result<(), String> {
-    const MERGE: &str = "展不开的合并键 <<";
-    // `apply_merge` 一遍展不完嵌套：合并源里的 `<<` 被并进来后留在原处，要再来一遍
-    fn leftover(v: &Value) -> Option<&'static str> {
+    // `apply_merge` 一遍展不完嵌套：合并源里的 `<<` 被并进来后留在原处，要再来一遍。
+    // 返回 true = 剩下的是合并键，false = 标签
+    fn leftover(v: &Value) -> Option<bool> {
         match v {
             Value::Mapping(m) => m.iter().find_map(|(k, v)| {
                 if k.as_str() == Some("<<") {
-                    Some(MERGE)
+                    Some(true)
                 } else {
                     leftover(k).or_else(|| leftover(v))
                 }
             }),
             Value::Sequence(s) => s.iter().find_map(leftover),
-            Value::Tagged(_) => Some("YAML 标签"),
+            Value::Tagged(_) => Some(false),
             _ => None,
         }
     }
@@ -69,23 +69,48 @@ pub(crate) fn expand_merge(v: &mut Value) -> Result<(), String> {
     // 一遍约把合并链的深度减半（并进来的 `<<` 的值在同一遍里也会被访问），解析器的嵌套上限 128 层之内都够；
     // 实际剩下的是 apply_merge 不进去的地方，如映射的键里的 `<<`
     for _ in 0..8 {
-        v.apply_merge()
-            .map_err(|e| format!("订阅的 YAML 合并键不合法：{e}"))?;
-        if leftover(v) != Some(MERGE) {
+        v.apply_merge().map_err(|e| {
+            trf!(
+                "订阅的 YAML 合并键不合法：{e}",
+                "Invalid YAML merge key in the subscription: {e}"
+            )
+        })?;
+        if leftover(v) != Some(true) {
             break;
         }
     }
     match leftover(v) {
-        Some(what) => Err(format!("订阅含 {what}，不支持")),
+        Some(merge) => {
+            let what = if merge {
+                tr!(
+                    "展不开的合并键 <<",
+                    "merge keys (<<) that cannot be expanded"
+                )
+            } else {
+                tr!("YAML 标签", "YAML tags")
+            };
+            Err(trf!(
+                "订阅含 {what}，不支持",
+                "The subscription contains {what}, which is not supported"
+            ))
+        }
         None => Ok(()),
     }
 }
 
 fn parse(sub_yaml: &str) -> Result<Value, String> {
-    let mut v: Value =
-        serde_yaml_ng::from_str(sub_yaml).map_err(|e| format!("订阅不是合法 YAML：{e}"))?;
+    let mut v: Value = serde_yaml_ng::from_str(sub_yaml).map_err(|e| {
+        trf!(
+            "订阅不是合法 YAML：{e}",
+            "The subscription is not valid YAML: {e}"
+        )
+    })?;
     if !v.is_mapping() {
-        return Err("订阅顶层不是映射，不是 Clash 配置".into());
+        return Err(tr!(
+            "订阅顶层不是映射，不是 Clash 配置",
+            "Not a Clash config: the top level of the subscription is not a mapping"
+        )
+        .into());
     }
     expand_merge(&mut v)?;
     Ok(v)
@@ -139,7 +164,10 @@ fn check_keys(v: &J) -> Result<(), String> {
         J::Object(m) => {
             for (k, v) in m {
                 if !k.is_ascii() || k.bytes().any(|b| b.is_ascii_uppercase()) {
-                    return Err(format!("订阅里的字段名 {k} 不是小写，拒绝使用"));
+                    return Err(trf!(
+                        "订阅里的字段名 {k} 不是小写，拒绝使用",
+                        "Refusing the subscription: field name {k} is not lowercase"
+                    ));
                 }
                 if k != "headers" && k != "predefined" {
                     check_keys(v)?;
@@ -168,9 +196,10 @@ const SINGBOX_KEPT: &[&str] = &[
 /// 两边口径一致。入站、`log`、`experimental` 不在这里处理，由调用方按各自的权限重写。
 pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
     check_keys(v)?;
-    let src = v
-        .as_object()
-        .ok_or("订阅顶层不是对象，不是 sing-box 配置")?;
+    let src = v.as_object().ok_or(tr!(
+        "订阅顶层不是对象，不是 sing-box 配置",
+        "Not a sing-box config: the top level of the subscription is not an object"
+    ))?;
     let mut out: Map<String, J> = src
         .iter()
         .filter(|(k, _)| SINGBOX_KEPT.contains(&k.as_str()))
@@ -184,7 +213,7 @@ pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
         .and_then(J::as_array)
         .is_some_and(|a| a.iter().any(tor))
     {
-        return Err("订阅含 tor 出站（能执行本机程序），不支持".into());
+        return Err(tr!("订阅含 tor 出站（能执行本机程序），不支持", "The subscription has a tor outbound (it can run local programs), which is not supported").into());
     }
     // ponytail: 端点只放行 wireguard；tailscale 能开 SSH、openconnect 能跑外部脚本。要支持别的就逐个审字段
     for e in out
@@ -195,7 +224,10 @@ pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
     {
         let t = e["type"].as_str().unwrap_or("?");
         if t != "wireguard" {
-            return Err(format!("订阅含 {t} 端点，目前只支持 wireguard"));
+            return Err(trf!(
+                "订阅含 {t} 端点，目前只支持 wireguard",
+                "The subscription has a {t} endpoint; only wireguard is supported"
+            ));
         }
         if let Some(o) = e.as_object_mut() {
             o.remove("system"); // 建系统网卡
@@ -243,7 +275,12 @@ pub fn build_singbox(
     r: &RunParams,
     cache_id: &str,
 ) -> Result<String, String> {
-    let v: J = serde_json::from_str(body).map_err(|e| format!("订阅不是合法 JSON：{e}"))?;
+    let v: J = serde_json::from_str(body).map_err(|e| {
+        trf!(
+            "订阅不是合法 JSON：{e}",
+            "The subscription is not valid JSON: {e}"
+        )
+    })?;
     let mut out = sanitize_singbox(&v)?;
 
     // 沿用订阅里的入站 tag，让按 `inbound` 匹配的路由与 DNS 规则继续生效

@@ -41,12 +41,12 @@ pub fn parse(v: &Value, providers: &Value) -> Vec<Rule> {
                 providers["providers"][name.as_str()]["ruleCount"].as_u64()
             });
             let payload = if kind == "Match" {
-                "其余全部".into()
+                tr!("其余全部", "Everything else").into()
             } else {
                 text("payload")
             };
             Rule {
-                count: size.map_or_else(String::new, |n| format!("{} 条", grouped(n))),
+                count: size.map_or_else(String::new, |n| trf!("{} 条", "{} entries", grouped(n))),
                 kind,
                 payload,
                 target,

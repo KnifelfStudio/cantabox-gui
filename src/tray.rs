@@ -34,17 +34,21 @@ fn brief(e: &str) -> String {
 /// 菜单第一行的状态文字。
 pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
     if s.running {
-        let base = format!("运行中 · {}", active_name.unwrap_or(""));
+        let base = trf!("运行中 · {}", "Running · {}", active_name.unwrap_or(""));
         // 内核在跑但上一次应用失败（如后台重启中转失败）：不能只显示“运行中”
         return match &s.error {
-            Some(e) => format!("{base} · 有错误：{}", brief(e)),
+            Some(e) => trf!("{base} · 有错误：{}", "{base} · error: {}", brief(e)),
             None => base,
         };
     }
     match (&s.error, &s.active) {
-        (Some(e), _) => format!("未运行：{}", brief(e)),
-        (None, None) => "未运行 · 请先在窗口里添加订阅".into(),
-        (None, Some(_)) => "未运行".into(),
+        (Some(e), _) => trf!("未运行：{}", "Not running: {}", brief(e)),
+        (None, None) => tr!(
+            "未运行 · 请先在窗口里添加订阅",
+            "Not running · add a subscription in the window"
+        )
+        .into(),
+        (None, Some(_)) => tr!("未运行", "Not running").into(),
     }
 }
 
@@ -117,6 +121,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let store = Store::new(dir.clone())?;
+    // 要在引擎起内核之前：启动时的报错也按选的语言
+    crate::i18n::set(&store.load_settings().lang);
     let engine = Engine::new(store.clone());
     crate::ipc::serve(engine.clone(), &dir, store.token()?)?;
     let tray = crate::TrayApp::new()?;
@@ -196,7 +202,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     tray.on_update_active(move || {
         action(Box::new(|e| match e.status().active {
             Some(id) => e.update_sub(&id),
-            None => Err("没有激活的订阅".into()),
+            None => Err(tr!("没有激活的订阅", "No active subscription").into()),
         }));
     });
     slint::run_event_loop_until_quit()?;

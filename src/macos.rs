@@ -53,8 +53,18 @@ pub const SERVICE_PLIST: &str = "/Library/LaunchDaemons/io.cantabox.gui.service.
 pub const SERVICE_LABEL: &str = "io.cantabox.gui.service";
 const SERVICE_LOG: &str = "/var/log/cantabox-gui-service.log";
 
-const INSTALL_PROMPT: &str = "安装 TUN 服务（常驻系统服务，仅用于启动内核）";
-const UNINSTALL_PROMPT: &str = "卸载 TUN 服务（删除常驻系统服务）";
+fn install_prompt() -> &'static str {
+    tr!(
+        "安装 TUN 服务（常驻系统服务，仅用于启动内核）",
+        "Install the TUN service (a system service that only starts the core)"
+    )
+}
+fn uninstall_prompt() -> &'static str {
+    tr!(
+        "卸载 TUN 服务（删除常驻系统服务）",
+        "Uninstall the TUN service (remove the system service)"
+    )
+}
 
 /// AppleScript 字符串字面量转义。换行原样保留：`do shell script` 把它当命令分隔符
 /// （`osascript_command_compiles` 与手工验证过多行字面量可用）
@@ -79,11 +89,11 @@ fn osascript_source(script: &str, prompt: &str) -> String {
 #[cfg(target_os = "macos")]
 fn osascript_error(stderr: &str) -> String {
     if stderr.trim_end().ends_with("(-128)") || stderr.contains("User canceled") {
-        return "用户取消了授权".into();
+        return tr!("用户取消了授权", "Authorization was cancelled").into();
     }
     match stderr.lines().next().map(str::trim) {
         Some(l) if !l.is_empty() => l.into(),
-        _ => "osascript 失败".into(),
+        _ => tr!("osascript 失败", "osascript failed").into(),
     }
 }
 
@@ -182,7 +192,7 @@ fn run_privileged(script: &str, prompt: &str) -> Result<(), String> {
         .arg("-e")
         .arg(osascript_source(script, prompt))
         .output()
-        .map_err(|e| format!("无法运行 osascript：{e}"))?;
+        .map_err(|e| trf!("无法运行 osascript：{e}", "Cannot run osascript: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -192,15 +202,19 @@ fn run_privileged(script: &str, prompt: &str) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn run_privileged(_script: &str, _prompt: &str) -> Result<(), String> {
-    Err("TUN 服务暂只支持 macOS".into())
+    Err(tr!(
+        "TUN 服务暂只支持 macOS",
+        "The TUN service only supports macOS for now"
+    )
+    .into())
 }
 
 pub fn install(a: &InstallArgs) -> Result<(), String> {
-    run_privileged(&install_script(a), INSTALL_PROMPT)
+    run_privileged(&install_script(a), install_prompt())
 }
 
 pub fn uninstall() -> Result<(), String> {
-    run_privileged(&uninstall_script(), UNINSTALL_PROMPT)
+    run_privileged(&uninstall_script(), uninstall_prompt())
 }
 
 /// plist 或服务目录在就算注册过（安装失败会留下空目录，见 `platform::registered`）。两处都是 root 建的、人人可读
@@ -335,8 +349,8 @@ mod tests {
     fn osascript_command_compiles() {
         let dir = tempfile::tempdir().unwrap();
         for (name, script, prompt) in [
-            ("i.scpt", install_script(&args()), INSTALL_PROMPT),
-            ("u.scpt", uninstall_script(), UNINSTALL_PROMPT),
+            ("i.scpt", install_script(&args()), install_prompt()),
+            ("u.scpt", uninstall_script(), uninstall_prompt()),
         ] {
             let out = std::process::Command::new("osacompile")
                 .arg("-o")

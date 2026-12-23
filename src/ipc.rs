@@ -108,7 +108,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetMixedPort(p) => unit(e.set_mixed_port(p)),
         Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
         Req::SetTheme(t) => unit(e.set_theme(&t)),
-        Req::SetLang(l) => unit(e.set_lang(&l)),
+        // 全局语言在这里换而不在引擎里：引擎单测设英文时不能影响并行断言中文的测试
+        Req::SetLang(l) => unit(e.set_lang(&l).inspect(|()| crate::i18n::set(&l))),
         Req::Config => e.config().map_or_else(Resp::Err, Resp::Config),
         Req::About => Resp::About(e.about()),
         Req::Select { group, name } => unit(e.select(&group, &name)),
@@ -153,7 +154,7 @@ pub fn serve(engine: Arc<Engine>, dir: &Path, token: String) -> io::Result<()> {
 /// 窗口进程用。ponytail: 没有读超时，托盘卡死时调用方的线程会一直挂着；窗口里这类调用都在后台线程。
 pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
     let conn = Stream::connect(name(dir).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("托盘未运行（{e}）"))?;
+        .map_err(|e| trf!("托盘未运行（{e}）", "The tray app is not running ({e})"))?;
     let mut msg = serde_json::to_vec(&serde_json::json!({ "token": token, "req": req }))
         .map_err(|e| e.to_string())?;
     msg.push(b'\n');
@@ -163,7 +164,7 @@ pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     if line.is_empty() {
-        return Err("托盘拒绝了请求".into());
+        return Err(tr!("托盘拒绝了请求", "The tray app rejected the request").into());
     }
     serde_json::from_str(&line).map_err(|e| e.to_string())
 }
