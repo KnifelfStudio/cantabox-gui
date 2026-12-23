@@ -420,6 +420,15 @@ mod tests {
         assert_eq!(pkexec_error(None, ""), "pkexec 被信号终止");
     }
 
+    /// 卸载 deb 时跑的是静态脚本，不能和设置页的卸载各说各话
+    #[test]
+    fn deb_prerm_does_what_uninstall_does() {
+        let prerm = include_str!("../packaging/linux/prerm");
+        for line in uninstall_script().lines() {
+            assert!(prerm.lines().any(|l| l.trim() == line), "prerm 缺: {line}");
+        }
+    }
+
     /// AppImage 里的文件在用户的 FUSE 挂载点上，root 读不到：授权前先拷到只有自己能进的新目录
     #[test]
     fn stage_copies_programs_out_of_the_mount() {

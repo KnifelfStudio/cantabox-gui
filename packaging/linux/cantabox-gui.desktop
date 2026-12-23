@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CantaBox
+Comment=Proxy client built on mihomo and sing-box
+Comment[zh_CN]=基于 mihomo 与 sing-box 的代理客户端
+Exec=cantabox-gui
+Icon=cantabox-gui
+Categories=Network;
+Terminal=false
