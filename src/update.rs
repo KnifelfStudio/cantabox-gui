@@ -1,7 +1,8 @@
 //! 内核更新（5c 设计 §1）：查官方 Release、下载、校验、解包、就位。只管文件和网络，不碰内核进程。
-use crate::kernel::{Flavor, quiet};
+use crate::kernel::{Flavor, quiet, version_key};
 use crate::subscription::get_retry;
 use aws_lc_rs::digest;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,6 +21,59 @@ impl Source {
             api: "https://api.github.com".into(),
             web: "https://github.com".into(),
         }
+    }
+}
+
+/// 查应用自己有没有新版本的结果
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum AppCheck {
+    /// 有更新的版本（不带 `v`）
+    Newer(String),
+    Latest,
+    /// 还没有已发布的版本
+    NoRelease,
+}
+
+/// 应用自己发布在哪（6c 设计 §1）
+const APP_REPO: &str = "KnifelfStudio/cantabox-gui";
+
+/// 应用某个版本的下载页。地址自己拼，不用应答里给的
+pub fn app_page(version: &str) -> String {
+    format!("https://github.com/{APP_REPO}/releases/tag/v{version}")
+}
+
+/// `current` 是正在跑的版本。标签只认“数字和点”（版本号会拼进下载页地址），严格更大才算新版本
+fn parse_app_release(json: &str, current: &str) -> Result<AppCheck, String> {
+    let tag = serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["tag_name"].as_str().map(String::from));
+    let version = tag
+        .as_deref()
+        .map(|t| t.strip_prefix('v').unwrap_or(t))
+        .filter(|v| {
+            v.split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .ok_or_else(|| {
+            tr!(
+                "无法识别 CantaBox 的发布信息",
+                "Cannot read the release information of CantaBox"
+            )
+        })?;
+    Ok(if version_key(version) > version_key(current) {
+        AppCheck::Newer(version.into())
+    } else {
+        AppCheck::Latest
+    })
+}
+
+/// 查应用的最新发布。草稿和预发布不在 `latest` 里
+pub fn latest_app(src: &Source, current: &str, proxy: Option<u16>) -> Result<AppCheck, String> {
+    match latest_json(src, APP_REPO, proxy) {
+        Ok(json) => parse_app_release(&json, current),
+        // 一个发布都还没有时是 404。`get_retry` 只给文字，按 ureq 自己的写法认
+        Err(e) if e.contains(&ureq::Error::StatusCode(404).to_string()) => Ok(AppCheck::NoRelease),
+        Err(e) => Err(e),
     }
 }
 
@@ -129,9 +183,10 @@ fn user_agent() -> String {
     format!("cantabox-gui/{}", env!("CARGO_PKG_VERSION"))
 }
 
-pub fn latest(src: &Source, f: Flavor, proxy: Option<u16>) -> Result<Release, String> {
-    let url = format!("{}/repos/{}/releases/latest", src.api, repo(f));
-    let body = get_retry(&url, &user_agent(), proxy, Duration::from_secs(15))?
+/// `releases/latest` 的应答原文
+fn latest_json(src: &Source, repo: &str, proxy: Option<u16>) -> Result<String, String> {
+    let url = format!("{}/repos/{repo}/releases/latest", src.api);
+    get_retry(&url, &user_agent(), proxy, Duration::from_secs(15))?
         .into_body()
         .read_to_string()
         .map_err(|e| {
@@ -139,7 +194,11 @@ pub fn latest(src: &Source, f: Flavor, proxy: Option<u16>) -> Result<Release, St
                 "读取发布信息失败：{e}",
                 "Cannot read the release information: {e}"
             )
-        })?;
+        })
+}
+
+pub fn latest(src: &Source, f: Flavor, proxy: Option<u16>) -> Result<Release, String> {
+    let body = latest_json(src, repo(f), proxy)?;
     parse_release(&body, f, std::env::consts::OS, std::env::consts::ARCH, src)
 }
 
@@ -544,6 +603,56 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// 只认“数字和点”的标签，按数字段比大小，严格更大才算新版本（6c 设计 §1）
+    #[test]
+    fn app_release_is_compared_by_numbers() {
+        let newer = |v: &str| Some(AppCheck::Newer(v.into()));
+        let latest = Some(AppCheck::Latest);
+        for (json, current, want) in [
+            (r#"{"tag_name":"v0.2.0"}"#, "0.1.0", newer("0.2.0")),
+            (r#"{"tag_name":"0.10.0"}"#, "0.9.9", newer("0.10.0")),
+            (r#"{"tag_name":"v0.1.0"}"#, "0.1.0", latest.clone()),
+            (r#"{"tag_name":"v0.0.9"}"#, "0.1.0", latest),
+            // 版本号会拼进下载页地址
+            (r#"{"tag_name":"v0.2.0-beta.1"}"#, "0.1.0", None),
+            (r#"{"tag_name":"v1/../2"}"#, "0.1.0", None),
+            (r#"{"tag_name":"v1..2"}"#, "0.1.0", None),
+            (r#"{"tag_name":"v"}"#, "0.1.0", None),
+            (r#"{"tag_name":""}"#, "0.1.0", None),
+            (r#"{}"#, "0.1.0", None),
+            ("not json", "0.1.0", None),
+        ] {
+            assert_eq!(parse_app_release(json, current).ok(), want, "{json}");
+        }
+        assert_eq!(
+            app_page("0.2.0"),
+            "https://github.com/KnifelfStudio/cantabox-gui/releases/tag/v0.2.0"
+        );
+    }
+
+    /// 查的是本仓库；404 是“还没发布”不算失败，别的错误照报
+    #[cfg(unix)]
+    #[test]
+    fn app_check_asks_the_app_repo() {
+        let routes = |body: &str| {
+            std::collections::HashMap::from([(
+                "/repos/KnifelfStudio/cantabox-gui/releases/latest".to_string(),
+                body.as_bytes().to_vec(),
+            )])
+        };
+        let check = |src: &Source| latest_app(src, "0.1.0", None);
+        let published = testing::serve(routes(r#"{"tag_name":"v0.2.0"}"#));
+        assert_eq!(check(&published), Ok(AppCheck::Newer("0.2.0".into())));
+        let nothing = testing::serve(Default::default());
+        assert_eq!(check(&nothing), Ok(AppCheck::NoRelease));
+        // 没人监听的端口：连不上
+        let gone = Source {
+            api: "http://127.0.0.1:1".into(),
+            web: String::new(),
+        };
+        assert!(check(&gone).is_err());
     }
 
     #[cfg(unix)]

@@ -318,10 +318,10 @@ pub fn uninstall() -> Result<(), String> {
     )
 }
 
-#[cfg(windows)]
-fn system32(exe: &str) -> std::path::PathBuf {
+/// 系统目录里的程序，不从 PATH 或程序目录找
+pub(crate) fn system32(exe: &str) -> std::path::PathBuf {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    Path::new(&root).join("System32").join(exe)
+    std::path::Path::new(&root).join("System32").join(exe)
 }
 
 #[cfg(windows)]

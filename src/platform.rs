@@ -159,16 +159,42 @@ fn editor(os: &str) -> (&'static str, &'static [&'static str]) {
 /// 用系统的文本编辑器打开文件
 pub fn edit_file(path: &Path) -> Result<(), String> {
     let (program, args) = editor(std::env::consts::OS);
+    launch(program.as_ref(), args, path.as_os_str())
+}
+
+/// 起一个界面程序就不管了
+fn launch(program: &Path, args: &[&str], target: &OsStr) -> Result<(), String> {
     let mut child = std::process::Command::new(program)
         .args(args)
-        .arg(path)
+        .arg(target)
         .spawn()
-        .map_err(|e| trf!("运行 {program} 失败：{e}", "Cannot run {program}: {e}"))?;
-    // xdg-open、记事本要等编辑器关掉才退出：另起线程收尸，不挡界面
+        .map_err(|e| {
+            let program = program.display();
+            trf!("运行 {program} 失败：{e}", "Cannot run {program}: {e}")
+        })?;
+    // xdg-open、记事本要等开出来的程序关掉才退出：另起线程收尸，不挡界面
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// 用默认浏览器打开网址的程序与参数。Windows 不经 `cmd`：`cmd /c start` 会把地址里的 `&` 之类当命令解释
+fn browser(os: &str) -> (PathBuf, &'static [&'static str]) {
+    match os {
+        "macos" => ("open".into(), &[]),
+        "windows" => (
+            crate::windows::system32("rundll32.exe"),
+            &["url.dll,FileProtocolHandler"],
+        ),
+        _ => ("xdg-open".into(), &[]),
+    }
+}
+
+/// 用默认浏览器打开。只给应用自己拼的地址用
+pub fn open_url(url: &str) -> Result<(), String> {
+    let (program, args) = browser(std::env::consts::OS);
+    launch(&program, args, url.as_ref())
 }
 
 /// 本地时间 `时:分:秒`，日志页用。标准库只给 UTC，时区问系统
@@ -395,6 +421,27 @@ mod tests {
         ] {
             assert_eq!(editor(os), (program, args), "{os}");
         }
+    }
+
+    /// 网址不能经 shell：`cmd /c start` 会把地址里的 `&` 之类当命令解释
+    #[test]
+    fn browser_opens_without_a_shell() {
+        for (os, program, args) in [
+            ("macos", "open", &[][..]),
+            ("windows", "rundll32.exe", &["url.dll,FileProtocolHandler"]),
+            ("linux", "xdg-open", &[]),
+        ] {
+            let (got, got_args) = browser(os);
+            assert!(got.ends_with(program), "{os}: {}", got.display());
+            assert_eq!(got_args, args, "{os}");
+        }
+        // Windows 不按名字找：程序目录里放个同名文件就能顶替
+        assert!(
+            browser("windows")
+                .0
+                .parent()
+                .is_some_and(|p| p.ends_with("System32"))
+        );
     }
 
     #[test]

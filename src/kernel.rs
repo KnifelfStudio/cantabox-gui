@@ -46,7 +46,7 @@ fn candidates(exe_dir: Option<&Path>, data: &Path, exe: &str) -> Vec<PathBuf> {
 }
 
 /// 版本号里的数字段，`-beta.1` 之类的后缀不比（应用内更新只装正式版）
-fn version_key(v: &str) -> Vec<u64> {
+pub(crate) fn version_key(v: &str) -> Vec<u64> {
     let release = v.split('-').next().unwrap_or("");
     release.split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
@@ -541,15 +541,18 @@ impl Kernel {
     }
 
     /// 让 TUN 服务起内核。服务自己等控制接口应答，这里不再等一遍。
-    /// 非 `Ready` 时按状态报错，文案都以“TUN 服务”开头，界面可以直接显示。
+    /// 用不了时按状态报错，文案都以“TUN 服务”开头，界面可以直接显示。
     pub fn spawn_in_service(
         f: Flavor,
         socket: &Path,
         config: &str,
         p: &RunParams,
     ) -> Result<Kernel, String> {
-        match service::state(socket) {
+        let (state, same_proto) = service::probe(socket);
+        match state {
             ServiceState::Ready => {}
+            // 只是版本旧（应用升级过）的服务照常起内核，设置页另外提示更新（6c 设计 §2）
+            ServiceState::Outdated if same_proto => {}
             ServiceState::NotInstalled => {
                 return Err(tr!("TUN 服务未安装", "The TUN service is not installed").into());
             }
@@ -1654,6 +1657,18 @@ mod tests {
             other.starts_with("TUN 服务") && other.contains("其他用户"),
             "{other}"
         );
+    }
+
+    /// 应用升级后服务里还是旧程序：协议号相同就照常起内核，界面另外提示更新（6c 设计 §2）
+    #[cfg(unix)]
+    #[test]
+    fn old_version_service_still_starts_kernels() {
+        let d = tempfile::tempdir().unwrap();
+        let socket = d.path().join("s.sock");
+        let seen = crate::service::testing::fake(&socket, "0.0.0");
+        let k = Kernel::spawn_in_service(Flavor::Mihomo, &socket, "", &env().params);
+        assert!(k.is_ok(), "{:?}", k.err());
+        assert!(seen.lock().unwrap().contains(&"Start"));
     }
 
     /// 先 SIGTERM 再 SIGKILL：TUN 内核被 SIGKILL 可能留下路由/DNS（3a 设计 §4.2）

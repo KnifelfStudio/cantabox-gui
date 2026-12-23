@@ -14,7 +14,7 @@ use crate::store::{
 };
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
-use crate::update::{self, Source};
+use crate::update::{self, AppCheck, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -480,6 +480,12 @@ impl Engine {
             .into()
     }
 
+    /// 应用自己有没有新版本（6c 设计 §1）。只在用户点“检查更新”时调，应用不主动联网
+    pub fn check_app_update(&self) -> Result<AppCheck, String> {
+        let r = self.releases.get_or_init(Releases::github);
+        update::latest_app(&r.source, env!("CARGO_PKG_VERSION"), self.proxy_port())
+    }
+
     /// 下载并换上最新版（5c 设计 §1）。下载、解包在各种锁外
     pub fn update_kernel(&self, name: &str) -> Result<(), String> {
         let f = [Flavor::Mihomo, Flavor::SingBox]
@@ -906,12 +912,14 @@ impl Engine {
         // 走到这里手上没有主内核：服务里若还有一个（run.json 丢了、接管不上），就是孤儿，
         // 可能还占着 TUN；用户态杀不了 root 进程，经服务停（3a 设计 §4.3）
         let sock = &self.svc.socket;
-        if service::state(sock) == ServiceState::Ready
-            && matches!(
-                service::call(sock, &Req::Status),
-                Ok(Resp::Status { running: true, .. })
-            )
-        {
+        // 过期的服务也能应答 `Status`、`Stop`（这两个的形状永远兼容）
+        if matches!(
+            service::state(sock),
+            ServiceState::Ready | ServiceState::Outdated
+        ) && matches!(
+            service::call(sock, &Req::Status),
+            Ok(Resp::Status { running: true, .. })
+        ) {
             let _ = service::call(sock, &Req::Stop);
         }
         if s.active.is_none() {
@@ -1909,6 +1917,32 @@ impl Engine {
         // 所以先让它正常停一次（还原 DNS）。服务已死就算了
         let _ = service::call(&self.svc.socket, &Req::Stop);
         (self.svc.uninstall)().map_err(|e| self.note_error(e))
+    }
+
+    /// 用现在的程序和内核重装 TUN 服务（6c 设计 §2）。授权框可能一直开着，所以在引擎锁外装。
+    /// 重装会连旧服务里的内核一起停掉：TUN 开着就再应用一次，用新服务起；关着不顺带打开
+    pub fn update_service(&self) -> Result<(), String> {
+        let _t = self.toggle_guard()?;
+        match service::state(&self.svc.socket) {
+            ServiceState::NotInstalled => {
+                return Err(tr!("TUN 服务未安装", "The TUN service is not installed").into());
+            }
+            ServiceState::OtherUser => {
+                return Err(tr!(
+                    "TUN 服务属于其他用户，不能使用，也不能重装",
+                    "The TUN service belongs to another user; it can be neither used nor reinstalled"
+                )
+                .into());
+            }
+            _ => {}
+        }
+        (self.svc.install)()?;
+        let mut g = self.g();
+        let s = self.store.load_settings();
+        if !s.tun || s.active.is_none() {
+            return Ok(());
+        }
+        self.apply_locked(&mut g)
     }
 
     pub fn subs(&self) -> Vec<SubMeta> {
@@ -3400,6 +3434,18 @@ mod tests {
         assert!(!main_in_service(&e3));
     }
 
+    /// 应用升级后服务算过期，但里面的孤儿内核还是要停（6c 设计 §2）
+    #[cfg(unix)]
+    #[test]
+    fn orphan_kernel_in_outdated_service_is_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let socket = d.path().join("s.sock");
+        let seen = service::testing::fake(&socket, "0.0.0");
+        let (_d, eng) = bare(ServiceCfg::noop(socket));
+        eng.start().unwrap();
+        assert!(seen.lock().unwrap().contains(&"Stop"), "{seen:?}");
+    }
+
     /// 托盘在开关 TUN 的半路被杀（设置已存、内核还没换）：重启时不能接管位置不对的内核就算完，
     /// 要停掉它按设置重起（3a 设计 §4.3 失败规则：开着 TUN 不能跑非 TUN 内核）
     #[cfg(unix)]
@@ -3916,6 +3962,85 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [false], "只调一次，且在关 TUN 之后");
     }
 
+    /// “更新服务”只对本用户装着的服务做，装的结果原样返回（6c 设计 §2）
+    #[cfg(unix)]
+    #[test]
+    fn update_service_installs_only_when_there_is_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join("old.sock");
+        service::testing::fake(&old, "0.0.0");
+        let other = other_users_socket();
+        let mut cases = vec![
+            (old.clone(), Ok(()), 1, None),
+            (old, Err("用户取消".to_string()), 1, Some("用户取消")),
+            (d.path().join("none.sock"), Ok(()), 0, Some("未安装")),
+        ];
+        if let Some((_, socket, _)) = &other {
+            cases.push((socket.clone(), Ok(()), 0, Some("其他用户")));
+        }
+        for (socket, install, installs, error) in cases {
+            let n = Arc::new(AtomicUsize::new(0));
+            let n2 = n.clone();
+            let (_d, eng) = bare(ServiceCfg {
+                socket,
+                install: Box::new(move || {
+                    n2.fetch_add(1, Ordering::SeqCst);
+                    install.clone()
+                }),
+                uninstall: Box::new(|| Ok(())),
+            });
+            let r = eng.update_service();
+            assert_eq!(n.load(Ordering::SeqCst), installs, "{error:?}");
+            match error {
+                None => r.unwrap(),
+                Some(want) => assert!(r.unwrap_err().contains(want), "{want}"),
+            }
+        }
+    }
+
+    /// TUN 开着：装完用新服务重起内核；关着不顺带打开；装不上什么都不动
+    #[cfg(unix)]
+    #[test]
+    fn update_service_restarts_the_tun_kernel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(mut ts) = t_svc() else { return };
+        let cancel: Arc<AtomicBool> = Default::default();
+        let (c2, sock) = (cancel.clone(), ts.socket.clone());
+        with_svc(
+            &mut ts.t,
+            ServiceCfg {
+                socket: ts.socket.clone(),
+                // 真的安装脚本会停掉旧服务，内核跟着没
+                install: Box::new(move || {
+                    if c2.load(Ordering::SeqCst) {
+                        return Err("用户取消".into());
+                    }
+                    service::call(&sock, &service::Req::Stop).map(|_| ())
+                }),
+                uninstall: Box::new(|| Ok(())),
+            },
+        );
+        let (url, _) = serve(GOOD);
+        ts.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let pid = mihomo_pid(&ts.eng);
+        ts.eng.update_service().unwrap();
+        assert_eq!(mihomo_pid(&ts.eng), pid, "TUN 关着：内核不在服务里，不动它");
+        assert!(!ts.store.load_settings().tun);
+
+        ts.eng.set_tun(true).unwrap();
+        let pid = mihomo_pid(&ts.eng);
+        ts.eng.update_service().unwrap();
+        assert_ne!(mihomo_pid(&ts.eng), pid);
+        assert_eq!(svc_status(&ts.socket), (true, mihomo_pid(&ts.eng)));
+
+        let pid = mihomo_pid(&ts.eng);
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(ts.eng.update_service().unwrap_err(), "用户取消");
+        assert_eq!(svc_status(&ts.socket), (true, pid));
+        assert!(ts.store.load_settings().tun);
+    }
+
     /// 授权框可能一直开着：第二次开关直接拒绝（不弹第二个框），引擎锁也不能被占着
     #[test]
     fn concurrent_tun_toggles_are_refused() {
@@ -3943,6 +4068,10 @@ mod tests {
         );
         assert_eq!(
             eng.uninstall_service().unwrap_err(),
+            "正在处理上一次 TUN 操作或内核更新"
+        );
+        assert_eq!(
+            eng.update_service().unwrap_err(),
             "正在处理上一次 TUN 操作或内核更新"
         );
         // 第一次还在进行：拒绝第二次不能往状态头写错误
@@ -4207,6 +4336,23 @@ mod tests {
         assert!(t.eng.status().running);
         assert!(relay_pid(&t).is_some() && relay_pid(&t) != before);
         assert_eq!(version_of(&t.eng, 1), "9.9.9");
+    }
+
+    /// 应用自己的新版本从同一个下载源查（6c 设计 §1）
+    #[cfg(unix)]
+    #[test]
+    fn app_update_is_checked_from_the_release_source() {
+        let source = crate::update::testing::serve(std::collections::HashMap::from([(
+            "/repos/KnifelfStudio/cantabox-gui/releases/latest".to_string(),
+            br#"{"tag_name":"v999.0.0"}"#.to_vec(),
+        )]));
+        let (_d, eng) = bare(ServiceCfg::noop("/nonexistent/cantabox-test.sock".into()));
+        let pinned = [false; 2];
+        assert!(eng.releases.set(Releases { source, pinned }).is_ok());
+        assert_eq!(
+            eng.check_app_update(),
+            Ok(AppCheck::Newer("999.0.0".into()))
+        );
     }
 
     #[cfg(unix)]

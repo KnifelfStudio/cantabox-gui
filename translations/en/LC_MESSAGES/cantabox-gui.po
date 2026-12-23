@@ -302,6 +302,9 @@ msgstr "Uninstalling…"
 msgid "卸载服务"
 msgstr "Uninstall service"
 
+msgid "更新服务"
+msgstr "Update service"
+
 msgid "取消卸载服务"
 msgstr "Cancel uninstalling the service"
 
@@ -489,11 +492,14 @@ msgstr "Clear"
 msgid "清除 {} 的热键"
 msgstr "Clear the hotkey for {}"
 
-msgid "内核更新"
-msgstr "Core updates"
+msgid "软件更新"
+msgstr "Updates"
 
-msgid "从 GitHub 官方发布下载，校验后替换"
-msgstr "Downloads the official GitHub release and verifies it"
+msgid "内核从 GitHub 官方发布下载、校验后替换；CantaBox 本身只提示新版本"
+msgstr "Cores are downloaded from their official GitHub releases and verified; for CantaBox itself you are only told about a new version"
+
+msgid "打开下载页"
+msgstr "Open download page"
 
 msgid "检查中…"
 msgstr "Checking…"

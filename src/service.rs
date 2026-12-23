@@ -19,6 +19,7 @@ use std::time::Duration;
 
 /// 协议版本：请求/应答的形状变了就加一，托盘发现不符就提示重装服务。
 /// `harden` 有任何改动也要加一：在跑的服务是安装时复制的那份程序，不提示重装的话修复永远到不了 root 那边。
+/// 应用版本号不同只提示更新，旧服务照样起内核；要让旧服务停用，只能靠这里加一
 /// `Status`、`Stop` 的形状永远保持兼容：新托盘读不懂旧服务的 Status 会把它的 TUN 内核当成已退出，再也不去停它
 /// 2：控制接口改经过滤代理（4c 设计 §2）
 /// 3：开 TUN 时服务改系统 DNS（不升级的话旧服务照样起内核，域名全是污染结果）
@@ -586,36 +587,56 @@ pub fn call(socket: &Path, req: &Req) -> Result<Resp, String> {
 
 fn state_of(hello: &Resp) -> ServiceState {
     match hello {
-        Resp::Hello { proto, .. } if *proto == PROTO => ServiceState::Ready,
+        // 版本号也要一致：应用升级（或降级）后服务里还是装它时那份程序和内核
+        Resp::Hello { proto, version }
+            if *proto == PROTO && version == env!("CARGO_PKG_VERSION") =>
+        {
+            ServiceState::Ready
+        }
         Resp::Hello { .. } => ServiceState::Outdated,
         _ => ServiceState::Unavailable,
     }
 }
 
 pub fn state(socket: &Path) -> ServiceState {
+    probe(socket).0
+}
+
+/// （状态，协议号是否一致）。起内核只要求协议一致：版本旧的服务照常用，只在界面上提示更新
+pub fn probe(socket: &Path) -> (ServiceState, bool) {
+    let other = |s| (s, false);
     // 不先看文件在不在：Windows 的命名管道没有“文件”，三个平台统一按连接错误分类
     let conn = match connect(socket) {
         Ok(c) => c,
         // 套接字 0600 / 管道 ACL 属于别的用户
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return ServiceState::OtherUser,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return other(ServiceState::OtherUser);
+        }
         // 套接字/管道不存在。系统服务注册过却没在听（没起来、刚装失败留了残骸）算“没响应”而不是“未安装”，
         // 托盘才会继续给出“卸载 TUN 服务”（3a 报告里“安装失败后界面清不掉”）。
         // 只对系统那一个套接字问：测试用的临时套接字与注册与否无关
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return if socket == Path::new(crate::platform::SERVICE_SOCKET)
-                && crate::platform::registered()
-            {
-                ServiceState::Unavailable
-            } else {
-                ServiceState::NotInstalled
-            };
+            return other(
+                if socket == Path::new(crate::platform::SERVICE_SOCKET)
+                    && crate::platform::registered()
+                {
+                    ServiceState::Unavailable
+                } else {
+                    ServiceState::NotInstalled
+                },
+            );
         }
         // 文件在但没人监听：服务没起来或崩了
-        Err(_) => return ServiceState::Unavailable,
+        Err(_) => return other(ServiceState::Unavailable),
     };
     // Hello 在服务端不排队，几秒没应答就是服务卡住了
     let _ = conn.set_recv_timeout(Some(Duration::from_secs(5)));
-    exchange(conn, &Req::Hello).map_or(ServiceState::Unavailable, |r| state_of(&r))
+    exchange(conn, &Req::Hello).map_or(other(ServiceState::Unavailable), |r| {
+        (
+            state_of(&r),
+            matches!(r, Resp::Hello { proto, .. } if proto == PROTO),
+        )
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -649,6 +670,49 @@ pub mod testing {
             dns: None,
         };
         (d, o)
+    }
+
+    /// 假服务：协议号是现在的，版本号随便给；应答照真服务的形状（`Status` 说内核在跑），收到的请求按名字记下
+    pub fn fake(socket: &Path, version: &str) -> Arc<Mutex<Vec<&'static str>>> {
+        let l = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let seen: Arc<Mutex<Vec<&'static str>>> = Default::default();
+        let (s, version) = (seen.clone(), version.to_string());
+        std::thread::spawn(move || {
+            for c in l.incoming().map_while(Result::ok) {
+                let mut line = String::new();
+                // `state` 之外的探测可能连上就关
+                let _ = BufReader::new(&c).read_line(&mut line);
+                let Ok(req) = serde_json::from_str(&line) else {
+                    continue;
+                };
+                let (name, resp) = match req {
+                    Req::Hello => (
+                        "Hello",
+                        Resp::Hello {
+                            proto: PROTO,
+                            version: version.clone(),
+                        },
+                    ),
+                    Req::Status => (
+                        "Status",
+                        Resp::Status {
+                            running: true,
+                            flavor: None,
+                            pid: 1,
+                            port: 1,
+                        },
+                    ),
+                    Req::Start { .. } => ("Start", Resp::Started { pid: 1 }),
+                    Req::Reload { .. } => ("Reload", Resp::Ok),
+                    Req::Stop => ("Stop", Resp::Ok),
+                };
+                s.lock().unwrap().push(name);
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = (&c).write_all(&out);
+            }
+        });
+        seen
     }
 
     /// `bin_dir` = 真实 mihomo 所在目录（`CANTABOX_MIHOMO` 或 spikes/relay/bin）；找不到返回 None，
@@ -1182,12 +1246,20 @@ mod tests {
         assert_eq!(state(&locked), ServiceState::OtherUser);
         assert_eq!(state(&o.socket), ServiceState::Ready);
 
-        let hello = |proto| Resp::Hello {
-            proto,
-            version: "x".into(),
-        };
-        assert_eq!(state_of(&hello(PROTO)), ServiceState::Ready);
-        assert_eq!(state_of(&hello(PROTO + 1)), ServiceState::Outdated);
+        let mine = env!("CARGO_PKG_VERSION");
+        for (proto, version, want) in [
+            (PROTO, mine, ServiceState::Ready),
+            // 应用升级或降级后，服务里还是装它时那份程序（6c 设计 §2）
+            (PROTO, "0.0.0", ServiceState::Outdated),
+            (PROTO, "999.0.0", ServiceState::Outdated),
+            (PROTO + 1, mine, ServiceState::Outdated),
+        ] {
+            let hello = Resp::Hello {
+                proto,
+                version: version.into(),
+            };
+            assert_eq!(state_of(&hello), want, "{proto} {version}");
+        }
         assert_eq!(state_of(&Resp::Ok), ServiceState::Unavailable);
     }
 }
