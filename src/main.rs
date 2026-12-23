@@ -12,6 +12,7 @@ mod kernel;
 mod mask;
 mod platform;
 mod relay;
+mod script;
 mod service;
 mod store;
 mod subscription;
