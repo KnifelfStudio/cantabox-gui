@@ -72,6 +72,9 @@ fn get(
 ) -> Result<Response, String> {
     let mut b = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        // 下载的总时限很长：直连不通要早点放弃、改走代理
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
         .user_agent(ua)
         .proxy(None);
     if let Some(p) = proxy_port {

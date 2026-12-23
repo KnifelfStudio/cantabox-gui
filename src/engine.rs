@@ -270,6 +270,18 @@ fn mihomo_run_params(path: &Path) -> Option<RunParams> {
     })
 }
 
+/// 切模式只改内核接口、不重写可用配置，按它重起（换内核、回退）前把模式补进去。
+/// 不能等起来后再 PATCH：mihomo 先开控制接口、后读完配置，启动中的 PATCH 会被配置里的旧模式盖掉
+/// （实测 400 次丢 3 次），它还会按当时的监听端口重建监听
+fn sync_mode(good: &Path, mode: &str) -> Option<()> {
+    let mut v: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&std::fs::read(good).ok()?).ok()?;
+    if v.get("mode")?.as_str()? != mode {
+        v["mode"] = mode.into();
+        write_private(good, serde_yaml_ng::to_string(&v).ok()?.as_bytes()).ok()?;
+    }
+    Some(())
+}
+
 /// 回退后还原“兼容模式”文案：sing-box 出站类型就是 relay 汇总里用的名字
 fn relay_summary(path: &Path) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
@@ -620,8 +632,19 @@ impl Engine {
                 "Cannot save the current data before restoring: {e}"
             )
         })?;
+        let port = self.store.load_settings().mixed_port;
         backup::write(&self.store, &new)?;
         g.retry_update_at = None;
+        // 同 `set_mixed_port`：内核起来后端口被占只记一行日志，系统代理会指向别人
+        let wanted = self.store.load_settings().mixed_port;
+        let taken = (wanted != port && std::net::TcpListener::bind(("127.0.0.1", wanted)).is_err())
+            .then(|| {
+                self.revert_setting(|s| s.mixed_port = port);
+                trf!(
+                    "已恢复，但端口 {wanted} 被别的程序占用，混合端口保持 {port}",
+                    "Restored, but port {wanted} is used by another program; the mixed port stays {port}"
+                )
+            });
         if self.store.load_settings().active.is_none() {
             // 没有可跑的订阅：停掉，可用配置也删掉，免得重启时又拉起来
             Self::stop_kernels(&mut g);
@@ -640,14 +663,14 @@ impl Engine {
                 let _ = self.set_proxy(&mut g, false);
             }
             self.persist_run(&g);
-            return Ok(());
+            return taken.map_or(Ok(()), Err);
         }
         let r = self.apply_locked(&mut g);
         // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
         if g.proxy_applied {
             let _ = self.set_proxy(&mut g, true);
         }
-        r
+        r.and(taken.map_or(Ok(()), Err))
     }
 
     pub fn about(&self) -> Vec<KernelInfo> {
@@ -1251,6 +1274,7 @@ impl Engine {
         if !placement_ok(Flavor::Mihomo, &good, &s) {
             return;
         }
+        let _ = sync_mode(&good, &s.mode);
         let mut relay = None;
         if sgood.exists() {
             let (Ok(sb), Some(p)) = (&self.path(Flavor::SingBox), singbox_run_params(&sgood))
@@ -3955,6 +3979,8 @@ mod tests {
         let (url, _) = serve(GOOD);
         t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         t.eng.select("PROXY", "b").unwrap();
+        // 切模式只改内核接口、不重写可用配置：按可用配置重起后仍要是 global
+        t.eng.set_mode("global").unwrap();
         publish(&t.eng, Flavor::Mihomo, &new_mihomo(&t, "REAL"));
         let before = main_pid(&t.eng);
         let checks = t.eng.check_updates();
@@ -3969,6 +3995,20 @@ mod tests {
         assert!(t.eng.status().running);
         assert_ne!(main_pid(&t.eng), before);
         assert_eq!(now_of(&t, "PROXY"), "b");
+        let mode = t
+            .eng
+            .inner
+            .lock()
+            .unwrap()
+            .kernel
+            .as_ref()
+            .unwrap()
+            .api
+            .configs();
+        assert_eq!(mode.unwrap()["mode"], "global");
+        // 模式是起之前写进可用配置的，不靠起来后再改
+        let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+        assert!(good.contains("mode: global"), "{good}");
         assert_eq!(t.eng.check_updates()[0].newer, None);
     }
 
@@ -4091,6 +4131,15 @@ mod tests {
         assert!(t.eng.update_kernel("clash").is_err(), "未知内核名");
     }
 
+    /// 换到一个空闲端口。`free_port` 刚给出的端口偶尔还被瞬时占着（多半是别的测试正在起子进程时
+    /// 带走了那个套接字；实测失败后立刻又能绑上），换一个再试
+    fn move_port(t: &T) -> u16 {
+        (0..5)
+            .map(|_| free_port())
+            .find(|p| t.eng.set_mixed_port(*p).is_ok())
+            .expect("换不到空闲端口")
+    }
+
     #[test]
     fn restore_replaces_data_and_applies_it() {
         let Some(t) = t() else { return };
@@ -4110,7 +4159,7 @@ mod tests {
         let (url_b, _) = serve(GOOD_BA);
         let b = t.eng.add_sub("b", &url_b, "mihomo", None).unwrap();
         t.eng.activate(&b).unwrap();
-        t.eng.set_mixed_port(free_port()).unwrap();
+        move_port(&t);
         t.eng.set_system_proxy(true).unwrap();
 
         t.eng.restore(&file).unwrap();
@@ -4128,6 +4177,25 @@ mod tests {
         // 弄错了能换回：覆盖前的数据里还有订阅 b
         let before = std::fs::read_to_string(t.store.dir().join("before-restore.json")).unwrap();
         assert!(before.contains(&format!("\"id\": \"{b}\"")), "{before}");
+    }
+
+    /// 备份里的端口在这台机器上被占着：别的照恢复，端口保持原样，免得系统代理指向别人
+    #[test]
+    fn restore_keeps_the_port_when_the_backup_port_is_taken() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        let taken = t.store.load_settings().mixed_port;
+        let file = t.store.dir().join("x.json");
+        t.eng.backup(&file).unwrap();
+        let mine = move_port(&t);
+        t.eng.set_mode("global").unwrap();
+        let _other = TcpListener::bind(("127.0.0.1", taken)).unwrap();
+        let e = t.eng.restore(&file).unwrap_err();
+        assert!(e.contains(&taken.to_string()), "{e}");
+        let st = t.eng.status();
+        assert!(st.running);
+        assert_eq!((st.mixed_port, st.mode.as_str()), (mine, "rule"));
     }
 
     #[test]
