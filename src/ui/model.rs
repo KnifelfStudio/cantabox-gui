@@ -1,6 +1,7 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
 use crate::engine::{KernelInfo, Status, UpdateCheck};
 use crate::service::ServiceState;
+use crate::update::AppCheck;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -362,6 +363,24 @@ pub fn kernel_row(k: &KernelInfo, check: Option<&UpdateCheck>, busy: bool) -> cr
     }
 }
 
+/// 设置页 CantaBox 那一行：（状态文字, 可下载的版本, 错误），空串 = 不显示
+pub fn app_row(check: Option<&Result<AppCheck, String>>) -> (String, String, String) {
+    let status = |s: String| (s, String::new(), String::new());
+    match check {
+        None => Default::default(),
+        Some(Ok(AppCheck::Newer(v))) => (
+            trf!("有新版本 {v}", "Version {v} is available"),
+            v.clone(),
+            String::new(),
+        ),
+        Some(Ok(AppCheck::Latest)) => status(tr!("已是最新", "Up to date").into()),
+        Some(Ok(AppCheck::NoRelease)) => {
+            status(tr!("还没有发布版本", "No release published yet").into())
+        }
+        Some(Err(e)) => (String::new(), String::new(), headline(e)),
+    }
+}
+
 /// 混合端口输入框。和引擎用同一个范围，当场就能说清
 pub fn parse_port(s: &str) -> Result<u16, String> {
     s.trim().parse().ok().filter(|p| *p >= 1024).ok_or_else(|| {
@@ -639,6 +658,26 @@ mod tests {
             let (title, note, l, r) = service_text(state);
             assert_eq!((l, r), (level, removable), "{state:?}");
             assert!(!title.is_empty() && !note.is_empty());
+        }
+    }
+
+    #[test]
+    fn app_row_cases() {
+        let row = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        for (check, want) in [
+            (None, row("", "", "")),
+            (
+                Some(Ok(AppCheck::Newer("0.2.0".into()))),
+                row("有新版本 0.2.0", "0.2.0", ""),
+            ),
+            (Some(Ok(AppCheck::Latest)), row("已是最新", "", "")),
+            (Some(Ok(AppCheck::NoRelease)), row("还没有发布版本", "", "")),
+            (
+                Some(Err("拉取 h 失败：x\n更多".into())),
+                row("", "", "拉取 h 失败：x"),
+            ),
+        ] {
+            assert_eq!(app_row(check.as_ref()), want, "{check:?}");
         }
     }
 

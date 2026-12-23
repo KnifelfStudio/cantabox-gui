@@ -4,6 +4,7 @@ use crate::engine::{ConfigView, KernelInfo, UpdateCheck};
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
 use crate::store::Store;
+use crate::update::AppCheck;
 use model::headline;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
 use slint::winit_030::winit::keyboard::{ModifiersState, PhysicalKey};
@@ -12,11 +13,13 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// 内核行的数据。更新要几分钟，设置页离开再进来会重建，所以放在这里
+/// 内核行和检查更新的结果。更新要几分钟，设置页离开再进来会重建，所以放在这里
 #[derive(Default)]
 struct Kernels {
     info: Vec<KernelInfo>,
     checks: Vec<UpdateCheck>,
+    /// CantaBox 自己的
+    app: Option<Result<AppCheck, String>>,
     /// 正在更新的那个
     busy: Option<String>,
     /// 原地更新：整个换掉会让键盘焦点丢失
@@ -39,6 +42,11 @@ fn render_kernels(b: &crate::Bridge<'_>) {
         k.rows.clone()
     });
     b.set_kernels(ModelRc::from(rows));
+    // 换语言也走这里，状态文字跟着换
+    let (status, newer, error) = KERNELS.with_borrow(|k| model::app_row(k.app.as_ref()));
+    b.set_app_status(status.into());
+    b.set_app_newer(newer.into());
+    b.set_app_error(error.into());
 }
 
 fn load_kernels(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -62,14 +70,27 @@ fn check_updates(w: &slint::Weak<crate::MainWindow>, l: &Link) {
         let b = w.global::<crate::Bridge>();
         b.set_update_checking(false);
         match resp {
-            Ok(Resp::Updates(checks)) => {
-                KERNELS.with_borrow_mut(|k| k.checks = checks);
+            Ok(Resp::Updates(checks, app)) => {
+                KERNELS.with_borrow_mut(|k| {
+                    k.checks = checks;
+                    k.app = Some(app);
+                });
                 render_kernels(&b);
             }
             Ok(_) => {}
             Err(e) => b.set_message(headline(&e).into()),
         }
     });
+}
+
+/// 浏览器从窗口进程拉起，理由同 `edit_script`
+fn open_download(w: &slint::Weak<crate::MainWindow>) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    let version = b.get_app_newer();
+    if let Err(e) = crate::platform::open_url(&crate::update::app_page(&version)) {
+        b.set_message(trf!("打开下载页失败：{e}", "Cannot open the download page: {e}").into());
+    }
 }
 
 fn update_kernel(w: &slint::Weak<crate::MainWindow>, l: &Link, name: String) {
@@ -418,6 +439,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     }
     hook!(on_open_settings, |wk, l| open_settings(&wk, &l));
     hook!(on_check_updates, |wk, l| check_updates(&wk, &l));
+    hook!(on_open_download, |wk, _l| open_download(&wk));
     hook!(on_update_kernel, |wk, l, name| update_kernel(
         &wk,
         &l,

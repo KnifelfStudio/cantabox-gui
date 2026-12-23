@@ -243,6 +243,11 @@ export global Bridge {
     in property <bool> update-checking;
     callback check-updates();
     callback update-kernel(string);
+    /// CantaBox 自己的检查结果：状态文字、可下载的版本（空 = 没有新版本）、错误
+    in property <string> app-status;
+    in property <string> app-newer;
+    in property <string> app-error;
+    callback open-download();
     /// 备份与恢复。`restore-file` 非空 = 选好了文件、在等确认
     in-out property <string> restore-file;
     in property <string> restore-name;

@@ -14,7 +14,7 @@ use crate::store::{
 };
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
-use crate::update::{self, Source};
+use crate::update::{self, AppCheck, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -478,6 +478,12 @@ impl Engine {
                 }
             })
             .into()
+    }
+
+    /// 应用自己有没有新版本（6c 设计 §1）。只在用户点“检查更新”时调，应用不主动联网
+    pub fn check_app_update(&self) -> Result<AppCheck, String> {
+        let r = self.releases.get_or_init(Releases::github);
+        update::latest_app(&r.source, env!("CARGO_PKG_VERSION"), self.proxy_port())
     }
 
     /// 下载并换上最新版（5c 设计 §1）。下载、解包在各种锁外
@@ -4330,6 +4336,23 @@ mod tests {
         assert!(t.eng.status().running);
         assert!(relay_pid(&t).is_some() && relay_pid(&t) != before);
         assert_eq!(version_of(&t.eng, 1), "9.9.9");
+    }
+
+    /// 应用自己的新版本从同一个下载源查（6c 设计 §1）
+    #[cfg(unix)]
+    #[test]
+    fn app_update_is_checked_from_the_release_source() {
+        let source = crate::update::testing::serve(std::collections::HashMap::from([(
+            "/repos/KnifelfStudio/cantabox-gui/releases/latest".to_string(),
+            br#"{"tag_name":"v999.0.0"}"#.to_vec(),
+        )]));
+        let (_d, eng) = bare(ServiceCfg::noop("/nonexistent/cantabox-test.sock".into()));
+        let pinned = [false; 2];
+        assert!(eng.releases.set(Releases { source, pinned }).is_ok());
+        assert_eq!(
+            eng.check_app_update(),
+            Ok(AppCheck::Newer("999.0.0".into()))
+        );
     }
 
     #[cfg(unix)]

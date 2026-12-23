@@ -2,6 +2,7 @@
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
 use crate::engine::{ConfigView, Engine, KernelInfo, Status, SubEdit, UpdateCheck};
 use crate::store::SubMeta;
+use crate::update::AppCheck;
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
 };
@@ -56,7 +57,7 @@ pub enum Req {
     Config,
     /// 两个内核的版本与路径
     About,
-    /// 查两个内核有没有新版本（联网，只在用户点时）
+    /// 查两个内核和应用自己有没有新版本（联网，只在用户点时）
     CheckUpdates,
     /// "mihomo" | "sing-box"。下载加替换，可能要几分钟
     UpdateKernel(String),
@@ -81,7 +82,7 @@ pub enum Resp {
     Id(String),
     Config(ConfigView),
     About(Vec<KernelInfo>),
-    Updates(Vec<UpdateCheck>),
+    Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
 }
 
 /// 请求处理完托盘还要做什么
@@ -174,7 +175,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetLang(l) => unit(e.set_lang(&l).inspect(|()| crate::i18n::set(&l))),
         Req::Config => e.config().map_or_else(Resp::Err, Resp::Config),
         Req::About => Resp::About(e.about()),
-        Req::CheckUpdates => Resp::Updates(e.check_updates()),
+        // ponytail: 三项串行查，断网时最坏约 90 秒按钮才回来；嫌慢就并行
+        Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
         Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
         Req::Backup(path) => unit(e.backup(&path)),
         // 应用失败数据也已经换了，语言照换

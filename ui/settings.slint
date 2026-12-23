@@ -392,8 +392,8 @@ export component SettingsPage inherits VerticalLayout {
                     }
                     Divider { }
                     updates := SettingRow {
-                        title: @tr("内核更新");
-                        note: @tr("从 GitHub 官方发布下载，校验后替换");
+                        title: @tr("软件更新");
+                        note: @tr("内核从 GitHub 官方发布下载、校验后替换；CantaBox 本身只提示新版本");
                         reveal(y, h) => { root.show(y, h); }
                         check := AppButton {
                             height: 32px;
@@ -431,7 +431,19 @@ export component SettingsPage inherits VerticalLayout {
                     Divider { }
                     SettingRow { title: @tr("数据目录"); note: Bridge.data-dir; mono-note: true; }
                     Divider { }
-                    SettingRow { title: "CantaBox " + Bridge.app-version; note: "GPL-3.0"; }
+                    cantabox := SettingRow {
+                        title: "CantaBox " + Bridge.app-version;
+                        note: "GPL-3.0";
+                        error: Bridge.app-error;
+                        reveal(y, h) => { root.show(y, h); }
+                        if Bridge.app-status != "": Muted { text: Bridge.app-status; vertical-alignment: center; }
+                        if Bridge.app-newer != "": AppButton {
+                            height: 32px;
+                            text: @tr("打开下载页");
+                            changed focused => { if (self.focused) { cantabox.show-self(); } }
+                            clicked => { Bridge.open-download(); }
+                        }
+                    }
                 }
             }
         }
