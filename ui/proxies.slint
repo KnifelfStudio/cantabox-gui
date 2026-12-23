@@ -1,0 +1,139 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Icon, Label, Muted, Pressable } from "widgets.slint";
+import { Bridge, Node } from "bridge.slint";
+
+component NodeCard inherits Rectangle {
+    in property <Node> node;
+    in property <bool> selectable;
+    callback picked(string);
+    height: 44px;
+    // 两列起点相同，否则按名称长短分宽度
+    preferred-width: 100px;
+    horizontal-stretch: 1;
+    accessible-role: radio-button;
+    accessible-label: root.node.name + " " + root.node.detail;
+    accessible-checkable: true;
+    accessible-checked: root.node.current;
+    accessible-enabled: root.selectable;
+    accessible-action-default => { if (root.selectable) { root.picked(root.node.name); } }
+    forward-focus: press;
+
+    press := Pressable {
+        visible: root.node.name != "";
+        enabled: root.selectable && root.node.name != "";
+        activated => { root.picked(root.node.name); }
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: root.node.current ? Theme.primary : Theme.line;
+        background: root.node.current || self.hovered ? Theme.raised : Theme.card;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            if root.node.current: VerticalLayout {
+                alignment: center;
+                Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 16px; height: 16px; stroke-width: 2.5px; }
+            }
+            Label {
+                accessible-role: none;
+                text: root.node.name;
+                horizontal-stretch: 1;
+                overflow: elide;
+                vertical-alignment: center;
+                font-weight: root.node.current ? 700 : 400;
+            }
+            Muted {
+                accessible-role: none;
+                text: root.node.detail;
+                color: Theme.level(root.node.level);
+                max-width: 100px;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component ProxiesPage inherits VerticalLayout {
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        height: 36px;
+        vertical-stretch: 0;
+        Label { text: @tr("代理"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: Bridge.testing ? @tr("测速中…") : @tr("全部测速");
+                enabled: !Bridge.testing && Bridge.running && Bridge.group != "";
+                clicked => { Bridge.test-group(); }
+            }
+        }
+    }
+
+    if !Bridge.running: VerticalLayout {
+        alignment: start;
+        Muted { text: @tr("内核未运行"); }
+    }
+
+    if Bridge.running: HorizontalLayout {
+        spacing: 12px;
+        vertical-stretch: 1;
+        Card {
+            width: 184px;
+            ListView {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 12px;
+                for g in Bridge.groups: Rectangle {
+                    height: 52px;
+                    accessible-role: tab;
+                    accessible-label: g.name + " " + g.detail;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: g.name == Bridge.group;
+                    accessible-action-default => { Bridge.pick-group(g.name); }
+                    forward-focus: item;
+
+                    item := Pressable {
+                        height: parent.height - 4px;
+                        y: 2px;
+                        activated => { Bridge.pick-group(g.name); }
+                        border-radius: Theme.radius;
+                        background: g.name == Bridge.group ? Theme.raised : self.hovered ? Theme.raised.with-alpha(0.5) : transparent;
+                        VerticalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            alignment: center;
+                            Label { accessible-role: none; text: g.name; overflow: elide; font-weight: g.name == Bridge.group ? 700 : 400; }
+                            Muted { accessible-role: none; text: g.detail; overflow: elide; }
+                        }
+                    }
+                }
+            }
+        }
+        ListView {
+            horizontal-stretch: 1;
+            for row in Bridge.nodes: Rectangle {
+                height: 52px;
+                HorizontalLayout {
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    NodeCard {
+                        node: row.left;
+                        selectable: Bridge.group-manual;
+                        picked(name) => { Bridge.select-node(name); }
+                    }
+                    NodeCard {
+                        node: row.right;
+                        selectable: Bridge.group-manual;
+                        picked(name) => { Bridge.select-node(name); }
+                    }
+                }
+            }
+        }
+    }
+    if !Bridge.running: Rectangle { vertical-stretch: 1; }
+}

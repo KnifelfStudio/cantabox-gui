@@ -848,7 +848,7 @@ const TEST_TIMEOUT_MS: u32 = 5000;
 
 - [ ] `window.slint` 的 page 1 换成 `ProxiesPage { vertical-stretch: 1; }`
 - [ ] 跑 `cargo test && cargo clippy --all-targets`，预期通过
-- [ ] `scripts/dev-ui.sh`：截代理页对照稿子；“全部测速”后死节点显示“超时”、“本机直出”显示毫秒数；点节点对勾跟着走；自动组点不动；长节点名省略号；测速后列表不跳回顶部
+- [ ] `scripts/dev-ui.sh`：截代理页对照稿子；“全部测速”后死节点显示“超时”，直连节点显示“直连”；要看毫秒数另起一个本机 HTTP 转发，临时加一个指向它的节点；点节点对勾跟着走；自动组点不动；长节点名省略号；测速后列表不跳回顶部
 - [ ] 提交：`feat: proxy page with group delay test`
 
 ---

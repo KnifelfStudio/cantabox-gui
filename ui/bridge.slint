@@ -10,7 +10,16 @@ export struct SubRow {
     updated: string,
     active: bool,
 }
-export struct GroupRow { name: string, now: string, all: [string] }
+export struct GroupRow { name: string, detail: string }
+export struct Node {
+    /// 空 = 这个位置没有节点
+    name: string,
+    detail: string,
+    level: int,
+    current: bool,
+}
+/// 节点网格一行两个（两列固定，行才能交给 ListView 虚拟化）
+export struct NodeRow { left: Node, right: Node }
 
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
 export global Bridge {
@@ -20,9 +29,16 @@ export global Bridge {
     in property <string> status;
     in property <[SubRow]> subs;
     in property <[GroupRow]> groups;
+    /// 代理页选中的组
+    in property <string> group;
+    in property <bool> group-manual;
+    in property <[NodeRow]> nodes;
+    in property <bool> testing;
     callback add-sub(string, string, string);
     callback update-sub(string);
     callback activate-sub(string);
     callback remove-sub(string);
-    callback select-proxy(string, string);
+    callback pick-group(string);
+    callback select-node(string);
+    callback test-group();
 }

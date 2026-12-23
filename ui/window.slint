@@ -1,8 +1,9 @@
-import { Palette, ComboBox, ListView } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NavItem, Label, Muted } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 import { SubsPage } from "subs.slint";
+import { ProxiesPage } from "proxies.slint";
 
 export component MainWindow inherits Window {
     title: "CantaBox";
@@ -87,23 +88,7 @@ export component MainWindow inherits Window {
                 alignment: start;
                 Label { text: Bridge.status; wrap: word-wrap; }
             }
-            if root.page == 1: ListView {
-                vertical-stretch: 1;
-                for g in Bridge.groups: Rectangle {
-                    height: 44px;
-                    HorizontalLayout {
-                        padding: 4px;
-                        spacing: 8px;
-                        Label { text: g.name; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                        ComboBox {
-                            model: g.all;
-                            current-value: g.now;
-                            horizontal-stretch: 1;
-                            selected(v) => { Bridge.select-proxy(g.name, v); }
-                        }
-                    }
-                }
-            }
+            if root.page == 1: ProxiesPage { vertical-stretch: 1; }
             if root.page == 2: SubsPage { vertical-stretch: 1; }
             Muted { text: Bridge.message; wrap: word-wrap; }
         }
