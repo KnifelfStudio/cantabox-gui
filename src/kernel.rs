@@ -37,8 +37,7 @@ impl Flavor {
     }
 }
 
-/// 除环境变量外的查找顺序。更新装在数据目录里，要排在随程序附带的前面（5c 设计 §1.1）。
-/// ponytail: 应用升级后带了更新的内核，数据目录里的旧版本会盖住它；第六阶段随包时按版本号取新的
+/// 除环境变量外的两处：应用内更新装进数据目录的，和随程序附带的
 fn candidates(exe_dir: Option<&Path>, data: &Path, exe: &str) -> Vec<PathBuf> {
     [data.join("bin").join(exe)]
         .into_iter()
@@ -46,23 +45,43 @@ fn candidates(exe_dir: Option<&Path>, data: &Path, exe: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// ponytail: 随包附带在第六阶段，现在只靠这三处找内核
+/// 版本号里的数字段，`-beta.1` 之类的后缀不比（应用内更新只装正式版）
+fn version_key(v: &str) -> Vec<u64> {
+    let release = v.split('-').next().unwrap_or("");
+    release.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+/// 几处都有内核时用版本高的，免得应用升级后仍被数据目录里的旧内核盖住（6a 设计 §3.1）。
+/// 一样高取排在前面的；报不出版本的排在最后
+fn pick_newest(f: Flavor, paths: &[PathBuf]) -> Option<PathBuf> {
+    let found: Vec<&PathBuf> = paths.iter().filter(|p| p.is_file()).collect();
+    if found.len() < 2 {
+        return found.first().map(|p| (*p).clone());
+    }
+    // `max_by_key` 平手时取最后一个，所以倒着走
+    found
+        .into_iter()
+        .rev()
+        .max_by_key(|p| version(f, p).ok().map(|v| version_key(&v)))
+        .cloned()
+}
+
 pub fn find_binary(f: Flavor, store: &Store) -> Result<PathBuf, String> {
-    let mut tried = Vec::new();
-    if let Some(p) = std::env::var_os(f.env_var()) {
-        tried.push(PathBuf::from(p));
+    let env = std::env::var_os(f.env_var()).map(PathBuf::from);
+    if let Some(p) = env.as_ref().filter(|p| p.is_file()) {
+        return Ok(p.clone());
     }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf));
-    tried.extend(candidates(exe_dir.as_deref(), store.dir(), f.exe()));
-    tried.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
+    let others = candidates(exe_dir.as_deref(), store.dir(), f.exe());
+    pick_newest(f, &others).ok_or_else(|| {
         trf!(
             "找不到 {}。已查找：{}（可用环境变量 {} 指定）",
             "{} not found. Looked in: {} (set it with the {} environment variable)",
             f.label(),
-            tried
-                .iter()
+            env.iter()
+                .chain(&others)
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(tr!("、", ", ")),
@@ -925,6 +944,54 @@ mod tests {
         assert_eq!(got, want);
         // 对照：不清环境时父进程的变量都在，上面的断言不是因为脚本本来就看不到环境
         assert!(vars(false).iter().any(|l| l.starts_with("PATH=")));
+    }
+
+    /// 几处都有内核：版本高的赢，一样高或都报不出版本时用排在前面的（数据目录）
+    #[cfg(unix)]
+    #[test]
+    fn newest_kernel_wins() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        // 假内核：打印版本号的脚本；"" = 跑得起但报不出版本；None = 没有这个文件
+        let fake = |name: String, version: Option<&str>| {
+            let p = d.path().join(name);
+            if let Some(v) = version {
+                let line = match v {
+                    "" => "exit 1".to_string(),
+                    v => format!("echo 'Mihomo Meta v{v} darwin'"),
+                };
+                std::fs::write(&p, format!("#!/bin/sh\n{line}\n")).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+        // （数据目录的，随包的，选中第几个）
+        for (i, (data, bundled, want)) in [
+            (Some("1.19.34"), Some("1.19.35"), Some(1)),
+            (Some("1.19.36"), Some("1.19.35"), Some(0)),
+            (Some("1.19.35"), Some("1.19.35"), Some(0)),
+            (Some("1.14.9"), Some("1.14.11"), Some(1)),
+            (Some(""), Some("1.0.0"), Some(1)),
+            (Some("1.0.0"), Some(""), Some(0)),
+            (Some(""), Some(""), Some(0)),
+            (None, Some("1.0.0"), Some(1)),
+            (Some("1.0.0"), None, Some(0)),
+            (None, None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let paths = [
+                fake(format!("data{i}"), data),
+                fake(format!("bundled{i}"), bundled),
+            ];
+            let want = want.map(|n: usize| paths[n].clone());
+            assert_eq!(
+                pick_newest(Flavor::Mihomo, &paths),
+                want,
+                "{data:?} {bundled:?}"
+            );
+        }
     }
 
     #[test]
