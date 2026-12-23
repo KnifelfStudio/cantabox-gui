@@ -116,6 +116,21 @@ fn parse(sub_yaml: &str) -> Result<Value, String> {
     Ok(v)
 }
 
+/// 全局脚本作用于解析后的订阅（5a 设计 §1）。返回值再交给 `build` / `build_cantabox`，
+/// 端口、密钥、TUN 由它们在脚本之后写入。
+pub fn run_script(
+    sub_yaml: &str,
+    script: &crate::script::Script,
+    cantabox: bool,
+) -> Result<String, String> {
+    let v = parse(sub_yaml)?;
+    if cantabox {
+        // 在脚本之前查：脚本删掉版本号就查不出来了
+        crate::subscription::check_version(&v)?;
+    }
+    serde_yaml_ng::to_string(&crate::script::run(script, &v)?).map_err(|e| e.to_string())
+}
+
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
     let mut v = parse(sub_yaml)?;
     apply_settings(v.as_mapping_mut().expect("parse 已确认是映射"), s, r);
@@ -667,6 +682,48 @@ mod tests {
             !b.mihomo.contains("naive"),
             "mihomo 配置里不能再有 naive 节点"
         );
+    }
+
+    fn scripted(input: &str, source: &str, cantabox: bool) -> Result<String, String> {
+        let script = crate::script::Script {
+            source: source.into(),
+            profile: "s".into(),
+        };
+        run_script(input, &script, cantabox)
+    }
+
+    #[test]
+    fn script_cannot_override_client_settings() {
+        let source = "function main(c) { return { ...c, 'mixed-port': 1, secret: 'x', 'allow-lan': true, 'external-controller': '0.0.0.0:9090', added: 1 } }";
+        let out = built(
+            &scripted("proxies: []\n", source, false).unwrap(),
+            &Settings::default(),
+        );
+        assert_eq!(out["added"], 1, "脚本要生效");
+        assert_eq!(out["mixed-port"], 7890);
+        assert_eq!(out["secret"], "sek");
+        assert_eq!(out["allow-lan"], false);
+        assert_eq!(out["external-controller"], "127.0.0.1:12345");
+    }
+
+    #[test]
+    fn script_nodes_reach_the_relay() {
+        let source = "function main(c) { c.proxies.push({ name: 'n', type: 'naive', server: 'a', port: 1, username: 'u', password: 'p' }); return c }";
+        let text = scripted("cantabox: 1\nproxies: []\n", source, true).unwrap();
+        let b = build_cantabox(&text, &Settings::default(), &params(), &rp()).unwrap();
+        assert_eq!(b.relay.unwrap().count, 1);
+    }
+
+    /// 格式版本认不得时不能让脚本抹掉版本号再当普通配置用
+    #[test]
+    fn newer_format_is_refused_before_the_script() {
+        let e = scripted(
+            "cantabox: 99\nproxies: []\n",
+            "function main(c) { delete c.cantabox; return c }",
+            true,
+        )
+        .unwrap_err();
+        assert!(e.contains("请升级客户端"), "{e}");
     }
 
     fn sb(body: &str) -> serde_json::Value {
