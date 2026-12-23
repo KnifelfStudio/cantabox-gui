@@ -66,6 +66,8 @@ component ConnItem inherits Rectangle {
 
 export component ConnsPage inherits VerticalLayout {
     spacing: 12px;
+    /// 确认或取消之后焦点交还给重新出现的断开按钮，不然键盘要从头走
+    property <bool> refocus;
 
     HorizontalLayout {
         height: 36px;
@@ -124,6 +126,7 @@ export component ConnsPage inherits VerticalLayout {
                 enabled: Bridge.conns.length > 0;
                 text: Bridge.conns-filter != "" || Bridge.conns-paused
                     ? @tr("断开这 {} 条", Bridge.conns.length) : @tr("全部断开");
+                init => { if (root.refocus) { self.focus(); root.refocus = false; } }
                 clicked => { Bridge.conns-disconnect(); }
             }
         }
@@ -132,7 +135,7 @@ export component ConnsPage inherits VerticalLayout {
             AppButton {
                 text: @tr("取消");
                 init => { self.focus(); }
-                clicked => { Bridge.conns-cancel(); }
+                clicked => { root.refocus = true; Bridge.conns-cancel(); }
             }
         }
         if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
@@ -140,7 +143,7 @@ export component ConnsPage inherits VerticalLayout {
             AppButton {
                 danger: true;
                 text: @tr("确认断开 {} 条", Bridge.conns-confirm);
-                clicked => { Bridge.conns-confirm-disconnect(); }
+                clicked => { root.refocus = true; Bridge.conns-confirm-disconnect(); }
             }
         }
         if Bridge.conns-closed-tab: VerticalLayout {
