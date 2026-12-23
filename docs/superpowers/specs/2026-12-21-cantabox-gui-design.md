@@ -181,6 +181,7 @@ proxies:
 - 套接字只有当前用户能访问，内核密钥只通过它传给窗口，不放在命令行参数里（其他用户能看到）。
 - 托盘与服务之间同理：macOS 上是 `/var/run/cantabox-gui.sock`（0600，属主为安装者），服务在读任何字节之前先检查对端 euid 等于安装者；服务目录 `/Library/Application Support/CantaBox/`（`bin` 755，内核家目录 700，均为 root）。详见 `specs/2026-12-22-phase3a-tun-service-design.md`。
 - Linux（3b，未在真机验证）：同一套 Unix 套接字，路径 `/run/cantabox-gui.sock`，服务目录 `/opt/cantabox/`，systemd 单元常驻，`pkexec` 提权安装。Windows（3b，未在真机验证）：SCM 服务 `CantaBoxTun`，命名管道 `\\.\pipe\cantabox-gui.service`，DACL 只放行 SYSTEM 与安装者，内核放进 Job Object 随服务而灭，服务目录 `%ProgramFiles%\CantaBox\`，UAC 提权安装。详见 `specs/2026-12-23-phase3b-linux-windows-service-design.md`。
+- 应用升级（或降级）后，服务里还是装它时那份程序和内核（6c）：版本号不同算过期，协议号相同照常起内核，设置页给“更新服务”按钮，由用户授权重装。
 - 不开 TUN 时由托盘直接以用户权限运行内核，不需要安装服务。两条路共用同一个内核运行模块。
 - 托盘正常退出时停掉内核并恢复系统代理。托盘崩溃时内核继续跑，重启后接管：开着 TUN 的向服务查询，没开的按进程号文件找回（要核对可执行文件路径，防止误杀别的进程）。
 - 设置用一个文件，订阅各一个文件，不用数据库。选中的节点由托盘按订阅记录，内核启动后再写回去：mihomo 的缓存只按策略组名区分，两个订阅都有 `PROXY` 组时会互相覆盖。所以切换节点要经过托盘，窗口不直接调内核切换；测速和断开连接可以直接调。
@@ -204,7 +205,7 @@ proxies:
 
 页面：首页（流量曲线、当前节点、模式、开关）、代理（分组、测速、切换）、订阅、连接（筛选、断开）、规则、日志、测试（网站延迟与解锁）、设置。
 
-系统功能：TUN、系统代理（异常退出后下次启动时恢复）、开机启动、静默启动、全局热键、全局脚本、托盘切换节点与模式、内核更新、应用更新检查、手动备份与恢复。
+系统功能：TUN、系统代理（异常退出后下次启动时恢复）、开机启动、静默启动、全局热键、全局脚本、托盘切换节点与模式、内核更新、应用更新检查（只在用户点时查，只提示版本号并打开发布页，见 `specs/2026-12-24-phase6c-update-design.md`）、手动备份与恢复。
 
 - 规则/全局/直连切换：sing-box 订阅只有在配置里写了 `clash_mode` 规则时才显示，否则切了也没效果。
 - 外观沿用 CantaBox：默认暗色，可切亮色，中英双语。**[提]** 具体界面稿在第四阶段开始前单独确认。
@@ -236,7 +237,7 @@ proxies:
 3. **TUN 服务**：三平台的安装、卸载、授权与 §8 的检查。拆成 3a（macOS：LaunchDaemon + Unix 套接字 + osascript 授权；已在 macOS 完成，见 `docs/superpowers/phase3/report-3a.md`）与 3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC；代码已写完，但只在 macOS 上编译验证，真机验证见 `docs/superpowers/phase3/report-3b.md`）。
 4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。拆成 4a（外壳与暗色主题、首页、代理、订阅，见 `specs/2026-12-23-phase4a-main-window-design.md`）、4b（连接、日志、规则）、4c（设置页、订阅页补全、亮色主题、英文、§8 控制接口过滤代理；已在 macOS 完成，见 `docs/superpowers/phase4/report-4c.md`）。
 5. **补齐功能**：拆成 5a（全局脚本，见 `specs/2026-12-23-phase5a-script-design.md`）、5b（开机启动、静默启动、托盘切节点、热键，见 `specs/2026-12-23-phase5b-startup-tray-hotkey-design.md`）、5c（内核更新、备份恢复，见 `specs/2026-12-23-phase5c-update-backup-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5c.md`）、5d（测试页，见 `specs/2026-12-23-phase5d-test-page-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5d.md`）。
-6. **打包发布**：三平台安装包、签名、更新检查。拆成 6a（macOS 安装包，见 `specs/2026-12-23-phase6a-macos-package-design.md`；已完成，见 `docs/superpowers/phase6/report-6a.md`）、6b（GitHub 仓库与 Actions，Windows、Linux 包，见 `specs/2026-12-24-phase6b-ci-packages-design.md`；已完成，见 `docs/superpowers/phase6/report-6b.md`）、6c（应用内检查更新，以及应用升级后更换 TUN 服务里的旧副本）。
+6. **打包发布**：三平台安装包、签名、更新检查。拆成 6a（macOS 安装包，见 `specs/2026-12-23-phase6a-macos-package-design.md`；已完成，见 `docs/superpowers/phase6/report-6a.md`）、6b（GitHub 仓库与 Actions，Windows、Linux 包，见 `specs/2026-12-24-phase6b-ci-packages-design.md`；已完成，见 `docs/superpowers/phase6/report-6b.md`）、6c（应用内检查更新，以及应用升级后更换 TUN 服务里的旧副本，见 `specs/2026-12-24-phase6c-update-design.md`；已完成，见 `docs/superpowers/phase6/report-6c.md`）。
 
 另一个独立项目：在 `cantabox` 仓库里输出超集格式，格式定稿后在那边单独设计。在此之前用手写的本地文件测试兼容模式。
 
