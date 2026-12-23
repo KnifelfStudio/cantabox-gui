@@ -1,17 +1,20 @@
 //! 连接、规则、日志三页（4b）的接线：读内核、记住页面状态、把结果写进 `Bridge`。
 //! 判断在 `rules.rs` 等纯函数模块里。
-use super::{conns, rules, sync};
+use super::{conns, logs, rules, sync};
 use crate::kernel::Api;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::io::BufRead;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 页号，对应 `window.slint`
 const CONNS_PAGE: i32 = 3;
 const RULES_PAGE: i32 = 4;
+const LOGS_PAGE: i32 = 5;
 
 /// 后台线程与 UI 线程共用。后台只往这里写，UI 线程按定时器来看：
 /// 逐条投递到事件循环的话，连接和日志一多界面就堵住了
@@ -19,8 +22,13 @@ const RULES_PAGE: i32 = 4;
 struct Shared {
     /// 主内核的控制接口，没在跑为 None
     main: Mutex<Option<Api>>,
+    /// 兼容模式下 sing-box 中转的控制接口
+    relay: Mutex<Option<Api>>,
     /// 连接记录和它的版本号
     conns: Mutex<(conns::Book, u64)>,
+    logs: Mutex<logs::Book>,
+    /// 日志读取线程的代号：换级别时加一，旧线程读到下一行就退出
+    log_readers: AtomicU64,
 }
 
 /// 暂停时定住的两张表
@@ -48,6 +56,15 @@ struct View {
     frozen: Option<Frozen>,
     /// 等确认断开的连接，第一次点击时定下
     confirm: Vec<String>,
+    logs: Rc<VecModel<crate::LogRow>>,
+    /// 屏幕上的这些行，复制时照它来
+    shown_logs: Vec<logs::Line>,
+    /// 画过的序号
+    logs_drawn: u64,
+    /// 暂停时定住的行和当时的下一个序号
+    frozen_logs: Option<(VecDeque<logs::Line>, u64)>,
+    /// 读日志流时用的是不是 debug 级
+    log_debug: bool,
     rules: Rc<VecModel<crate::RuleRow>>,
     all_rules: Vec<rules::Rule>,
     /// 每次发起读取或丢弃结果加一，过期的应答不用
@@ -59,7 +76,9 @@ pub fn wire(w: &crate::MainWindow) {
     VIEW.with_borrow(|v| {
         b.set_rules(ModelRc::from(v.rules.clone()));
         b.set_conns(ModelRc::from(v.conns.clone()));
+        b.set_logs(ModelRc::from(v.logs.clone()));
         poll_connections(v.shared.clone());
+        read_logs(&v.shared, false);
         // 只画当前看得见的页，数据没变就不画
         let wk = w.as_weak();
         v.timer.start(
@@ -67,25 +86,31 @@ pub fn wire(w: &crate::MainWindow) {
             Duration::from_millis(500),
             move || {
                 let Some(w) = wk.upgrade() else { return };
-                if w.get_page() == CONNS_PAGE {
-                    VIEW.with_borrow_mut(|v| {
-                        if v.shared.conns.lock().unwrap().1 != v.conns_drawn {
-                            render_conns(&w.global::<crate::Bridge>(), v);
-                        }
-                    });
-                }
+                let b = w.global::<crate::Bridge>();
+                VIEW.with_borrow_mut(|v| match w.get_page() {
+                    CONNS_PAGE if v.shared.conns.lock().unwrap().1 != v.conns_drawn => {
+                        render_conns(&b, v);
+                    }
+                    LOGS_PAGE if v.shared.logs.lock().unwrap().seq() != v.logs_drawn => {
+                        render_logs(&b, v);
+                    }
+                    _ => {}
+                });
             },
         );
     });
     wire_conns(w);
+    wire_logs(w);
     let wk = w.as_weak();
     b.on_page_changed(move |page| {
         let Some(w) = wk.upgrade() else { return };
         let b = w.global::<crate::Bridge>();
         VIEW.with_borrow_mut(|v| {
             cancel_confirm(&b, v);
-            if page == CONNS_PAGE {
-                render_conns(&b, v);
+            match page {
+                CONNS_PAGE => render_conns(&b, v),
+                LOGS_PAGE => render_logs(&b, v),
+                _ => {}
             }
         });
         if page == RULES_PAGE {
@@ -109,8 +134,9 @@ pub fn wire(w: &crate::MainWindow) {
 }
 
 /// 每次取到状态快照时调用：内核换了控制接口（起来了、重启了、换了种类）就按需重读
-pub fn status(w: &crate::MainWindow, main: Option<Api>) {
+pub fn status(w: &crate::MainWindow, main: Option<Api>, relay: Option<Api>) {
     let changed = VIEW.with_borrow(|v| {
+        *v.shared.relay.lock().unwrap() = relay;
         let key = |a: &Option<Api>| a.as_ref().map(|a| (a.port, a.secret.clone()));
         let mut current = v.shared.main.lock().unwrap();
         let changed = key(&current) != key(&main);
@@ -361,4 +387,136 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
         active.iter().filter(shown).map(row).collect()
     };
     sync(&v.conns, rows);
+}
+
+/// 主内核和中转各一条日志流。读取线程只往缓冲里写
+fn read_logs(shared: &Arc<Shared>, debug: bool) {
+    let id = shared.log_readers.fetch_add(1, Ordering::Relaxed) + 1;
+    let level = if debug { "debug" } else { "info" };
+    for relay in [false, true] {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let current = || shared.log_readers.load(Ordering::Relaxed) == id;
+            while current() {
+                let api = if relay { &shared.relay } else { &shared.main };
+                let api = api.lock().unwrap().clone();
+                // 内核停掉时读到结束；重启后端口和密钥会变，等状态刷新带来新的
+                if let Some(api) = api
+                    && let Ok(stream) = api.logs(level)
+                {
+                    for line in stream.lines().map_while(Result::ok) {
+                        if !current() {
+                            return;
+                        }
+                        let Some((level, text)) = logs::parse(&line) else {
+                            continue;
+                        };
+                        // 每行现看有没有中转：mihomo 热重载时这条流不断
+                        let source = match (relay, shared.relay.lock().unwrap().is_some()) {
+                            (true, _) => "sing-box",
+                            (false, true) => "mihomo",
+                            (false, false) => "",
+                        };
+                        shared.logs.lock().unwrap().push(
+                            crate::platform::now_hms(),
+                            level,
+                            source,
+                            &text,
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+}
+
+fn wire_logs(w: &crate::MainWindow) {
+    let b = w.global::<crate::Bridge>();
+    macro_rules! on {
+        ($setter:ident, |$b:ident, $v:ident| $body:block) => {
+            let wk = w.as_weak();
+            b.$setter(move || {
+                let Some(w) = wk.upgrade() else { return };
+                let $b = w.global::<crate::Bridge>();
+                VIEW.with_borrow_mut(|$v| {
+                    $body
+                    render_logs(&$b, $v);
+                });
+            });
+        };
+    }
+    on!(on_logs_changed, |b, v| {
+        // 调试级要换一条更细的流，其他级别只是筛选
+        let debug = b.get_logs_level() == i32::from(logs::DEBUG);
+        if debug != v.log_debug {
+            v.log_debug = debug;
+            read_logs(&v.shared, debug);
+        }
+    });
+    on!(on_logs_pause, |b, v| {
+        v.frozen_logs = match v.frozen_logs {
+            Some(_) => None,
+            None => {
+                let book = v.shared.logs.lock().unwrap();
+                Some((book.lines.clone(), book.seq()))
+            }
+        };
+    });
+    on!(on_logs_clear, |b, v| {
+        v.shared.logs.lock().unwrap().clear();
+        if let Some((lines, _)) = &mut v.frozen_logs {
+            lines.clear();
+        }
+    });
+    let wk = w.as_weak();
+    b.on_logs_copy(move || {
+        let Some(w) = wk.upgrade() else {
+            return Default::default();
+        };
+        let b = w.global::<crate::Bridge>();
+        VIEW.with_borrow(|v| {
+            let shown: Vec<&logs::Line> = v.shown_logs.iter().collect();
+            if !shown.is_empty() {
+                b.set_message(format!("已复制 {} 行", shown.len()).into());
+            }
+            logs::copy_text(&shown, b.get_logs_sources()).into()
+        })
+    });
+}
+
+fn render_logs(b: &crate::Bridge<'_>, v: &mut View) {
+    let book = v.shared.logs.lock().unwrap();
+    v.logs_drawn = book.seq();
+    let min = b.get_logs_level().clamp(0, i32::from(logs::ERROR)) as u8;
+    let needle = b.get_logs_filter().to_lowercase();
+    let (lines, since) = match &v.frozen_logs {
+        Some((lines, seq)) => (lines, Some(*seq)),
+        None => (&book.lines, None),
+    };
+    b.set_logs_paused(since.is_some());
+    b.set_logs_added(since.map_or(0, |seq| {
+        let new = |l: &&logs::Line| l.seq >= seq && l.level >= min;
+        book.lines.iter().filter(new).count() as i32
+    }));
+    b.set_logs_any(!lines.is_empty());
+    b.set_logs_sources(v.shared.relay.lock().unwrap().is_some());
+    v.shown_logs = lines
+        .iter()
+        .rev()
+        .filter(|l| l.matches(min, &needle))
+        .cloned()
+        .collect();
+    let rows = v
+        .shown_logs
+        .iter()
+        .map(|l| crate::LogRow {
+            time: l.time.as_str().into(),
+            level: l.level.into(),
+            level_name: logs::level_name(l.level).into(),
+            source: l.source.into(),
+            text: l.text.as_str().into(),
+        })
+        .collect();
+    sync(&v.logs, rows);
 }

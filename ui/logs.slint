@@ -1,0 +1,136 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
+import { Bridge, LogRow } from "bridge.slint";
+
+component LogItem inherits VerticalLayout {
+    in property <LogRow> line;
+    in property <bool> sources;
+    accessible-role: list-item;
+    accessible-label: root.line.time + " " + root.line.level-name + " " + root.line.source + " " + root.line.text;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 10px;
+        Muted { accessible-role: none; width: 54px; text: root.line.time; }
+        Text {
+            accessible-role: none;
+            width: 26px;
+            text: root.line.level-name;
+            color: root.line.level == 3 ? Theme.bad : root.line.level == 2 ? Theme.warn : Theme.muted;
+            font-size: 12px;
+            font-weight: 700;
+        }
+        if root.sources: Muted { accessible-role: none; width: 54px; text: root.line.source; }
+        Text {
+            accessible-role: none;
+            horizontal-stretch: 1;
+            text: root.line.text;
+            color: Theme.fg;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+    Rectangle { height: 1px; background: Theme.line; }
+}
+
+/// 复制走看不见的输入框的剪贴板操作，不为一个按钮加剪贴板依赖
+component CopyButton inherits HorizontalLayout {
+    hidden := TextInput { width: 0px; visible: false; }
+    AppButton {
+        text: @tr("复制");
+        label: @tr("复制当前显示的日志");
+        clicked => {
+            hidden.text = Bridge.logs-copy();
+            if (hidden.text != "") {
+                hidden.select-all();
+                hidden.copy();
+                hidden.text = "";
+            }
+        }
+    }
+}
+
+component LevelSegment inherits Segment {
+    in property <int> level;
+    compact: true;
+    current: Bridge.logs-level == root.level;
+    picked => { Bridge.logs-level = root.level; Bridge.logs-changed(); }
+}
+
+export component LogsPage inherits VerticalLayout {
+    spacing: 12px;
+
+    HorizontalLayout {
+        height: 36px;
+        vertical-stretch: 0;
+        spacing: 12px;
+        Label { text: @tr("日志"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        if Bridge.running && Bridge.logs-paused: Muted {
+            text: Bridge.logs-added > 0 ? @tr("已暂停 · 新增 {} 条", Bridge.logs-added) : @tr("已暂停");
+            vertical-alignment: center;
+        }
+        if Bridge.running: Muted { text: @tr("显示此级别及以上"); vertical-alignment: center; }
+        if Bridge.running: VerticalLayout {
+            alignment: center;
+            Segmented {
+                LevelSegment { text: @tr("调试"); level: 0; }
+                LevelSegment { text: @tr("信息"); level: 1; }
+                LevelSegment { text: @tr("警告"); level: 2; }
+                LevelSegment { text: @tr("错误"); level: 3; }
+            }
+        }
+    }
+
+    if !Bridge.running: VerticalLayout {
+        alignment: start;
+        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
+    }
+
+    if Bridge.running: HorizontalLayout {
+        vertical-stretch: 0;
+        spacing: 8px;
+        SearchBox {
+            horizontal-stretch: 1;
+            placeholder: @tr("筛选日志");
+            label: @tr("筛选日志");
+            text <=> Bridge.logs-filter;
+            edited => { Bridge.logs-changed(); }
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton { text: Bridge.logs-paused ? @tr("继续") : @tr("暂停"); clicked => { Bridge.logs-pause(); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            CopyButton { }
+        }
+        Rectangle { width: 8px; }
+        VerticalLayout {
+            alignment: center;
+            AppButton { text: @tr("清空"); label: @tr("清空日志"); clicked => { Bridge.logs-clear(); } }
+        }
+    }
+
+    if Bridge.running: Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 1px;
+            if Bridge.logs.length > 0: ListView {
+                vertical-stretch: 1;
+                for l in Bridge.logs: LogItem { line: l; sources: Bridge.logs-sources; }
+            }
+            if Bridge.logs.length == 0: Placeholder {
+                vertical-stretch: 1;
+                text: !Bridge.logs-any ? @tr("还没有日志")
+                    : Bridge.logs-filter != "" ? @tr("没有匹配“{}”的日志", Bridge.logs-filter)
+                    : @tr("没有这个级别的日志");
+            }
+        }
+    }
+    if !Bridge.running: Rectangle { vertical-stretch: 1; }
+}

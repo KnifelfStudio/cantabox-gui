@@ -81,11 +81,13 @@ export component ConnsPage inherits VerticalLayout {
             alignment: center;
             Segmented {
                 Segment {
+                    compact: true;
                     text: @tr("活动 {}", Bridge.conns-active-count);
                     current: !Bridge.conns-closed-tab;
                     picked => { Bridge.conns-closed-tab = false; Bridge.conns-changed(); }
                 }
                 Segment {
+                    compact: true;
                     text: @tr("已关闭 {}", Bridge.conns-closed-count);
                     current: Bridge.conns-closed-tab;
                     picked => { Bridge.conns-closed-tab = true; Bridge.conns-changed(); }

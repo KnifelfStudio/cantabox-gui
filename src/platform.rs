@@ -29,6 +29,32 @@ pub struct InstallArgs {
     pub owner: String,
 }
 
+/// 本地时间 `时:分:秒`，日志页用。标准库只给 UTC，时区问系统
+pub fn now_hms() -> String {
+    #[cfg(unix)]
+    let (h, m, s) = {
+        // SAFETY: `time` 接受空指针；`localtime_r` 只写传进去的 `tm`，全零是它的合法初值
+        let tm = unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&now, &mut tm);
+            tm
+        };
+        (tm.tm_hour, tm.tm_min, tm.tm_sec)
+    };
+    #[cfg(windows)]
+    let (h, m, s) = {
+        // SAFETY: `GetLocalTime` 只写传进去的结构，全零是它的合法初值
+        let t = unsafe {
+            let mut t = std::mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+            t
+        };
+        (t.wHour, t.wMinute, t.wSecond)
+    };
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 /// 纯数字且装得进 u32：Unix 的 uid
 pub fn is_uid(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
@@ -129,6 +155,29 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_hms_shape() {
+        let t = now_hms();
+        let parts: Vec<u32> = t.split(':').map(|p| p.parse().unwrap()).collect();
+        assert_eq!((t.len(), parts.len()), (8, 3), "{t}");
+        assert!(parts[0] < 24 && parts[1] < 60 && parts[2] < 61, "{t}");
+        // 用的是本地时间：和系统 `date` 差不超过几秒
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("date")
+                .arg("+%H %M %S")
+                .output()
+                .unwrap();
+            let d: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            let secs = |v: &[u32]| (v[0] * 3600 + v[1] * 60 + v[2]) as i64;
+            let diff = (secs(&parts) - secs(&d)).rem_euclid(86400);
+            assert!(diff.min(86400 - diff) <= 3, "{t} {d:?}");
+        }
+    }
 
     #[test]
     fn sh_quote_cases() {

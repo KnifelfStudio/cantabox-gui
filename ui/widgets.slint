@@ -176,6 +176,8 @@ export component NavItem inherits Rectangle {
 export component Segment inherits Rectangle {
     in property <string> text;
     in property <bool> current;
+    /// 页头里段数多时用窄一点的内边距
+    in property <bool> compact;
     callback picked();
     accessible-role: radio-button;
     accessible-label: root.text;
@@ -189,8 +191,8 @@ export component Segment inherits Rectangle {
         border-radius: 7px;
         background: root.current ? Theme.raised : transparent;
         HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
+            padding-left: root.compact ? 11px : 18px;
+            padding-right: root.compact ? 11px : 18px;
             Text {
                 accessible-role: none;
                 text: root.text;

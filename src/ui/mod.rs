@@ -1,5 +1,6 @@
 mod conns;
 mod live;
+mod logs;
 mod model;
 mod rules;
 mod traffic;
@@ -275,7 +276,8 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         sync(&s.subs, v.subs);
         render(&b, s);
     });
-    live::status(w, api_of(&st));
+    let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
+    live::status(w, api_of(&st), relay);
 }
 
 /// 开关 TUN 单独处理：可能一直停在系统授权框上，期间开关要禁用，定时刷新不能把提示清掉

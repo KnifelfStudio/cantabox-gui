@@ -33,6 +33,15 @@ export struct ConnRow {
     up: string,
     sub: string,
 }
+export struct LogRow {
+    time: string,
+    /// 0 调试、1 信息、2 警告、3 错误
+    level: int,
+    level-name: string,
+    /// 哪个内核；没有中转时为空
+    source: string,
+    text: string,
+}
 export struct RuleRow {
     /// 匹配顺序，从 1 起
     index: int,
@@ -120,6 +129,24 @@ export global Bridge {
     callback conns-cancel();
     callback conns-close(string);
     callback conns-clear();
+
+    /// 日志页。新的在前
+    in property <[LogRow]> logs;
+    /// 显示这个级别及以上
+    in-out property <int> logs-level: 1;
+    in-out property <string> logs-filter;
+    in property <bool> logs-paused;
+    in property <int> logs-added;
+    /// 缓冲里有没有东西：区分“还没有日志”和“都被筛掉了”
+    in property <bool> logs-any;
+    /// 有中转内核时才显示来源列
+    in property <bool> logs-sources;
+    /// 级别或筛选词变了
+    callback logs-changed();
+    callback logs-pause();
+    callback logs-clear();
+    /// 当前显示的行拼成的文字，空串表示没什么可复制
+    callback logs-copy() -> string;
 
     /// 规则页。state：0 读取中、1 就绪、2 失败
     in property <int> rules-state;
