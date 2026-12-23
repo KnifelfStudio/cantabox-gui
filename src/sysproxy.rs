@@ -4,6 +4,8 @@ use std::process::Command;
 
 const HOST: &str = "127.0.0.1";
 
+// Linux 分支不设例外清单（用桌面环境自带的缺省值）
+#[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
 pub fn bypass_list() -> Vec<String> {
     let mut v: Vec<String> = ["localhost", "127.0.0.1", "10.*", "192.168.*", "*.local"]
         .map(String::from)

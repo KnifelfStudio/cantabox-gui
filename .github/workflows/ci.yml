@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # 钉住版本：clippy 带 -D warnings，换新版可能凭空冒出新告警
+  RUSTUP_TOOLCHAIN: '1.100.1'
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: linux-x64, exe: '' }
+          - { os: windows-2025, platform: windows-x64, exe: '.exe' }
+          # arm64 的 macOS runner 长时间领不到（GitHub 容量不足，2026-12 连续几次排 15 分钟后取消），
+          # 用 Intel 机器跑；arm64 在开发机上一直有跑。Intel 镜像 2027-08 下线，到时换回
+          - { os: macos-15-intel, platform: macos-x64, exe: '' }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux 编译依赖
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+      - name: Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c clippy,rustfmt
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ci-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'packaging/kernels.lock') }}
+          restore-keys: ci-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      # 设计 §11：用随包版本的真实内核自检生成的配置
+      - name: 内核
+        run: |
+          scripts/fetch.sh kernels ${{ matrix.platform }} target/kernels
+          echo "CANTABOX_MIHOMO=$GITHUB_WORKSPACE/target/kernels/mihomo${{ matrix.exe }}" >>"$GITHUB_ENV"
+          echo "CANTABOX_SINGBOX=$GITHUB_WORKSPACE/target/kernels/sing-box${{ matrix.exe }}" >>"$GITHUB_ENV"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # 缺内核或工具时相关测试直接返回、算通过（不指内核时照样全绿）；CI 上不许这样
+      - name: cargo test
+        run: |
+          cargo test --locked -- --show-output | tee target/test.log
+          if grep -n '跳过' target/test.log; then echo "有测试跳过了，见上" >&2; exit 1; fi

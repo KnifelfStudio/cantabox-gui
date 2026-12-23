@@ -49,3 +49,12 @@ func render(size: Int, margin: CGFloat, to path: String) throws {
 // 应用图标按 macOS 图标网格留白；菜单栏里只有二十来个点高，几乎不留
 try render(size: 1024, margin: 100, to: "assets/app-icon.png")
 try render(size: 64, margin: 24, to: "assets/icon.png")
+// Linux 的桌面图标；留白比 macOS 小
+try render(size: 256, margin: 40, to: "assets/app-icon-256.png")
+// Windows 的快捷方式与安装程序要 .ico：Vista 起一项里直接放 PNG 即可，头部 22 字节自己拼
+let png = try Data(contentsOf: URL(fileURLWithPath: "assets/app-icon-256.png"))
+var ico = Data([0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0])  // 一项；宽高填 0 表示 256；32 位色
+for value in [UInt32(png.count), 22] {
+    withUnsafeBytes(of: value.littleEndian) { ico.append(contentsOf: $0) }
+}
+try (ico + png).write(to: URL(fileURLWithPath: "assets/app-icon.ico"))

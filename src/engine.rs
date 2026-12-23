@@ -1981,6 +1981,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::kernel::free_port;
+    use crate::kernel::{kill9, pid_alive};
     use crate::store::{RunInfo, Settings, Store};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -2276,14 +2277,6 @@ mod tests {
         let st = t.eng.status();
         assert!(st.running && st.script);
         assert_eq!((st.error, st.script_error), (None, None));
-    }
-
-    fn kill9(pid: u32) {
-        std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
     }
 
     fn mihomo_pid(e: &Engine) -> u32 {
@@ -3025,11 +3018,7 @@ mod tests {
         let (url, _) = serve(GOOD);
         t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         let pid = t.eng.inner.lock().unwrap().kernel.as_ref().unwrap().pid();
-        std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        kill9(pid);
         t.eng.tick();
         assert!(t.eng.status().running);
         assert_ne!(
@@ -3096,15 +3085,6 @@ mod tests {
         let g = e.inner.lock().unwrap();
         let k = g.kernel.as_ref().unwrap();
         (k.pid(), k.flavor)
-    }
-
-    fn pid_alive(pid: u32) -> bool {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .output()
-            .unwrap()
-            .status
-            .success()
     }
 
     fn port_open(t: &T) -> bool {

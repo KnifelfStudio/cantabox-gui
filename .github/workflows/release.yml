@@ -1,0 +1,89 @@
+name: release
+
+# 推 v* 标签：出全部安装包并建草稿发布（发布由人在网页上点）。手动触发只出包
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.1'
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 两个 macOS 包都在 Intel 机器上打（arm64 交叉编译）：理由见 ci.yml
+          - { os: macos-15-intel, family: macos, arch: arm64, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, family: macos, arch: x64, target: x86_64-apple-darwin }
+          - { os: windows-2025, family: windows, arch: x64, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, family: windows, arch: arm64, target: aarch64-pc-windows-msvc }
+          # 用较旧的发行版编译，glibc 要求低一些
+          - { os: ubuntu-22.04, family: linux, arch: x64, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, family: linux, arch: arm64, target: aarch64-unknown-linux-gnu }
+    name: ${{ matrix.family }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: 标签要等于 Cargo.toml 的版本
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "标签 $GITHUB_REF_NAME 与版本 $version 不一致" >&2; exit 1; }
+      - name: Linux 依赖
+        if: matrix.family == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev xvfb xauth dbus dbus-x11
+      - name: NSIS 与 jq
+        if: matrix.family == 'windows'
+        run: |
+          [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ] || command -v makensis || choco install nsis -y --no-progress
+          command -v jq || choco install jq -y --no-progress
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add ${{ matrix.target }}
+      - name: 打包
+        run: scripts/package-${{ matrix.family }}.sh ${{ matrix.arch }}
+      - name: 冒烟（Linux）
+        if: matrix.family == 'linux'
+        run: scripts/smoke-linux.sh
+      - name: 冒烟（Windows）
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: ./scripts/smoke-windows.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.family }}-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*-setup.exe
+            dist/*.deb
+            dist/*.AppImage
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 建草稿发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -- * >SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes -- *

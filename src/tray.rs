@@ -422,9 +422,19 @@ mod tests {
         }
     }
 
+    /// 一个挂着不退的子进程当窗口
+    fn sleeper() -> WindowHandle {
+        let cmd: &[&str] = if cfg!(windows) {
+            &["ping", "-n", "30", "127.0.0.1"]
+        } else {
+            &["/bin/sleep", "30"]
+        };
+        WindowHandle::new(cmd.iter().map(Into::into).collect())
+    }
+
     #[test]
     fn ensure_open_respawns_after_child_dies() {
-        let mut h = WindowHandle::new(vec!["/bin/sleep".into(), "30".into()]);
+        let mut h = sleeper();
         assert!(h.ensure_open().unwrap());
         assert!(!h.ensure_open().unwrap());
         h.kill();
@@ -434,14 +444,9 @@ mod tests {
 
     #[test]
     fn ensure_open_respawns_after_child_killed_externally() {
-        let mut h = WindowHandle::new(vec!["/bin/sleep".into(), "30".into()]);
+        let mut h = sleeper();
         assert!(h.ensure_open().unwrap());
-        let pid = h.child.as_ref().unwrap().id();
-        Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300)); // 句柄仍持有已死的子进程
+        crate::kernel::kill9(h.child.as_ref().unwrap().id()); // 句柄仍持有已死的子进程
         assert!(h.ensure_open().unwrap());
         h.kill();
     }

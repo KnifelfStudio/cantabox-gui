@@ -4,6 +4,7 @@
 //! **没有在真机上跑过**：开发机是 macOS（3b 设计开头）。脚本与 unit 的生成逻辑有单测、脚本过了 `sh -n`，
 //! 但 systemd、polkit 的实际行为一项都没验证，见 `docs/superpowers/phase3/report-3b.md`。
 use crate::platform::{InstallArgs, sh_quote};
+use std::path::Path;
 
 /// 服务目录：`bin/` 放 cantabox-gui、mihomo、sing-box（与 sing-box 同目录的 libcronet），
 /// `mihomo/`、`singbox/` 是内核家目录。布局与 macOS 相同
@@ -199,7 +200,56 @@ fn run_privileged(_script: &str) -> Result<(), String> {
 }
 
 pub fn install(a: &InstallArgs) -> Result<(), String> {
-    run_privileged(&install_script(a))
+    let appdir = std::env::var_os("APPDIR");
+    if !crate::platform::in_appimage(&a.exe, appdir.as_deref()) {
+        return run_privileged(&install_script(a));
+    }
+    // AppImage 里的文件在用户的 FUSE 挂载点上，root 读不到。拷出来的来源同样在用户可写路径上，信任前提不变
+    let dir =
+        std::env::temp_dir().join(format!("cantabox-install-{}", crate::store::random_hex(8)));
+    let result = stage(a, &dir)
+        .map_err(|e| {
+            trf!(
+                "准备安装文件失败：{e}",
+                "Cannot prepare the files to install: {e}"
+            )
+        })
+        .and_then(|staged| run_privileged(&install_script(&staged)));
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// 把要装的三个程序与 sing-box 旁的 `libcronet*` 拷进新目录 `dir`（0700；已经存在就失败）
+fn stage(a: &InstallArgs, dir: &Path) -> std::io::Result<InstallArgs> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    let copy = |from: &Path, name: &std::ffi::OsStr| {
+        let to = dir.join(name);
+        std::fs::copy(from, &to).map(|_| to)
+    };
+    for entry in a
+        .singbox
+        .parent()
+        .into_iter()
+        .flat_map(std::fs::read_dir)
+        .flatten()
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("libcronet") && entry.path().is_file() {
+            copy(&entry.path(), &name)?;
+        }
+    }
+    Ok(InstallArgs {
+        exe: copy(&a.exe, "cantabox-gui".as_ref())?,
+        mihomo: copy(&a.mihomo, "mihomo".as_ref())?,
+        singbox: copy(&a.singbox, "sing-box".as_ref())?,
+        user_mihomo_home: a.user_mihomo_home.clone(),
+        owner: a.owner.clone(),
+    })
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -368,6 +418,61 @@ mod tests {
         );
         assert_eq!(pkexec_error(Some(2), ""), "pkexec 失败（退出码 2）");
         assert_eq!(pkexec_error(None, ""), "pkexec 被信号终止");
+    }
+
+    /// 卸载 deb 时跑的是静态脚本，不能和设置页的卸载各说各话
+    #[test]
+    fn deb_prerm_does_what_uninstall_does() {
+        let prerm = include_str!("../packaging/linux/prerm");
+        for line in uninstall_script().lines() {
+            assert!(prerm.lines().any(|l| l.trim() == line), "prerm 缺: {line}");
+        }
+    }
+
+    /// AppImage 里的文件在用户的 FUSE 挂载点上，root 读不到：授权前先拷到只有自己能进的新目录
+    #[test]
+    fn stage_copies_programs_out_of_the_mount() {
+        let d = tempfile::tempdir().unwrap();
+        let (mount, out) = (d.path().join("mount"), d.path().join("stage"));
+        std::fs::create_dir(&mount).unwrap();
+        for f in [
+            "cantabox-gui",
+            "mihomo",
+            "sing-box",
+            "libcronet.so",
+            "unrelated.so",
+        ] {
+            std::fs::write(mount.join(f), f).unwrap();
+        }
+        let a = InstallArgs {
+            exe: mount.join("cantabox-gui"),
+            mihomo: mount.join("mihomo"),
+            singbox: mount.join("sing-box"),
+            ..args()
+        };
+        let s = stage(&a, &out).unwrap();
+        for (path, body) in [
+            (&s.exe, "cantabox-gui"),
+            (&s.mihomo, "mihomo"),
+            (&s.singbox, "sing-box"),
+            (&out.join("libcronet.so"), "libcronet.so"),
+        ] {
+            assert_eq!(path.parent(), Some(out.as_path()), "{path:?}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+        }
+        assert!(!out.join("unrelated.so").exists(), "只带 libcronet*");
+        assert_eq!(
+            (&s.user_mihomo_home, &s.owner),
+            (&a.user_mihomo_home, &a.owner)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // 目录已经在（可能是别人抢先建的）就不用它
+        assert!(stage(&a, &out).is_err());
     }
 
     /// 真的把安装脚本跑一遍（普通用户、目录指到临时位置）：`systemctl`、`chown` 换成记录调用的桩，

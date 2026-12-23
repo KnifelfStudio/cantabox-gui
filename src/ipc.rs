@@ -113,11 +113,18 @@ struct Envelope {
 fn name(dir: &Path) -> io::Result<interprocess::local_socket::Name<'static>> {
     if cfg!(windows) {
         let user = std::env::var("USERNAME").unwrap_or_default();
-        format!("cantabox-gui-{user}").to_ns_name::<GenericNamespaced>()
+        pipe_name(&user, dir).to_ns_name::<GenericNamespaced>()
     } else {
         // ponytail: sun_path 在 macOS 上只有 104 字节，数据目录路径过长时会失败；真遇到再改用短路径
         dir.join("tray.sock").to_fs_name::<GenericFilePath>()
     }
+}
+
+/// 数据目录进哈希：管道名里不能有反斜杠，长度也有限。托盘和窗口是同一个可执行文件，算出来一样
+fn pipe_name(user: &str, dir: &Path) -> String {
+    let mut h = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(dir, &mut h);
+    format!("cantabox-gui-{user}-{:016x}", std::hash::Hasher::finish(&h))
 }
 
 fn handle(e: &Engine, req: Req) -> Resp {
@@ -280,6 +287,23 @@ mod tests {
         (d, store, eng, token)
     }
 
+    /// Windows 的命名管道名是整机共用的：要和 Unix 的套接字文件一样，一个数据目录一个
+    #[test]
+    fn pipe_name_is_per_user_and_data_dir() {
+        let a = pipe_name("u", Path::new(r"C:\Users\u\AppData\Roaming\cantabox-gui"));
+        assert_eq!(
+            a,
+            pipe_name("u", Path::new(r"C:\Users\u\AppData\Roaming\cantabox-gui"))
+        );
+        assert_ne!(a, pipe_name("u", Path::new(r"D:\portable\cantabox-gui")));
+        assert_ne!(
+            a,
+            pipe_name("v", Path::new(r"C:\Users\u\AppData\Roaming\cantabox-gui"))
+        );
+        // 反斜杠不能出现在管道名里
+        assert!(!a.contains(['\\', '/']), "{a}");
+    }
+
     #[test]
     fn roundtrip_status() {
         let (d, _s, _e, token) = setup();
@@ -363,8 +387,14 @@ mod tests {
     #[test]
     fn subs_hide_local_path() {
         let (d, store, _e, token) = setup();
-        let m: SubMeta = serde_json::from_str(
-            r#"{"id":"l1","name":"n","url":"/Users/someone/secret/sub.yaml","kind":"cantabox"}"#,
+        // 本地文件订阅认的是本平台的绝对路径（Windows 上没有盘符的不算）
+        let path = if cfg!(windows) {
+            r"C:\Users\someone\secret\sub.yaml"
+        } else {
+            "/Users/someone/secret/sub.yaml"
+        };
+        let m: SubMeta = serde_json::from_value(
+            serde_json::json!({"id": "l1", "name": "n", "url": path, "kind": "cantabox"}),
         )
         .unwrap();
         store.save_sub(&m, Some("proxies: []")).unwrap();

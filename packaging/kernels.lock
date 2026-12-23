@@ -1,6 +1,18 @@
-# 随包内核：名字 架构 sha256（GitHub Release 给的摘要） 下载地址
+# 打包要下载的东西：名字 系统-架构 sha256（GitHub Release 给的摘要） 下载地址
 # 升级版本时改这里；x64 的 mihomo 挑 compatible（其余变体要求较新的指令集）
-mihomo arm64 82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-arm64-v1.19.35.gz
-mihomo x64 59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-amd64-compatible-v1.19.35.gz
-sing-box arm64 d0a70b99f597a6c8fdda1e74f3d378f534dea04c2ca43517f25717545b33f01a https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-darwin-arm64.tar.gz
-sing-box x64 b279108c39f7ad7c5c949e41abf451277df2ef6b09c5561739d2df63eb53607b https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-darwin-amd64.tar.gz
+mihomo macos-arm64 82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-arm64-v1.19.35.gz
+mihomo macos-x64 59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-amd64-compatible-v1.19.35.gz
+mihomo linux-arm64 c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-arm64-v1.19.35.gz
+mihomo linux-x64 798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-compatible-v1.19.35.gz
+mihomo windows-arm64 1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2 https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-arm64-v1.19.35.zip
+mihomo windows-x64 ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip
+sing-box macos-arm64 d0a70b99f597a6c8fdda1e74f3d378f534dea04c2ca43517f25717545b33f01a https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-darwin-arm64.tar.gz
+sing-box macos-x64 b279108c39f7ad7c5c949e41abf451277df2ef6b09c5561739d2df63eb53607b https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-darwin-amd64.tar.gz
+sing-box linux-arm64 ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182 https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-arm64.tar.gz
+sing-box linux-x64 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz
+sing-box windows-arm64 a5f7c429fd35d258310f47ecd5a2ba94e1758dd41ae7ef2608072389010c3312 https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-arm64.zip
+sing-box windows-x64 8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405 https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-amd64.zip
+appimagetool linux-arm64 f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage
+appimagetool linux-x64 ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+appimage-runtime linux-arm64 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-aarch64
+appimage-runtime linux-x64 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
