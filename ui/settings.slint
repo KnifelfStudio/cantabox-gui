@@ -73,6 +73,8 @@ export component SettingsPage inherits VerticalLayout {
     property <bool> confirming;
     /// 取消确认后焦点放回“卸载服务”
     property <bool> refocus;
+    /// 同上，放回“选择文件”
+    property <bool> refocus-restore;
     spacing: 12px;
 
     init => { Bridge.open-settings(); }
@@ -298,6 +300,59 @@ export component SettingsPage inherits VerticalLayout {
                                 root.confirming = false;
                                 Bridge.uninstall-service();
                             }
+                        }
+                    }
+                }
+            }
+
+            Heading { text: @tr("备份与恢复"); }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    export-row := SettingRow {
+                        title: @tr("导出备份");
+                        note: @tr("设置、订阅和脚本存成一个文件；订阅地址和节点密码是明文，注意保管");
+                        reveal(y, h) => { root.show(y, h); }
+                        AppButton {
+                            height: 32px;
+                            text: @tr("导出…");
+                            label: @tr("导出备份");
+                            changed focused => { if (self.focused) { export-row.show-self(); } }
+                            clicked => { Bridge.backup(); }
+                        }
+                    }
+                    Divider { }
+                    restore-row := SettingRow {
+                        property <bool> waiting: Bridge.restore-file != "";
+                        title: @tr("从备份恢复");
+                        note: self.waiting ? @tr("会用 {} 覆盖本机全部订阅、设置和脚本", Bridge.restore-name)
+                            : @tr("覆盖本机全部订阅、设置和脚本；系统代理和 TUN 开关保持现状");
+                        reveal(y, h) => { root.show(y, h); }
+                        if Bridge.restore-busy: AppButton { text: @tr("恢复中…"); enabled: false; }
+                        if !Bridge.restore-busy && !restore-row.waiting: AppButton {
+                            height: 32px;
+                            text: @tr("选择文件…");
+                            label: @tr("从备份恢复");
+                            init => { if (root.refocus-restore) { root.refocus-restore = false; self.focus(); } }
+                            changed focused => { if (self.focused) { restore-row.show-self(); } }
+                            clicked => { Bridge.pick-restore(); }
+                        }
+                        if restore-row.waiting: AppButton {
+                            text: @tr("取消");
+                            label: @tr("取消恢复备份");
+                            // “选择文件”已经销毁，接住焦点
+                            init => { self.focus(); }
+                            changed focused => { if (self.focused) { restore-row.show-self(); } }
+                            clicked => {
+                                root.refocus-restore = true;
+                                Bridge.restore-file = "";
+                            }
+                        }
+                        if restore-row.waiting: AppButton {
+                            text: @tr("确认恢复");
+                            danger: true;
+                            changed focused => { if (self.focused) { restore-row.show-self(); } }
+                            clicked => { Bridge.restore(); }
                         }
                     }
                 }

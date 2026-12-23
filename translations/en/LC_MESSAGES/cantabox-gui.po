@@ -500,3 +500,36 @@ msgstr "Checking…"
 
 msgid "检查更新"
 msgstr "Check for updates"
+
+msgid "备份与恢复"
+msgstr "Backup and restore"
+
+msgid "导出备份"
+msgstr "Export backup"
+
+msgid "设置、订阅和脚本存成一个文件；订阅地址和节点密码是明文，注意保管"
+msgstr "Saves settings, subscriptions and the script to one file. Subscription URLs and node passwords are stored in plain text"
+
+msgid "导出…"
+msgstr "Export…"
+
+msgid "从备份恢复"
+msgstr "Restore from backup"
+
+msgid "会用 {} 覆盖本机全部订阅、设置和脚本"
+msgstr "{} will replace every subscription, setting and the script"
+
+msgid "覆盖本机全部订阅、设置和脚本；系统代理和 TUN 开关保持现状"
+msgstr "Replaces every subscription, setting and the script; system proxy and TUN stay as they are"
+
+msgid "恢复中…"
+msgstr "Restoring…"
+
+msgid "选择文件…"
+msgstr "Choose file…"
+
+msgid "取消恢复备份"
+msgstr "Cancel restoring"
+
+msgid "确认恢复"
+msgstr "Restore"

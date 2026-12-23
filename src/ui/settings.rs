@@ -162,8 +162,72 @@ fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_port_error("".into());
     b.set_url_error("".into());
     b.set_recording("".into());
+    b.set_restore_file("".into());
     b.set_autostart(crate::platform::autostart_enabled());
     load_kernels(w, l);
+}
+
+/// 保存与打开对话框要从 UI 线程发起（macOS 的要求），同订阅页的选文件
+fn backup(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&ui.window().window_handle())
+        .set_file_name("cantabox-backup.json");
+    let (w, l) = (w.clone(), l.clone());
+    let _ = slint::spawn_local(async move {
+        let Some(file) = dialog.save_file().await else {
+            return;
+        };
+        let path = file.path().to_path_buf();
+        let shown = path.display().to_string();
+        let wk = w.clone();
+        ask(&w, &l, Req::Backup(path), move |_, resp| {
+            let message = match resp {
+                Ok(_) => trf!("已导出到 {shown}", "Exported to {shown}"),
+                Err(e) => headline(&e),
+            };
+            if let Some(w) = wk.upgrade() {
+                w.global::<crate::Bridge>().set_message(message.into());
+            }
+        });
+    });
+}
+
+fn pick_restore(w: &slint::Weak<crate::MainWindow>) {
+    let Some(ui) = w.upgrade() else { return };
+    let dialog = rfd::AsyncFileDialog::new().set_parent(&ui.window().window_handle());
+    let w = w.clone();
+    let _ = slint::spawn_local(async move {
+        let Some(file) = dialog.pick_file().await else {
+            return;
+        };
+        let Some(ui) = w.upgrade() else { return };
+        let b = ui.global::<crate::Bridge>();
+        b.set_restore_name(file.file_name().into());
+        b.set_restore_file(file.path().to_string_lossy().into_owned().into());
+    });
+}
+
+fn restore(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    let path = b.get_restore_file();
+    if path.is_empty() || b.get_restore_busy() {
+        return;
+    }
+    b.set_restore_file("".into());
+    b.set_restore_busy(true);
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, Req::Restore(path.as_str().into()), move |w, resp| {
+        w.global::<crate::Bridge>().set_restore_busy(false);
+        let message = match resp {
+            Ok(_) => tr!("已恢复备份", "Backup restored").into(),
+            Err(e) => headline(&e),
+        };
+        // 端口、测速地址这些输入框是进页面时填的，跟着新设置重取
+        open_settings(&wk, &link);
+        reload(&wk, &link, Some(message));
+    });
 }
 
 fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
@@ -340,6 +404,9 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         &l,
         name.into()
     ));
+    hook!(on_backup, |wk, l| backup(&wk, &l));
+    hook!(on_pick_restore, |wk, _l| pick_restore(&wk));
+    hook!(on_restore, |wk, l| restore(&wk, &l));
     // 外观和语言先在界面上生效，再让托盘记下
     hook!(on_set_theme, |wk, l, theme| {
         if let Some(w) = wk.upgrade() {

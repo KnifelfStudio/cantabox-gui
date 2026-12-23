@@ -220,6 +220,13 @@ export global Bridge {
     in property <bool> update-checking;
     callback check-updates();
     callback update-kernel(string);
+    /// 备份与恢复。`restore-file` 非空 = 选好了文件、在等确认
+    in-out property <string> restore-file;
+    in property <string> restore-name;
+    in property <bool> restore-busy;
+    callback backup();
+    callback pick-restore();
+    callback restore();
     in property <string> data-dir;
     in property <string> app-version;
     /// 当前平台的等宽字体

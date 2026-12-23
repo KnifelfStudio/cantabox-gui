@@ -220,15 +220,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 let _ = w.upgrade_in_event_loop(|t| t.invoke_open_window());
             }
             After::Hotkeys => {
-                let (e, (done, wait)) = (e.clone(), std::sync::mpsc::channel());
+                let (engine, (done, wait)) = (e.clone(), std::sync::mpsc::channel());
                 let posted = slint::invoke_from_event_loop(move || {
-                    register_hotkeys(&e);
+                    register_hotkeys(&engine);
                     let _ = done.send(());
                 });
                 // 应答发出之前注册完，窗口接着读到的状态里才带错误
                 if posted.is_ok() {
                     let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
                 }
+                refresh(&e, &w);
             }
         },
     )?;

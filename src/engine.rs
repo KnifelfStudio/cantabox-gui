@@ -586,6 +586,10 @@ impl Engine {
         ))
     }
 
+    pub fn lang(&self) -> String {
+        self.store.load_settings().lang
+    }
+
     /// 导出到 `path`（5c 设计 §2）
     pub fn backup(&self, path: &Path) -> Result<(), String> {
         let bytes = {
@@ -3939,6 +3943,7 @@ mod tests {
         e.inner.lock().unwrap().kernel.as_ref().map(|k| k.pid())
     }
 
+    #[cfg(unix)]
     fn version_of(e: &Engine, i: usize) -> String {
         e.about()[i].version.clone()
     }
@@ -4110,7 +4115,7 @@ mod tests {
 
         t.eng.restore(&file).unwrap();
         let ids: Vec<String> = t.eng.subs().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, [a.clone()]);
+        assert_eq!(ids, std::slice::from_ref(&a));
         let st = t.eng.status();
         assert!(st.running && st.system_proxy, "系统代理开关保持本机现状");
         assert_eq!((st.active, st.mixed_port), (Some(a), port));

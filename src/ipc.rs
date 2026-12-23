@@ -7,7 +7,7 @@ use interprocess::local_socket::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -53,6 +53,10 @@ pub enum Req {
     CheckUpdates,
     /// "mihomo" | "sing-box"。下载加替换，可能要几分钟
     UpdateKernel(String),
+    /// 备份导出到这个路径
+    Backup(PathBuf),
+    /// 用这个备份整个覆盖本机数据
+    Restore(PathBuf),
     Select {
         group: String,
         name: String,
@@ -80,15 +84,17 @@ pub enum After {
     /// 改过东西：刷新菜单（语言、节点、开关都可能变了）
     Changed,
     ShowWindow,
-    /// 热键改了，要重新注册
+    /// 热键改了（设热键、恢复备份）：重新注册，菜单也刷新
     Hotkeys,
 }
 
 fn after(req: &Req) -> After {
     match req {
-        Req::Status | Req::Subs | Req::Config | Req::About | Req::CheckUpdates => After::Nothing,
+        Req::Status | Req::Subs | Req::Config | Req::About | Req::CheckUpdates | Req::Backup(_) => {
+            After::Nothing
+        }
         Req::ShowWindow => After::ShowWindow,
-        Req::SetHotkey { .. } => After::Hotkeys,
+        Req::SetHotkey { .. } | Req::Restore(_) => After::Hotkeys,
         _ => After::Changed,
     }
 }
@@ -153,6 +159,13 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::About => Resp::About(e.about()),
         Req::CheckUpdates => Resp::Updates(e.check_updates()),
         Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
+        Req::Backup(path) => unit(e.backup(&path)),
+        // 应用失败数据也已经换了，语言照换
+        Req::Restore(path) => {
+            let r = e.restore(&path);
+            crate::i18n::set(&e.lang());
+            unit(r)
+        }
         Req::Select { group, name } => unit(e.select(&group, &name)),
     }
 }
@@ -274,6 +287,9 @@ mod tests {
     fn checking_for_updates_changes_nothing() {
         assert_eq!(after(&Req::CheckUpdates), After::Nothing);
         assert_eq!(after(&Req::UpdateKernel("mihomo".into())), After::Changed);
+        assert_eq!(after(&Req::Backup("x".into())), After::Nothing);
+        // 恢复会换掉热键
+        assert_eq!(after(&Req::Restore("x".into())), After::Hotkeys);
     }
 
     /// 托盘靠这个决定要不要刷新菜单、开窗
