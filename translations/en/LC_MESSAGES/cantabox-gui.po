@@ -533,3 +533,39 @@ msgstr "Cancel restoring"
 
 msgid "确认恢复"
 msgstr "Restore"
+
+msgid "测试"
+msgstr "Test"
+
+msgid "按当前模式和规则走；延迟含建连和握手，比代理页的测速值大"
+msgstr "Follows the current mode and rules; latency includes connect and handshake, so it is higher than on the Proxies page"
+
+msgid "网站延迟"
+msgstr "Site latency"
+
+msgid "全部测试"
+msgstr "Test all"
+
+msgid "测试 {}"
+msgstr "Test {}"
+
+msgid "网站名称"
+msgstr "Site name"
+
+msgid "网址"
+msgstr "Address"
+
+msgid "添加网站"
+msgstr "Add site"
+
+msgid "解锁检测"
+msgstr "Unlock checks"
+
+msgid "全部检测"
+msgstr "Check all"
+
+msgid "检测"
+msgstr "Check"
+
+msgid "检测 {}"
+msgstr "Check {}"

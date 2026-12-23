@@ -6,6 +6,7 @@ pub(crate) mod model;
 mod rules;
 mod settings;
 mod subs;
+mod testpage;
 mod traffic;
 
 use crate::engine::Status;
@@ -331,6 +332,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         sync(&s.subs, v.subs);
         render(&b, s);
     });
+    testpage::status(w, &st);
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
 }
@@ -581,6 +583,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     live::wire(&w);
     settings::wire(&w, &link);
     subs::wire(&w, &link);
+    testpage::wire(&w, &link);
     reload(&wk, &link, None);
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();

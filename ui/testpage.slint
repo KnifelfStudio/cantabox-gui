@@ -1,0 +1,207 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, Muted, Input } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+component Divider inherits Rectangle { height: 1px; background: Theme.line; }
+
+/// 一行结果：左边名称（和域名），中间结果，右边按钮
+component ResultRow inherits Rectangle {
+    in property <string> name;
+    in property <string> host;
+    in property <string> result;
+    in property <int> level;
+    in property <bool> divider;
+    callback reveal(length, length);
+    public function show-self() { root.reveal(self.absolute-position.y, self.height); }
+
+    VerticalLayout {
+        if root.divider: Divider { }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 12px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Label { text: root.name; overflow: elide; }
+                if root.host != "": Muted { text: root.host; overflow: elide; }
+            }
+            Text {
+                // 读屏时带上是谁的结果
+                accessible-label: root.name + " " + root.result;
+                text: root.result;
+                color: Theme.level(root.level);
+                vertical-alignment: center;
+            }
+            @children
+        }
+    }
+}
+
+/// 小标题和右边的“全部”按钮
+component SectionHead inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> action;
+    in property <bool> enabled;
+    out property <bool> focused: all.focused;
+    callback clicked();
+    Muted { text: root.title; font-weight: 700; vertical-alignment: bottom; horizontal-stretch: 1; }
+    all := AppButton {
+        text: root.action;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TestPage inherits VerticalLayout {
+    /// 内核在跑才能发请求；增删网站只要连得上托盘
+    property <bool> ready: Bridge.running && !Bridge.offline;
+    spacing: 12px;
+
+    /// `top` 是控件在窗口里的纵坐标；在视野外就滚过去
+    function show(top: length, height: length) {
+        if (top - scroll.absolute-position.y < 0px) {
+            scroll.content-y += scroll.absolute-position.y - top;
+        } else if (top + height > scroll.absolute-position.y + scroll.visible-height) {
+            scroll.content-y -= top + height - scroll.absolute-position.y - scroll.visible-height;
+        }
+    }
+
+    HorizontalLayout {
+        height: 36px;
+        vertical-stretch: 0;
+        spacing: 12px;
+        Label { text: @tr("测试"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
+        Muted {
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+            text: !root.ready ? (Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"))
+                : @tr("按当前模式和规则走；延迟含建连和握手，比代理页的测速值大");
+        }
+    }
+
+    scroll := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+            // 给滚动条让出位置
+            padding-right: 16px;
+
+            sites-head := SectionHead {
+                title: @tr("网站延迟");
+                action: @tr("全部测试");
+                enabled: root.ready && !Bridge.sites-busy && Bridge.sites.length > 0;
+                changed focused => { if (self.focused) { root.show(self.absolute-position.y, self.height); } }
+                clicked => { Bridge.test-site(""); }
+            }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    for s[i] in Bridge.sites: site := ResultRow {
+                        name: s.name;
+                        host: s.host;
+                        result: s.result;
+                        level: s.level;
+                        divider: i > 0;
+                        reveal(y, h) => { root.show(y, h); }
+                        VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: @tr("测试");
+                                label: @tr("测试 {}", s.name);
+                                enabled: root.ready && !s.busy;
+                                changed focused => { if (self.focused) { site.show-self(); } }
+                                clicked => { Bridge.test-site(s.name); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: @tr("删除");
+                                label: @tr("删除 {}", s.name);
+                                danger: true;
+                                plain: true;
+                                enabled: !Bridge.offline;
+                                changed focused => { if (self.focused) { site.show-self(); } }
+                                clicked => {
+                                    // 删的是最后一行时这个按钮会跟着销毁，先把焦点接走
+                                    if (i == Bridge.sites.length - 1) { site-name.focus(); }
+                                    Bridge.remove-site(s.name);
+                                }
+                            }
+                        }
+                    }
+                    if Bridge.sites.length > 0: Divider { }
+                    add-row := HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+                        site-name := Input {
+                            horizontal-stretch: 1;
+                            min-width: 100px;
+                            label: @tr("网站名称");
+                            placeholder: @tr("名称");
+                            text <=> Bridge.site-name;
+                            changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
+                        }
+                        site-url := Input {
+                            horizontal-stretch: 3;
+                            min-width: 140px;
+                            label: @tr("网址");
+                            placeholder: "https://…";
+                            text <=> Bridge.site-url;
+                            changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
+                            accepted => { Bridge.add-site(Bridge.site-name, Bridge.site-url); }
+                        }
+                        AppButton {
+                            text: @tr("添加");
+                            label: @tr("添加网站");
+                            height: 32px;
+                            enabled: !Bridge.offline;
+                            changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
+                            clicked => { Bridge.add-site(Bridge.site-name, Bridge.site-url); }
+                        }
+                    }
+                }
+            }
+
+            SectionHead {
+                title: @tr("解锁检测");
+                action: @tr("全部检测");
+                enabled: root.ready && !Bridge.unlocks-busy;
+                changed focused => { if (self.focused) { root.show(self.absolute-position.y, self.height); } }
+                clicked => { Bridge.check-unlock(-1); }
+            }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    for u[i] in Bridge.unlocks: unlock := ResultRow {
+                        name: u.name;
+                        result: u.result;
+                        level: u.level;
+                        divider: i > 0;
+                        reveal(y, h) => { root.show(y, h); }
+                        VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: @tr("检测");
+                                label: @tr("检测 {}", u.name);
+                                enabled: root.ready && !u.busy;
+                                changed focused => { if (self.focused) { unlock.show-self(); } }
+                                clicked => { Bridge.check-unlock(i); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

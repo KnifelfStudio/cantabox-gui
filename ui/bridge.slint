@@ -75,6 +75,10 @@ export struct RuleRow {
     target: string,
 }
 
+/// 测试页的一行。`level` 是结果的颜色等级，见 `Theme.level`
+export struct SiteRow { name: string, host: string, result: string, level: int, busy: bool }
+export struct UnlockRow { name: string, result: string, level: int, busy: bool }
+
 /// 设置页的一行热键。`keys` 是给人看的写法，空 = 没绑定
 export struct HotkeyRow { action: string, title: string, keys: string, error: string }
 
@@ -205,6 +209,21 @@ export global Bridge {
     in-out property <string> rules-filter;
     callback rules-filtered();
     callback rules-retry();
+
+    /// 测试页（5d）。结果只在内存里
+    in property <[SiteRow]> sites;
+    in property <[UnlockRow]> unlocks;
+    in property <bool> sites-busy;
+    in property <bool> unlocks-busy;
+    /// 添加行的两个框：加成功了由 Rust 清空
+    in-out property <string> site-name;
+    in-out property <string> site-url;
+    callback add-site(string, string);
+    callback remove-site(string);
+    /// 空串 = 全部
+    callback test-site(string);
+    /// 行号；-1 = 全部
+    callback check-unlock(int);
 
     /// 设置页。外观与语言："dark"/"light"、"zh"/"en"
     in property <string> theme: "dark";
