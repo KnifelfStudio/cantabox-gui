@@ -5,7 +5,8 @@
 //! `thread::spawn`，任何输入只得到应答或被断开。调用方（同用户的托盘）也不可信：配置先经
 //! `harden` 强制覆盖（设计 §5）再交给内核，内核只用 `bin_dir` 里的。
 use crate::config::RunParams;
-use crate::harden::harden;
+use crate::guard::Guard;
+use crate::harden::{check_control, harden};
 use crate::kernel::{self, Flavor, Kernel};
 use crate::store::write_private;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, prelude::*};
@@ -18,7 +19,8 @@ use std::time::Duration;
 /// 协议版本：请求/应答的形状变了就加一，托盘发现不符就提示重装服务。
 /// `harden` 有任何改动也要加一：在跑的服务是安装时复制的那份程序，不提示重装的话修复永远到不了 root 那边。
 /// `Status`、`Stop` 的形状永远保持兼容：新托盘读不懂旧服务的 Status 会把它的 TUN 内核当成已退出，再也不去停它
-pub const PROTO: u32 = 1;
+/// 2：控制接口改经过滤代理（4c 设计 §2）
+pub const PROTO: u32 = 2;
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
 /// 单份配置上限：`harden` 解析 YAML 时别名展开会放大内存，先挡住大块输入
@@ -27,7 +29,8 @@ const CONFIG_LIMIT: usize = 16 << 20;
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {
     Hello,
-    /// `flavor`：`"mihomo"` | `"singbox"`。`port`、`secret` 是服务与内核约定的控制接口，配置里写的不算
+    /// `flavor`：`"mihomo"` | `"singbox"`。`port`、`secret` 是对外的控制接口（服务的过滤代理在上面听），
+    /// 内核自己用另一套只有服务知道的；配置里写的不算
     Start {
         flavor: String,
         config: String,
@@ -136,7 +139,22 @@ fn strip_tun(f: Flavor, body: &str) -> Result<String, String> {
 struct Server {
     o: Opts,
     /// 服务只管一个内核（设计 §4.2）；这把锁也让请求串行处理
-    kernel: Mutex<Option<Kernel>>,
+    kernel: Mutex<Option<Running>>,
+}
+
+struct Running {
+    kernel: Kernel,
+    /// 对外的控制端口（过滤代理在听）。内核自己的端口和密钥在 `kernel.api` 里，不出服务
+    port: u16,
+    /// 丢掉 `Running` 时停止监听
+    _guard: Guard,
+}
+
+/// 内核用的控制密钥。失败要返回错误而不是 panic
+fn private_secret() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| format!("系统随机数不可用：{e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 impl Server {
@@ -152,10 +170,10 @@ impl Server {
         // 内核自己退出了（崩溃、被杀）就清掉：Status 报真实情况，Reload 不对着死进程。
         // exited() 已经回收了子进程，此时 stop 是安全的空操作（不会再按可能被复用的 pid 发信号）；
         // 仍走 stop 而不是直接丢弃，让内核的收尾只有 Kernel::stop 这一条路
-        if k.as_mut().is_some_and(Kernel::exited)
+        if k.as_mut().is_some_and(|r| r.kernel.exited())
             && let Some(mut old) = k.take()
         {
-            old.stop();
+            old.kernel.stop();
         }
         match req {
             Req::Start {
@@ -171,17 +189,17 @@ impl Server {
                 .map_or_else(Resp::Err, |()| Resp::Ok),
             Req::Stop => {
                 if let Some(mut old) = k.take() {
-                    old.stop();
+                    old.kernel.stop();
                 }
                 Resp::Ok
             }
             // Hello 上面已返回
             Req::Status | Req::Hello => match k.as_ref() {
-                Some(k) => Resp::Status {
+                Some(r) => Resp::Status {
                     running: true,
-                    flavor: Some(name(k.flavor).into()),
-                    pid: k.pid(),
-                    port: k.api.port,
+                    flavor: Some(name(r.kernel.flavor).into()),
+                    pid: r.kernel.pid(),
+                    port: r.port,
                 },
                 None => Resp::Status {
                     running: false,
@@ -227,17 +245,22 @@ impl Server {
 
     fn start(
         &self,
-        k: &mut Option<Kernel>,
+        k: &mut Option<Running>,
         flavor: &str,
         config: &str,
         port: u16,
         secret: &str,
     ) -> Result<u32, String> {
         let f = flavor_of(flavor)?;
-        let (bin, home, cand) = self.prepare(f, config, port, secret)?;
+        check_control(port, secret)?;
+        let p = RunParams {
+            controller_port: kernel::free_port(),
+            secret: private_secret()?,
+        };
+        let (bin, home, cand) = self.prepare(f, config, p.controller_port, &p.secret)?;
         // 自检过了才停旧的：新配置不合格时旧内核照常跑；新的起不来就什么都不跑
         if let Some(mut old) = k.take() {
-            old.stop();
+            old.kernel.stop();
         }
         // 跑着的配置留在家目录里，内核之后崩了还能查
         let run = file(&home, f, "run");
@@ -245,18 +268,25 @@ impl Server {
         let log = home.join("kernel.log");
         // 每次启动清空：启动失败时报错里的日志末尾只属于这一次
         std::fs::write(&log, "").map_err(|e| format!("无法写内核日志：{e}"))?;
-        let p = RunParams {
-            controller_port: port,
-            secret: secret.into(),
+        let mut new = Kernel::spawn_service(f, &bin, &home, &run, &p, &log)?;
+        let guard = match Guard::start(port, secret, p.controller_port, &p.secret) {
+            Ok(g) => g,
+            Err(e) => {
+                new.stop();
+                return Err(format!("控制端口 {port} 无法监听：{e}"));
+            }
         };
-        let new = Kernel::spawn_service(f, &bin, &home, &run, &p, &log)?;
         let pid = new.pid();
-        *k = Some(new);
+        *k = Some(Running {
+            kernel: new,
+            port,
+            _guard: guard,
+        });
         Ok(pid)
     }
 
-    fn reload(&self, k: Option<&Kernel>, config: &str) -> Result<(), String> {
-        let k = k.ok_or("没有在运行的内核，先发 Start")?;
+    fn reload(&self, k: Option<&Running>, config: &str) -> Result<(), String> {
+        let k = &k.ok_or("没有在运行的内核，先发 Start")?.kernel;
         if k.flavor != Flavor::Mihomo {
             return Err("sing-box 没有可用的热重载，要用 Start 重启".into());
         }
@@ -347,8 +377,8 @@ impl Handle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(mut k) = old {
-            k.stop();
+        if let Some(mut r) = old {
+            r.kernel.stop();
         }
     }
 }
@@ -526,7 +556,7 @@ mod tests {
     use crate::config::{self, RunParams};
     use crate::kernel::{Api, free_port};
     use crate::store::Settings;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -641,9 +671,10 @@ mod tests {
         let v: serde_yaml_ng::Value =
             serde_yaml_ng::from_str(&std::fs::read_to_string(&run).unwrap()).unwrap();
         assert!(v.get("tun").is_none(), "no_tun 应去掉 tun");
-        assert_eq!(
+        assert_ne!(
             v["external-controller"],
-            format!("127.0.0.1:{port}").as_str()
+            format!("127.0.0.1:{port}").as_str(),
+            "托盘给的端口归过滤代理，内核另用私有端口"
         );
         let mode = std::fs::metadata(&run).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "配置含密钥，只给属主读");
@@ -674,6 +705,61 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(status(&o.socket), (false, None, 0, 0));
+    }
+
+    /// 控制接口经过滤代理（4c 设计 §2）：内核用服务自己的端口和密钥，托盘给的那套只能做清单里的事
+    #[test]
+    fn control_api_is_filtered() {
+        let Some((_d, o)) = testing::start() else {
+            return;
+        };
+        let _g = StopOnDrop(o.socket.clone());
+        let port = free_port();
+        let cfg = mihomo_cfg(port, SECRET, false)
+            + "proxy-groups:\n  - {name: 组, type: select, proxies: [DIRECT, REJECT]}\n";
+        let Resp::Started { .. } = start(&o.socket, "mihomo", &cfg, port) else {
+            panic!()
+        };
+        let run = o.dir.join("mihomo/run.yaml");
+        let v: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(&run).unwrap()).unwrap();
+        let inner: u16 = v["external-controller"]
+            .as_str()
+            .and_then(|a| a.rsplit_once(':'))
+            .unwrap()
+            .1
+            .parse()
+            .unwrap();
+        assert_ne!(inner, port);
+        assert_ne!(v["secret"].as_str(), Some(SECRET));
+        assert!(!api(inner).alive(), "托盘的密钥进不了内核");
+
+        let a = api(port);
+        let groups = a.proxies().unwrap();
+        assert!(groups["proxies"].get("组").is_some());
+        a.select("组", "REJECT").unwrap();
+        assert_eq!(a.proxies().unwrap()["proxies"]["组"]["now"], "REJECT");
+        a.set_mode("global").unwrap();
+        assert_eq!(a.configs().unwrap()["mode"], "global");
+        a.connections().unwrap();
+        a.rules().unwrap();
+        a.rule_providers().unwrap();
+        let mut line = String::new();
+        a.traffic().unwrap().read_line(&mut line).unwrap();
+        assert!(line.contains("\"up\""), "{line}");
+        // 重载整份配置是 `PUT /configs`：代理不放
+        let e = a.reload(&run).unwrap_err();
+        assert!(e.contains("403"), "{e}");
+
+        // 特权端口在停旧内核之前就拒掉
+        assert!(err(start(&o.socket, "mihomo", &cfg, 80)).contains("1024"));
+        assert!(a.alive());
+        // 对外端口被别的程序占着：报错，且不能留下一个没人能控制的内核
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bp = busy.local_addr().unwrap().port();
+        assert!(err(start(&o.socket, "mihomo", &cfg, bp)).contains("无法监听"));
+        assert_eq!(status(&o.socket), (false, None, 0, 0));
+        assert!(!a.alive(), "旧的代理也应停了");
     }
 
     #[test]
