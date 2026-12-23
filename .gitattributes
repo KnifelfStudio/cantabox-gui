@@ -1,0 +1,4 @@
+# Windows 检出时不转 CRLF：脚本、kernels.lock、译文和按内容比对的测试都按 LF 写的
+* text=auto eol=lf
+*.png binary
+*.ico binary
