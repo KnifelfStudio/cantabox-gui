@@ -83,7 +83,9 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         let id = &s.meta.id;
         // id 会拼进文件名；只认小写，免得在不分大小写的文件系统上互相覆盖
         let ok = (1..=32).contains(&id.len())
-            && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
         if !ok || !ids.insert(id.clone()) {
             return Err(bad(tr!("订阅编号", "subscription id")));
         }
@@ -235,8 +237,14 @@ mod tests {
             ("主题", with("/settings/theme", json!("blue"))),
             ("语言", with("/settings/lang", json!("fr"))),
             ("测速地址", with("/settings/test_url", json!("ftp://x"))),
-            ("热键动作", with("/settings/hotkeys", json!({"boom": "control+KeyP"}))),
-            ("热键按键", with("/settings/hotkeys", json!({"window": "KeyP"}))),
+            (
+                "热键动作",
+                with("/settings/hotkeys", json!({"boom": "control+KeyP"})),
+            ),
+            (
+                "热键按键",
+                with("/settings/hotkeys", json!({"window": "KeyP"})),
+            ),
             (
                 "热键重复",
                 with(

@@ -155,7 +155,9 @@ pub fn valid_test_url(url: &str) -> bool {
 
 /// 原子写：先写临时文件再改名；含订阅地址或密钥的文件 Unix 下 0600。
 pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    // 追加而不是换扩展名：导出备份写在用户的目录里，`with_extension` 会盖掉人家同名的 `.tmp`
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -376,6 +378,16 @@ mod tests {
         assert_eq!(mode(d.path().join("subs/a1.json")), 0o600);
         assert_eq!(mode(d.path().join("subs/a1.yaml")), 0o600);
         assert_eq!(mode(d.path().to_path_buf()), 0o700);
+    }
+
+    /// 备份导出到用户的目录：不能顺手盖掉人家同名的 `.tmp`
+    #[test]
+    fn write_private_leaves_other_files_alone() {
+        let (d, _s) = store();
+        let other = d.path().join("x.tmp");
+        std::fs::write(&other, "mine").unwrap();
+        write_private(&d.path().join("x.json"), b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "mine");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! 托盘进程的核心：订阅库、内核进程、系统代理的唯一所有者（设计 §4 处理流程、§7）。
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
+use crate::backup;
 use crate::config::{self, RunParams};
 use crate::hotkey;
 use crate::kernel::{self, Api, Flavor, Kernel};
@@ -8,9 +9,7 @@ use crate::mask;
 use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
-use crate::store::{
-    RunInfo, Settings, Store, SubMeta, random_hex, valid_test_url, write_private,
-};
+use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, valid_test_url, write_private};
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
 use crate::update::{self, Source};
@@ -585,6 +584,66 @@ impl Engine {
             "新内核起不来，已换回原来的：{e}",
             "The new core did not start; the old one is back: {e}"
         ))
+    }
+
+    /// 导出到 `path`（5c 设计 §2）
+    pub fn backup(&self, path: &Path) -> Result<(), String> {
+        let bytes = {
+            let _g = self.g(); // 设置与订阅的改动在这把锁里
+            backup::export(&self.store)?
+        };
+        write_private(path, &bytes)
+            .map_err(|e| trf!("写备份失败：{e}", "Cannot write the backup: {e}"))
+    }
+
+    /// 整个覆盖本机数据后按恢复出来的当前订阅应用。应用失败时数据仍是恢复出来的
+    pub fn restore(&self, path: &Path) -> Result<(), String> {
+        let read_err = |e: std::io::Error| trf!("读备份失败：{e}", "Cannot read the backup: {e}");
+        // 先看大小，免得把大文件整个读进内存
+        if std::fs::metadata(path).map_err(read_err)?.len() > backup::LIMIT {
+            return Err(tr!("备份文件超过 64 MiB", "The backup is larger than 64 MiB").into());
+        }
+        // 先读完再动手：选的可能正是下面要覆盖的 before-restore.json
+        let new = backup::parse(&std::fs::read(path).map_err(read_err)?)?;
+        let mut g = self.g();
+        write_private(
+            &self.store.dir().join("before-restore.json"),
+            &backup::export(&self.store)?,
+        )
+        .map_err(|e| {
+            trf!(
+                "恢复前保存当前数据失败：{e}",
+                "Cannot save the current data before restoring: {e}"
+            )
+        })?;
+        backup::write(&self.store, &new)?;
+        g.retry_update_at = None;
+        if self.store.load_settings().active.is_none() {
+            // 没有可跑的订阅：停掉，可用配置也删掉，免得重启时又拉起来
+            Self::stop_kernels(&mut g);
+            g.params = None;
+            g.error = None;
+            g.retry_apply_at = None;
+            let (home, sdir) = (self.store.mihomo_dir(), self.store.singbox_dir());
+            for good in [
+                home.join("good.yaml"),
+                sdir.join("good.json"),
+                sdir.join(SB_GOOD),
+            ] {
+                let _ = std::fs::remove_file(good);
+            }
+            if g.proxy_applied {
+                let _ = self.set_proxy(&mut g, false);
+            }
+            self.persist_run(&g);
+            return Ok(());
+        }
+        let r = self.apply_locked(&mut g);
+        // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
+        if g.proxy_applied {
+            let _ = self.set_proxy(&mut g, true);
+        }
+        r
     }
 
     pub fn about(&self) -> Vec<KernelInfo> {
@@ -1432,7 +1491,7 @@ impl Engine {
             return Err(trf!("未知模式：{mode}", "Unknown mode: {mode}"));
         }
         // 读-改-写设置都在引擎锁里（同 set_tun/activate）：锁外读到的旧副本会冲掉并发写的 `tun`，
-        // 两个并发的 write_private 还共用 settings.tmp
+        // 两个并发的 write_private 还共用 settings.json.tmp
         let g = self.g();
         let mut s = self.store.load_settings();
         s.mode = mode.to_string();
@@ -3775,7 +3834,7 @@ mod tests {
     }
 
     /// 存设置的读-改-写都在引擎锁里：锁外读到的旧副本会冲掉并发的 set_tun 写的 `tun`（开着 TUN 跑用户位置内核，
-    /// 看护也不纠正），两个并发的 `write_private` 还共用 settings.tmp，可能写出坏 JSON → 读回默认值
+    /// 看护也不纠正），两个并发的 `write_private` 还共用 settings.json.tmp，可能写出坏 JSON → 读回默认值
     #[test]
     fn settings_writes_wait_for_engine_lock() {
         let (_d, eng) = bare(ServiceCfg::noop("/nonexistent/cantabox-test.sock".into()));
@@ -4025,5 +4084,78 @@ mod tests {
         let c = t.eng.check_updates();
         assert!(c[0].error.as_deref().unwrap().contains("CANTABOX_MIHOMO"));
         assert!(t.eng.update_kernel("clash").is_err(), "未知内核名");
+    }
+
+    #[test]
+    fn restore_replaces_data_and_applies_it() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        t.eng.select("PROXY", "b").unwrap();
+        let port = t.store.load_settings().mixed_port;
+        let file = t.store.dir().join("x.json");
+        t.eng.backup(&file).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "备份里有节点口令");
+        }
+
+        let (url_b, _) = serve(GOOD_BA);
+        let b = t.eng.add_sub("b", &url_b, "mihomo", None).unwrap();
+        t.eng.activate(&b).unwrap();
+        t.eng.set_mixed_port(free_port()).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+
+        t.eng.restore(&file).unwrap();
+        let ids: Vec<String> = t.eng.subs().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, [a.clone()]);
+        let st = t.eng.status();
+        assert!(st.running && st.system_proxy, "系统代理开关保持本机现状");
+        assert_eq!((st.active, st.mixed_port), (Some(a), port));
+        assert_eq!(now_of(&t, "PROXY"), "b");
+        assert_eq!(
+            t.calls.lock().unwrap().last(),
+            Some(&(port, true)),
+            "端口变了要重指"
+        );
+        // 弄错了能换回：覆盖前的数据里还有订阅 b
+        let before = std::fs::read_to_string(t.store.dir().join("before-restore.json")).unwrap();
+        assert!(before.contains(&format!("\"id\": \"{b}\"")), "{before}");
+    }
+
+    #[test]
+    fn restore_of_a_bad_file_changes_nothing() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        let before = main_pid(&t.eng);
+        let file = t.store.dir().join("x.json");
+        std::fs::write(&file, "junk").unwrap();
+        let e = t.eng.restore(&file).unwrap_err();
+        assert!(e.contains("备份"), "{e}");
+        assert!(t.eng.restore(&t.store.dir().join("missing.json")).is_err());
+        assert_eq!(t.eng.subs().len(), 1);
+        assert_eq!(main_pid(&t.eng), before);
+        assert!(!t.store.dir().join("before-restore.json").exists());
+    }
+
+    /// 备份里没有订阅：内核没有可跑的配置，停掉并关系统代理，重启托盘也不能把旧配置拉回来
+    #[test]
+    fn restore_of_an_empty_backup_stops_the_kernel() {
+        let Some(t) = t() else { return };
+        let d = tempfile::tempdir().unwrap();
+        let empty = Store::new(d.path().to_path_buf()).unwrap();
+        let file = d.path().join("empty.json");
+        std::fs::write(&file, crate::backup::export(&empty).unwrap()).unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        t.eng.restore(&file).unwrap();
+        assert!(!t.eng.status().running);
+        assert!(!t.calls.lock().unwrap().last().unwrap().1);
+        assert!(!t.store.mihomo_dir().join("good.yaml").exists());
+        assert!(t.store.load_run().is_none());
     }
 }
