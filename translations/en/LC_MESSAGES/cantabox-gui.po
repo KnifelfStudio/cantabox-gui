@@ -455,3 +455,6 @@ msgstr "Rewrites mihomo and CantaBox configs; applies when saved"
 
 msgid "编辑脚本"
 msgstr "Edit script"
+
+msgid "节点"
+msgstr "Nodes"

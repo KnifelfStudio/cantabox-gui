@@ -2,6 +2,8 @@ use crate::engine::{Engine, Status};
 use crate::ipc::{After, Req};
 use crate::service::ServiceState;
 use crate::store::Store;
+use crate::ui::model::Group;
+use slint::{ModelRc, VecModel};
 use std::cell::RefCell;
 use std::error::Error;
 use std::ffi::OsString;
@@ -91,6 +93,39 @@ impl WindowHandle {
 
 type Action = Box<dyn FnOnce(&Engine) -> Result<(), String> + Send>;
 
+thread_local! {
+    /// 菜单里现在这份节点，只在 UI 线程上用
+    static NODES: RefCell<Vec<Group>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 变了才换：换一次模型菜单就重建一次，会打断正打开着的菜单
+fn set_groups(t: &crate::TrayApp, groups: Vec<Group>) {
+    NODES.with_borrow_mut(|last| {
+        if *last == groups {
+            return;
+        }
+        let model: Vec<crate::TrayGroup> = groups
+            .iter()
+            .map(|g| {
+                let nodes: Vec<crate::TrayNode> = g
+                    .all
+                    .iter()
+                    .map(|n| crate::TrayNode {
+                        name: n.as_str().into(),
+                        current: *n == g.now,
+                    })
+                    .collect();
+                crate::TrayGroup {
+                    name: g.name.as_str().into(),
+                    nodes: ModelRc::new(VecModel::from(nodes)),
+                }
+            })
+            .collect();
+        t.set_groups(ModelRc::new(VecModel::from(model)));
+        *last = groups;
+    });
+}
+
 /// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
 fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     let (e, w) = (engine.clone(), tray.clone());
@@ -102,6 +137,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
             .and_then(|id| e.subs().into_iter().find(|m| m.id == id))
             .map(|m| m.name);
         let text = status_text(&s, name.as_deref());
+        let groups = e.groups();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(t) = w.upgrade() {
                 crate::i18n::select_ui();
@@ -111,6 +147,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_mode_switch(s.mode_switch);
                 t.set_tun(s.tun);
                 t.set_service_installed(service_installed(s.service));
+                set_groups(&t, groups);
             }
         });
     });
@@ -220,6 +257,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let a = action.clone();
     tray.on_uninstall_service(move || {
         a(Box::new(|e| e.uninstall_service()));
+    });
+    let a = action.clone();
+    tray.on_select_node(move |group, name| {
+        let (group, name) = (group.to_string(), name.to_string());
+        a(Box::new(move |e| e.select(&group, &name)));
     });
     let a = action.clone();
     tray.on_set_mode(move |m| {

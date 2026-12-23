@@ -2,13 +2,14 @@
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 use crate::config::{self, RunParams};
-use crate::kernel::{self, Flavor, Kernel};
+use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::mask;
 use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private};
 use crate::subscription;
+use crate::ui::model::{Group, proxy_groups};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -1393,6 +1394,26 @@ impl Engine {
         Ok(())
     }
 
+    /// 能手动选节点的组，托盘菜单用（5b 设计 §3）。内核没跑返回空
+    pub fn groups(&self) -> Vec<Group> {
+        let api = {
+            let mut g = self.g();
+            let running = Self::running(&mut g);
+            g.kernel.as_ref().filter(|_| running).map(|k| Api {
+                port: k.api.port,
+                secret: k.api.secret.clone(),
+            })
+        };
+        // 请求在锁外发
+        let Some(proxies) = api.and_then(|a| a.proxies().ok()) else {
+            return vec![];
+        };
+        proxy_groups(&proxies)
+            .into_iter()
+            .filter(|g| g.manual)
+            .collect()
+    }
+
     pub fn status(&self) -> Status {
         // 要连服务（最长 5 秒），在锁外问
         let service = service::state(&self.svc.socket);
@@ -2544,6 +2565,25 @@ mod tests {
         assert_eq!(now_of(&t, "PROXY"), "b");
         t.eng.activate(&s2).unwrap();
         assert_eq!(now_of(&t, "PROXY"), "a");
+    }
+
+    /// 托盘节点菜单的数据：只有能手动选的组，内核没起就没有
+    #[test]
+    fn groups_lists_manual_groups_only() {
+        let Some(t) = t() else { return };
+        assert!(t.eng.groups().is_empty());
+        let (url, _) = serve(
+            "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a, b]}\n  - {name: AUTO, type: url-test, proxies: [a], url: \"http://127.0.0.1:9/\", interval: 3600}\nrules:\n  - MATCH,PROXY\n",
+        );
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let now = |name: &str| {
+            let groups = t.eng.groups();
+            groups.into_iter().find(|g| g.name == name).map(|g| g.now)
+        };
+        assert_eq!(now("PROXY").as_deref(), Some("a"));
+        assert_eq!(now("AUTO"), None);
+        t.eng.select("PROXY", "b").unwrap();
+        assert_eq!(now("PROXY").as_deref(), Some("b"));
     }
 
     #[test]

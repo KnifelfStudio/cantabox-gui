@@ -1,7 +1,8 @@
 mod conns;
 mod live;
 mod logs;
-mod model;
+// 托盘节点菜单复用 `proxy_groups`
+pub(crate) mod model;
 mod rules;
 mod settings;
 mod subs;

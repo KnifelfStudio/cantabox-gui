@@ -1,3 +1,6 @@
+export struct TrayNode { name: string, current: bool }
+export struct TrayGroup { name: string, nodes: [TrayNode] }
+
 export component TrayApp inherits SystemTrayIcon {
     icon: @image-url("../assets/icon.png");
     tooltip: "CantaBox";
@@ -7,6 +10,9 @@ export component TrayApp inherits SystemTrayIcon {
     in property <bool> mode-switch: true;
     in property <bool> tun;
     in property <bool> service-installed;
+    /// 能手动选节点的组；内核没跑时为空
+    in property <[TrayGroup]> groups;
+    callback select-node(string, string);
     callback open-window();
     callback quit();
     callback toggle-sysproxy();
@@ -24,6 +30,17 @@ export component TrayApp inherits SystemTrayIcon {
             MenuItem { title: (root.mode == "rule" ? "✓ " : "") + @tr("mode" => "规则"); enabled: root.mode-switch; activated => { root.set-mode("rule"); } }
             MenuItem { title: (root.mode == "global" ? "✓ " : "") + @tr("全局"); enabled: root.mode-switch; activated => { root.set-mode("global"); } }
             MenuItem { title: (root.mode == "direct" ? "✓ " : "") + @tr("直连"); enabled: root.mode-switch; activated => { root.set-mode("direct"); } }
+        }
+        Menu {
+            title: @tr("节点");
+            enabled: root.groups.length > 0;
+            for g in root.groups: Menu {
+                title: g.name;
+                for n in g.nodes: MenuItem {
+                    title: (n.current ? "✓ " : "") + n.name;
+                    activated => { root.select-node(g.name, n.name); }
+                }
+            }
         }
         MenuItem { title: @tr("更新当前订阅"); activated => { root.update-active(); } }
         MenuItem { title: @tr("卸载 TUN 服务"); enabled: root.service-installed; activated => { root.uninstall-service(); } }
