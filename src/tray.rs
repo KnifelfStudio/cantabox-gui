@@ -207,6 +207,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let (e, w) = (engine.clone(), weak.clone());
     slint::Timer::single_shot(std::time::Duration::ZERO, move || {
         crate::macos::set_accessory();
+        let reopened = w.clone();
+        crate::macos::on_reopen(move || {
+            let _ = reopened.upgrade_in_event_loop(|t| t.invoke_open_window());
+        });
         GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
             if ev.state == HotKeyState::Pressed {
                 let _ = w.upgrade_in_event_loop(move |t| press(&t, ev.id));

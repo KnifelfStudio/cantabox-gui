@@ -14,6 +14,60 @@ pub fn set_accessory() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_accessory() {}
 
+/// 应用已在运行时又被打开（双击、点 Dock、`open`）：LaunchServices 不起第二个进程，只给在跑的这个发
+/// reopen 事件（6a 设计 §3.3）。应用代理被 winit 占着不能换，所以走 `NSAppleEventManager`。
+/// 须在事件循环启动后、主线程上调用：AppKit 启动时会装自己的处理器，早了会被它盖掉
+#[cfg(target_os = "macos")]
+pub fn on_reopen(f: impl Fn() + 'static) {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{ClassType, class, define_class, msg_send, sel};
+    use std::cell::RefCell;
+
+    define_class!(
+        // SAFETY: NSObject 对子类没有额外要求，本类型没有实现 Drop
+        #[unsafe(super(NSObject))]
+        struct Reopen;
+
+        impl Reopen {
+            #[unsafe(method(handle:reply:))]
+            fn handle(&self, _event: &AnyObject, _reply: &AnyObject) {
+                CALLBACK.with_borrow(|c| {
+                    if let Some((_, f)) = c {
+                        f();
+                    }
+                });
+            }
+        }
+    );
+
+    type Callback = (Retained<Reopen>, Box<dyn Fn()>);
+    thread_local! {
+        // 事件管理器不持有处理器对象，要自己留着
+        static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
+    }
+
+    // SAFETY: `new` 返回一个自己持有的新对象
+    let handler: Retained<Reopen> = unsafe { msg_send![Reopen::class(), new] };
+    // SAFETY: `sharedAppleEventManager` 返回进程级单例
+    let manager: Retained<AnyObject> =
+        unsafe { msg_send![class!(NSAppleEventManager), sharedAppleEventManager] };
+    // SAFETY: 选择子与上面声明的方法一致（两个对象参数），两个事件码是 FourCharCode
+    let _: () = unsafe {
+        msg_send![
+            &manager,
+            setEventHandler: &*handler,
+            andSelector: sel!(handle:reply:),
+            forEventClass: u32::from_be_bytes(*b"aevt"),
+            andEventID: u32::from_be_bytes(*b"rapp"),
+        ]
+    };
+    CALLBACK.set(Some((handler, Box::new(f))));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn on_reopen(_f: impl Fn() + 'static) {}
+
 /// 标题栏跟着界面主题走：原生标题栏默认跟系统，会和界面撞色。须在事件循环启动后调用。
 // ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证
 #[cfg(target_os = "macos")]
