@@ -3,6 +3,7 @@ mod live;
 mod logs;
 mod model;
 mod rules;
+mod settings;
 mod traffic;
 
 use crate::engine::Status;
@@ -44,6 +45,8 @@ struct State {
     /// 这次打开窗口后测过的结果，按节点名记
     delays: HashMap<String, Delay>,
     testing: bool,
+    /// 设置页填的测速地址，空 = 缺省
+    test_url: String,
     /// 当前订阅，换了就清掉上一份的测速结果和选中组
     active: Option<String>,
     api: Option<Api>,
@@ -130,14 +133,18 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
             .find(|g| g.name == s.group)?;
         s.testing = true;
         render(&ui.global::<crate::Bridge>(), s);
-        Some((api, g, s.active.clone()))
+        let url = match s.test_url.as_str() {
+            "" => TEST_URL.to_string(),
+            url => url.to_string(),
+        };
+        Some((api, g, s.active.clone(), url))
     });
-    let Some((api, group, active)) = job else {
+    let Some((api, group, active, url)) = job else {
         return;
     };
     let w = w.clone();
     std::thread::spawn(move || {
-        let result = api.group_delay(&group.name, TEST_URL, TEST_TIMEOUT_MS);
+        let result = api.group_delay(&group.name, &url, TEST_TIMEOUT_MS);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = w.upgrade() else { return };
             let b = w.global::<crate::Bridge>();
@@ -256,6 +263,14 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_system_proxy(st.system_proxy);
     b.set_mixed_port(st.mixed_port.into());
     b.set_tun(st.tun);
+    b.set_theme(st.theme.as_str().into());
+    b.set_lang(st.lang.as_str().into());
+    b.set_test_url(st.test_url.as_str().into());
+    let (title, note, level, removable) = model::service_text(st.service);
+    b.set_service_title(title.into());
+    b.set_service_note(note.into());
+    b.set_service_level(level);
+    b.set_service_removable(removable);
     b.set_active_sub(
         v.subs
             .iter()
@@ -272,6 +287,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         s.api = api_of(&st);
         s.mode = effective_mode(&st).into();
         s.service = Some(st.service);
+        s.test_url = st.test_url.clone();
         s.proxies = v.proxies;
         sync(&s.subs, v.subs);
         render(&b, s);
@@ -399,12 +415,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .select()?;
     }
     let dir = crate::store::data_dir();
+    let store = crate::store::Store::new(dir.clone())?;
+    // 主题和语言直接读设置文件：等托盘应答的话会先闪一下暗色中文
+    let settings = store.load_settings();
     let link = Link {
-        token: crate::store::Store::new(dir.clone())?.token()?,
+        token: store.token()?,
         dir,
     };
     let w = crate::MainWindow::new()?;
     let bridge = w.global::<crate::Bridge>();
+    bridge.set_theme(settings.theme.into());
+    bridge.set_lang(settings.lang.into());
+    bridge.set_data_dir(link.dir.display().to_string().into());
+    bridge.set_app_version(env!("CARGO_PKG_VERSION").into());
+    bridge.set_mono_font(crate::platform::MONO_FONT.into());
     STATE.with_borrow(|s| {
         bridge.set_subs(ModelRc::from(s.subs.clone()));
         bridge.set_groups(ModelRc::from(s.groups.clone()));
@@ -489,6 +513,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         bridge.on_test_group(move || test_group(&wk));
     }
     live::wire(&w);
+    settings::wire(&w, &link);
     reload(&wk, &link, None);
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();

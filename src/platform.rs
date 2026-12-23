@@ -17,6 +17,15 @@ pub use imp::SERVICE_SOCKET;
 #[cfg(windows)]
 pub use imp::{bind_to_service, current_owner, run_service};
 
+/// 配置查看页用的等宽字体（各系统自带的）
+pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(windows) {
+    "Consolas"
+} else {
+    "DejaVu Sans Mono"
+};
+
 /// 安装要复制进服务目录的东西，都由托盘（用户态）找好再传进来
 pub struct InstallArgs {
     pub exe: PathBuf,

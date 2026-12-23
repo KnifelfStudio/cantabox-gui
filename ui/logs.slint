@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, Label, ListKeys, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
 import { Bridge, LogRow } from "bridge.slint";
 
 component LogItem inherits VerticalLayout {
@@ -120,9 +120,13 @@ export component LogsPage inherits VerticalLayout {
         vertical-stretch: 1;
         VerticalLayout {
             padding: 1px;
-            if Bridge.logs.length > 0: ListView {
-                vertical-stretch: 1;
-                for l in Bridge.logs: LogItem { line: l; sources: Bridge.logs-sources; }
+            if Bridge.logs.length > 0: ListKeys {
+                offset-y <=> rows.content-y;
+                view-height: rows.visible-height;
+                content-height: rows.content-height;
+                rows := ListView {
+                    for l in Bridge.logs: LogItem { line: l; sources: Bridge.logs-sources; }
+                }
             }
             if Bridge.logs.length == 0: Placeholder {
                 vertical-stretch: 1;

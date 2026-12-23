@@ -67,6 +67,8 @@ export component AppButton inherits Rectangle {
     /// 文字链接：没有边框和底色，左对齐上面的内容
     in property <bool> link;
     in property <bool> enabled: true;
+    /// 设置页据此把屏外的控件滚进视野
+    out property <bool> focused: press.focused;
     callback clicked();
     height: 30px;
     horizontal-stretch: 0;
@@ -179,6 +181,7 @@ export component Segment inherits Rectangle {
     in property <bool> current;
     /// 页头里段数多时用窄一点的内边距
     in property <bool> compact;
+    out property <bool> focused: press.focused;
     callback picked();
     accessible-role: radio-button;
     accessible-label: root.text;
@@ -265,5 +268,44 @@ export component IconButton inherits Rectangle {
         border-radius: Theme.radius;
         background: self.hovered && !root.dimmed ? Theme.raised : transparent;
         Icon { commands: root.icon; width: 14px; height: 14px; opacity: root.dimmed ? 0.3 : 1; }
+    }
+}
+
+/// 只读长列表的键盘滚动（4c 设计 §6）：自己拿焦点，方向键、翻页键、Home、End 滚动，左右键横向滚。
+/// 滚动位置和尺寸由里面的 ListView 绑进来
+export component ListKeys inherits FocusScope {
+    in-out property <length> offset-x;
+    in-out property <length> offset-y;
+    in property <length> view-width;
+    in property <length> view-height;
+    in property <length> content-width;
+    in property <length> content-height;
+    // 点一下不给焦点框（同 Pressable：焦点框只在键盘聚焦时出现）
+    focus-on-click: false;
+    vertical-stretch: 1;
+    horizontal-stretch: 1;
+
+    function to-y(v: length) {
+        self.offset-y = max(min(v, 0px), min(0px, self.view-height - self.content-height));
+    }
+    function to-x(v: length) {
+        self.offset-x = max(min(v, 0px), min(0px, self.view-width - self.content-width));
+    }
+    key-pressed(event) => {
+        if (event.text == Key.UpArrow) { self.to-y(self.offset-y + 40px); return accept; }
+        if (event.text == Key.DownArrow) { self.to-y(self.offset-y - 40px); return accept; }
+        if (event.text == Key.PageUp) { self.to-y(self.offset-y + self.view-height - 20px); return accept; }
+        if (event.text == Key.PageDown) { self.to-y(self.offset-y - self.view-height + 20px); return accept; }
+        if (event.text == Key.Home) { self.to-x(0px); self.to-y(0px); return accept; }
+        if (event.text == Key.End) { self.to-y(-self.content-height); return accept; }
+        if (event.text == Key.LeftArrow) { self.to-x(self.offset-x + 60px); return accept; }
+        if (event.text == Key.RightArrow) { self.to-x(self.offset-x - 60px); return accept; }
+        return reject;
+    }
+    @children
+    Rectangle {
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Theme.primary;
+        border-radius: Theme.radius-card;
     }
 }

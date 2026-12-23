@@ -44,6 +44,11 @@ export struct LogRow {
     source: string,
     text: string,
 }
+export struct KernelRow {
+    /// 名字和版本，如 “mihomo 1.19.35”
+    title: string,
+    path: string,
+}
 export struct RuleRow {
     /// 匹配顺序，从 1 起
     index: int,
@@ -163,4 +168,45 @@ export global Bridge {
     in-out property <string> rules-filter;
     callback rules-filtered();
     callback rules-retry();
+
+    /// 设置页。外观与语言："dark"/"light"、"zh"/"en"
+    in property <string> theme: "dark";
+    in property <string> lang: "zh";
+    in property <string> test-url;
+    in property <string> service-title;
+    in property <string> service-note;
+    /// 颜色等级，见 `Theme.level`
+    in property <int> service-level;
+    in property <bool> service-removable;
+    in property <[KernelRow]> kernels;
+    in property <string> data-dir;
+    in property <string> app-version;
+    /// 当前平台的等宽字体
+    in property <string> mono-font;
+    /// 字段下面的红字，空 = 没有
+    in property <string> port-error;
+    in property <string> url-error;
+    /// 正在应用混合端口 / 卸载服务：按钮禁用
+    in property <bool> port-busy;
+    in property <bool> uninstall-busy;
+    callback open-settings();
+    callback set-theme(string);
+    callback set-lang(string);
+    callback set-mixed-port(string);
+    callback set-test-url(string);
+    callback uninstall-service();
+
+    /// 最终配置页。state：0 读取中、1 就绪、2 内核未运行、3 失败
+    in property <int> config-state;
+    in property <string> config-error;
+    in property <[string]> config-lines;
+    /// 最长一行占的列数
+    in property <int> config-columns;
+    in property <string> config-kernel;
+    /// 有中转配置时给切换
+    in property <bool> config-relay;
+    in property <bool> config-show-relay;
+    callback open-config();
+    callback pick-config(bool);
+    callback close-config();
 }

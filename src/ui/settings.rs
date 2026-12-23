@@ -1,0 +1,199 @@
+//! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
+use super::{Link, act, model, reload};
+use crate::engine::ConfigView;
+use crate::ipc::{Req, Resp};
+use model::headline;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+
+thread_local! {
+    /// 取回来的配置，切换“主内核 / 中转”时不用再问托盘
+    static CONFIG: RefCell<Option<ConfigView>> = const { RefCell::new(None) };
+}
+
+fn show_lines(b: &crate::Bridge<'_>, relay: bool) {
+    let text = CONFIG.with_borrow(|c| {
+        c.as_ref().map(|c| match &c.relay {
+            Some(r) if relay => r.clone(),
+            _ => c.main.clone(),
+        })
+    });
+    let (lines, columns) = model::config_lines(text.as_deref().unwrap_or(""));
+    let lines: Vec<SharedString> = lines.into_iter().map(Into::into).collect();
+    b.set_config_show_relay(relay);
+    b.set_config_columns(i32::try_from(columns).unwrap_or(i32::MAX));
+    b.set_config_lines(ModelRc::new(VecModel::from(lines)));
+}
+
+/// 后台问托盘要一样东西，回 UI 线程处理
+fn ask(
+    w: &slint::Weak<crate::MainWindow>,
+    l: &Link,
+    req: Req,
+    done: impl FnOnce(&crate::MainWindow, Result<Resp, String>) + Send + 'static,
+) {
+    let (w, l) = (w.clone(), l.clone());
+    std::thread::spawn(move || {
+        let resp = match l.call(req) {
+            Ok(Resp::Err(e)) => Err(e),
+            r => r,
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = w.upgrade() {
+                done(&w, resp);
+            }
+        });
+    });
+}
+
+fn open_config(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if !b.get_running() {
+        b.set_config_state(2);
+        return;
+    }
+    b.set_config_state(0);
+    ask(w, l, Req::Config, |w, resp| {
+        let b = w.global::<crate::Bridge>();
+        match resp {
+            Ok(Resp::Config(c)) => {
+                b.set_config_kernel(c.kernel.as_str().into());
+                b.set_config_relay(c.relay.is_some());
+                CONFIG.set(Some(c));
+                show_lines(&b, false);
+                b.set_config_state(1);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                b.set_config_error(headline(&e).into());
+                b.set_config_state(3);
+            }
+        }
+    });
+}
+
+fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    b.set_port_error("".into());
+    b.set_url_error("".into());
+    ask(w, l, Req::About, |w, resp| {
+        let Ok(Resp::About(kernels)) = resp else {
+            return;
+        };
+        let rows: Vec<crate::KernelRow> = kernels
+            .into_iter()
+            .map(|k| crate::KernelRow {
+                title: model::kernel_title(&k.name, &k.version).into(),
+                path: k.path.into(),
+            })
+            .collect();
+        w.global::<crate::Bridge>()
+            .set_kernels(ModelRc::new(VecModel::from(rows)));
+    });
+}
+
+fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_port_busy() {
+        return;
+    }
+    let port = match model::parse_port(text) {
+        Ok(p) => p,
+        Err(e) => return b.set_port_error(e.into()),
+    };
+    b.set_port_error("".into());
+    b.set_port_busy(true);
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, Req::SetMixedPort(port), move |w, resp| {
+        let b = w.global::<crate::Bridge>();
+        b.set_port_busy(false);
+        let message = match resp {
+            Ok(_) => Some(format!("混合端口已改为 {port}")),
+            Err(e) => {
+                b.set_port_error(headline(&e).into());
+                None
+            }
+        };
+        reload(&wk, &link, message);
+    });
+}
+
+fn set_url(w: &slint::Weak<crate::MainWindow>, l: &Link, url: String) {
+    let Some(ui) = w.upgrade() else { return };
+    ui.global::<crate::Bridge>().set_url_error("".into());
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, Req::SetTestUrl(url), move |w, resp| {
+        let message = match resp {
+            Ok(_) => Some("已保存测速地址".into()),
+            Err(e) => {
+                w.global::<crate::Bridge>()
+                    .set_url_error(headline(&e).into());
+                None
+            }
+        };
+        reload(&wk, &link, message);
+    });
+}
+
+fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    ui.global::<crate::Bridge>().set_uninstall_busy(true);
+    let (wk, link) = (w.clone(), l.clone());
+    // 可能一直停在系统授权框上
+    ask(w, l, Req::UninstallService, move |w, resp| {
+        w.global::<crate::Bridge>().set_uninstall_busy(false);
+        let message = match resp {
+            Ok(_) => "已卸载 TUN 服务".into(),
+            Err(e) => headline(&e),
+        };
+        reload(&wk, &link, Some(message));
+    });
+}
+
+pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
+    let b = w.global::<crate::Bridge>();
+    macro_rules! hook {
+        ($on:ident, |$wk:ident, $l:ident $(, $a:ident)*| $body:expr) => {{
+            let ($wk, $l) = (w.as_weak(), link.clone());
+            b.$on(move |$($a),*| $body);
+        }};
+    }
+    hook!(on_open_settings, |wk, l| open_settings(&wk, &l));
+    // 外观和语言先在界面上生效，再让托盘记下
+    hook!(on_set_theme, |wk, l, theme| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_theme(theme.clone());
+        }
+        act(&wk, &l, Req::SetTheme(theme.into()), "");
+    });
+    hook!(on_set_lang, |wk, l, lang| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_lang(lang.clone());
+        }
+        act(&wk, &l, Req::SetLang(lang.into()), "");
+    });
+    hook!(on_set_mixed_port, |wk, l, text| set_port(&wk, &l, &text));
+    hook!(on_set_test_url, |wk, l, url| set_url(&wk, &l, url.into()));
+    hook!(on_uninstall_service, |wk, l| uninstall(&wk, &l));
+    hook!(on_open_config, |wk, l| open_config(&wk, &l));
+    {
+        let wk = w.as_weak();
+        b.on_pick_config(move |relay| {
+            if let Some(w) = wk.upgrade() {
+                show_lines(&w.global::<crate::Bridge>(), relay);
+            }
+        });
+    }
+    let wk = w.as_weak();
+    b.on_close_config(move || {
+        // 配置可能有几万行，离开就丢掉
+        CONFIG.set(None);
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>()
+                .set_config_lines(ModelRc::default());
+        }
+    });
+}

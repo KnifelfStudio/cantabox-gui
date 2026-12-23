@@ -8,6 +8,8 @@ import { HomePage } from "home.slint";
 import { ConnsPage } from "conns.slint";
 import { RulesPage } from "rules.slint";
 import { LogsPage } from "logs.slint";
+import { SettingsPage } from "settings.slint";
+import { ConfigPage } from "configview.slint";
 
 export component MainWindow inherits Window {
     title: "CantaBox";
@@ -17,9 +19,18 @@ export component MainWindow inherits Window {
     min-height: 520px;
     background: Theme.bg;
     default-font-size: 13px;
-    /// 0 首页、1 代理、2 订阅、3 连接、4 规则、5 日志
+    /// 0 首页、1 代理、2 订阅、3 连接、4 规则、5 日志、6 设置
     in-out property <int> page;
-    changed page => { Bridge.page-changed(root.page); }
+    /// 设置页里打开了最终配置
+    property <bool> show-config;
+    /// 从最终配置返回：焦点放回“查看”
+    property <bool> from-config;
+    changed page => {
+        if (root.show-config) { Bridge.close-config(); }
+        root.show-config = false;
+        root.from-config = false;
+        Bridge.page-changed(root.page);
+    }
 
     // 自带控件（输入框、下拉框）跟着用暗色
     init => { Palette.color-scheme = ColorScheme.dark; }
@@ -89,6 +100,13 @@ export component MainWindow inherits Window {
                     current: root.page == 5;
                     clicked => { root.page = 5; }
                 }
+                NavItem {
+                    text: @tr("设置");
+                    icon: "M4 7H14M18 7H20M4 17H8M12 17H20M16 5V9M10 15V19";
+                    index: 6;
+                    current: root.page == 6;
+                    clicked => { root.page = 6; }
+                }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     padding-left: 10px;
@@ -124,6 +142,19 @@ export component MainWindow inherits Window {
             if root.page == 3: ConnsPage { vertical-stretch: 1; }
             if root.page == 4: RulesPage { vertical-stretch: 1; }
             if root.page == 5: LogsPage { vertical-stretch: 1; }
+            if root.page == 6 && !root.show-config: SettingsPage {
+                vertical-stretch: 1;
+                from-config: root.from-config;
+                open-config => { root.show-config = true; }
+            }
+            if root.page == 6 && root.show-config: ConfigPage {
+                vertical-stretch: 1;
+                back => {
+                    Bridge.close-config();
+                    root.from-config = true;
+                    root.show-config = false;
+                }
+            }
             Muted { text: Bridge.message; wrap: word-wrap; }
         }
     }

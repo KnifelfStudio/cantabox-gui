@@ -1,0 +1,104 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, ListKeys, Muted, Placeholder, Segment, Segmented } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 当前交给内核的配置（口令已在托盘里遮盖），只读
+export component ConfigPage inherits VerticalLayout {
+    callback back();
+    spacing: 12px;
+    /// 行号列宽
+    property <length> gutter: 64px;
+
+    init => { Bridge.open-config(); }
+
+    HorizontalLayout {
+        spacing: 8px;
+        vertical-stretch: 0;
+        Label {
+            text: @tr("最终配置");
+            font-size: 20px;
+            font-weight: 700;
+            height: 36px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("返回设置");
+                init => { self.focus(); }
+                clicked => { root.back(); }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        vertical-stretch: 0;
+        height: 32px;
+        if Bridge.config-relay: Segmented {
+            Segment { text: Bridge.config-kernel; current: !Bridge.config-show-relay; picked => { Bridge.pick-config(false); } }
+            Segment { text: @tr("sing-box 中转"); current: Bridge.config-show-relay; picked => { Bridge.pick-config(true); } }
+        }
+        Muted {
+            text: @tr("只读 · 密码与密钥已遮盖 · 方向键、翻页键滚动");
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 1px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            if Bridge.config-state == 1: ListKeys {
+                offset-x <=> rows.content-x;
+                offset-y <=> rows.content-y;
+                view-width: rows.visible-width;
+                view-height: rows.visible-height;
+                content-width: rows.content-width;
+                content-height: rows.content-height;
+                accessible-role: AccessibleRole.list;
+                accessible-label: @tr("最终配置内容");
+                rows := ListView {
+                    for line[i] in Bridge.config-lines: HorizontalLayout {
+                        height: 18px;
+                        // 所有行同宽，横向滚动范围不随纵向滚动变
+                        width: max(rows.visible-width, root.gutter + Bridge.config-columns * 7.3px + 16px);
+                        alignment: start;
+                        spacing: 12px;
+                        Text {
+                            width: root.gutter - 12px;
+                            text: i + 1;
+                            color: Theme.muted;
+                            font-family: Bridge.mono-font;
+                            font-size: 12px;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: line;
+                            color: Theme.fg;
+                            font-family: Bridge.mono-font;
+                            font-size: 12px;
+                        }
+                    }
+                }
+            }
+            if Bridge.config-state != 1: Placeholder {
+                vertical-stretch: 1;
+                text: Bridge.config-state == 0 ? @tr("读取中…")
+                    : Bridge.config-state == 2 ? @tr("内核未运行，没有可看的配置")
+                    : @tr("读取失败：{}", Bridge.config-error);
+                if Bridge.config-state == 3: HorizontalLayout {
+                    alignment: center;
+                    AppButton { text: @tr("重试"); clicked => { Bridge.open-config(); } }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,269 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, Muted, Segment, Segmented } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野
+component SettingRow inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    /// 非 0 时名称前带一个状态点，颜色等级见 `Theme.level`
+    in property <int> dot: -1;
+    in property <bool> mono-note;
+    /// 字段下面的红字
+    in property <string> error;
+    in property <bool> focused;
+    callback reveal(length, length);
+    public function show-self() { root.reveal(self.absolute-position.y, self.height); }
+    changed focused => { if (self.focused) { self.show-self(); } }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 8px;
+                if root.dot >= 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.level(root.dot); }
+                }
+                Label { text: root.title; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+            }
+            if root.note != "": Muted {
+                text: root.note;
+                wrap: word-wrap;
+                font-family: root.mono-note ? Bridge.mono-font : "";
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                @children
+            }
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.bad;
+                font-size: 12px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+                max-width: 320px;
+            }
+        }
+    }
+}
+
+/// 带错误红框的输入框
+component Field inherits Rectangle {
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    in property <bool> invalid;
+    in property <bool> enabled: true;
+    out property <bool> focused: input.has-focus;
+    callback accepted();
+    // 和旁边的按钮同高；红框盖在输入框上，两者必须一样大
+    height: 32px;
+    input := LineEdit {
+        width: parent.width;
+        height: parent.height;
+        accessible-label: root.label;
+        placeholder-text: root.placeholder;
+        enabled: root.enabled;
+        accepted => { root.accepted(); }
+    }
+    Rectangle {
+        border-width: root.invalid ? 1px : 0px;
+        border-color: Theme.bad;
+        border-radius: 4px;
+    }
+}
+
+component Divider inherits Rectangle { height: 1px; background: Theme.line; }
+
+component Heading inherits Muted { font-weight: 700; }
+
+export component SettingsPage inherits VerticalLayout {
+    /// 从最终配置返回：焦点放回“查看”
+    in property <bool> from-config;
+    callback open-config();
+    /// 正在等卸载确认
+    property <bool> confirming;
+    /// 取消确认后焦点放回“卸载服务”
+    property <bool> refocus;
+    spacing: 12px;
+
+    init => { Bridge.open-settings(); }
+
+    /// `top` 是控件在窗口里的纵坐标；在视野外就滚过去
+    function show(top: length, height: length) {
+        if (top - scroll.absolute-position.y < 0px) {
+            scroll.content-y += scroll.absolute-position.y - top;
+        } else if (top + height > scroll.absolute-position.y + scroll.visible-height) {
+            scroll.content-y -= top + height - scroll.absolute-position.y - scroll.visible-height;
+        }
+    }
+
+    Label { text: @tr("设置"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; }
+
+    scroll := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+            // 给滚动条让出位置
+            padding-right: 16px;
+
+            Heading { text: @tr("通用"); }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    SettingRow {
+                        title: @tr("外观");
+                        focused: dark.focused || light.focused;
+                        reveal(y, h) => { root.show(y, h); }
+                        Segmented {
+                            dark := Segment { text: @tr("暗色"); current: Bridge.theme != "light"; picked => { Bridge.set-theme("dark"); } }
+                            light := Segment { text: @tr("亮色"); current: Bridge.theme == "light"; picked => { Bridge.set-theme("light"); } }
+                        }
+                    }
+                    Divider { }
+                    SettingRow {
+                        title: @tr("语言 / Language");
+                        focused: zh.focused || en.focused;
+                        reveal(y, h) => { root.show(y, h); }
+                        Segmented {
+                            zh := Segment { text: "中文"; current: Bridge.lang != "en"; picked => { Bridge.set-lang("zh"); } }
+                            en := Segment { text: "English"; current: Bridge.lang == "en"; picked => { Bridge.set-lang("en"); } }
+                        }
+                    }
+                }
+            }
+
+            Heading { text: @tr("网络"); }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    SettingRow {
+                        title: @tr("混合端口");
+                        note: @tr("系统代理与其他程序连 127.0.0.1 的这个端口");
+                        error: Bridge.port-error;
+                        focused: port.focused || apply-port.focused;
+                        reveal(y, h) => { root.show(y, h); }
+                        port := Field {
+                            label: @tr("混合端口");
+                            text: Bridge.mixed-port;
+                            width: 96px;
+                            invalid: Bridge.port-error != "";
+                            enabled: !Bridge.port-busy;
+                            accepted => { Bridge.set-mixed-port(self.text); }
+                        }
+                        apply-port := AppButton {
+                            height: 32px;
+                            text: Bridge.port-busy ? @tr("应用中…") : @tr("应用");
+                            label: @tr("应用混合端口");
+                            enabled: !Bridge.port-busy;
+                            clicked => { Bridge.set-mixed-port(port.text); }
+                        }
+                    }
+                    Divider { }
+                    SettingRow {
+                        title: @tr("测速地址");
+                        note: @tr("代理页“全部测速”访问它；留空用默认");
+                        error: Bridge.url-error;
+                        focused: url.focused || apply-url.focused;
+                        reveal(y, h) => { root.show(y, h); }
+                        url := Field {
+                            label: @tr("测速地址");
+                            text: Bridge.test-url;
+                            placeholder: "https://www.gstatic.com/generate_204";
+                            width: 260px;
+                            invalid: Bridge.url-error != "";
+                            accepted => { Bridge.set-test-url(self.text); }
+                        }
+                        apply-url := AppButton {
+                            height: 32px;
+                            text: @tr("应用");
+                            label: @tr("应用测速地址");
+                            clicked => { Bridge.set-test-url(url.text); }
+                        }
+                    }
+                }
+            }
+
+            Heading { text: @tr("TUN 服务"); }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    tun := SettingRow {
+                        title: Bridge.service-title;
+                        note: root.confirming ? @tr("会先关掉 TUN，经 TUN 的连接中断") : Bridge.service-note;
+                        dot: Bridge.service-level;
+                        reveal(y, h) => { root.show(y, h); }
+                        if Bridge.uninstall-busy: AppButton { text: @tr("卸载中…"); enabled: false; }
+                        if !Bridge.uninstall-busy && Bridge.service-removable && !root.confirming: AppButton {
+                            text: @tr("卸载服务");
+                            danger: true;
+                            plain: true;
+                            init => { if (root.refocus) { root.refocus = false; self.focus(); } }
+                            changed focused => { if (self.focused) { tun.show-self(); } }
+                            clicked => { root.confirming = true; }
+                        }
+                        if root.confirming: AppButton {
+                            text: @tr("取消");
+                            label: @tr("取消卸载服务");
+                            // “卸载服务”已经销毁，不接住焦点键盘用户就得从头 Tab
+                            init => { self.focus(); }
+                            changed focused => { if (self.focused) { tun.show-self(); } }
+                            clicked => { root.refocus = true; root.confirming = false; }
+                        }
+                        if root.confirming: AppButton {
+                            text: @tr("确认卸载");
+                            danger: true;
+                            changed focused => { if (self.focused) { tun.show-self(); } }
+                            clicked => {
+                                root.confirming = false;
+                                Bridge.uninstall-service();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Heading { text: @tr("内核与关于"); }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    about := SettingRow {
+                        title: @tr("最终配置");
+                        note: @tr("实际交给内核的配置（密码与密钥已遮盖）");
+                        reveal(y, h) => { root.show(y, h); }
+                        AppButton {
+                            text: @tr("查看");
+                            label: @tr("查看最终配置");
+                            init => { if (root.from-config) { self.focus(); } }
+                            changed focused => { if (self.focused) { about.show-self(); } }
+                            clicked => { root.open-config(); }
+                        }
+                    }
+                    for k in Bridge.kernels: VerticalLayout {
+                        Divider { }
+                        SettingRow { title: k.title; note: k.path; mono-note: true; }
+                    }
+                    Divider { }
+                    SettingRow { title: @tr("数据目录"); note: Bridge.data-dir; mono-note: true; }
+                    Divider { }
+                    SettingRow { title: "CantaBox " + Bridge.app-version; note: "GPL-3.0"; }
+                }
+            }
+        }
+    }
+}

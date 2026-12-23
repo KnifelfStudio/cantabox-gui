@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, Muted, Placeholder, SearchBox } from "widgets.slint";
+import { AppButton, Card, Label, ListKeys, Muted, Placeholder, SearchBox } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 /// 表头和数据行用同一套列宽
@@ -81,22 +81,26 @@ export component RulesPage inherits VerticalLayout {
                 target: @tr("出站");
             }
             Rectangle { height: 1px; background: Theme.line; }
-            if Bridge.rules-state == 1 && Bridge.rules.length > 0: ListView {
-                vertical-stretch: 1;
-                for r in Bridge.rules: Rectangle {
-                    height: 34px;
-                    accessible-role: list-item;
-                    accessible-label: r.index + " " + r.kind + " " + r.payload + " " + r.count + " " + r.target;
-                    Columns {
-                        width: 100%;
-                        height: parent.height - 1px;
-                        order: r.index;
-                        kind: r.kind;
-                        payload: r.payload;
-                        count: r.count;
-                        target: r.target;
+            if Bridge.rules-state == 1 && Bridge.rules.length > 0: ListKeys {
+                offset-y <=> rows.content-y;
+                view-height: rows.visible-height;
+                content-height: rows.content-height;
+                rows := ListView {
+                    for r in Bridge.rules: Rectangle {
+                        height: 34px;
+                        accessible-role: list-item;
+                        accessible-label: r.index + " " + r.kind + " " + r.payload + " " + r.count + " " + r.target;
+                        Columns {
+                            width: 100%;
+                            height: parent.height - 1px;
+                            order: r.index;
+                            kind: r.kind;
+                            payload: r.payload;
+                            count: r.count;
+                            target: r.target;
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
                     }
-                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
                 }
             }
             if Bridge.rules-state != 1 || Bridge.rules.length == 0: Placeholder {

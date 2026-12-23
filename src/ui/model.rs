@@ -1,5 +1,6 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
 use crate::engine::Status;
+use crate::service::ServiceState;
 use serde_json::Value;
 
 fn gb(n: u64) -> String {
@@ -227,6 +228,53 @@ pub fn used_ratio(used: Option<u64>, total: Option<u64>) -> f32 {
     }
 }
 
+/// 设置页 TUN 服务一栏：（标题, 说明, 颜色等级, 能否卸载）。坏的、旧的服务也要能卸；
+/// 别的用户装的不给卸
+pub fn service_text(s: ServiceState) -> (&'static str, &'static str, i32, bool) {
+    match s {
+        ServiceState::NotInstalled => ("未安装", "在首页打开 TUN 开关时安装", 0, false),
+        ServiceState::Ready => (
+            "已安装，可用",
+            "开关在首页；卸载会先关掉 TUN，并请求管理员授权",
+            1,
+            true,
+        ),
+        ServiceState::Outdated => ("需要更新", "在首页重新打开 TUN 开关时重装", 2, true),
+        ServiceState::OtherUser => ("属于其他用户", "不能使用，也不能在这里卸载", 2, false),
+        ServiceState::Unavailable => ("没有应答", "重开 TUN 开关会重装", 3, true),
+    }
+}
+
+/// 设置页内核那一行的标题
+pub fn kernel_title(name: &str, version: &str) -> String {
+    if version.is_empty() {
+        format!("{name} · 未找到")
+    } else {
+        format!("{name} {version}")
+    }
+}
+
+/// 混合端口输入框。和引擎用同一个范围，当场就能说清
+pub fn parse_port(s: &str) -> Result<u16, String> {
+    s.trim()
+        .parse()
+        .ok()
+        .filter(|p| *p >= 1024)
+        .ok_or_else(|| "端口要在 1024–65535 之间".into())
+}
+
+/// 配置查看页：按行拆开，并给出最长行占多少列（定横向滚动范围）。
+/// ponytail: 中日韩字与 emoji 按两列估，和等宽字体的实际宽度有出入，只影响能横向滚多远
+pub fn config_lines(s: &str) -> (Vec<String>, usize) {
+    let lines: Vec<String> = s.lines().map(String::from).collect();
+    let columns = lines
+        .iter()
+        .map(|l| l.chars().map(|c| if c >= '\u{2e80}' { 2 } else { 1 }).sum())
+        .max()
+        .unwrap_or(0);
+    (lines, columns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +459,54 @@ mod tests {
             Some(("上次应用失败", "sing-box 启动失败".into(), true))
         );
         assert!(!banner(Ok(&status(false, Some("x"), None))).unwrap().2);
+    }
+
+    #[test]
+    fn service_text_cases() {
+        use crate::service::ServiceState::*;
+        for (state, level, removable) in [
+            (NotInstalled, 0, false),
+            (Ready, 1, true),
+            (Outdated, 2, true),
+            (OtherUser, 2, false),
+            (Unavailable, 3, true),
+        ] {
+            let (title, note, l, r) = service_text(state);
+            assert_eq!((l, r), (level, removable), "{state:?}");
+            assert!(!title.is_empty() && !note.is_empty());
+        }
+    }
+
+    #[test]
+    fn kernel_title_cases() {
+        assert_eq!(kernel_title("mihomo", "1.19.35"), "mihomo 1.19.35");
+        assert_eq!(kernel_title("sing-box", ""), "sing-box · 未找到");
+    }
+
+    #[test]
+    fn parse_port_cases() {
+        for (input, want) in [
+            ("7890", Some(7890)),
+            (" 1024 ", Some(1024)),
+            ("65535", Some(65535)),
+            ("1023", None),
+            ("65536", None),
+            ("0", None),
+            ("", None),
+            ("78a", None),
+            ("-1", None),
+        ] {
+            assert_eq!(parse_port(input).ok(), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn config_lines_cases() {
+        let (lines, cols) = config_lines("a: 1\n  香港: x\n\n");
+        assert_eq!(lines, ["a: 1", "  香港: x", ""]);
+        // 中日韩字占两列
+        assert_eq!(cols, 9);
+        assert_eq!(config_lines(""), (vec![], 0));
     }
 
     #[test]
