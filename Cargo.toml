@@ -15,7 +15,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml_ng = "0.10.0"
 # raw-window-handle：让系统文件对话框挂在主窗口上
-slint = { version = "1.19.1", features = ["raw-window-handle-06"] }
+# unstable-winit-030：录热键要物理键位（Slint 只给逻辑字符）。它可能随小版本变，所以用 ~
+slint = { version = "~1.19.1", features = ["raw-window-handle-06", "unstable-winit-030"] }
 ureq = "3.6.0"
 
 [build-dependencies]

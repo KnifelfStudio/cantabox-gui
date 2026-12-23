@@ -67,6 +67,9 @@ export struct RuleRow {
     target: string,
 }
 
+/// 设置页的一行热键。`keys` 是给人看的写法，空 = 没绑定
+export struct HotkeyRow { action: string, title: string, keys: string, error: string }
+
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
 export global Bridge {
     /// 至少成功取过一次状态（之前不显示空状态，免得一闪而过）
@@ -221,6 +224,18 @@ export global Bridge {
     callback set-mixed-port(string);
     callback set-test-url(string);
     callback uninstall-service();
+    /// 开机启动看系统里的启动项，静默启动在设置文件里
+    in-out property <bool> autostart;
+    in-out property <bool> silent-start;
+    callback set-autostart(bool);
+    callback set-silent-start(bool);
+    in property <[HotkeyRow]> hotkeys;
+    /// 正在录入哪个动作的组合键，空 = 没有
+    in-out property <string> recording;
+    /// 录入中按了不能用的组合键时的提示
+    in-out property <string> hotkey-hint;
+    callback record-hotkey(string);
+    callback clear-hotkey(string);
     /// 全局脚本开关与上次出错原因
     in-out property <bool> script;
     in property <string> script-error;

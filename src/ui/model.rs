@@ -2,6 +2,7 @@
 use crate::engine::Status;
 use crate::service::ServiceState;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
@@ -78,6 +79,41 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
         .collect();
     out.extend(group("GLOBAL").filter(|g| g.manual));
     out
+}
+
+/// 设置页的热键行：每个动作一行
+pub fn hotkey_rows(
+    keys: &BTreeMap<String, String>,
+    errors: &BTreeMap<String, String>,
+    os: &str,
+) -> Vec<crate::HotkeyRow> {
+    crate::hotkey::ACTIONS
+        .iter()
+        .map(|action| {
+            let title = match *action {
+                "window" => tr!("打开窗口", "Open window"),
+                "sysproxy" => tr!("开关系统代理", "Toggle system proxy"),
+                "tun" => tr!("开关 TUN", "Toggle TUN"),
+                "rule" => tr!("规则模式", "Rule mode"),
+                "global" => tr!("全局模式", "Global mode"),
+                _ => tr!("直连模式", "Direct mode"),
+            };
+            crate::HotkeyRow {
+                action: (*action).into(),
+                title: title.into(),
+                keys: keys
+                    .get(*action)
+                    .map(|k| crate::hotkey::label(k, os))
+                    .unwrap_or_default()
+                    .into(),
+                error: errors
+                    .get(*action)
+                    .map(|e| headline(e))
+                    .unwrap_or_default()
+                    .into(),
+            }
+        })
+        .collect()
 }
 
 /// 内核不支持切模式（sing-box 订阅没有 clash_mode 规则）时，设置里残留的模式不作数
@@ -471,6 +507,23 @@ mod tests {
         assert_eq!(keep_group("没有了", &groups), "A");
         // 一时取不到节点列表（内核重启中）不能丢掉选中的组
         assert_eq!(keep_group("B", &[]), "B");
+    }
+
+    /// 每个动作一行，顺序固定；绑了的显示成系统的写法，注册错误跟着自己那行
+    #[test]
+    fn hotkey_rows_cases() {
+        let keys = [("tun".to_string(), "control+alt+KeyT".to_string())].into();
+        let errors = [("tun".to_string(), "被占用\n细节".to_string())].into();
+        let rows = hotkey_rows(&keys, &errors, "linux");
+        let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(actions, crate::hotkey::ACTIONS);
+        assert!(rows.iter().all(|r| !r.title.is_empty()));
+        let tun = &rows[2];
+        assert_eq!(
+            (tun.keys.as_str(), tun.error.as_str()),
+            ("Ctrl+Alt+T", "被占用")
+        );
+        assert_eq!((rows[0].keys.as_str(), rows[0].error.as_str()), ("", ""));
     }
 
     fn status(running: bool, error: Option<&str>, active: Option<&str>) -> Status {

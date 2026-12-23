@@ -141,6 +141,18 @@ pub fn plan(
     (ok, errors)
 }
 
+/// 注册失败时红字写什么
+fn register_error(e: global_hotkey::Error) -> String {
+    match e {
+        global_hotkey::Error::AlreadyRegistered(_) => tr!(
+            "这组按键已被别的程序占用",
+            "Another program already uses these keys"
+        )
+        .into(),
+        e => trf!("注册热键失败：{e}", "Cannot register the hotkey: {e}"),
+    }
+}
+
 /// 注册在系统里的热键。要在主线程、事件循环起来之后建：macOS 的事件目标、Windows 的消息窗口都绑在线程上
 pub struct Registrar {
     manager: Result<GlobalHotKeyManager, String>,
@@ -173,14 +185,11 @@ impl Registrar {
             }
         }
         for (action, key) in wanted {
-            let done = self.manager.as_ref().map_err(Clone::clone).and_then(|m| {
-                m.register(key).map_err(|e| {
-                    trf!(
-                        "注册失败，可能被别的程序占用：{e}",
-                        "Cannot register, another program may use it: {e}"
-                    )
-                })
-            });
+            let done = self
+                .manager
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|m| m.register(key).map_err(register_error));
             match done {
                 Ok(()) => self.registered.push((action, key)),
                 Err(e) => {
@@ -257,6 +266,16 @@ mod tests {
         ] {
             assert_eq!(label(keys, os), want, "{keys} {os}");
         }
+    }
+
+    /// 红字给人看，不能带库的调试输出
+    #[test]
+    fn taken_keys_error_is_readable() {
+        let k = parse("control+alt+KeyP").unwrap();
+        assert_eq!(
+            register_error(global_hotkey::Error::AlreadyRegistered(k)),
+            "这组按键已被别的程序占用"
+        );
     }
 
     /// 设置文件可能被手改过：坏的、重复的逐条报错，别的照常注册

@@ -40,6 +40,7 @@ struct State {
     subs: Rc<VecModel<crate::SubRow>>,
     groups: Rc<VecModel<crate::GroupRow>>,
     nodes: Rc<VecModel<crate::NodeRow>>,
+    hotkeys: Rc<VecModel<crate::HotkeyRow>>,
     /// 内核 `/proxies` 的原样应答
     proxies: Value,
     /// 代理页选中的组
@@ -298,6 +299,9 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     crate::i18n::set(&st.lang);
     crate::i18n::select_ui();
     b.set_test_url(st.test_url.as_str().into());
+    b.set_silent_start(st.silent_start);
+    let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
+    STATE.with_borrow(|s| sync(&s.hotkeys, rows));
     let (title, note, level, removable) = model::service_text(st.service);
     b.set_service_title(title.into());
     b.set_service_note(note.into());
@@ -491,6 +495,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         bridge.set_subs(ModelRc::from(s.subs.clone()));
         bridge.set_groups(ModelRc::from(s.groups.clone()));
         bridge.set_nodes(ModelRc::from(s.nodes.clone()));
+        bridge.set_hotkeys(ModelRc::from(s.hotkeys.clone()));
     });
     let wk = w.as_weak();
     macro_rules! hook {

@@ -1,9 +1,13 @@
 //! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
 use super::{Link, act, ask, model, reload};
 use crate::engine::ConfigView;
+use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
 use crate::store::Store;
 use model::headline;
+use slint::winit_030::winit::event::{ElementState, WindowEvent};
+use slint::winit_030::winit::keyboard::{ModifiersState, PhysicalKey};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 
@@ -58,6 +62,8 @@ fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let b = ui.global::<crate::Bridge>();
     b.set_port_error("".into());
     b.set_url_error("".into());
+    b.set_recording("".into());
+    b.set_autostart(crate::platform::autostart_enabled());
     ask(w, l, Req::About, |w, resp| {
         let Ok(Resp::About(kernels)) = resp else {
             return;
@@ -148,6 +154,91 @@ fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
+/// 开机启动不经托盘：写的是当前用户的启动项，指向的就是本程序
+fn set_autostart(w: &slint::Weak<crate::MainWindow>, on: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if let Err(e) = crate::platform::set_autostart(on) {
+        b.set_message(headline(&e).into());
+    }
+    b.set_autostart(crate::platform::autostart_enabled());
+}
+
+fn set_hotkey(w: &slint::Weak<crate::MainWindow>, l: &Link, action: &str, keys: Option<String>) {
+    let action = action.to_string();
+    act(w, l, Req::SetHotkey { action, keys }, "");
+}
+
+/// 录热键时接管键盘。认物理键位（`KeyP`）：Slint 给界面的是逻辑字符，macOS 上 Option+A 是 `å`
+fn watch_keys(w: &crate::MainWindow, link: &Link) {
+    let (wk, link) = (w.as_weak(), link.clone());
+    let mut mods = ModifiersState::empty();
+    w.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::ModifiersChanged(m) = event {
+            mods = m.state();
+        }
+        let Some(w) = wk.upgrade() else {
+            return EventResult::Propagate;
+        };
+        let b = w.global::<crate::Bridge>();
+        let action = b.get_recording();
+        if action.is_empty() {
+            return EventResult::Propagate;
+        }
+        let stop = || {
+            b.set_recording("".into());
+            b.set_hotkey_hint("".into());
+        };
+        match event {
+            // 点到别处或切走窗口：放弃录入
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+            | WindowEvent::Focused(false) => stop(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return EventResult::PreventDefault;
+                };
+                if event.repeat {
+                    return EventResult::PreventDefault;
+                }
+                let recorded = hotkey::record(
+                    mods.control_key(),
+                    mods.alt_key(),
+                    mods.shift_key(),
+                    mods.super_key(),
+                    &format!("{code:?}"),
+                );
+                match recorded {
+                    Recorded::Ignore => return EventResult::Propagate,
+                    Recorded::Leave => {
+                        stop();
+                        return EventResult::Propagate;
+                    }
+                    Recorded::Cancel => stop(),
+                    Recorded::Clear => {
+                        stop();
+                        set_hotkey(&wk, &link, &action, None);
+                    }
+                    Recorded::Set(keys) => {
+                        stop();
+                        set_hotkey(&wk, &link, &action, Some(keys));
+                    }
+                    Recorded::Invalid(e) => b.set_hotkey_hint(e.into()),
+                }
+                return EventResult::PreventDefault;
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
 pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     let b = w.global::<crate::Bridge>();
     macro_rules! hook {
@@ -184,6 +275,25 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         act(&wk, &l, Req::SetScript(on), "");
     });
     hook!(on_edit_script, |wk, l| edit_script(&wk, &l));
+    hook!(on_set_autostart, |wk, _l, on| set_autostart(&wk, on));
+    hook!(on_set_silent_start, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_silent_start(on);
+        }
+        act(&wk, &l, Req::SetSilentStart(on), "");
+    });
+    hook!(on_record_hotkey, |wk, _l, action| {
+        if let Some(w) = wk.upgrade() {
+            let b = w.global::<crate::Bridge>();
+            b.set_hotkey_hint("".into());
+            let again = b.get_recording() == action;
+            b.set_recording(if again { "".into() } else { action });
+        }
+    });
+    hook!(on_clear_hotkey, |wk, l, action| set_hotkey(
+        &wk, &l, &action, None
+    ));
+    watch_keys(w, link);
     hook!(on_open_config, |wk, l| open_config(&wk, &l));
     {
         let wk = w.as_weak();

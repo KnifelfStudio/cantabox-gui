@@ -458,3 +458,33 @@ msgstr "Edit script"
 
 msgid "节点"
 msgstr "Nodes"
+
+msgid "开机启动"
+msgstr "Start at login"
+
+msgid "登录系统后自动启动"
+msgstr "Launch CantaBox when you log in"
+
+msgid "静默启动"
+msgstr "Silent start"
+
+msgid "启动时只显示托盘图标，不打开窗口"
+msgstr "Show only the tray icon on launch"
+
+msgid "热键"
+msgstr "Hotkeys"
+
+msgid "Esc 取消，Backspace 清除"
+msgstr "Esc cancels, Backspace clears"
+
+msgid "按组合键…"
+msgstr "Press keys…"
+
+msgid "未设置"
+msgstr "Not set"
+
+msgid "清除"
+msgstr "Clear"
+
+msgid "清除 {} 的热键"
+msgstr "Clear the hotkey for {}"

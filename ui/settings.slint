@@ -119,6 +119,69 @@ export component SettingsPage inherits VerticalLayout {
                             en := Segment { text: "English"; current: Bridge.lang == "en"; picked => { Bridge.set-lang("en"); } }
                         }
                     }
+                    Divider { }
+                    SettingRow {
+                        title: @tr("开机启动");
+                        note: @tr("登录系统后自动启动");
+                        focused: login.focused;
+                        reveal(y, h) => { root.show(y, h); }
+                        VerticalLayout {
+                            alignment: center;
+                            login := Switch {
+                                label: @tr("开机启动");
+                                checked: Bridge.autostart;
+                                toggled(on) => { Bridge.set-autostart(on); }
+                            }
+                        }
+                    }
+                    Divider { }
+                    SettingRow {
+                        title: @tr("静默启动");
+                        note: @tr("启动时只显示托盘图标，不打开窗口");
+                        focused: silent.focused;
+                        reveal(y, h) => { root.show(y, h); }
+                        VerticalLayout {
+                            alignment: center;
+                            silent := Switch {
+                                label: @tr("静默启动");
+                                checked: Bridge.silent-start;
+                                toggled(on) => { Bridge.set-silent-start(on); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Heading { text: @tr("热键"); }
+            Card {
+                VerticalLayout {
+                    padding: 1px;
+                    for row[i] in Bridge.hotkeys: VerticalLayout {
+                        if i > 0: Divider { }
+                        hotkey := SettingRow {
+                            property <bool> recording: Bridge.recording == row.action;
+                            title: row.title;
+                            note: self.recording ? @tr("Esc 取消，Backspace 清除") : "";
+                            error: self.recording ? Bridge.hotkey-hint : row.error;
+                            reveal(y, h) => { root.show(y, h); }
+                            AppButton {
+                                height: 32px;
+                                text: hotkey.recording ? @tr("按组合键…") : row.keys != "" ? row.keys : @tr("未设置");
+                                label: row.title + " " + self.text;
+                                changed focused => { if (self.focused) { hotkey.show-self(); } }
+                                clicked => { Bridge.record-hotkey(row.action); }
+                            }
+                            // 一直摆着：清除后按钮消失会让键盘焦点丢掉
+                            AppButton {
+                                height: 32px;
+                                text: @tr("清除");
+                                label: @tr("清除 {} 的热键", row.title);
+                                enabled: row.keys != "";
+                                changed focused => { if (self.focused) { hotkey.show-self(); } }
+                                clicked => { Bridge.clear-hotkey(row.action); }
+                            }
+                        }
+                    }
                 }
             }
 
