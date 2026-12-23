@@ -132,6 +132,12 @@ pub struct Text {
 }
 
 impl Entry {
+    fn end(&mut self, now: u64) {
+        self.ended.get_or_insert(now);
+        self.up_speed = 0;
+        self.down_speed = 0;
+    }
+
     pub fn text(&self, now: u64) -> Text {
         let c = &self.conn;
         let total = format!("{} / {}", size(c.down), size(c.up));
@@ -232,6 +238,30 @@ impl Book {
 
     pub fn clear_closed(&mut self) {
         self.closed.clear();
+    }
+}
+
+/// 定住顺序时刷新屏幕上的行：去留和先后不动，数值取记录里最新的。
+/// 记录里找不到的（关掉后又被挤出上限）留在原位，按已关闭算
+pub fn refresh(shown: &mut [Entry], active: &[Entry], closed: &VecDeque<Entry>, now: u64) {
+    let latest: HashMap<&str, &Entry> = closed
+        .iter()
+        .chain(active)
+        .map(|e| (e.conn.id.as_str(), e))
+        .collect();
+    for e in shown {
+        match latest.get(e.conn.id.as_str()) {
+            Some(new) => *e = (*new).clone(),
+            None => e.end(now),
+        }
+    }
+}
+
+/// 暂停时表是定住的：自己断开的原地标成已关闭，不然像是没断成。
+/// 不从表里拿掉，下面的行一上移，同一个位置的 × 就换了连接
+pub fn close_rows(shown: &mut [Entry], ids: &[String], now: u64) {
+    for e in shown.iter_mut().filter(|e| ids.contains(&e.conn.id)) {
+        e.end(now);
     }
 }
 
@@ -389,6 +419,54 @@ mod tests {
         assert_eq!(b.closed[0].conn.id, (KEEP_CLOSED + 4).to_string());
         b.clear_closed();
         assert!(b.closed.is_empty());
+    }
+
+    /// 定住顺序时行不能挪：指着的那个 × 换成别的连接就断错了
+    #[test]
+    fn held_rows_keep_their_places() {
+        let entry = |id: &str, down: u64, ended: Option<u64>| Entry {
+            conn: conn(id, 0, down, 1),
+            up_speed: 7,
+            down_speed: 7,
+            seq: 0,
+            ended,
+        };
+        let mut shown = vec![
+            entry("b", 1, None),
+            entry("a", 1, None),
+            entry("evicted", 1, None),
+        ];
+        // 之后：a 涨了流量，b 关了，来了 c，evicted 关掉后已被挤出两张表
+        let active = vec![entry("c", 9, None), entry("a", 5, None)];
+        let closed = VecDeque::from([entry("b", 3, Some(100))]);
+        refresh(&mut shown, &active, &closed, 200);
+        let got: Vec<_> = shown
+            .iter()
+            .map(|e| (e.conn.id.as_str(), e.conn.down, e.ended, e.down_speed))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("b", 3, Some(100), 7),
+                ("a", 5, None, 7),
+                ("evicted", 1, Some(200), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_closed_by_hand_stay_in_a_paused_list() {
+        let entry = |id: &str| Entry {
+            conn: conn(id, 0, 1, 1),
+            up_speed: 7,
+            down_speed: 7,
+            seq: 0,
+            ended: None,
+        };
+        let mut shown = vec![entry("a"), entry("b")];
+        close_rows(&mut shown, &["a".to_string()], 200);
+        let got: Vec<_> = shown.iter().map(|e| (e.ended, e.down_speed)).collect();
+        assert_eq!(got, [(Some(200), 0), (None, 7)]);
     }
 
     #[test]

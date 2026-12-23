@@ -6,6 +6,7 @@ import { Theme } from "theme.slint";
 export component Pressable inherits Rectangle {
     in property <bool> enabled: true;
     out property <bool> hovered: touch.has-hover && root.enabled;
+    out property <bool> focused: focus.has-focus;
     callback activated();
     forward-focus: focus;
 
@@ -248,6 +249,9 @@ export component Placeholder inherits VerticalLayout {
 export component IconButton inherits Rectangle {
     in property <string> icon;
     in property <string> label;
+    /// 已经没事可做：图标变淡，仍可聚焦
+    in property <bool> dimmed;
+    out property <bool> focused: press.focused;
     callback clicked();
     width: 28px;
     height: 28px;
@@ -259,7 +263,7 @@ export component IconButton inherits Rectangle {
     press := Pressable {
         activated => { root.clicked(); }
         border-radius: Theme.radius;
-        background: self.hovered ? Theme.raised : transparent;
-        Icon { commands: root.icon; width: 14px; height: 14px; }
+        background: self.hovered && !root.dimmed ? Theme.raised : transparent;
+        Icon { commands: root.icon; width: 14px; height: 14px; opacity: root.dimmed ? 0.3 : 1; }
     }
 }

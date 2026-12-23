@@ -32,6 +32,8 @@ export struct ConnRow {
     down: string,
     up: string,
     sub: string,
+    /// 定住顺序期间关掉的行还留在活动列表里
+    closed: bool,
 }
 export struct LogRow {
     time: string,
@@ -117,8 +119,13 @@ export global Bridge {
     in-out property <bool> conns-closed-tab;
     in-out property <string> conns-filter;
     in property <bool> conns-paused;
-    /// 暂停之后当前页签里多了几条
+    /// 暂停或定住顺序之后当前页签里多了几条
     in property <int> conns-added;
+    /// 列表里还没关的条数（批量断开作用于它们）
+    in property <int> conns-open-count;
+    /// 指针进出列表；某一行的 × 得到或失去键盘焦点
+    callback conns-hover(bool);
+    callback conns-focus(string, bool);
     /// 大于 0 时在等确认断开这么多条
     in property <int> conns-confirm;
     /// 页签或筛选词变了

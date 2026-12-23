@@ -53,6 +53,13 @@ struct View {
     conns: Rc<VecModel<crate::ConnRow>>,
     /// 画过的版本号
     conns_drawn: u64,
+    /// 屏幕上的这些连接（定住顺序时照它刷新），和排出它时的下一个序号
+    shown_conns: Vec<conns::Entry>,
+    shown_seq: u64,
+    /// 指针停在列表上
+    conns_hover: bool,
+    /// 键盘焦点所在的那一行的连接 id
+    conns_focus: String,
     frozen: Option<Frozen>,
     /// 等确认断开的连接，第一次点击时定下
     confirm: Vec<String>,
@@ -107,6 +114,7 @@ pub fn wire(w: &crate::MainWindow) {
         let b = w.global::<crate::Bridge>();
         VIEW.with_borrow_mut(|v| {
             cancel_confirm(&b, v);
+            release_rows(v);
             match page {
                 CONNS_PAGE => render_conns(&b, v),
                 LOGS_PAGE => render_logs(&b, v),
@@ -143,6 +151,10 @@ pub fn status(w: &crate::MainWindow, main: Option<Api>, relay: Option<Api>) {
         *current = main;
         changed
     });
+    if changed {
+        // 列表可能整个撤掉过，悬停和焦点的回调不会再来
+        VIEW.with_borrow_mut(release_rows);
+    }
     if changed && w.get_page() == RULES_PAGE {
         fetch_rules(w);
     }
@@ -261,9 +273,13 @@ fn wire_conns(w: &crate::MainWindow) {
     }
     on!(on_conns_changed, |b, v| {
         cancel_confirm(&b, v);
+        v.shown_conns.clear();
+        // 换页签或改筛选会销毁行，带焦点的那个收不到“失去”
+        v.conns_focus.clear();
     });
     on!(on_conns_pause, |b, v| {
         cancel_confirm(&b, v);
+        v.shown_conns.clear();
         v.frozen = match v.frozen {
             Some(_) => None,
             None => {
@@ -286,6 +302,7 @@ fn wire_conns(w: &crate::MainWindow) {
     on!(on_conns_disconnect, |b, v| {
         v.confirm = (0..v.conns.row_count())
             .filter_map(|i| v.conns.row_data(i))
+            .filter(|r| b.get_conns_closed_tab() || !r.closed)
             .map(|r| r.id.into())
             .collect();
         b.set_conns_confirm(v.confirm.len() as i32);
@@ -294,6 +311,29 @@ fn wire_conns(w: &crate::MainWindow) {
         cancel_confirm(&b, v);
     });
 
+    let wk = w.as_weak();
+    b.on_conns_hover(move |hover| {
+        let Some(w) = wk.upgrade() else { return };
+        VIEW.with_borrow_mut(|v| {
+            v.conns_hover = hover;
+            // 移开就放开，马上换回实时的
+            if !hover {
+                render_conns(&w.global::<crate::Bridge>(), v);
+            }
+        });
+    });
+    // Tab 从一行挪到下一行时“得到”和“失去”两个回调谁先到不一定，按 id 记就与顺序无关。
+    // 这里不重画：中间那一瞬间重排的话，焦点下面就换了连接
+    // ponytail: 带焦点的行被滚出视野销毁时收不到“失去”，列表会一直定着（页头有提示），换页签、改筛选、换页即恢复
+    b.on_conns_focus(|id, focused| {
+        VIEW.with_borrow_mut(|v| {
+            if focused {
+                v.conns_focus = id.into();
+            } else if v.conns_focus == id.as_str() {
+                v.conns_focus.clear();
+            }
+        });
+    });
     let wk = w.as_weak();
     b.on_conns_confirm_disconnect(move || {
         let Some(w) = wk.upgrade() else { return };
@@ -313,6 +353,13 @@ fn wire_conns(w: &crate::MainWindow) {
     });
 }
 
+/// 下一次重画按实时顺序来
+fn release_rows(v: &mut View) {
+    v.conns_hover = false;
+    v.conns_focus.clear();
+    v.shown_conns.clear();
+}
+
 fn cancel_confirm(b: &crate::Bridge<'_>, v: &mut View) {
     v.confirm.clear();
     b.set_conns_confirm(0);
@@ -320,9 +367,8 @@ fn cancel_confirm(b: &crate::Bridge<'_>, v: &mut View) {
 
 fn disconnect(w: &crate::MainWindow, ids: Vec<String>) {
     let api = VIEW.with_borrow_mut(|v| {
-        // 暂停时表是定住的：自己断开的要从里面拿掉，不然像是没断成
         if let Some(f) = &mut v.frozen {
-            f.active.retain(|e| !ids.contains(&e.conn.id));
+            conns::close_rows(&mut f.active, &ids, now_secs());
         }
         render_conns(&w.global::<crate::Bridge>(), v);
         v.shared.main.lock().unwrap().clone()
@@ -355,11 +401,34 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
         Some(f) => (&f.active, &f.closed, f.at),
         None => (&book.active, &book.closed, now_secs()),
     };
+    // 指针停在活动列表上、或键盘焦点在某一行时定住顺序：新连接插进来行会下移，
+    // 指着的 × 就换成了别的连接
+    let hold = v.frozen.is_none()
+        && !closed_tab
+        && (v.conns_hover || !v.conns_focus.is_empty())
+        && !v.shown_conns.is_empty();
+    if hold {
+        conns::refresh(&mut v.shown_conns, active, closed, now);
+    } else {
+        let shown = |e: &&conns::Entry| needle.is_empty() || e.conn.matches(&needle);
+        v.shown_conns = if closed_tab {
+            closed.iter().filter(shown).cloned().collect()
+        } else {
+            active.iter().filter(shown).cloned().collect()
+        };
+        v.shown_seq = book.seq();
+    }
     b.set_conns_paused(v.frozen.is_some());
-    b.set_conns_active_count(active.len() as i32);
+    // 暂停时自己断开的还留在表里，不算活动
+    b.set_conns_active_count(active.iter().filter(|e| e.ended.is_none()).count() as i32);
     b.set_conns_closed_count(closed.len() as i32);
-    let added = v.frozen.as_ref().map_or(0, |f| {
-        let new = |e: &&conns::Entry| e.seq >= f.seq;
+    // 暂停或定住期间当前页签里多出来、还没显示的
+    let since = match &v.frozen {
+        Some(f) => Some(f.seq),
+        None => hold.then_some(v.shown_seq),
+    };
+    let added = since.map_or(0, |seq| {
+        let new = |e: &&conns::Entry| e.seq >= seq;
         if closed_tab {
             book.closed.iter().filter(new).count()
         } else {
@@ -367,25 +436,25 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
         }
     });
     b.set_conns_added(added as i32);
-    let row = |e: &conns::Entry| {
-        let t = e.text(now);
-        crate::ConnRow {
-            id: e.conn.id.as_str().into(),
-            host: e.conn.host.as_str().into(),
-            chain: e.conn.chain.as_str().into(),
-            rest: e.conn.detail.as_str().into(),
-            summary: t.top.into(),
-            down: t.down.into(),
-            up: t.up.into(),
-            sub: t.bottom.into(),
-        }
-    };
-    let shown = |e: &&conns::Entry| needle.is_empty() || e.conn.matches(&needle);
-    let rows = if closed_tab {
-        closed.iter().filter(shown).map(row).collect()
-    } else {
-        active.iter().filter(shown).map(row).collect()
-    };
+    let rows = v
+        .shown_conns
+        .iter()
+        .map(|e| {
+            let t = e.text(now);
+            crate::ConnRow {
+                id: e.conn.id.as_str().into(),
+                host: e.conn.host.as_str().into(),
+                chain: e.conn.chain.as_str().into(),
+                rest: e.conn.detail.as_str().into(),
+                summary: t.top.into(),
+                down: t.down.into(),
+                up: t.up.into(),
+                sub: t.bottom.into(),
+                closed: e.ended.is_some(),
+            }
+        })
+        .collect::<Vec<_>>();
+    b.set_conns_open_count(rows.iter().filter(|r| !r.closed).count() as i32);
     sync(&v.conns, rows);
 }
 
