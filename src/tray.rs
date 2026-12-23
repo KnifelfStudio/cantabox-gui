@@ -352,6 +352,7 @@ mod tests {
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
+            test_sites: Vec::new(),
             silent_start: false,
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),

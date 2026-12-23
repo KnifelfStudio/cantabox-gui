@@ -9,7 +9,9 @@ use crate::mask;
 use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
-use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, valid_test_url, write_private};
+use crate::store::{
+    RunInfo, Settings, Site, Store, SubMeta, check_sites, random_hex, valid_test_url, write_private,
+};
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
 use crate::update::{self, Source};
@@ -131,6 +133,8 @@ pub struct Status {
     pub theme: String,
     pub lang: String,
     pub test_url: String,
+    /// 测试页的网站（5d 设计 §3）
+    pub test_sites: Vec<Site>,
     pub silent_start: bool,
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
@@ -1664,6 +1668,21 @@ impl Engine {
         self.set_pref(|s| s.test_url = url.into())
     }
 
+    pub fn add_test_site(&self, name: &str, url: &str) -> Result<(), String> {
+        let _g = self.g(); // 读、校验、写在同一把锁里
+        let mut s = self.store.load_settings();
+        s.test_sites.push(Site {
+            name: name.trim().into(),
+            url: url.trim().into(),
+        });
+        check_sites(&s.test_sites)?;
+        self.store.save_settings(&s).map_err(|e| e.to_string())
+    }
+
+    pub fn remove_test_site(&self, name: &str) -> Result<(), String> {
+        self.set_pref(|s| s.test_sites.retain(|t| t.name != name))
+    }
+
     /// 开关全局脚本（5a 设计 §3）。应用失败开关保持打开：改好脚本保存就自动重试
     pub fn set_script(&self, on: bool) -> Result<(), String> {
         let mut g = self.g();
@@ -1793,6 +1812,7 @@ impl Engine {
             theme: s.theme,
             lang: s.lang,
             test_url: s.test_url,
+            test_sites: s.test_sites,
             silent_start: s.silent_start,
             hotkeys: s.hotkeys,
             hotkey_errors: self.hotkey_errors().clone(),
@@ -2635,6 +2655,28 @@ mod tests {
         assert_eq!(prefs(), want);
         eng.set_test_url("").unwrap();
         assert_eq!(store.load_settings().test_url, "");
+    }
+
+    #[test]
+    fn test_sites_are_edited_and_validated() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        let eng = engine_on(&store, Path::new("/nonexistent"), &Default::default());
+        let names = || {
+            let sites = eng.status().test_sites;
+            sites.into_iter().map(|t| t.name).collect::<Vec<_>>()
+        };
+        eng.remove_test_site("Apple").unwrap();
+        eng.add_test_site(" 百度 ", " https://www.baidu.com ")
+            .unwrap();
+        let want = ["GitHub", "Google", "YouTube", "百度"];
+        assert_eq!(names(), want);
+        assert_eq!(eng.status().test_sites[3].url, "https://www.baidu.com");
+        for (name, url) in [("百度", "https://x.example.com"), ("x", "ftp://x")] {
+            assert!(eng.add_test_site(name, url).is_err(), "{name} {url}");
+        }
+        assert_eq!(names(), want);
+        assert_eq!(store.load_settings().test_sites.len(), 4);
     }
 
     /// 换混合端口：占用的端口在动内核前就拒掉，应用失败换回去，系统代理跟着走

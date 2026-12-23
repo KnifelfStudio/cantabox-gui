@@ -35,6 +35,11 @@ pub enum Req {
     UninstallService,
     SetMixedPort(u16),
     SetTestUrl(String),
+    AddTestSite {
+        name: String,
+        url: String,
+    },
+    RemoveTestSite(String),
     SetSilentStart(bool),
     /// 再次启动应用时发给在跑的托盘
     ShowWindow,
@@ -148,6 +153,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::UninstallService => unit(e.uninstall_service()),
         Req::SetMixedPort(p) => unit(e.set_mixed_port(p)),
         Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
+        Req::AddTestSite { name, url } => unit(e.add_test_site(&name, &url)),
+        Req::RemoveTestSite(name) => unit(e.remove_test_site(&name)),
         Req::SetSilentStart(on) => unit(e.set_silent_start(on)),
         // 开窗是托盘的事，见 `After::ShowWindow`
         Req::ShowWindow => Resp::Ok,
