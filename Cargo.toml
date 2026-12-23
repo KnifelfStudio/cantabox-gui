@@ -5,6 +5,8 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
+# 只为内核更新的 sha256；依赖树里本来就有（ureq → rustls）
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 getrandom = "0.4.4"
 global-hotkey = "0.11"
 interprocess = "2.4.11"

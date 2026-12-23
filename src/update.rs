@@ -1,5 +1,11 @@
 //! 内核更新（5c 设计 §1）：查官方 Release、下载、校验、解包、就位。只管文件和网络，不碰内核进程。
-use crate::kernel::Flavor;
+use crate::kernel::{Flavor, quiet};
+use crate::subscription::get_retry;
+use aws_lc_rs::digest;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// 发布信息与文件从哪里取。测试换成本机的假下载源
 #[derive(Clone, Debug)]
@@ -115,6 +121,348 @@ pub fn parse_release(
     })
 }
 
+/// 发布包与解出来的文件都远小于它（2026-12-23 最大的是 sing-box 的可执行文件，74 MB）
+const DOWNLOAD_LIMIT: u64 = 256 << 20;
+
+fn user_agent() -> String {
+    // GitHub 要求带 User-Agent
+    format!("cantabox-gui/{}", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn latest(src: &Source, f: Flavor, proxy: Option<u16>) -> Result<Release, String> {
+    let url = format!("{}/repos/{}/releases/latest", src.api, repo(f));
+    let body = get_retry(&url, &user_agent(), proxy, Duration::from_secs(15))?
+        .into_body()
+        .read_to_string()
+        .map_err(|e| {
+            trf!(
+                "读取发布信息失败：{e}",
+                "Cannot read the release information: {e}"
+            )
+        })?;
+    parse_release(&body, f, std::env::consts::OS, std::env::consts::ARCH, src)
+}
+
+fn io_err(e: std::io::Error) -> String {
+    trf!("写内核文件失败：{e}", "Cannot write the core files: {e}")
+}
+
+/// 下到 `to`，边下边算摘要
+fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(), String> {
+    // 几十 MB，慢网络也要下得完；卡死的连接靠它结束
+    let resp = get_retry(&rel.url, &user_agent(), proxy, Duration::from_secs(600))?;
+    let mut body = resp
+        .into_body()
+        .into_with_config()
+        .limit(DOWNLOAD_LIMIT)
+        .reader();
+    let mut file = std::fs::File::create(to).map_err(io_err)?;
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        let n = body
+            .read(&mut buf)
+            .map_err(|e| trf!("下载中断：{e}", "The download was interrupted: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        file.write_all(&buf[..n]).map_err(io_err)?;
+    }
+    let got: String = hash
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if got != rel.sha256 {
+        return Err(tr!(
+            "下载的文件和发布的 sha256 摘要对不上",
+            "The download does not match the published sha256 digest"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Windows 用系统目录里那份（10 起自带，能解 zip），不从 PATH 找
+fn tar() -> PathBuf {
+    match std::env::var_os("SystemRoot") {
+        Some(root) if cfg!(windows) => Path::new(&root).join(r"System32\tar.exe"),
+        _ => "tar".into(),
+    }
+}
+
+fn run_tool(cmd: &mut Command) -> Result<(), String> {
+    let failed = |e: String| trf!("解包失败：{e}", "Cannot unpack the download: {e}");
+    let out = quiet(cmd)
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|c| c.wait_with_output())
+        .map_err(|e| failed(e.to_string()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(failed(String::from_utf8_lossy(&out.stderr).trim().into()))
+    }
+}
+
+/// 解出 `archive` 里认识的文件到 `dir`，返回文件名（可执行文件在第一个）
+fn unpack(archive: &Path, f: Flavor, dir: &Path) -> Result<Vec<String>, String> {
+    let name = archive.to_string_lossy();
+    let exe = f.exe();
+    if name.ends_with(".gz") && !name.ends_with(".tar.gz") {
+        let out = std::fs::File::create(dir.join(exe)).map_err(io_err)?;
+        run_tool(Command::new("gzip").arg("-dc").arg(archive).stdout(out))?;
+    } else {
+        let all = dir.join("x");
+        std::fs::create_dir_all(&all).map_err(io_err)?;
+        run_tool(
+            Command::new(tar())
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(&all),
+        )?;
+        // 只拿认识的：mihomo 的 zip 里直接是可执行文件（名字带平台），sing-box 的在一层目录里
+        let mut found: Vec<PathBuf> = Vec::new();
+        for e in std::fs::read_dir(&all).map_err(io_err)?.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                found.extend(
+                    std::fs::read_dir(e.path())
+                        .map_err(io_err)?
+                        .flatten()
+                        .map(|e| e.path()),
+                );
+            } else {
+                found.push(e.path());
+            }
+        }
+        for path in found {
+            // 不跟符号链接
+            if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let file = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let to = match f {
+                Flavor::Mihomo if file.starts_with("mihomo") => exe,
+                Flavor::SingBox if file == exe => exe,
+                // Linux、Windows 的 naive 靠它
+                Flavor::SingBox if file.starts_with("libcronet.") => file.as_str(),
+                _ => continue,
+            };
+            std::fs::rename(&path, dir.join(to)).map_err(io_err)?;
+        }
+        std::fs::remove_dir_all(&all).map_err(io_err)?;
+    }
+    if !dir.join(exe).is_file() {
+        return Err(trf!(
+            "下载的包里没有 {exe}",
+            "The download does not contain {exe}"
+        ));
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        dir.join(exe),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .map_err(io_err)?;
+    let mut files = vec![exe.to_string()];
+    for e in std::fs::read_dir(dir).map_err(io_err)?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("libcronet.") {
+            files.push(n);
+        }
+    }
+    Ok(files)
+}
+
+/// 下到 `staging`（先清空）、校验、解包。成功后 `staging` 里只剩要装的文件
+pub fn fetch(
+    rel: &Release,
+    f: Flavor,
+    staging: &Path,
+    proxy: Option<u16>,
+) -> Result<Vec<String>, String> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging).map_err(io_err)?;
+    let archive = staging.join(rel.url.rsplit('/').next().unwrap_or("download"));
+    download(rel, &archive, proxy)?;
+    let files = unpack(&archive, f, staging)?;
+    std::fs::remove_file(&archive).map_err(io_err)?;
+    Ok(files)
+}
+
+/// 一次就位的记录，能撤回
+pub struct Swap {
+    staging: PathBuf,
+    bin: PathBuf,
+    /// （文件名, 原来有没有）
+    done: Vec<(String, bool)>,
+}
+
+fn old_of(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".old");
+    s.into()
+}
+
+impl Swap {
+    /// 换回原来的。全是改名：Windows 上正在运行的文件删不掉、盖不掉，但能改名
+    pub fn undo(self) {
+        for (name, had) in self.done.iter().rev() {
+            let dst = self.bin.join(name);
+            let _ = std::fs::rename(&dst, self.staging.join(name));
+            if *had {
+                let _ = std::fs::rename(old_of(&dst), &dst);
+            }
+        }
+    }
+}
+
+/// 把 `staging` 里的文件放进 `bin`，原有的改名成 `<名字>.old` 留着。半路失败的撤回已换的
+pub fn swap(staging: &Path, bin: &Path, files: &[String]) -> Result<Swap, String> {
+    std::fs::create_dir_all(bin).map_err(io_err)?;
+    let mut s = Swap {
+        staging: staging.into(),
+        bin: bin.into(),
+        done: Vec::new(),
+    };
+    for name in files {
+        let (from, dst) = (staging.join(name), bin.join(name));
+        let had = dst.exists();
+        let moved = (|| {
+            if !from.exists() {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            if had {
+                let _ = std::fs::remove_file(old_of(&dst));
+                std::fs::rename(&dst, old_of(&dst))?;
+            }
+            std::fs::rename(&from, &dst).inspect_err(|_| {
+                if had {
+                    let _ = std::fs::rename(old_of(&dst), &dst);
+                }
+            })
+        })();
+        if let Err(e) = moved {
+            s.undo();
+            return Err(io_err(e));
+        }
+        s.done.push((name.clone(), had));
+    }
+    Ok(s)
+}
+
+/// 假下载源与造压缩包的工具，引擎测试也用
+#[cfg(all(test, unix))]
+pub(crate) mod testing {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::process::Command;
+
+    pub fn serve(routes: HashMap<String, Vec<u8>>) -> Source {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = match routes.get(path) {
+                    Some(b) => ("200 OK", b.as_slice()),
+                    None => ("404 Not Found", &b""[..]),
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(body);
+            }
+        });
+        Source {
+            api: base.clone(),
+            web: base,
+        }
+    }
+
+    pub fn gz(bytes: &[u8]) -> Vec<u8> {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("f"), bytes).unwrap();
+        let out = Command::new("gzip")
+            .arg("-c")
+            .arg(d.path().join("f"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    }
+
+    /// 把几个文件打进 `top/` 目录下
+    pub fn tar_gz(top: &str, files: &[(&str, &str)]) -> Vec<u8> {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(top)).unwrap();
+        for (name, body) in files {
+            std::fs::write(d.path().join(top).join(name), body).unwrap();
+        }
+        let out = Command::new("tar")
+            .arg("-czf")
+            .arg("-")
+            .arg("-C")
+            .arg(d.path())
+            .arg(top)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    }
+
+    /// 本平台、`version` 版的一次发布：`latest` 应答与那个文件。`digest` = None 用文件真实的摘要
+    pub fn release(
+        f: Flavor,
+        version: &str,
+        archive: Vec<u8>,
+        digest: Option<String>,
+    ) -> HashMap<String, Vec<u8>> {
+        let name = asset_name(f, std::env::consts::OS, std::env::consts::ARCH, version).unwrap();
+        let digest = digest.unwrap_or_else(|| sha256(&archive));
+        let json = serde_json::json!({
+            "tag_name": format!("v{version}"),
+            "assets": [{"name": name, "digest": format!("sha256:{digest}")}],
+        });
+        HashMap::from([
+            (
+                format!("/repos/{}/releases/latest", repo(f)),
+                json.to_string().into_bytes(),
+            ),
+            (
+                format!("/{}/releases/download/v{version}/{name}", repo(f)),
+                archive,
+            ),
+        ])
+    }
+
+    pub fn sha256(bytes: &[u8]) -> String {
+        let mut h = std::process::Command::new("shasum")
+            .args(["-a", "256"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        h.stdin.take().unwrap().write_all(bytes).unwrap();
+        let out = h.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout)[..64].to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,11 +472,26 @@ mod tests {
         use Flavor::{Mihomo as M, SingBox as S};
         for (f, os, arch, want) in [
             (M, "macos", "aarch64", "mihomo-darwin-arm64-v1.2.3.gz"),
-            (M, "macos", "x86_64", "mihomo-darwin-amd64-compatible-v1.2.3.gz"),
+            (
+                M,
+                "macos",
+                "x86_64",
+                "mihomo-darwin-amd64-compatible-v1.2.3.gz",
+            ),
             (M, "linux", "aarch64", "mihomo-linux-arm64-v1.2.3.gz"),
-            (M, "linux", "x86_64", "mihomo-linux-amd64-compatible-v1.2.3.gz"),
+            (
+                M,
+                "linux",
+                "x86_64",
+                "mihomo-linux-amd64-compatible-v1.2.3.gz",
+            ),
             (M, "windows", "aarch64", "mihomo-windows-arm64-v1.2.3.zip"),
-            (M, "windows", "x86_64", "mihomo-windows-amd64-compatible-v1.2.3.zip"),
+            (
+                M,
+                "windows",
+                "x86_64",
+                "mihomo-windows-amd64-compatible-v1.2.3.zip",
+            ),
             (S, "macos", "aarch64", "sing-box-1.2.3-darwin-arm64.tar.gz"),
             (S, "macos", "x86_64", "sing-box-1.2.3-darwin-amd64.tar.gz"),
             (S, "linux", "aarch64", "sing-box-1.2.3-linux-arm64.tar.gz"),
@@ -160,9 +523,7 @@ mod tests {
             Release {
                 version: "1.2.3".into(),
                 // 地址自己拼：应答里给什么都不用
-                url: format!(
-                    "https://github.com/MetaCubeX/mihomo/releases/download/v1.2.3/{name}"
-                ),
+                url: format!("https://github.com/MetaCubeX/mihomo/releases/download/v1.2.3/{name}"),
                 sha256: sha.clone(),
             }
         );
@@ -183,5 +544,88 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    fn pull(src: &Source, staging: &Path) -> Result<Vec<String>, String> {
+        let rel = latest(src, Flavor::SingBox, None)?;
+        fetch(&rel, Flavor::SingBox, staging, None)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_unpacks_only_known_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let archive = testing::tar_gz(
+            "sing-box-9.9.9-x",
+            &[
+                ("sing-box", "#!/bin/sh\n"),
+                ("libcronet.so", "lib"),
+                ("LICENSE", "x"),
+                ("evil.sh", "x"),
+            ],
+        );
+        let src = testing::serve(testing::release(Flavor::SingBox, "9.9.9", archive, None));
+        let d = tempfile::tempdir().unwrap();
+        let staging = d.path().join(".staging");
+        let files = pull(&src, &staging).unwrap();
+        assert_eq!(files, ["sing-box", "libcronet.so"]);
+        let mut left: Vec<String> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["libcronet.so", "sing-box"]);
+        let mode = std::fs::metadata(staging.join("sing-box"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_rejects_bad_downloads() {
+        let good = testing::tar_gz("t", &[("sing-box", "x")]);
+        let no_exe = testing::tar_gz("t", &[("LICENSE", "x")]);
+        let release = |archive: &[u8], digest| {
+            testing::release(Flavor::SingBox, "9.9.9", archive.to_vec(), digest)
+        };
+        let mut gone = release(&good, None);
+        gone.retain(|k, _| k.starts_with("/repos/"));
+        let d = tempfile::tempdir().unwrap();
+        for (case, routes, want) in [
+            ("摘要不对", release(&good, Some("0".repeat(64))), "摘要"),
+            ("压缩包坏", release(b"not a tar", None), "解包"),
+            ("没有可执行文件", release(&no_exe, None), "没有 sing-box"),
+            ("文件不在", gone, "404"),
+        ] {
+            let e = pull(&testing::serve(routes), &d.path().join("s")).unwrap_err();
+            assert!(e.contains(want), "{case}: {e}");
+        }
+    }
+
+    #[test]
+    fn swap_and_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let (staging, bin) = (d.path().join("s"), d.path().join("bin"));
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("mihomo"), "old").unwrap();
+        std::fs::write(staging.join("mihomo"), "new").unwrap();
+        std::fs::write(staging.join("libx"), "new").unwrap();
+        let read = |n: &str| std::fs::read_to_string(bin.join(n)).unwrap_or_default();
+        let done = swap(&staging, &bin, &["mihomo".into(), "libx".into()]).unwrap();
+        assert_eq!(
+            (read("mihomo"), read("mihomo.old"), read("libx")),
+            ("new".into(), "old".into(), "new".into())
+        );
+        done.undo();
+        assert_eq!(read("mihomo"), "old");
+        assert!(!bin.join("mihomo.old").exists() && !bin.join("libx").exists());
+        // 半路失败（第二个文件不在）：已换的那个要换回去
+        std::fs::write(staging.join("mihomo"), "new").unwrap();
+        assert!(swap(&staging, &bin, &["mihomo".into(), "gone".into()]).is_err());
+        assert_eq!(read("mihomo"), "old");
     }
 }

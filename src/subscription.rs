@@ -62,13 +62,16 @@ pub fn host_of(url: &str) -> String {
     }
 }
 
+type Response = ureq::http::Response<ureq::Body>;
+
 fn get(
     url: &str,
     ua: &str,
     proxy_port: Option<u16>,
-) -> Result<ureq::http::Response<ureq::Body>, String> {
+    timeout: Duration,
+) -> Result<Response, String> {
     let mut b = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_global(Some(timeout))
         .user_agent(ua)
         .proxy(None);
     if let Some(p) = proxy_port {
@@ -81,6 +84,28 @@ fn get(
         .get(url)
         .call()
         .map_err(|e| e.to_string().replace(url, &host_of(url)))
+}
+
+/// 先直连，失败再经本地代理端口重试。内核更新的下载也用它（`timeout` 管到读完应答体）
+pub(crate) fn get_retry(
+    url: &str,
+    ua: &str,
+    proxy_port: Option<u16>,
+    timeout: Duration,
+) -> Result<Response, String> {
+    let host = host_of(url);
+    match get(url, ua, None, timeout) {
+        Ok(r) => Ok(r),
+        Err(e) => match proxy_port {
+            Some(p) => get(url, ua, Some(p), timeout).map_err(|e2| {
+                trf!(
+                    "拉取 {host} 失败：{e}；经代理重试也失败：{e2}",
+                    "Cannot fetch {host}: {e}; retrying through the proxy failed too: {e2}"
+                )
+            }),
+            None => Err(trf!("拉取 {host} 失败：{e}", "Cannot fetch {host}: {e}")),
+        },
+    }
 }
 
 /// 先直连，失败再经本地代理端口重试。
@@ -106,18 +131,7 @@ pub fn fetch(url: &str, ua: &str, proxy_port: Option<u16>) -> Result<Fetched, St
         });
     }
     let host = host_of(url);
-    let resp = match get(url, ua, None) {
-        Ok(r) => r,
-        Err(e) => match proxy_port {
-            Some(p) => get(url, ua, Some(p)).map_err(|e2| {
-                trf!(
-                    "拉取 {host} 失败：{e}；经代理重试也失败：{e2}",
-                    "Cannot fetch {host}: {e}; retrying through the proxy failed too: {e2}"
-                )
-            })?,
-            None => return Err(trf!("拉取 {host} 失败：{e}", "Cannot fetch {host}: {e}")),
-        },
-    };
+    let resp = get_retry(url, ua, proxy_port, Duration::from_secs(15))?;
     let h = |n: &str| {
         resp.headers()
             .get(n)

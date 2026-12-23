@@ -65,7 +65,7 @@ pub fn find_binary(f: Flavor, store: &Store) -> Result<PathBuf, String> {
     })
 }
 
-fn quiet(c: &mut Command) -> &mut Command {
+pub(crate) fn quiet(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000); // CREATE_NO_WINDOW
     c
