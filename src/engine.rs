@@ -639,7 +639,7 @@ impl Engine {
             if let Some(mut k) = g.kernel.take() {
                 k.stop();
             }
-            let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断；日志页（第四阶段）再做轮转
+            let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断，只留这一次的；日志页直接读内核接口、不读这个文件。要查历史时再做轮转
             match self.start_kernel(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
                 Ok(k) => {
                     g.kernel = Some(k);
