@@ -1,0 +1,222 @@
+//! 当前平台的 TUN 服务入口（3b 设计 §3）：调用处（`main.rs`、`engine.rs`、`service.rs`）只写 `platform::…`，不写 `cfg`。
+//!
+//! 三个平台模块（`macos.rs`、`linux.rs`、`windows.rs`）里生成脚本、unit、plist、SDDL 的纯函数在所有平台都编译并带单测，
+//! 所以在一台 macOS 上就能测 Linux 的安装脚本与 Windows 的 PowerShell 引号；只有真正调系统的几行才用 `cfg`。
+//! 每个平台模块对外只需提供：`SERVICE_SOCKET`、`install(&InstallArgs)`、`uninstall()`、`registered()`。
+//! 其余（找安装者、起服务、把内核绑在服务生命期上）Unix 两个平台共用，写在这里。
+use std::path::{Path, PathBuf};
+
+#[cfg(all(unix, not(target_os = "macos")))]
+use crate::linux as imp;
+#[cfg(target_os = "macos")]
+use crate::macos as imp;
+#[cfg(windows)]
+use crate::windows as imp;
+
+pub use imp::SERVICE_SOCKET;
+#[cfg(windows)]
+pub use imp::{bind_to_service, current_owner, run_service};
+
+/// 安装要复制进服务目录的东西，都由托盘（用户态）找好再传进来
+pub struct InstallArgs {
+    pub exe: PathBuf,
+    pub mihomo: PathBuf,
+    pub singbox: PathBuf,
+    /// 用户态 mihomo 的家目录：里面的地理数据与 provider 缓存复制给 root 内核，免得它首次启动要联网下载
+    pub user_mihomo_home: PathBuf,
+    /// 安装者（Unix 的 uid / Windows 的 SID），写进服务的启动参数，服务只认这个用户。
+    /// 会被拼进 unit、plist、`binPath`，所以进脚本前过 `valid_owner`
+    pub owner: String,
+}
+
+/// 纯数字且装得进 u32：Unix 的 uid
+pub fn is_uid(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+}
+
+/// `S-1-` 开头、后面全是数字与连字符的 SID。只认形状：这个值要拼进命令行，不能含空白与引号
+pub fn is_sid(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("S-1-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('-')
+        && !rest.ends_with('-')
+        && !rest.contains("--")
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+/// 当前平台接受的安装者写法
+pub fn valid_owner(s: &str) -> bool {
+    if cfg!(windows) { is_sid(s) } else { is_uid(s) }
+}
+
+/// POSIX sh 单引号转义：整串包在 `'…'` 里，内部的 `'` 写成 `'\''`
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 用户 mihomo 家目录必须是绝对路径且不是根：脚本以管理员身份把它的内容复制进服务目录
+fn check_user_home(p: &Path) -> Result<(), String> {
+    if p.is_absolute() && p.parent().is_some() {
+        Ok(())
+    } else {
+        Err(format!("用户 mihomo 目录不合法：{}", p.display()))
+    }
+}
+
+/// 弹系统授权框并安装（会阻塞到用户操作完，调用方放线程里）。重复执行 = 升级/重装
+pub fn install_service(a: &InstallArgs) -> Result<(), String> {
+    check_user_home(&a.user_mihomo_home)?;
+    if !valid_owner(&a.owner) {
+        return Err(format!("安装者标识不合法：{}", a.owner));
+    }
+    imp::install(a)
+}
+
+pub fn uninstall_service() -> Result<(), String> {
+    imp::uninstall()
+}
+
+/// 系统里有没有这个服务的痕迹（注册项或服务目录），不管它此刻有没有在应答。
+/// `service::state` 靠它把“装失败留下的残骸”报成“没响应”而不是“未安装”，托盘才给出卸载项
+pub fn registered() -> bool {
+    imp::registered()
+}
+
+/// 安装者 = 数据目录的属主（托盘以用户身份建的）。
+/// ponytail: 不引入 libc 取 euid，借数据目录属主代替；数据目录所在卷挂成 noowners、或被搬到别的用户的卷上时
+/// uid 会错（服务只认错的人）。有了 libc/nix 依赖的理由后改用 getuid
+#[cfg(unix)]
+pub fn current_owner(dir: &Path) -> Result<String, String> {
+    std::fs::metadata(dir)
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m).to_string())
+        .map_err(|e| format!("无法读取数据目录：{e}"))
+}
+
+/// 以 root 起 TUN 服务并永久阻塞（macOS 由 launchd、Linux 由 systemd 拉起）。
+/// 没有 libc 依赖，借 `id -u` 取有效用户；只是防手滑的栏杆，真正的信任边界是套接字权限与 euid 核对
+#[cfg(unix)]
+pub fn run_service(owner: String) -> Result<(), String> {
+    let out = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .map_err(|e| format!("无法确认当前用户是否为 root: {e}"))?;
+    if String::from_utf8_lossy(&out.stdout).trim() != "0" {
+        return Err("service 必须以 root 运行（由安装的系统服务启动，不要手动运行）".into());
+    }
+    if !valid_owner(&owner) {
+        return Err(format!("安装者标识不合法：{owner}"));
+    }
+    let dir = PathBuf::from(imp::SERVICE_DIR);
+    crate::service::run(crate::service::Opts {
+        socket: SERVICE_SOCKET.into(),
+        bin_dir: dir.join("bin"),
+        dir,
+        owner,
+        no_tun: false,
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// 把内核的生命期绑在服务上：服务进程没了（正常退出、被杀、崩溃），内核也要跟着没。
+/// Unix 上 launchd 清进程组、systemd 清控制组，用不着做什么；Windows 不会清子进程，见 `windows::bind_to_service`
+#[cfg(not(windows))]
+pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sh_quote_cases() {
+        assert_eq!(sh_quote("a b'c"), "'a b'\\''c'");
+        assert_eq!(sh_quote(""), "''");
+        assert_eq!(sh_quote("plain"), "'plain'");
+    }
+
+    /// 真交给 sh 解析再回显：引号规则写错的话，这里比字符串比较先炸
+    #[cfg(unix)]
+    #[test]
+    fn sh_quote_survives_real_shell() {
+        for s in ["a b'c", "''", "$HOME `id` \"x\" \\ ;", "中 文\n换行", "a'"] {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf %s {}", sh_quote(s))])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), s, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn owner_shapes() {
+        for ok in ["0", "501", "4294967295"] {
+            assert!(is_uid(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-1",
+            "4294967296",
+            "5 1",
+            "501\n",
+            "0x1f",
+            "+5",
+            "５０１",
+        ] {
+            assert!(!is_uid(bad), "{bad:?}");
+        }
+        for ok in [
+            "S-1-5-21-1004336348-1177238915-682003330-1000",
+            "S-1-5-18",
+            "S-1-12-1-1-2-3-4",
+        ] {
+            assert!(is_sid(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "S-1-",
+            "S-1--5",
+            "S-1-5-",
+            "S-1-5--18",
+            "S-2-5-18",
+            "s-1-5-18",
+            "S-1-5-18 ",
+            "S-1-5-18'",
+            "S-1-5-18\"; calc",
+            "S-1-5-1８",
+        ] {
+            assert!(!is_sid(bad), "{bad:?}");
+        }
+        // 当前平台只认自己的写法：Windows 的服务不会被塞一个 uid，反之亦然
+        assert_eq!(valid_owner("501"), !cfg!(windows));
+        assert_eq!(valid_owner("S-1-5-18"), cfg!(windows));
+    }
+
+    /// 家目录是空串或 `/` 时复制源成了根，会把整个根目录以管理员身份复制进服务目录
+    #[test]
+    fn install_refuses_bad_input() {
+        for bad in ["", "/", "relative/mihomo"] {
+            let e = check_user_home(Path::new(bad)).unwrap_err();
+            assert!(e.contains("mihomo 目录"), "{bad:?}: {e}");
+        }
+        let a = |home: &str, owner: &str| InstallArgs {
+            exe: "/x".into(),
+            mihomo: "/x".into(),
+            singbox: "/x".into(),
+            user_mihomo_home: home.into(),
+            owner: owner.into(),
+        };
+        // 不合法的安装者在到达任何平台实现之前就被拒（不会弹授权框）
+        let ok_home = if cfg!(windows) {
+            r"C:\ok\mihomo"
+        } else {
+            "/ok/mihomo"
+        };
+        let e = install_service(&a(ok_home, "5; reboot")).unwrap_err();
+        assert!(e.contains("安装者"), "{e}");
+        let e = install_service(&a("/", "501")).unwrap_err();
+        assert!(e.contains("mihomo 目录"), "{e}");
+    }
+}

@@ -236,6 +236,9 @@ pub struct Kernel {
     svc: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// 起内核的命令。`clean_env`：服务（root）用，不继承服务自己的环境，只给 `HOME`（3a 设计 §4.2）；
 /// 环境变量能改内核行为，例如 mihomo 的 `SAFE_PATHS` 会放宽“只能读写家目录”的限制（设计 §6 的报错原文）。
 pub(crate) fn kernel_command(
@@ -248,6 +251,15 @@ pub(crate) fn kernel_command(
     let mut cmd = Command::new(bin);
     if clean_env {
         cmd.env_clear().env("HOME", home);
+        // Linux：Go 的 exec.LookPath 在 PATH 为空时找不到 `ip`、`resolvectl` 等外部命令，TUN 配路由与 DNS 可能悄悄失败。
+        // 给固定的系统目录（都是 root 所有，不来自调用方；没有在真机上验证过是否必需，3b 报告）
+        #[cfg(target_os = "linux")]
+        cmd.env("PATH", LINUX_PATH);
+        // Windows 上 Go 程序没有 SystemRoot 找不到系统库（winsock 等），清环境时必须留着它
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
     }
     match f {
         Flavor::Mihomo => cmd.arg("-d").arg(home).arg("-f").arg(config),
@@ -272,7 +284,13 @@ impl Kernel {
         p: &RunParams,
         log: &Path,
     ) -> Result<Kernel, String> {
-        Self::spawn_with(kernel_command(f, bin, home, config, false), f, p, log)
+        Self::spawn_with(
+            kernel_command(f, bin, home, config, false),
+            f,
+            p,
+            log,
+            false,
+        )
     }
 
     /// 服务（root）起内核：同 `spawn`，只是环境清空、只留 `HOME`
@@ -284,14 +302,16 @@ impl Kernel {
         p: &RunParams,
         log: &Path,
     ) -> Result<Kernel, String> {
-        Self::spawn_with(kernel_command(f, bin, home, config, true), f, p, log)
+        Self::spawn_with(kernel_command(f, bin, home, config, true), f, p, log, true)
     }
 
+    /// `in_service`：这是服务（root/SYSTEM）起的内核，要把它的生命期绑在服务进程上（Windows 的 Job Object）
     fn spawn_with(
         mut cmd: Command,
         f: Flavor,
         p: &RunParams,
         log: &Path,
+        in_service: bool,
     ) -> Result<Kernel, String> {
         let logf = || {
             std::fs::OpenOptions::new()
@@ -301,9 +321,15 @@ impl Kernel {
                 .map_err(|e| format!("无法写内核日志：{e}"))
         };
         cmd.stdin(Stdio::null()).stdout(logf()?).stderr(logf()?);
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("无法启动 {}：{e}", f.label()))?;
+        // 绑不上就不留着：没人管的 SYSTEM 内核比 TUN 起不来更糟
+        if in_service && let Err(e) = crate::platform::bind_to_service(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("无法把 {} 绑在服务上：{e}", f.label()));
+        }
         let mut k = Kernel {
             flavor: f,
             api: Api {
@@ -709,7 +735,7 @@ mod tests {
         assert!(!e.contains('\x1b'), "报错里不能带 ANSI 颜色码：{e:?}");
     }
 
-    /// 服务（root）起内核时不继承自己的环境，只给 HOME（3a 设计 §4.2）
+    /// 服务（root）起内核时不继承自己的环境，只给 HOME（3a 设计 §4.2）；Linux 另给固定的 PATH（3b）
     #[cfg(unix)]
     #[test]
     fn clean_env_leaves_only_home() {
@@ -734,7 +760,14 @@ mod tests {
                 .map(str::to_string)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(vars(true), [format!("HOME={}", home.display())]);
+        let mut want = vec![format!("HOME={}", home.display())];
+        if cfg!(target_os = "linux") {
+            want.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+        }
+        let mut got = vars(true);
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
         // 对照：不清环境时父进程的变量都在，上面的断言不是因为脚本本来就看不到环境
         assert!(vars(false).iter().any(|l| l.starts_with("PATH=")));
     }

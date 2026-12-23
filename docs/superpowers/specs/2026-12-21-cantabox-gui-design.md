@@ -178,6 +178,7 @@ proxies:
 - 窗口通过本地套接字向托盘发命令；流量、连接、日志直接读内核的 Clash API。窗口崩溃不影响代理。
 - 套接字只有当前用户能访问，内核密钥只通过它传给窗口，不放在命令行参数里（其他用户能看到）。
 - 托盘与服务之间同理：macOS 上是 `/var/run/cantabox-gui.sock`（0600，属主为安装者），服务在读任何字节之前先检查对端 euid 等于安装者；服务目录 `/Library/Application Support/CantaBox/`（`bin` 755，内核家目录 700，均为 root）。详见 `specs/2026-12-22-phase3a-tun-service-design.md`。
+- Linux（3b，未在真机验证）：同一套 Unix 套接字，路径 `/run/cantabox-gui.sock`，服务目录 `/opt/cantabox/`，systemd 单元常驻，`pkexec` 提权安装。Windows（3b，未在真机验证）：SCM 服务 `CantaBoxTun`，命名管道 `\\.\pipe\cantabox-gui.service`，DACL 只放行 SYSTEM 与安装者，内核放进 Job Object 随服务而灭，服务目录 `%ProgramFiles%\CantaBox\`，UAC 提权安装。详见 `specs/2026-12-23-phase3b-linux-windows-service-design.md`。
 - 不开 TUN 时由托盘直接以用户权限运行内核，不需要安装服务。两条路共用同一个内核运行模块。
 - 托盘正常退出时停掉内核并恢复系统代理。托盘崩溃时内核继续跑，重启后接管：开着 TUN 的向服务查询，没开的按进程号文件找回（要核对可执行文件路径，防止误杀别的进程）。
 - 设置用一个文件，订阅各一个文件，不用数据库。选中的节点由托盘按订阅记录，内核启动后再写回去：mihomo 的缓存只按策略组名区分，两个订阅都有 `PROXY` 组时会互相覆盖。所以切换节点要经过托盘，窗口不直接调内核切换；测速和断开连接可以直接调。
@@ -230,7 +231,7 @@ proxies:
 
 1. **验证与骨架**：托盘加窗口双进程；三平台实测内存；中文显示与输入法；用真实 naive 服务器验证 §6 的三点和 Snell v6（TUN 用管理员权限手动启动内核，不等服务）；macOS 下托盘进程不占 Dock、窗口进程正常显示。
 2. **内核与订阅**：三种订阅、处理流程、兼容模式、系统代理，加一个最简单的订阅页和托盘菜单。做完就能不开 TUN 日常使用。拆成 2a（mihomo 订阅、处理流程、内核看护、系统代理；已在 macOS 完成，见 `docs/superpowers/phase2/report.md`）与 2b。2b 再拆成 2b-A（CantaBox 订阅类型与兼容模式；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-a.md`）和 2b-B（sing-box 作为主内核的订阅类型；已在 macOS 完成，见 `docs/superpowers/phase2/report-2b-b.md`）。
-3. **TUN 服务**：三平台的安装、卸载、授权与 §8 的检查。拆成 3a（macOS：LaunchDaemon + Unix 套接字 + osascript 授权；已在 macOS 完成，见 `docs/superpowers/phase3/report-3a.md`）与 3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC）。
+3. **TUN 服务**：三平台的安装、卸载、授权与 §8 的检查。拆成 3a（macOS：LaunchDaemon + Unix 套接字 + osascript 授权；已在 macOS 完成，见 `docs/superpowers/phase3/report-3a.md`）与 3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC；代码已写完，但只在 macOS 上编译验证，真机验证见 `docs/superpowers/phase3/report-3b.md`）。
 4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。
 5. **补齐功能**：脚本、热键、开机启动、测试页、内核更新、备份。
 6. **打包发布**：三平台安装包、签名、更新检查。

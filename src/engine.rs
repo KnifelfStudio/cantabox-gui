@@ -34,9 +34,9 @@ impl ServiceCfg {
         let (dir, home) = (store.dir().to_path_buf(), store.mihomo_dir());
         let (bin, singbox) = (bin.clone(), singbox.clone());
         ServiceCfg {
-            socket: crate::macos::SERVICE_SOCKET.into(),
+            socket: crate::platform::SERVICE_SOCKET.into(),
             install: Box::new(move || {
-                let a = crate::macos::InstallArgs {
+                let a = crate::platform::InstallArgs {
                     exe: std::env::current_exe().map_err(|e| format!("找不到本程序：{e}"))?,
                     mihomo: bin.clone()?,
                     // 安装脚本总是复制两个内核（sing-box 订阅与兼容模式都要它）
@@ -44,16 +44,16 @@ impl ServiceCfg {
                         .clone()
                         .map_err(|e| format!("安装 TUN 服务需要 sing-box：{e}"))?,
                     user_mihomo_home: home.clone(),
-                    uid: owner_uid(&dir)?,
+                    owner: crate::platform::current_owner(&dir)?,
                 };
-                crate::macos::install_service(&a)?;
+                crate::platform::install_service(&a)?;
                 // 在引擎锁外（安装闭包本来就不持锁）
                 wait_ready(
-                    || service::state(Path::new(crate::macos::SERVICE_SOCKET)),
+                    || service::state(Path::new(crate::platform::SERVICE_SOCKET)),
                     Duration::from_secs(5),
                 )
             }),
-            uninstall: Box::new(crate::macos::uninstall_service),
+            uninstall: Box::new(crate::platform::uninstall_service),
         }
     }
 
@@ -68,7 +68,7 @@ impl ServiceCfg {
     }
 }
 
-/// `launchctl bootstrap` 返回时服务可能还没绑好套接字：装完每 100 毫秒问一次，等它应答再开 TUN，
+/// `launchctl bootstrap`、`systemctl restart`、`sc start` 返回时服务可能还没绑好套接字/管道：装完每 100 毫秒问一次，等它应答再开 TUN，
 /// 否则装完紧接着的第一次开 TUN 会失败
 fn wait_ready(mut state: impl FnMut() -> ServiceState, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -79,18 +79,6 @@ fn wait_ready(mut state: impl FnMut() -> ServiceState, timeout: Duration) -> Res
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
-}
-
-/// 安装者 = 数据目录的属主（托盘以用户身份建的）。
-/// ponytail: 不引入 libc 取 euid，借数据目录属主代替；数据目录所在卷挂成 noowners、或被搬到别的用户的卷上时
-/// uid 会错（服务只认错的人）。有了 libc/nix 依赖的理由后改用 getuid
-fn owner_uid(dir: &Path) -> Result<u32, String> {
-    #[cfg(unix)]
-    return std::fs::metadata(dir)
-        .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
-        .map_err(|e| format!("无法读取数据目录：{e}"));
-    #[cfg(not(unix))]
-    Err("TUN 服务暂只支持 macOS".into())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

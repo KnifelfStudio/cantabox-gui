@@ -41,7 +41,8 @@ fn path_inside(p: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-// ponytail: 字段清单只覆盖 macOS；Windows 阶段补 `external-controller-pipe` 等命名管道字段
+// ponytail: 字段清单来自 macOS 实测，Linux/Windows 只按文档补了 `iptables`、`external-controller-pipe`（见 `STRIPPED`），
+// 没在这两个平台上实测过有没有别的会写文件或监听的键；有真机后对着内核文档与源码再过一遍
 fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
     let mut v: Value =
         serde_yaml_ng::from_str(config).map_err(|e| format!("配置不是合法 YAML：{e}"))?;
@@ -225,6 +226,8 @@ mod tests {
             "ss-config",
             "vmess-config",
             "tuic-server",
+            "iptables",
+            "external-controller-pipe",
         ];
         let mut keys: Vec<&str> = STRIPPED.iter().chain(EXTRA).copied().collect();
         keys.sort_unstable();

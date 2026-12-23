@@ -1,0 +1,481 @@
+//! Linux 的 TUN 服务安装与卸载（3b 设计 §4）：systemd 常驻 + `pkexec` 提权。
+//! 服务进程本身与 macOS 共用（`service.rs`，Unix 套接字 + `SO_PEERCRED` 核对），这里只管“怎么装上、怎么卸掉”。
+//!
+//! **没有在真机上跑过**：开发机是 macOS（3b 设计开头）。脚本与 unit 的生成逻辑有单测、脚本过了 `sh -n`，
+//! 但 systemd、polkit 的实际行为一项都没验证，见 `docs/superpowers/phase3/report-3b.md`。
+use crate::platform::{InstallArgs, sh_quote};
+
+/// 服务目录：`bin/` 放 cantabox-gui、mihomo、sing-box（与 sing-box 同目录的 libcronet），
+/// `mihomo/`、`singbox/` 是内核家目录。布局与 macOS 相同
+pub const SERVICE_DIR: &str = "/opt/cantabox";
+pub const SERVICE_SOCKET: &str = "/run/cantabox-gui.sock";
+pub const SERVICE_UNIT_NAME: &str = "cantabox-gui.service";
+pub const SERVICE_UNIT: &str = "/etc/systemd/system/cantabox-gui.service";
+
+/// systemd 的服务单元。默认的 `KillMode=control-group` 让内核随服务一起停（对应 macOS 上 launchd 清子进程）。
+// ponytail: 没加 `ProtectSystem=`、`NoNewPrivileges=` 等沙箱选项：内核要建 TUN、改路由与 DNS，没有真机
+// 没法确认哪些选项会误伤。升级路径：有 Linux 机器后逐项加并验证（TUN 能起、卸载后无残留）。
+pub fn systemd_unit(owner: &str) -> String {
+    format!(
+        "[Unit]
+Description=CantaBox TUN service (starts and stops the proxy kernel for the tray)
+After=network.target
+
+[Service]
+ExecStart={SERVICE_DIR}/bin/cantabox-gui service --owner-uid {owner}
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+"
+    )
+}
+
+/// 把用户 mihomo 家目录里的地理数据与 provider 缓存复制进服务的家目录（参数都已过 `sh_quote`）。
+/// 排除清单与 macOS 的 rsync 一致；`find -type f` 只取普通文件，不跟符号链接
+fn copy_user_home_cmd(user_home: &str, dest: &str) -> String {
+    format!(
+        "(cd {user_home} && find . -type f ! -name 'candidate.yaml' ! -name 'good.yaml' ! -name '*.log' ! -name 'cache.db' -print0 | tar -cf - --null -T -) | (cd {dest} && tar -xf -) || true"
+    )
+}
+
+/// 以 root 执行的安装脚本（POSIX sh）。重复执行 = 升级/重装。
+/// 凡是插进脚本的路径与内容都过 `sh_quote`，用户目录里有空格、引号也不会破。
+// ponytail: 信任前提同 macOS（3a 设计 §4.1）：复制来源都在用户可写路径上，用户点授权时那里是什么就以 root 装什么，
+// 第六阶段签名之前挡不住；装好后由 root 所有的 `bin/` 守住边界。
+// 复制地理数据是尽力而为：管道里前一段失败看不见（POSIX sh 没有 pipefail），空目录会让 tar 报错，所以整条 `|| true`——
+// 内核缺了数据会自己下载。只复制普通文件（`find -type f` 不跟符号链接），与 macOS 的 `rsync --no-links` 同一用意。
+pub fn install_script(a: &InstallArgs) -> String {
+    install_script_in(a, SERVICE_DIR, SERVICE_UNIT)
+}
+
+/// `install_script` 的目录可替换版：测试把目录指到临时位置，真的跑一遍脚本
+fn install_script_in(a: &InstallArgs, service_dir: &str, unit_path: &str) -> String {
+    let p = |s: &str| sh_quote(&format!("{service_dir}/{s}"));
+    let (dir, bin, mihomo_home, singbox_home) =
+        (sh_quote(service_dir), p("bin"), p("mihomo"), p("singbox"));
+    let q = |path: &std::path::Path| sh_quote(&path.to_string_lossy());
+    let user_home = q(&a.user_mihomo_home);
+    // sing-box 旁边的 libcronet*（naive 要用，设计 §10）一起装进 bin/
+    let cronet_glob = a
+        .singbox
+        .parent()
+        .map(|d| sh_quote(&format!("{}/libcronet", d.to_string_lossy())))
+        .unwrap_or_else(|| sh_quote("libcronet"));
+    format!(
+        r#"set -e
+systemctl stop {unit_name} 2>/dev/null || true
+mkdir -p {dir} {bin} {mihomo_home} {singbox_home}
+chown root:root {dir} {bin} {mihomo_home} {singbox_home}
+chmod 755 {dir} {bin}
+chmod 700 {mihomo_home} {singbox_home}
+install -m 755 -o root -g root {exe} {bin_exe}
+install -m 755 -o root -g root {mihomo} {bin_mihomo}
+install -m 755 -o root -g root {singbox} {bin_singbox}
+for f in {cronet_glob}*; do
+  if [ -f "$f" ]; then install -m 755 -o root -g root "$f" {bin}/; fi
+done
+if [ -d {user_home} ]; then
+  {copy_geodata}
+  chown -R root:root {mihomo_home}
+  chmod -R go-rwx {mihomo_home}
+fi
+printf %s {unit_body} > {unit}
+chown root:root {unit}
+chmod 644 {unit}
+systemctl daemon-reload
+systemctl enable {unit_name}
+systemctl restart {unit_name}
+"#,
+        copy_geodata = copy_user_home_cmd(&user_home, &mihomo_home),
+        unit_name = SERVICE_UNIT_NAME,
+        unit = sh_quote(unit_path),
+        unit_body = sh_quote(&systemd_unit(&a.owner)),
+        exe = q(&a.exe),
+        mihomo = q(&a.mihomo),
+        singbox = q(&a.singbox),
+        bin_exe = p("bin/cantabox-gui"),
+        bin_mihomo = p("bin/mihomo"),
+        bin_singbox = p("bin/sing-box"),
+    )
+}
+
+/// 以 root 执行的卸载脚本：停并停用服务、删单元、套接字与服务目录。别的东西（用户数据、日志）不碰
+pub fn uninstall_script() -> String {
+    format!(
+        "systemctl disable --now {SERVICE_UNIT_NAME} 2>/dev/null || true\n\
+         rm -f {} {}\n\
+         systemctl daemon-reload\n\
+         systemctl reset-failed {SERVICE_UNIT_NAME} 2>/dev/null || true\n\
+         rm -rf {}\n",
+        sh_quote(SERVICE_UNIT),
+        sh_quote(SERVICE_SOCKET),
+        sh_quote(SERVICE_DIR)
+    )
+}
+
+/// `pkexec` 失败时给托盘看的文字。退出码来自 pkexec(1)：126 = 用户关掉了授权框，127 = 没拿到授权
+/// （没有认证代理、密码错、不是管理员）；其余是脚本自己的失败，取 stderr 第一行
+pub fn pkexec_error(code: Option<i32>, stderr: &str) -> String {
+    let first = stderr.lines().map(str::trim).find(|l| !l.is_empty());
+    match (code, first) {
+        (Some(126), _) => "用户取消了授权".into(),
+        (Some(127), Some(l)) => {
+            format!("没有获得管理员授权（没有 polkit 认证代理，或密码不对）：{l}")
+        }
+        (Some(127), None) => "没有获得管理员授权（没有 polkit 认证代理，或密码不对）".into(),
+        (_, Some(l)) => l.into(),
+        (Some(c), None) => format!("pkexec 失败（退出码 {c}）"),
+        (None, None) => "pkexec 被信号终止".into(),
+    }
+}
+
+/// 弹 polkit 授权框并以 root 执行脚本；会阻塞到用户操作完，调用方放线程里。
+/// 脚本经命令行内联、不落临时文件：落盘的话，授权到执行之间同用户进程可以替换它（3a 设计 §4.1）
+#[cfg(target_os = "linux")]
+fn run_privileged(script: &str) -> Result<(), String> {
+    // sd_booted() 的标准判断：只有以 systemd 为 init 启动时这个目录才在
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return Err("TUN 服务需要 systemd（没有检测到正在运行的 systemd）".into());
+    }
+    let out = std::process::Command::new("pkexec")
+        .args(["/bin/sh", "-c", script])
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "找不到 pkexec（请安装 polkit）".to_string(),
+            _ => format!("无法运行 pkexec：{e}"),
+        })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(pkexec_error(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stderr),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_privileged(_script: &str) -> Result<(), String> {
+    Err("Linux 的 TUN 服务只能在 Linux 上安装".into())
+}
+
+pub fn install(a: &InstallArgs) -> Result<(), String> {
+    run_privileged(&install_script(a))
+}
+
+pub fn uninstall() -> Result<(), String> {
+    run_privileged(&uninstall_script())
+}
+
+/// 单元文件或服务目录在就算注册过（`platform::registered`）。两处都是 root 建的、人人可读
+pub fn registered() -> bool {
+    std::path::Path::new(SERVICE_UNIT).exists() || std::path::Path::new(SERVICE_DIR).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args() -> InstallArgs {
+        InstallArgs {
+            exe: "/tmp/a b'c/cantabox-gui".into(),
+            mihomo: "/tmp/m x/mihomo".into(),
+            singbox: "/tmp/s'y/sing-box".into(),
+            user_mihomo_home: "/home/u v/.local/share/cantabox-gui/mihomo".into(),
+            owner: "1000".into(),
+        }
+    }
+
+    #[test]
+    fn unit_fields() {
+        let u = systemd_unit("1000");
+        for want in [
+            "[Unit]",
+            "[Service]",
+            "[Install]",
+            "ExecStart=/opt/cantabox/bin/cantabox-gui service --owner-uid 1000\n",
+            "Restart=always",
+            "WantedBy=multi-user.target",
+        ] {
+            assert!(u.contains(want), "缺 {want}\n{u}");
+        }
+        // 不要意外加上会让内核留下来的设置：服务停了内核必须跟着停
+        assert!(!u.contains("KillMode"), "{u}");
+        // 单元里每个键都是 `Key=value` 或段头，没有多余的空白前缀（systemd 对缩进宽容，但这里没有理由出现）
+        for l in u.lines().filter(|l| !l.is_empty()) {
+            assert!(l.starts_with('[') || l.contains('='), "{l}");
+        }
+    }
+
+    #[test]
+    fn install_script_quotes_and_orders_steps() {
+        let s = install_script(&args());
+        // 带空格和单引号的路径必须被整体引起来
+        assert!(s.contains("'/tmp/a b'\\''c/cantabox-gui'"), "{s}");
+        assert!(s.contains("'/tmp/s'\\''y/sing-box'"), "{s}");
+        assert!(
+            s.contains("'/home/u v/.local/share/cantabox-gui/mihomo'"),
+            "{s}"
+        );
+        // libcronet 从 sing-box 所在目录找
+        assert!(s.contains("'/tmp/s'\\''y/libcronet'*"), "{s}");
+        for exclude in ["'candidate.yaml'", "'good.yaml'", "'*.log'", "'cache.db'"] {
+            assert!(
+                s.contains(&format!("! -name {exclude}")),
+                "缺排除 {exclude}\n{s}"
+            );
+        }
+        // 只复制普通文件，不跟符号链接
+        assert!(s.contains("find . -type f"), "{s}");
+        // 三个可执行文件落到 bin/，内核叫 sing-box 不是 singbox
+        for dst in ["bin/cantabox-gui'", "bin/mihomo'", "bin/sing-box'"] {
+            assert!(s.contains(dst), "缺 {dst}\n{s}");
+        }
+        // 顺序：先停旧服务，再装文件，再写单元，最后启用并重启
+        let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("缺 {needle}\n{s}"));
+        assert!(pos("systemctl stop") < pos("install -m 755"));
+        assert!(pos("install -m 755") < pos("tar -cf"));
+        assert!(pos("tar -cf") < pos("chown -R root:root"));
+        assert!(pos("chown -R root:root") < pos("printf %s"));
+        assert!(pos("printf %s") < pos("systemctl daemon-reload"));
+        assert!(pos("systemctl daemon-reload") < pos("systemctl enable"));
+        assert!(pos("systemctl enable") < pos("systemctl restart"));
+        assert!(s.starts_with("set -e\n"));
+        // 单元内容整体被引起来（里面有换行与等号）
+        assert!(s.contains("printf %s '[Unit]\n"), "{s}");
+    }
+
+    /// 生成的脚本整体能被 sh 解析（-n 只解析不执行）；路径里有引号时最容易破
+    #[cfg(unix)]
+    #[test]
+    fn scripts_parse_as_sh() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("install.sh", install_script(&args())),
+            ("uninstall.sh", uninstall_script()),
+        ] {
+            let f = dir.path().join(name);
+            std::fs::write(&f, body).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&f)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// 以 root 跑 `rm -rf`：整段钉死，任何改动都要在这里显式改
+    #[test]
+    fn uninstall_script_is_pinned() {
+        assert_eq!(
+            uninstall_script(),
+            "systemctl disable --now cantabox-gui.service 2>/dev/null || true\n\
+             rm -f '/etc/systemd/system/cantabox-gui.service' '/run/cantabox-gui.sock'\n\
+             systemctl daemon-reload\n\
+             systemctl reset-failed cantabox-gui.service 2>/dev/null || true\n\
+             rm -rf '/opt/cantabox'\n"
+        );
+    }
+
+    #[test]
+    fn pkexec_error_cases() {
+        assert_eq!(pkexec_error(Some(126), ""), "用户取消了授权");
+        // 取消的判断只看退出码：stderr 里碰巧有别的字不算
+        assert_eq!(
+            pkexec_error(Some(126), "Error: not authorized\n"),
+            "用户取消了授权"
+        );
+        assert!(pkexec_error(Some(127), "").contains("polkit"));
+        let e = pkexec_error(
+            Some(127),
+            "\nError executing command as another user: Not authorized\n",
+        );
+        assert!(e.contains("polkit") && e.contains("Not authorized"), "{e}");
+        // 脚本自己的失败：取 stderr 第一行非空行
+        assert_eq!(
+            pkexec_error(
+                Some(1),
+                "\n  install: cannot stat '/x': No such file or directory\nmore\n"
+            ),
+            "install: cannot stat '/x': No such file or directory"
+        );
+        assert_eq!(pkexec_error(Some(2), ""), "pkexec 失败（退出码 2）");
+        assert_eq!(pkexec_error(None, ""), "pkexec 被信号终止");
+    }
+
+    /// 真的把安装脚本跑一遍（普通用户、目录指到临时位置）：`systemctl`、`chown` 换成记录调用的桩，
+    /// `install` 去掉 `-o root -g root`（非 root 做不到）再交给真的 install。
+    /// 验证 `set -e` 下的整条流程：建目录与权限、复制三个程序与 libcronet、复制地理数据（排除清单）、
+    /// 写单元、systemctl 调用顺序；再跑一遍确认重装（升级）同样成功
+    #[cfg(unix)]
+    #[test]
+    fn install_script_runs_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        let (stubs, log) = (p.join("stubs"), p.join("calls.log"));
+        std::fs::create_dir_all(&stubs).unwrap();
+        let stub = |name: &str, body: &str| {
+            let f = stubs.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let record = format!(
+            "echo \"$(basename \"$0\") $*\" >> {}",
+            sh_quote(&log.to_string_lossy())
+        );
+        stub("systemctl", &record);
+        stub("chown", &record);
+        stub(
+            "install",
+            "n=$#; i=0\nwhile [ $i -lt $n ]; do a=$1; shift; i=$((i+1)); case \"$a\" in -o|-g) shift; i=$((i+1));; *) set -- \"$@\" \"$a\";; esac; done\nexec /usr/bin/install \"$@\"",
+        );
+
+        let (kdir, home) = (p.join("kernels"), p.join("home/mihomo"));
+        std::fs::create_dir_all(&kdir).unwrap();
+        std::fs::create_dir_all(home.join("sub")).unwrap();
+        for (f, body) in [
+            ("cantabox-gui", "app"),
+            ("kernels/mihomo", "m"),
+            ("kernels/sing-box", "s"),
+            ("kernels/libcronet.so", "c1"),
+            ("kernels/libcronet.so.2", "c2"),
+            ("kernels/unrelated.so", "u"),
+            ("home/mihomo/GeoIP.dat", "g"),
+            ("home/mihomo/sub/rules.yaml", "r"),
+            ("home/mihomo/good.yaml", "secret"),
+            ("home/mihomo/kernel.log", "log"),
+        ] {
+            std::fs::write(p.join(f), body).unwrap();
+        }
+        let a = InstallArgs {
+            exe: p.join("cantabox-gui"),
+            mihomo: kdir.join("mihomo"),
+            singbox: kdir.join("sing-box"),
+            user_mihomo_home: home,
+            owner: "1000".into(),
+        };
+        let (svc, unit) = (p.join("opt/cantabox"), p.join("cantabox-gui.service"));
+        let script = install_script_in(&a, &svc.to_string_lossy(), &unit.to_string_lossy());
+        let run = || {
+            let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", path)
+                .output()
+                .unwrap()
+        };
+        for round in 1..=2 {
+            let out = run();
+            assert!(
+                out.status.success(),
+                "第 {round} 次：{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for f in [
+                "cantabox-gui",
+                "mihomo",
+                "sing-box",
+                "libcronet.so",
+                "libcronet.so.2",
+            ] {
+                let m = std::fs::metadata(svc.join("bin").join(f)).unwrap();
+                assert_eq!(m.permissions().mode() & 0o777, 0o755, "{f}");
+            }
+            assert!(!svc.join("bin/unrelated.so").exists(), "只带 libcronet*");
+            assert_eq!(
+                std::fs::read_to_string(svc.join("mihomo/GeoIP.dat")).unwrap(),
+                "g"
+            );
+            assert!(svc.join("mihomo/sub/rules.yaml").is_file());
+            for no in ["good.yaml", "kernel.log"] {
+                assert!(!svc.join("mihomo").join(no).exists(), "{no} 不该被复制");
+            }
+            for h in ["mihomo", "singbox"] {
+                let m = std::fs::metadata(svc.join(h)).unwrap();
+                assert_eq!(m.permissions().mode() & 0o777, 0o700, "{h} 家目录要 0700");
+            }
+            let u = std::fs::read_to_string(&unit).unwrap();
+            assert_eq!(u, systemd_unit("1000"));
+            assert_eq!(
+                std::fs::metadata(&unit).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+        // systemctl 调用顺序（两轮各一遍）
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let sysctl: Vec<&str> = calls
+            .lines()
+            .filter_map(|l| l.strip_prefix("systemctl "))
+            .collect();
+        let one = [
+            "stop cantabox-gui.service",
+            "daemon-reload",
+            "enable cantabox-gui.service",
+            "restart cantabox-gui.service",
+        ];
+        assert_eq!(sysctl, [one, one].concat(), "{calls}");
+    }
+
+    /// 真实 find + tar 管道在一棵临时目录树上的行为：排除清单生效、符号链接不被复制。
+    /// 用的就是写进安装脚本的那条命令；bsdtar（macOS）与 GNU tar（Linux）都支持 `--null -T -`
+    #[cfg(unix)]
+    #[test]
+    fn copy_pipeline_skips_excluded_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for f in [
+            "GeoIP.dat",
+            "sub/rules.yaml",
+            "good.yaml",
+            "candidate.yaml",
+            "a.log",
+            "cache.db",
+        ] {
+            std::fs::write(src.join(f), "x").unwrap();
+        }
+        symlink("/etc/passwd", src.join("link.dat")).unwrap();
+        let cmd = copy_user_home_cmd(
+            &sh_quote(&src.to_string_lossy()),
+            &sh_quote(&dst.to_string_lossy()),
+        );
+        let st = std::process::Command::new("/bin/sh")
+            .args(["-c", &cmd])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(dst.join("GeoIP.dat").is_file() && dst.join("sub/rules.yaml").is_file());
+        for no in [
+            "good.yaml",
+            "candidate.yaml",
+            "a.log",
+            "cache.db",
+            "link.dat",
+        ] {
+            assert!(!dst.join(no).exists(), "{no} 不该被复制");
+        }
+        // 源目录是空的（或不存在）也不让整个安装脚本失败：命令整体 `|| true`
+        let empty = d.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let cmd = copy_user_home_cmd(
+            &sh_quote(&empty.to_string_lossy()),
+            &sh_quote(&dst.to_string_lossy()),
+        );
+        let st = std::process::Command::new("/bin/sh")
+            .args(["-ec", &cmd])
+            .status()
+            .unwrap();
+        assert!(st.success(), "set -e 下空目录也要过");
+    }
+}

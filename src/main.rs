@@ -5,7 +5,7 @@ mod engine;
 mod harden;
 mod ipc;
 mod kernel;
-mod macos;
+mod platform;
 mod relay;
 mod service;
 mod store;
@@ -14,13 +14,23 @@ mod sysproxy;
 mod tray;
 mod ui;
 
+// 三个平台的服务安装模块在所有平台都编译（纯函数带单测，在一台机器上就能测三个平台的脚本），
+// 当前平台以外的那两个在正式构建里用不到，不为它们报 dead_code
+#[allow(dead_code)]
+mod linux;
+#[allow(dead_code)]
+mod macos;
+#[allow(dead_code)]
+mod windows;
+
 #[derive(Debug)]
 enum Mode {
     Tray,
     Ui,
-    /// root 常驻的 TUN 服务，只由 launchd 按安装时写的 plist 拉起
+    /// root/SYSTEM 常驻的 TUN 服务，只由系统的服务管理器（launchd、systemd、SCM）按安装时写的配置拉起。
+    /// `owner`：Unix 上是 uid（`--owner-uid`），Windows 上是 SID（`--owner-sid`）
     Service {
-        owner_uid: u32,
+        owner: String,
     },
 }
 
@@ -28,36 +38,26 @@ fn parse_mode(args: &[String]) -> Result<Mode, String> {
     match args {
         [] => Ok(Mode::Tray),
         [a] if a == "ui" => Ok(Mode::Ui),
-        [a, flag, uid] if a == "service" && flag == "--owner-uid" => uid
-            .parse()
-            .map(|owner_uid| Mode::Service { owner_uid })
-            .map_err(|_| format!("--owner-uid 需要用户 ID（数字）: {uid}")),
-        [a, ..] if a == "service" => {
-            Err("用法: service --owner-uid <uid>（由 launchd 调用）".into())
+        [a, flag, uid] if a == "service" && flag == "--owner-uid" => {
+            if platform::is_uid(uid) {
+                Ok(Mode::Service { owner: uid.clone() })
+            } else {
+                Err(format!("--owner-uid 需要用户 ID（数字）: {uid}"))
+            }
         }
+        [a, flag, sid] if a == "service" && flag == "--owner-sid" => {
+            if platform::is_sid(sid) {
+                Ok(Mode::Service { owner: sid.clone() })
+            } else {
+                Err(format!("--owner-sid 需要形如 S-1-5-… 的用户标识: {sid}"))
+            }
+        }
+        [a, ..] if a == "service" => Err(
+            "用法: service --owner-uid <uid>（macOS、Linux）或 --owner-sid <sid>（Windows），由系统服务管理器调用"
+                .into(),
+        ),
         _ => Err(format!("未知参数: {}", args.join(" "))),
     }
-}
-
-/// 以 root 起 TUN 服务并永久阻塞。
-/// 没有 libc 依赖，借 `id -u` 取有效用户；只是防手滑的栏杆，真正的信任边界是套接字权限与 euid 核对
-fn run_service(owner_uid: u32) -> Result<(), String> {
-    let out = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .map_err(|e| format!("无法确认当前用户是否为 root: {e}"))?;
-    if String::from_utf8_lossy(&out.stdout).trim() != "0" {
-        return Err("service 必须以 root 运行（由安装的 launchd 服务启动，不要手动运行）".into());
-    }
-    let dir = std::path::PathBuf::from(macos::SERVICE_DIR);
-    service::run(service::Opts {
-        socket: macos::SERVICE_SOCKET.into(),
-        bin_dir: dir.join("bin"),
-        dir,
-        owner_uid,
-        no_tun: false,
-    })
-    .map_err(|e| e.to_string())
 }
 
 fn main() {
@@ -65,7 +65,7 @@ fn main() {
     let r = match parse_mode(&args) {
         Ok(Mode::Tray) => tray::run().map_err(|e| e.to_string()),
         Ok(Mode::Ui) => ui::run().map_err(|e| e.to_string()),
-        Ok(Mode::Service { owner_uid }) => run_service(owner_uid),
+        Ok(Mode::Service { owner }) => platform::run_service(owner),
         Err(e) => Err(e),
     };
     if let Err(e) = r {
@@ -91,12 +91,20 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(matches!(
             super::parse_mode(&s(&["service", "--owner-uid", "501"])),
-            Ok(super::Mode::Service { owner_uid: 501 })
+            Ok(super::Mode::Service { owner }) if owner == "501"
+        ));
+        assert!(matches!(
+            super::parse_mode(&s(&["service", "--owner-sid", "S-1-5-21-1-2-3-1000"])),
+            Ok(super::Mode::Service { owner }) if owner == "S-1-5-21-1-2-3-1000"
         ));
         for bad in [
             &["service", "--owner-uid"][..],
             &["service", "--owner-uid", "abc"],
             &["service", "--owner-uid", "-1"],
+            &["service", "--owner-uid", "S-1-5-18"],
+            &["service", "--owner-sid", "501"],
+            &["service", "--owner-sid", "S-1-5-18; calc"],
+            &["service", "--owner-sid"],
             &["service", "--owner-uid", "501", "x"],
             &["service", "--uid", "501"],
             &["ui", "x"],

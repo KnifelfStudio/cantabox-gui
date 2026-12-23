@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 设计文档是唯一的需求来源：`docs/superpowers/specs/2026-12-21-cantabox-gui-design.md`（标记：**[定]** 用户定的、**[提]** 提议可改、**[验]** 待验证）。动手前先读对应章节；实现与设计冲突时改文档并说明，不要悄悄偏离。阶段计划在 `docs/superpowers/plans/`，实测结论在 `docs/superpowers/phase1/report.md`（里面有会推翻设计的实测，如 `udp: false` 会泄漏真实 IP）。
 
-当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。2b-B（sing-box 订阅类型，sing-box 当主内核）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-b.md`。3a（TUN 服务，macOS：LaunchDaemon 常驻、托盘经 Unix 套接字让它启动内核）已在 macOS 完成，报告见 `docs/superpowers/phase3/report-3a.md`（含真机验证、未验证项与欠账）。下一步 3b：Linux（systemd + pkexec）与 Windows（SCM + 命名管道 ACL + UAC）。后续阶段见设计文档 §12。
+当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。2b-B（sing-box 订阅类型，sing-box 当主内核）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-b.md`。3a（TUN 服务，macOS：LaunchDaemon 常驻、托盘经 Unix 套接字让它启动内核）已在 macOS 完成，报告见 `docs/superpowers/phase3/report-3a.md`（含真机验证、未验证项与欠账）。3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC）已写完，报告见 `docs/superpowers/phase3/report-3b.md`：**开发机只有 macOS，Linux/Windows 的服务代码只通过了三平台编译、脚本生成逻辑的单测与 Linux 安装脚本的带桩运行，没有在真机上跑过**，未验证清单在报告里；改这些代码时别把“能编译”当成“能用”。下一步：第四阶段（主要界面），以及有机器时先补 3b 的真机验证。后续阶段见设计文档 §12。
 
 ## 命令
 
@@ -18,6 +18,7 @@ cargo run -- ui                       # 直接起窗口进程；无参数 = 托�
 cargo test                            # 全部单测（tray 测试会起 /bin/sleep 和 kill，仅 Unix）
 cargo test tray::tests::lock_is_exclusive_and_released_on_drop   # 单个测试
 cargo clippy --all-targets && cargo fmt
+scripts/check-cross.sh                # 对 Linux、Windows 目标做 cargo check（含测试代码），改了平台相关代码必跑；CROSS_CMD=clippy 换成 clippy
 
 scripts/measure-run-macos.sh [winit-femtovg|winit-software]      # 托盘/开窗/关窗三个内存点，需终端有辅助功能权限
 CANTABOX_MIHOMO=/path/to/mihomo cargo run   # 内核位置：该环境变量 → 可执行文件同目录 → <数据目录>/bin；开发时可指向 spikes/relay/bin/mihomo
@@ -34,8 +35,9 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 |---|---|---|
 | 无 | 托盘 | 常驻、单实例（`tray.lock` 文件锁，进程被杀自动释放，不能改成“文件存在”判断）；以后承载设置、订阅处理流程、内核看护 |
 | `ui` | 窗口 | 由托盘 `WindowHandle` 拉起，关窗 = 事件循环退出 = 进程退出，内存才会还给系统 |
-| `service --owner-uid <uid>` | root/SYSTEM | TUN 用，只负责启动/重载/停止内核；macOS 由 LaunchDaemon 拉起，非 root 直接退出，不要手动运行。Linux/Windows 是 3b |
+| `service --owner-uid <uid>`（macOS、Linux）/ `--owner-sid <sid>`（Windows） | root/SYSTEM | TUN 用，只负责启动/重载/停止内核；由 LaunchDaemon / systemd / SCM 拉起，非 root 直接退出，不要手动运行 |
 
+- 平台专有代码：`platform.rs` 是门面（调用处只写 `platform::…`、不写 `cfg`），背后是 `macos.rs`、`linux.rs`、`windows.rs`；三者生成脚本/unit/plist/SDDL 的纯函数在所有平台都编译并带单测，只有真正调系统的几行用 `cfg`。TUN 服务的安装者在 `service::Opts.owner` 里是字符串（Unix 的 uid / Windows 的 SID）；Unix 上校验靠套接字权限 + `SO_PEERCRED`/`LOCAL_PEERCRED`，Windows 上靠管道 DACL。
 - 模块分工（2a）：`store`（数据目录、设置、订阅文件、`run.json`）、`subscription`（拉取与内容判断）、`config`（订阅 + 设置 → mihomo 配置，纯函数）、`kernel`（进程、自检、Clash API）、`engine`（托盘进程的核心，所有改配置的操作走 `Engine::try_apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为可用配置；mihomo 订阅走热重载，sing-box 订阅只能停旧起新）、`ipc`（窗口 → 托盘套接字，每条请求带令牌）、`sysproxy`。托盘崩溃后内核留着，重启时凭 `run.json` 里的随机密钥接管。
 - 窗口与托盘**不能合并成一个进程里开关窗**：这是内存目标的前提。窗口崩溃不得影响代理。第二阶段起窗口经本地套接字向托盘发命令，流量/连接/日志直接读内核 Clash API；切换节点必须经托盘（mihomo 缓存按策略组名区分，多订阅会互相覆盖）。
 - `src/main.rs` 只做参数分发；`slint::include_modules!()` 把 `ui/app.slint`（由 `build.rs` 编译，再 re-export `window.slint`、`tray.slint`）生成的 `MainWindow`、`TrayApp` 暴露在 crate 根，其他模块用 `crate::MainWindow` 引用。

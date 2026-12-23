@@ -20,6 +20,8 @@ pub(crate) const STRIPPED: &[&str] = &[
     "external-ui-url",
     "external-ui-name",
     "external-controller-unix",
+    // Windows 的命名管道控制接口：不受 `external-controller` 约束（3b 设计 §3）
+    "external-controller-pipe",
     "external-controller-tls",
     "external-controller-cors",
     "secret",
@@ -34,6 +36,9 @@ pub(crate) const STRIPPED: &[&str] = &[
     "ss-config",
     "vmess-config",
     "tuic-server",
+    // Linux：root 下 mihomo 会自己装 iptables 规则去接 redir/tproxy 端口——端口已被我们删掉，
+    // 规则却还在，等于把流量黑洞化（3b 设计 §3）
+    "iptables",
     // 超集标记在交给 mihomo 前要去掉（设计 §5）
     "cantabox",
 ];

@@ -69,8 +69,9 @@ pub struct Opts {
     pub dir: PathBuf,
     /// 只运行这里的内核
     pub bin_dir: PathBuf,
-    /// 安装者：套接字交给它，也只回应它的连接
-    pub owner_uid: u32,
+    /// 安装者：Unix 上是 uid（十进制），Windows 上是 SID。套接字交给它、也只回应它的连接；
+    /// Windows 的管道 ACL 只放行它与 SYSTEM。调用方已校验过形状（`platform::valid_owner`），这里 Unix 再按数字解析一遍，解析不了就拒绝启动
+    pub owner: String,
     /// 测试用：普通用户建不了 utun，`harden` 之后、自检之前去掉 tun。生产恒为 false
     pub no_tun: bool,
 }
@@ -269,26 +270,35 @@ impl Server {
     }
 }
 
-/// 对端必须是安装者（设计 §4.1）；拿不到凭据也当作不是
+/// 对端必须是安装者（设计 §4.1）；拿不到凭据、`owner` 不是数字都当作不是。
+/// 注意不能写成 `a == b` 两个 `Option` 相比：双方都是 `None` 时会放行
 #[cfg(unix)]
-fn peer_ok(conn: &Stream, owner: u32) -> bool {
-    conn.peer_creds().ok().and_then(|c| c.euid()) == Some(owner)
+fn owner_matches(peer_euid: Option<u32>, owner: &str) -> bool {
+    matches!((peer_euid, owner.parse::<u32>()), (Some(p), Ok(o)) if p == o)
 }
 
-// ponytail: Windows 的服务在 3b 做（命名管道 ACL + 对端 SID），在那之前一律不回应
-#[cfg(not(unix))]
-fn peer_ok(_: &Stream, _: u32) -> bool {
-    false
+#[cfg(unix)]
+fn peer_ok(conn: &Stream, owner: &str) -> bool {
+    owner_matches(conn.peer_creds().ok().and_then(|c| c.euid()), owner)
+}
+
+/// Windows：校验在管道的 DACL 上（只有 SYSTEM 与安装者打得开，见 `windows::pipe_security`），
+/// 连得上就已经是安装者；管道默认拒绝远程客户端
+#[cfg(windows)]
+fn peer_ok(_: &Stream, _: &str) -> bool {
+    true
 }
 
 fn serve_conn(s: &Server, conn: Stream) -> io::Result<()> {
-    if !peer_ok(&conn, s.o.owner_uid) {
+    if !peer_ok(&conn, &s.o.owner) {
         return Ok(()); // 不回应，直接断开
     }
     // 连上却不发的连接 30 秒后断开，别一直占着线程。
     // ponytail: 每次读到一点就重新计时，一个字节一个字节慢慢发的同用户程序仍能占住线程；
-    // 读请求不拿锁，挡不住别的请求，只是多一个线程
-    conn.set_recv_timeout(Some(Duration::from_secs(30)))?;
+    // 读请求不拿锁，挡不住别的请求，只是多一个线程。
+    // Windows 的命名管道不支持超时（interprocess 返回 Unsupported），不能因此拒绝服务：那边空闲连接不会被断开，
+    // 能连上的只有 SYSTEM 与安装者
+    let _ = conn.set_recv_timeout(Some(Duration::from_secs(30)));
     // 先读完整行再拿锁，慢吞吞的客户端挡不住别人；超过上限不再往下读
     let mut line = Vec::new();
     BufReader::new(&conn)
@@ -324,20 +334,52 @@ fn secure_socket(path: &Path, owner: u32) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+/// `serve` 的把手：只有 Windows 的 SCM 在收到“停止”时用它先让内核退出（Unix 上服务被 launchd/systemd 终止，
+/// 内核随进程组/控制组一起清掉）
+pub struct Handle(Arc<Server>);
+
+impl Handle {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn stop_kernel(&self) {
+        let old = self
+            .0
+            .kernel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut k) = old {
+            k.stop();
+        }
+    }
+}
+
 /// 监听后在后台线程处理连接，立即返回
-pub fn serve(o: Opts) -> io::Result<()> {
-    let listener = ListenerOptions::new()
+pub fn serve(o: Opts) -> io::Result<Handle> {
+    #[cfg(unix)]
+    let owner_uid: u32 = o
+        .owner
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "owner 必须是数字 uid"))?;
+    let opts = ListenerOptions::new()
         .name(o.socket.as_path().to_fs_name::<GenericFilePath>()?)
         // 服务崩溃或重装留下的套接字文件：interprocess 遇到 EADDRINUSE 就删掉路径重建，不看还有没有活的监听者
-        // （活的会被悄悄顶掉）。无害：launchd 一个标签只跑一个实例，/var/run 下也只有 root 能建
-        .try_overwrite(true)
-        .create_sync()?;
+        // （活的会被悄悄顶掉）。无害：launchd/systemd 一个服务只跑一个实例，/var/run、/run 下也只有 root 能建。
+        // 命名管道没有这回事（Windows 上被忽略）
+        .try_overwrite(true);
+    // Windows：只有 SYSTEM 与安装者能打开管道，别人在 CreateFile 就被系统拒绝
+    #[cfg(windows)]
+    let opts = interprocess::os::windows::local_socket::ListenerOptionsExt::security_descriptor(
+        opts,
+        crate::windows::pipe_security(&o.owner)?,
+    );
+    let listener = opts.create_sync()?;
     #[cfg(unix)]
-    secure_socket(&o.socket, o.owner_uid)?;
+    secure_socket(&o.socket, owner_uid)?;
     let s = Arc::new(Server {
         o,
         kernel: Mutex::new(None),
     });
+    let handle = Handle(s.clone());
     std::thread::Builder::new().spawn(move || {
         for conn in listener.incoming() {
             match conn {
@@ -355,12 +397,13 @@ pub fn serve(o: Opts) -> io::Result<()> {
             }
         }
     })?;
-    Ok(())
+    Ok(handle)
 }
 
-/// `service` 子命令：起服务后永久阻塞。服务退出时 launchd 会连内核一起清掉
+/// `service` 子命令（Unix）：起服务后永久阻塞。服务退出时 launchd/systemd 会连内核一起清掉
+#[cfg(unix)]
 pub fn run(o: Opts) -> io::Result<()> {
-    serve(o)?;
+    let _h = serve(o)?;
     loop {
         std::thread::park();
     }
@@ -406,13 +449,23 @@ fn state_of(hello: &Resp) -> ServiceState {
 }
 
 pub fn state(socket: &Path) -> ServiceState {
-    if !socket.exists() {
-        return ServiceState::NotInstalled;
-    }
+    // 不先看文件在不在：Windows 的命名管道没有“文件”，三个平台统一按连接错误分类
     let conn = match connect(socket) {
         Ok(c) => c,
-        // 套接字 0600 且属于别的用户
+        // 套接字 0600 / 管道 ACL 属于别的用户
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return ServiceState::OtherUser,
+        // 套接字/管道不存在。系统服务注册过却没在听（没起来、刚装失败留了残骸）算“没响应”而不是“未安装”，
+        // 托盘才会继续给出“卸载 TUN 服务”（3a 报告里“安装失败后界面清不掉”）。
+        // 只对系统那一个套接字问：测试用的临时套接字与注册与否无关
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return if socket == Path::new(crate::platform::SERVICE_SOCKET)
+                && crate::platform::registered()
+            {
+                ServiceState::Unavailable
+            } else {
+                ServiceState::NotInstalled
+            };
+        }
         // 文件在但没人监听：服务没起来或崩了
         Err(_) => return ServiceState::Unavailable,
     };
@@ -440,7 +493,7 @@ pub mod testing {
             socket,
             dir: d.path().to_path_buf(),
             bin_dir,
-            owner_uid: std::fs::metadata(d.path()).unwrap().uid(),
+            owner: std::fs::metadata(d.path()).unwrap().uid().to_string(),
             no_tun: true,
         };
         serve(o.clone()).unwrap();
@@ -764,7 +817,7 @@ mod tests {
         let (d, o) = bare();
         let other = Opts {
             socket: d.path().join("n.sock"),
-            owner_uid: o.owner_uid.wrapping_add(1),
+            owner: o.owner.parse::<u32>().unwrap().wrapping_add(1).to_string(),
             ..o.clone()
         };
         serve(other.clone()).unwrap();
@@ -772,6 +825,40 @@ mod tests {
         let e = call(&other.socket, &Req::Hello).unwrap_err();
         assert!(e.contains("断开"), "{e}");
         assert!(call(&o.socket, &Req::Hello).is_ok());
+    }
+
+    /// 拿不到对端凭据与 owner 解析不了不能“都是 None 所以相等”
+    #[test]
+    fn owner_matching_fails_closed() {
+        assert!(owner_matches(Some(501), "501"));
+        for (peer, owner) in [
+            (None, "501"),
+            (None, "abc"),
+            (None, ""),
+            (Some(501), "502"),
+            (Some(501), "abc"),
+            (Some(501), ""),
+            (Some(501), "-1"),
+            (Some(0), "S-1-5-18"),
+        ] {
+            assert!(!owner_matches(peer, owner), "{peer:?} {owner:?}");
+        }
+    }
+
+    #[test]
+    fn serve_refuses_non_numeric_owner() {
+        let (d, o) = bare();
+        for bad in ["", "abc", "-1", "S-1-5-18"] {
+            let e = serve(Opts {
+                socket: d.path().join("bad.sock"),
+                owner: bad.into(),
+                ..o.clone()
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{bad:?} 应当拒绝启动"));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(!d.path().join("bad.sock").exists(), "没有留下套接字");
     }
 
     #[test]

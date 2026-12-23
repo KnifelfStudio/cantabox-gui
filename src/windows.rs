@@ -1,0 +1,712 @@
+//! Windows 的 TUN 服务（3b 设计 §5）：SCM 服务 + 命名管道 ACL + UAC 提权安装。
+//!
+//! **没有在真机上跑过**：开发机是 macOS。脚本、SDDL、Base64 等纯函数有单测并在所有平台编译；
+//! 调系统的部分（`cfg(windows)`）只通过了 `cargo check --target x86_64-pc-windows-msvc`（`scripts/check-cross.sh`）。
+//! 每一项未验证的内容见 `docs/superpowers/phase3/report-3b.md`。
+use crate::platform::{InstallArgs, is_sid};
+#[cfg(windows)]
+use std::path::Path;
+
+/// 命名管道。点号让它不可能与托盘↔窗口之间的 `cantabox-gui-<用户名>` 重名（后者点号位置是连字符）
+pub const SERVICE_SOCKET: &str = r"\\.\pipe\cantabox-gui.service";
+pub const SERVICE_NAME: &str = "CantaBoxTun";
+
+const INSTALL_STEPS: &[&str] = &[
+    "停掉旧服务",
+    "创建目录与权限",
+    "复制程序与内核",
+    "复制地理数据",
+    "注册服务",
+    "启动服务",
+];
+const UNINSTALL_STEPS: &[&str] = &["停止并删除服务", "删除服务目录"];
+
+// ---- 纯函数：Base64、PowerShell 脚本、SDDL ----
+
+/// 标准 Base64（带填充）。PowerShell 的 `-EncodedCommand` 与脚本里的字符串都用它，
+/// 为这点用处不引依赖（新依赖要有理由，见 CLAUDE.md）
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(c.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(c.get(2).copied().unwrap_or(0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `-EncodedCommand` 要的是 UTF-16LE 再 Base64
+fn encoded_command(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    b64(&bytes)
+}
+
+/// 在 PowerShell 脚本里以字符串表达式嵌入任意文本。路径一律走 Base64 再在脚本里解码：
+/// PowerShell 把 `‘ ’ ‚ ‛` 也当单引号，单引号字符串的转义规则靠不住，Base64 里没有这类字符
+fn ps_str(s: &str) -> String {
+    format!("(Dec '{}')", b64(s.as_bytes()))
+}
+
+/// 脚本公共头：`Dec` 解码嵌入的字符串，`Ck` 在原生命令（icacls、sc、robocopy 之外的）失败时抛错，
+/// `$s` 记当前步骤，失败时把 `100 + $s` 作为退出码传回（提权的 PowerShell 的 stderr 托盘读不到）
+const PS_HEAD: &str = r"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$s = 0
+function Dec($b) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)) }
+function Ck { if ($LASTEXITCODE -ne 0) { throw ('exit code ' + $LASTEXITCODE) } }
+try {
+";
+
+/// 失败时：写一条应用程序日志方便事后查（尽力而为，不能因此改变退出码），然后以 `100 + 步骤` 退出
+const PS_TAIL: &str = r"  exit 0
+} catch {
+  try {
+    New-EventLog -LogName Application -Source CantaBox -ErrorAction SilentlyContinue
+    Write-EventLog -LogName Application -Source CantaBox -EntryType Error -EventId 1 -Message ('step ' + $s + ': ' + $_.Exception.Message)
+  } catch {}
+  exit (100 + $s)
+}
+";
+
+/// 提权运行的安装脚本（PowerShell 5.1）。重复执行 = 升级/重装。
+/// 目录全放在 `%ProgramFiles%\CantaBox`：标准用户在 Program Files 下建不了目录，
+/// 所以没有“用户预先建好同名目录、自己是属主”的路径（放 ProgramData 就有，属主随时能改回 ACL）。
+/// `mihomo\`、`singbox\` 是内核家目录，去掉继承、只留 SYSTEM 与 Administrators；`bin\` 沿用 Program Files 的默认（人人可读、仅管理员可写）。
+// ponytail: 信任前提同 macOS（3a 设计 §4.1）：复制来源都在用户可写路径上，用户点授权时那里是什么就以管理员装什么，
+// 第六阶段签名之前挡不住。应用若装在 `%ProgramFiles%\CantaBox\bin\`，`Copy-Item` 会拷到自己头上而失败，打包阶段一并处理。
+pub fn install_script(a: &InstallArgs) -> String {
+    let (exe, mihomo, singbox, home) = (
+        ps_str(&a.exe.to_string_lossy()),
+        ps_str(&a.mihomo.to_string_lossy()),
+        ps_str(&a.singbox.to_string_lossy()),
+        ps_str(&a.user_mihomo_home.to_string_lossy()),
+    );
+    let owner = ps_str(&a.owner);
+    format!(
+        r#"{PS_HEAD}  $name = '{SERVICE_NAME}'
+  $root = Join-Path $env:ProgramFiles 'CantaBox'
+  $bin = Join-Path $root 'bin'
+  $s = 1
+  if (Get-Service -Name $name -ErrorAction SilentlyContinue) {{
+    sc.exe stop $name | Out-Null
+    for ($i = 0; $i -lt 40 -and (Get-Service -Name $name).Status -ne 'Stopped'; $i++) {{ Start-Sleep -Milliseconds 500 }}
+    if ((Get-Service -Name $name).Status -ne 'Stopped') {{ throw 'service did not stop' }}
+  }}
+  $s = 2
+  New-Item -ItemType Directory -Force -Path $root, $bin | Out-Null
+  foreach ($h in 'mihomo', 'singbox') {{
+    $d = Join-Path $root $h
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+    icacls.exe $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null; Ck
+  }}
+  $s = 3
+  $mihomo = {mihomo}
+  $singbox = {singbox}
+  Copy-Item -LiteralPath {exe} -Destination (Join-Path $bin 'cantabox-gui.exe') -Force
+  Copy-Item -LiteralPath $mihomo -Destination (Join-Path $bin 'mihomo.exe') -Force
+  Copy-Item -LiteralPath $singbox -Destination (Join-Path $bin 'sing-box.exe') -Force
+  foreach ($d in (Split-Path -Parent $mihomo), (Split-Path -Parent $singbox)) {{
+    Get-ChildItem -LiteralPath $d -File | Where-Object {{ $_.Name -ieq 'wintun.dll' -or $_.Name -ilike 'libcronet*.dll' }} | Copy-Item -Destination $bin -Force
+  }}
+  $s = 4
+  $u = {home}
+  if (Test-Path -LiteralPath $u -PathType Container) {{
+    robocopy.exe $u (Join-Path $root 'mihomo') /E /XJ /XF candidate.yaml good.yaml *.log cache.db /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) {{ throw ('robocopy ' + $LASTEXITCODE) }}
+  }}
+  $s = 5
+  $bp = '"' + (Join-Path $bin 'cantabox-gui.exe') + '" service --owner-sid ' + {owner}
+  if (Get-Service -Name $name -ErrorAction SilentlyContinue) {{
+    $r = Get-CimInstance -ClassName Win32_Service | Where-Object {{ $_.Name -eq $name }} | Invoke-CimMethod -MethodName Change -Arguments @{{ PathName = $bp; StartMode = 'Auto' }}
+    if ($r.ReturnValue -ne 0) {{ throw ('Change ' + $r.ReturnValue) }}
+  }} else {{
+    New-Service -Name $name -BinaryPathName $bp -DisplayName 'CantaBox TUN Service' -Description 'Starts and stops the proxy kernel for CantaBox (TUN mode).' -StartupType Automatic | Out-Null
+  }}
+  sc.exe failure $name reset= 60 actions= restart/1000/restart/1000/restart/5000 | Out-Null; Ck
+  $s = 6
+  Start-Service -Name $name
+{PS_TAIL}"#
+    )
+}
+
+/// 提权运行的卸载脚本：停并删服务、删服务目录。别的东西（用户数据）不碰
+pub fn uninstall_script() -> String {
+    format!(
+        r#"{PS_HEAD}  $name = '{SERVICE_NAME}'
+  $root = Join-Path $env:ProgramFiles 'CantaBox'
+  $s = 1
+  if (Get-Service -Name $name -ErrorAction SilentlyContinue) {{
+    sc.exe stop $name | Out-Null
+    for ($i = 0; $i -lt 40 -and (Get-Service -Name $name).Status -ne 'Stopped'; $i++) {{ Start-Sleep -Milliseconds 500 }}
+    if ((Get-Service -Name $name).Status -ne 'Stopped') {{ throw 'service did not stop' }}
+    sc.exe delete $name | Out-Null; Ck
+  }}
+  $s = 2
+  for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $root); $i++) {{
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $root) {{ Start-Sleep -Milliseconds 500 }}
+  }}
+  if (Test-Path -LiteralPath $root) {{ throw 'cannot remove service directory' }}
+{PS_TAIL}"#
+    )
+}
+
+/// 托盘（非提权）运行的外壳脚本：用 UAC 起一个提权的 PowerShell 跑 `script`，把它的退出码原样带回。
+/// 脚本以 `-EncodedCommand` 内联交给提权进程，不落临时文件：落盘的话，授权到执行之间同用户进程可以替换它（3a 设计 §4.1）。
+/// UAC 被取消时 `Start-Process` 抛 Win32 错误 1223（`ERROR_CANCELLED`），原样作为退出码；别的启动失败退出 2
+pub fn launcher_script(script: &str) -> String {
+    format!(
+        r"try {{
+  $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '{}'
+  exit $p.ExitCode
+}} catch {{
+  $e = $_.Exception
+  while ($e.InnerException) {{ $e = $e.InnerException }}
+  if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) {{ exit 1223 }}
+  exit 2
+}}",
+        encoded_command(script)
+    )
+}
+
+/// 提权脚本的退出码 → 给托盘看的文字（`steps` 是脚本里 `$s` 各值对应的步骤名，从 1 数起）
+pub fn exit_error(code: i32, steps: &[&str], what: &str) -> String {
+    let hint = "（详情见事件查看器 → Windows 日志 → 应用程序，来源 CantaBox）";
+    match code {
+        1223 => "用户取消了授权".into(),
+        2 => "无法启动提权的 PowerShell".into(),
+        1 => "PowerShell 无法解析脚本（版本不兼容？）".into(),
+        c if (101..=109).contains(&c) => match steps.get((c - 101) as usize) {
+            Some(step) => format!("{what}失败：{step}{hint}"),
+            None => format!("{what}失败（步骤 {}）{hint}", c - 100),
+        },
+        0 => "（成功）".into(),
+        c => format!("{what}失败（退出码 {c}）"),
+    }
+}
+
+/// 管道的 DACL：只有 SYSTEM（服务自己）与安装者能打开，别的用户在 `CreateFile` 就被系统拒绝（设计 §8）。
+/// `P` = 不继承。不含 Administrators：管理员本来也能读内核，但没有理由让他们的进程直接指挥我们的服务
+pub fn pipe_sddl(sid: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+}
+
+/// `whoami /user /fo csv /nh` 的输出 `"DOMAIN\user","S-1-5-21-…"` → SID
+pub fn parse_whoami_sid(out: &str) -> Option<String> {
+    let last = out.trim().rsplit(',').next()?;
+    let sid = last.trim().trim_matches('"');
+    is_sid(sid).then(|| sid.to_string())
+}
+
+// ---- 调系统的部分 ----
+
+pub fn install(a: &InstallArgs) -> Result<(), String> {
+    run_privileged(&install_script(a), INSTALL_STEPS, "安装")
+}
+
+pub fn uninstall() -> Result<(), String> {
+    run_privileged(&uninstall_script(), UNINSTALL_STEPS, "卸载")
+}
+
+#[cfg(windows)]
+fn system32(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    Path::new(&root).join("System32").join(exe)
+}
+
+#[cfg(windows)]
+fn quiet(c: &mut std::process::Command) -> &mut std::process::Command {
+    std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+/// 弹 UAC 并以管理员执行脚本；会阻塞到用户操作完，调用方放线程里
+#[cfg(windows)]
+fn run_privileged(script: &str, steps: &[&str], what: &str) -> Result<(), String> {
+    let launcher = launcher_script(script);
+    let out = quiet(&mut std::process::Command::new(system32(
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    )))
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+    ])
+    .arg(&launcher)
+    .output()
+    .map_err(|e| format!("无法运行 PowerShell：{e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(c) => Err(exit_error(c, steps, what)),
+        None => Err("PowerShell 异常退出".into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn run_privileged(_script: &str, _steps: &[&str], _what: &str) -> Result<(), String> {
+    Err("Windows 的 TUN 服务只能在 Windows 上安装".into())
+}
+
+/// 安装者 SID：托盘用户的，不是提权后的账户的（标准用户在 UAC 里输入管理员密码时二者不同）。
+/// 用 `whoami` 取，不引依赖
+#[cfg(windows)]
+pub fn current_owner(_data_dir: &Path) -> Result<String, String> {
+    let out = quiet(&mut std::process::Command::new(system32("whoami.exe")))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|e| format!("无法运行 whoami：{e}"))?;
+    parse_whoami_sid(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| "无法确定当前用户的 SID".to_string())
+}
+
+/// 服务目录在就算注册过（`platform::registered`）。不去问 SCM：状态刷新很频繁，而没装服务正是多数人的常态，
+/// 每次起一个 `sc.exe` 不值得。安装脚本先建目录再注册服务、卸载先删服务再删目录，所以目录是够用的痕迹：
+/// 装到一半失败、卸载没删干净时目录都还在，托盘因此仍给出“卸载 TUN 服务”
+#[cfg(windows)]
+pub fn registered() -> bool {
+    service_dir().exists()
+}
+
+#[cfg(not(windows))]
+pub fn registered() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn service_dir() -> std::path::PathBuf {
+    let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    Path::new(&pf).join("CantaBox")
+}
+
+/// 给 `service::serve` 用的管道安全描述符（见 `pipe_sddl`）
+#[cfg(windows)]
+pub fn pipe_security(
+    owner: &str,
+) -> std::io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    if !is_sid(owner) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "owner 必须是 SID",
+        ));
+    }
+    let sddl = widestring::U16CString::from_str(pipe_sddl(owner)).map_err(std::io::Error::other)?;
+    interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
+}
+
+/// 把内核放进 Job Object（`KILL_ON_JOB_CLOSE`）：Windows 不会在父进程死后清子进程，
+/// 服务被杀或崩溃时 root 的 TUN 内核会一直留着；放进 Job 后，服务进程的句柄一关系统就终止内核。
+/// 绑不上就报错、不让内核留着：宁可 TUN 起不来，也不要一个没人管的 SYSTEM 内核
+#[cfg(windows)]
+pub fn bind_to_service(child: &std::process::Child) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    // 整个服务进程共用一个 Job；句柄故意不关，随进程结束
+    static JOB: OnceLock<Result<usize, String>> = OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if h.is_null() {
+            return Err(format!(
+                "CreateJobObject 失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            return Err(format!(
+                "SetInformationJobObject 失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(h as usize)
+    });
+    let job = job.clone()?;
+    let ok = unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) };
+    if ok == 0 {
+        return Err(format!(
+            "AssignProcessToJobObject 失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// `service` 子命令：向 SCM 报到并阻塞到服务停止
+#[cfg(windows)]
+pub fn run_service(owner: String) -> Result<(), String> {
+    if !is_sid(&owner) {
+        return Err(format!("安装者标识不合法：{owner}"));
+    }
+    let dir = service_dir();
+    let opts = crate::service::Opts {
+        socket: SERVICE_SOCKET.into(),
+        bin_dir: dir.join("bin"),
+        dir,
+        owner,
+        no_tun: false,
+    };
+    scm::start(opts)
+}
+
+#[cfg(windows)]
+mod scm {
+    use crate::service::{self, Opts};
+    use std::ffi::OsString;
+    use std::sync::{OnceLock, mpsc};
+    use std::time::Duration;
+    use windows_service::define_windows_service;
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    };
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+
+    static OPTS: OnceLock<Opts> = OnceLock::new();
+
+    define_windows_service!(ffi_service_main, service_main);
+
+    /// 向 SCM 报到并阻塞到服务停止（宏生成的入口函数是私有的，所以派发要在这个模块里调）
+    pub fn start(opts: Opts) -> Result<(), String> {
+        OPTS.set(opts)
+            .map_err(|_| "service 只能启动一次".to_string())?;
+        windows_service::service_dispatcher::start(super::SERVICE_NAME, ffi_service_main).map_err(
+            |e| match &e {
+                // ERROR_FAILED_SERVICE_CONTROLLER_CONNECT：不是服务管理器拉起的
+                windows_service::Error::Winapi(io) if io.raw_os_error() == Some(1063) => {
+                    "service 必须由 Windows 服务管理器启动（不要在命令行里手动运行）".to_string()
+                }
+                _ => format!("无法连接服务管理器：{e}"),
+            },
+        )
+    }
+
+    /// SCM 在后台线程里调它。没有 stdout/stderr，出错写到服务目录里的 service.log
+    fn service_main(_args: Vec<OsString>) {
+        if let Err(e) = run()
+            && let Some(o) = OPTS.get()
+        {
+            let _ = std::fs::write(o.dir.join("service.log"), e);
+        }
+    }
+
+    fn run() -> Result<(), String> {
+        let opts = OPTS.get().ok_or("缺少启动参数")?.clone();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let handle = service_control_handler::register(super::SERVICE_NAME, move |ev| match ev {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let _ = stop_tx.send(());
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        })
+        .map_err(|e| format!("无法注册服务控制处理器：{e}"))?;
+        let report = |state, accept, code, checkpoint| {
+            let _ = handle.set_service_status(ServiceStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: state,
+                controls_accepted: accept,
+                exit_code: code,
+                checkpoint,
+                wait_hint: Duration::from_secs(10),
+                process_id: None,
+            });
+        };
+        let none = ServiceControlAccept::empty();
+        report(
+            ServiceState::StartPending,
+            none,
+            ServiceExitCode::Win32(0),
+            1,
+        );
+        let served = match service::serve(opts) {
+            Ok(s) => s,
+            Err(e) => {
+                report(
+                    ServiceState::Stopped,
+                    none,
+                    ServiceExitCode::ServiceSpecific(1),
+                    0,
+                );
+                return Err(format!("无法监听管道：{e}"));
+            }
+        };
+        report(
+            ServiceState::Running,
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            ServiceExitCode::Win32(0),
+            0,
+        );
+        let _ = stop_rx.recv();
+        report(
+            ServiceState::StopPending,
+            none,
+            ServiceExitCode::Win32(0),
+            1,
+        );
+        served.stop_kernel();
+        report(ServiceState::Stopped, none, ServiceExitCode::Win32(0), 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args() -> InstallArgs {
+        InstallArgs {
+            exe: r"C:\Users\张 三\it's ‘fancy’\cantabox-gui.exe".into(),
+            mihomo: r"C:\k\mihomo.exe".into(),
+            singbox: r"C:\k\sing-box.exe".into(),
+            user_mihomo_home: r"C:\Users\张 三\AppData\Roaming\cantabox-gui\mihomo".into(),
+            owner: "S-1-5-21-1004336348-1177238915-682003330-1000".into(),
+        }
+    }
+
+    /// RFC 4648 的标准向量，加各种余数长度
+    #[test]
+    fn b64_vectors() {
+        for (i, o) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(b64(i.as_bytes()), o, "{i}");
+        }
+        // 非 ASCII 走 UTF-8 字节；全部 256 个字节值都出得来
+        assert_eq!(b64("张".as_bytes()), "5byg");
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(b64(&all).len(), 344);
+    }
+
+    /// `-EncodedCommand` 是 UTF-16LE：`"a"` → 61 00 → `YQA=`；`"é"`（U+00E9）→ E9 00 → `6QA=`
+    #[test]
+    fn encoded_command_is_utf16le() {
+        assert_eq!(encoded_command("a"), "YQA=");
+        assert_eq!(encoded_command("é"), "6QA=");
+        // 增补平面字符是代理对：U+1F600 → D83D DE00 → 3D D8 00 DE
+        assert_eq!(encoded_command("😀"), "PdgA3g==");
+    }
+
+    #[test]
+    fn ps_str_hides_every_quote() {
+        let s = ps_str(r#"C:\a'b‘c’d"e$f`g"#);
+        assert!(s.starts_with("(Dec '") && s.ends_with("')"), "{s}");
+        // 里面只剩 Base64 的字符集：没有任何引号、`$`、反引号
+        let inner = &s[6..s.len() - 2];
+        assert!(
+            inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
+            "{inner}"
+        );
+    }
+
+    #[test]
+    fn install_script_shape() {
+        let s = install_script(&args());
+        // 路径与 SID 一律不以明文出现（含引号与花引号的路径靠 Base64 免疫）
+        for plain in ["张 三", "it's", "fancy", "S-1-5-21-1004336348", r"C:\k"] {
+            assert!(!s.contains(plain), "{plain} 不该以明文出现\n{s}");
+        }
+        assert!(s.contains(&ps_str(r"C:\k\mihomo.exe")));
+        assert!(s.contains(&ps_str("S-1-5-21-1004336348-1177238915-682003330-1000")));
+        // 步骤标记递增，且顺序正确
+        let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("缺 {needle}\n{s}"));
+        for w in 1..=6 {
+            assert!(s.contains(&format!("$s = {w}\n")), "缺步骤 {w}");
+        }
+        assert!(pos("$s = 1") < pos("sc.exe stop"));
+        assert!(pos("sc.exe stop") < pos("$s = 2"));
+        assert!(pos("icacls.exe") < pos("$s = 3"));
+        assert!(pos("Copy-Item") < pos("$s = 4"));
+        assert!(pos("robocopy.exe") < pos("$s = 5"));
+        assert!(pos("New-Service") < pos("sc.exe failure"));
+        assert!(pos("sc.exe failure") < pos("$s = 6"));
+        assert!(pos("$s = 6") < pos("Start-Service"));
+        // 数据目录排除清单、wintun/cronet、失败重启策略、家目录收紧、安装者写进 binPath
+        for want in [
+            "/XF candidate.yaml good.yaml *.log cache.db",
+            "wintun.dll",
+            "libcronet*.dll",
+            "restart/1000/restart/1000/restart/5000",
+            "/inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'",
+            "service --owner-sid ",
+            // 两个 API 的“自动启动”写法不同：New-Service 要 Automatic，Win32_Service.Change 要 Auto
+            "-StartupType Automatic",
+            "StartMode = 'Auto' }",
+            "exit (100 + $s)",
+        ] {
+            assert!(s.contains(want), "缺 {want}\n{s}");
+        }
+        // 收紧权限的是内核家目录，不是 bin（bin 要让用户能读，TUN 服务的程序不是秘密）
+        assert!(s.contains("foreach ($h in 'mihomo', 'singbox')"));
+        // `sc` 在 PowerShell 里是 Set-Content 的别名：必须写成 sc.exe
+        for l in s.lines() {
+            let t = l.trim_start();
+            assert!(!t.starts_with("sc "), "裸 sc：{l}");
+        }
+        // 没有任何一处把明文双引号拼进外层字符串（binPath 的引号在脚本里由单引号字符串提供）
+        assert!(s.contains(r#"$bp = '"' + "#));
+    }
+
+    #[test]
+    fn uninstall_script_shape() {
+        let s = uninstall_script();
+        let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("缺 {needle}\n{s}"));
+        assert!(pos("sc.exe stop") < pos("sc.exe delete"));
+        assert!(pos("sc.exe delete") < pos("$s = 2"));
+        assert!(pos("$s = 2") < pos("Remove-Item"));
+        // 只删我们自己的目录，路径由环境变量与固定名字拼成，没有任何外部输入
+        assert!(s.contains("Join-Path $env:ProgramFiles 'CantaBox'"));
+        assert_eq!(s.matches("Remove-Item").count(), 1);
+        assert!(!s.contains("Dec '"), "卸载脚本不该嵌入任何外部字符串");
+    }
+
+    /// 脚本里的每个 `{`、`(` 都成对：format! 的双花括号写错时最先在这里露馅
+    #[test]
+    fn scripts_are_balanced() {
+        for (name, s) in [
+            ("install", install_script(&args())),
+            ("uninstall", uninstall_script()),
+            ("launcher", launcher_script("exit 0")),
+        ] {
+            for (o, c) in [('{', '}'), ('(', ')')] {
+                // Base64 与引号里的字符串里没有括号；删掉单引号字符串再数，免得 '(OI)(CI)' 之类的扰乱
+                let mut depth = 0i32;
+                let mut in_str = false;
+                for ch in s.chars() {
+                    match ch {
+                        '\'' => in_str = !in_str,
+                        x if x == o && !in_str => depth += 1,
+                        x if x == c && !in_str => depth -= 1,
+                        _ => {}
+                    }
+                    assert!(depth >= 0, "{name}: {c} 多了\n{s}");
+                }
+                assert_eq!(depth, 0, "{name}: {o}{c} 不成对\n{s}");
+                assert!(!in_str, "{name}: 单引号不成对");
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_embeds_encoded_script_without_double_quotes() {
+        let inner = "Write-Output 'hi'";
+        let l = launcher_script(inner);
+        assert!(l.contains(&format!("'{}'", encoded_command(inner))), "{l}");
+        // 外壳经 `-Command` 传，Rust 在 Windows 上会给含空格的参数加双引号：自己不能再含双引号
+        assert!(!l.contains('"'), "{l}");
+        assert!(l.contains("-Verb RunAs") && l.contains("-Wait") && l.contains("-PassThru"));
+        assert!(l.contains("1223"));
+        // 命令行上限 32767 字符：真实安装脚本套上外壳后留足余量
+        let long = launcher_script(&install_script(&args()));
+        assert!(
+            long.len() < 20_000,
+            "外壳 {} 字符，离 32767 上限太近",
+            long.len()
+        );
+    }
+
+    /// 用 PowerShell 自己的解析器检查语法（`Parser::ParseFile`，只解析不执行）。
+    /// 返回 None = 这台机器没有 pwsh 也没有 powershell（macOS、Linux 常见），调用方跳过；
+    /// Windows 上 `cargo test` 会用自带的 powershell.exe 真的检查
+    fn ps_syntax_errors(script: &str) -> Option<String> {
+        const CHECK: &str = "$e = $null; $t = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:PSCHECK_FILE, [ref]$t, [ref]$e); if ($e) { $e | ForEach-Object { $_.ToString() }; exit 1 }";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("check.ps1");
+        std::fs::write(&file, script).unwrap();
+        for exe in ["pwsh", "powershell"] {
+            let out = std::process::Command::new(exe)
+                .args(["-NoProfile", "-NonInteractive", "-Command", CHECK])
+                .env("PSCHECK_FILE", &file)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => return Some(String::new()),
+                Ok(o) => return Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+                Err(_) => continue,
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn scripts_parse_in_powershell_when_available() {
+        let inner = install_script(&args());
+        for (name, script) in [
+            ("install", inner.clone()),
+            ("uninstall", uninstall_script()),
+            ("launcher", launcher_script(&inner)),
+        ] {
+            // 纯 ASCII：脚本文本不依赖任何编码/区域设置（路径都在 Base64 里）
+            assert!(script.is_ascii(), "{name} 含非 ASCII 字符");
+            match ps_syntax_errors(&script) {
+                None => eprintln!("跳过 {name}：没有 PowerShell"),
+                Some(errs) => assert!(errs.is_empty(), "{name} 语法错误：\n{errs}"),
+            }
+        }
+    }
+
+    #[test]
+    fn exit_error_cases() {
+        assert_eq!(exit_error(1223, INSTALL_STEPS, "安装"), "用户取消了授权");
+        assert!(exit_error(2, INSTALL_STEPS, "安装").contains("提权"));
+        assert!(exit_error(101, INSTALL_STEPS, "安装").contains("停掉旧服务"));
+        assert!(exit_error(105, INSTALL_STEPS, "安装").contains("注册服务"));
+        assert!(exit_error(106, INSTALL_STEPS, "安装").contains("启动服务"));
+        assert!(exit_error(102, UNINSTALL_STEPS, "卸载").contains("删除服务目录"));
+        // 步骤表之外的不 panic
+        assert!(exit_error(109, UNINSTALL_STEPS, "卸载").contains("步骤 9"));
+        assert!(exit_error(100, INSTALL_STEPS, "安装").contains("退出码 100"));
+        assert!(exit_error(5, INSTALL_STEPS, "安装").contains("退出码 5"));
+        assert!(exit_error(101, INSTALL_STEPS, "安装").contains("CantaBox"));
+    }
+
+    #[test]
+    fn sddl_and_sid_parsing() {
+        assert_eq!(
+            pipe_sddl("S-1-5-21-1-2-3-1000"),
+            "D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-21-1-2-3-1000)"
+        );
+        assert_eq!(
+            parse_whoami_sid("\"DESKTOP-AB1\\knif elf\",\"S-1-5-21-1-2-3-1001\"\r\n").as_deref(),
+            Some("S-1-5-21-1-2-3-1001")
+        );
+        assert_eq!(parse_whoami_sid("").as_deref(), None);
+        assert_eq!(parse_whoami_sid("\"a\",\"not-a-sid\"").as_deref(), None);
+        assert_eq!(parse_whoami_sid("ERROR: something").as_deref(), None);
+    }
+
+    #[test]
+    fn pipe_name_cannot_collide_with_tray_ipc() {
+        // 托盘↔窗口用 `cantabox-gui-<USERNAME>`（ipc.rs）：服务名在 gui 后面是点号，任何用户名都撞不上
+        assert!(SERVICE_SOCKET.ends_with("cantabox-gui.service"));
+        assert!(!SERVICE_SOCKET.contains("cantabox-gui-"));
+    }
+}
