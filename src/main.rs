@@ -13,6 +13,7 @@ mod ipc;
 mod kernel;
 mod mask;
 mod platform;
+mod probe;
 mod relay;
 mod script;
 mod service;
