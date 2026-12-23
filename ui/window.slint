@@ -33,8 +33,14 @@ export component MainWindow inherits Window {
         Bridge.page-changed(root.page);
     }
 
-    // 自带控件（输入框、下拉框）跟着用暗色
-    init => { Palette.color-scheme = ColorScheme.dark; }
+    // 自带控件（输入框、下拉框）和系统标题栏跟着主题走
+    property <bool> light: Theme.light;
+    function apply-theme() {
+        Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark;
+        Bridge.theme-applied(root.light);
+    }
+    init => { root.apply-theme(); }
+    changed light => { root.apply-theme(); }
 
     HorizontalLayout {
         Rectangle {

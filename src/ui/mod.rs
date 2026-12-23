@@ -557,7 +557,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             move || reload(&wk, &l, None),
         );
     }
-    slint::Timer::single_shot(Duration::ZERO, crate::macos::set_dark_chrome);
+    bridge.on_theme_applied(crate::macos::set_chrome);
+    // 启动时的那次要等事件循环起来（winit 之后才认外观设置）
+    {
+        let wk = wk.clone();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(w) = wk.upgrade() {
+                crate::macos::set_chrome(w.global::<crate::Bridge>().get_theme() == "light");
+            }
+        });
+    }
     w.run()?;
     Ok(())
 }

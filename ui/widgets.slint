@@ -1,4 +1,4 @@
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit, ComboBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 /// 鼠标点击、回车/空格；焦点框只在键盘聚焦时出现（点击落在上层 TouchArea，不给 FocusScope 焦点）。
@@ -220,6 +220,54 @@ export component Segmented inherits Card {
     }
 }
 
+/// 自带控件的边框在亮色下淡得看不出哪里能输入：按设计的 input 令牌描一圈；填错时换红框。
+/// 盖在控件上面的矩形不收鼠标事件
+component Edge inherits Rectangle {
+    in property <bool> invalid;
+    border-width: root.invalid || Theme.light ? 1px : 0px;
+    border-color: root.invalid ? Theme.bad : Theme.input;
+    border-radius: 4px;
+}
+
+export component Input inherits Rectangle {
+    /// 读屏名称
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text <=> edit.text;
+    in property <bool> invalid;
+    in property <bool> enabled: true;
+    out property <bool> focused: edit.has-focus;
+    callback accepted();
+    callback edited();
+    // 和旁边的按钮同高；边框盖在输入框上，两者必须一样大
+    height: 32px;
+    forward-focus: edit;
+    HorizontalLayout {
+        edit := LineEdit {
+            // 自带的最小宽度会撑破使用处给的宽度
+            min-width: 40px;
+            accessible-label: root.label;
+            placeholder-text: root.placeholder;
+            enabled: root.enabled;
+            accepted => { root.accepted(); }
+            edited => { root.edited(); }
+        }
+    }
+    Edge { invalid: root.invalid; }
+}
+
+export component Select inherits Rectangle {
+    in property <string> label;
+    in property <[string]> model <=> box.model;
+    in-out property <string> current-value <=> box.current-value;
+    height: 32px;
+    forward-focus: box;
+    HorizontalLayout {
+        box := ComboBox { min-width: 40px; accessible-label: root.label; }
+    }
+    Edge { }
+}
+
 /// 筛选框。前面的图标让它在输入之后也看得出是做什么的；自带输入框里放不进图标，放在外面
 export component SearchBox inherits HorizontalLayout {
     in property <string> placeholder;
@@ -231,10 +279,10 @@ export component SearchBox inherits HorizontalLayout {
         alignment: center;
         Icon { commands: "M11 4A7 7 0 1 0 11 18A7 7 0 1 0 11 4M16 16L21 21"; width: 16px; height: 16px; }
     }
-    edit := LineEdit {
+    edit := Input {
         horizontal-stretch: 1;
-        placeholder-text: root.placeholder;
-        accessible-label: root.label;
+        placeholder: root.placeholder;
+        label: root.label;
         edited => { root.edited(); }
     }
 }

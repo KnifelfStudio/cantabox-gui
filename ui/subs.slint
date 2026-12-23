@@ -1,6 +1,6 @@
-import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, FormItem, Icon, IconButton, Label, Muted } from "widgets.slint";
+import { AppButton, Card, FormItem, Icon, IconButton, Label, Muted, Input, Select } from "widgets.slint";
 import { Bridge, SubRow } from "bridge.slint";
 import { SubEditor } from "subedit.slint";
 
@@ -223,12 +223,12 @@ export component SubsPage inherits VerticalLayout {
         FormItem {
             title: @tr("名称");
             horizontal-stretch: 1;
-            name := LineEdit { min-width: 100px; accessible-label: @tr("订阅名称"); placeholder-text: @tr("可不填"); }
+            name := Input { min-width: 100px; label: @tr("订阅名称"); placeholder: @tr("可不填"); }
         }
         FormItem {
             title: @tr("订阅地址或本地文件");
             horizontal-stretch: 3;
-            url := LineEdit { min-width: 120px; accessible-label: @tr("订阅地址或本地文件"); placeholder-text: "https://…"; text <=> Bridge.add-url; }
+            url := Input { min-width: 120px; label: @tr("订阅地址或本地文件"); placeholder: "https://…"; text <=> Bridge.add-url; }
         }
         VerticalLayout {
             alignment: end;
@@ -243,7 +243,7 @@ export component SubsPage inherits VerticalLayout {
         }
         FormItem {
             title: @tr("类型");
-            kind := ComboBox { width: 124px; accessible-label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
+            kind := Select { width: 124px; label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
         }
         VerticalLayout {
             alignment: end;

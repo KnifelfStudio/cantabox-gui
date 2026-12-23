@@ -1,6 +1,6 @@
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, Muted, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, Label, Muted, Segment, Segmented, Input } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 /// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野
@@ -58,32 +58,6 @@ component SettingRow inherits Rectangle {
                 max-width: 320px;
             }
         }
-    }
-}
-
-/// 带错误红框的输入框
-component Field inherits Rectangle {
-    in property <string> label;
-    in property <string> placeholder;
-    in-out property <string> text <=> input.text;
-    in property <bool> invalid;
-    in property <bool> enabled: true;
-    out property <bool> focused: input.has-focus;
-    callback accepted();
-    // 和旁边的按钮同高；红框盖在输入框上，两者必须一样大
-    height: 32px;
-    input := LineEdit {
-        width: parent.width;
-        height: parent.height;
-        accessible-label: root.label;
-        placeholder-text: root.placeholder;
-        enabled: root.enabled;
-        accepted => { root.accepted(); }
-    }
-    Rectangle {
-        border-width: root.invalid ? 1px : 0px;
-        border-color: Theme.bad;
-        border-radius: 4px;
     }
 }
 
@@ -158,7 +132,7 @@ export component SettingsPage inherits VerticalLayout {
                         error: Bridge.port-error;
                         focused: port.focused || apply-port.focused;
                         reveal(y, h) => { root.show(y, h); }
-                        port := Field {
+                        port := Input {
                             label: @tr("混合端口");
                             text: Bridge.mixed-port;
                             width: 96px;
@@ -181,7 +155,7 @@ export component SettingsPage inherits VerticalLayout {
                         error: Bridge.url-error;
                         focused: url.focused || apply-url.focused;
                         reveal(y, h) => { root.show(y, h); }
-                        url := Field {
+                        url := Input {
                             label: @tr("测速地址");
                             text: Bridge.test-url;
                             placeholder: "https://www.gstatic.com/generate_204";

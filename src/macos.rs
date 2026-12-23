@@ -14,22 +14,31 @@ pub fn set_accessory() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_accessory() {}
 
-/// 标题栏跟着暗色界面走：系统是浅色模式时原生标题栏默认是浅色。须在事件循环启动后调用。
-// ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统；4c 做亮色主题时改成按主题设
+/// 标题栏跟着界面主题走：原生标题栏默认跟系统，会和界面撞色。须在事件循环启动后调用。
+// ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证
 #[cfg(target_os = "macos")]
-pub fn set_dark_chrome() {
+pub fn set_chrome(light: bool) {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSAppearance, NSAppearanceNameDarkAqua, NSApplication};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    };
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     // SAFETY: AppKit 导出的常量字符串
-    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
-    NSApplication::sharedApplication(mtm).setAppearance(dark.as_deref());
+    let name = unsafe {
+        if light {
+            NSAppearanceNameAqua
+        } else {
+            NSAppearanceNameDarkAqua
+        }
+    };
+    let look = NSAppearance::appearanceNamed(name);
+    NSApplication::sharedApplication(mtm).setAppearance(look.as_deref());
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn set_dark_chrome() {}
+pub fn set_chrome(_light: bool) {}
 
 // ---- TUN 服务的安装与卸载（设计 §4.1）----
 //

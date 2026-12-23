@@ -128,6 +128,8 @@ export global Bridge {
     in-out property <string> edit-url;
     /// true = 编辑页的地址框
     callback pick-file(bool);
+    /// 主题换了（true = 亮色）：系统标题栏要由 Rust 去改
+    callback theme-applied(bool);
     callback save-sub(string, string, string, string, string, string);
     in property <bool> edit-busy;
     in property <string> edit-error;
