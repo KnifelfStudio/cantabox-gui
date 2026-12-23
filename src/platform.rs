@@ -96,6 +96,11 @@ fn entry_matches(path: &Path, content: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|s| s == content)
 }
 
+/// 可执行文件是不是在系统给未安装应用临时挂的路径上
+fn translocated(exe: &str) -> bool {
+    exe.contains("/AppTranslocation/")
+}
+
 /// 开机启动开没开：直接看系统里那一项在不在、是否指向当前程序，不另存设置
 pub fn autostart_enabled() -> bool {
     #[cfg(not(windows))]
@@ -105,6 +110,13 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(on: bool) -> Result<(), String> {
+    if on && own_exe().is_ok_and(|exe| translocated(&exe)) {
+        return Err(tr!(
+            "请先把 CantaBox 拖到“应用程序”再打开开机启动",
+            "Move CantaBox to Applications before turning on start at login"
+        )
+        .into());
+    }
     #[cfg(not(windows))]
     return autostart_entry().and_then(|(path, content)| {
         set_entry(&path, on.then_some(content.as_str())).map_err(|e| {
@@ -282,6 +294,29 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 没拖进“应用程序”就打开的下载件跑在临时路径上，写进启动项下次就找不到了
+    #[test]
+    fn translocated_paths() {
+        for (exe, want) in [
+            (
+                "/private/var/folders/x/T/AppTranslocation/AB-12/d/CantaBox.app/Contents/MacOS/cantabox-gui",
+                true,
+            ),
+            (
+                "/Applications/CantaBox.app/Contents/MacOS/cantabox-gui",
+                false,
+            ),
+            // 开发机的编译目录在另一个卷上，不能被误伤
+            (
+                "/Volumes/AppleDisk/Project/cantabox-gui/target/release/cantabox-gui",
+                false,
+            ),
+            ("", false),
+        ] {
+            assert_eq!(translocated(exe), want, "{exe}");
+        }
+    }
 
     /// 开关状态 = 启动项在且指向当前程序
     #[test]
