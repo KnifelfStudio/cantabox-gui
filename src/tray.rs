@@ -1,8 +1,10 @@
 use crate::engine::{Engine, Status};
+use crate::hotkey::Registrar;
 use crate::ipc::{After, Req};
 use crate::service::ServiceState;
 use crate::store::Store;
 use crate::ui::model::Group;
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use slint::{ModelRc, VecModel};
 use std::cell::RefCell;
 use std::error::Error;
@@ -126,6 +128,33 @@ fn set_groups(t: &crate::TrayApp, groups: Vec<Group>) {
     });
 }
 
+thread_local! {
+    /// 只在 UI 线程上用
+    static HOTKEYS: RefCell<Option<Registrar>> = const { RefCell::new(None) };
+}
+
+/// 按设置重新注册热键（UI 线程上调）
+fn register_hotkeys(engine: &Engine) {
+    let cfg = engine.hotkeys();
+    HOTKEYS.with_borrow_mut(|r| {
+        let errors = r.get_or_insert_with(Registrar::new).apply(&cfg);
+        engine.set_hotkey_errors(errors);
+    });
+}
+
+/// 热键和菜单项走同一条回调
+fn press(t: &crate::TrayApp, id: u32) {
+    let found = HOTKEYS.with_borrow(|r| r.as_ref().and_then(|r| r.action_of(id)));
+    match found {
+        Some("window") => t.invoke_open_window(),
+        Some("sysproxy") => t.invoke_toggle_sysproxy(),
+        Some("tun") => t.invoke_toggle_tun(),
+        // sing-box 订阅没写 clash_mode 规则时切模式没效果，和菜单项一样不做
+        Some(mode) if t.get_mode_switch() => t.invoke_set_mode(mode.into()),
+        _ => {}
+    }
+}
+
 /// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
 fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     let (e, w) = (engine.clone(), tray.clone());
@@ -167,9 +196,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let engine = Engine::new(store.clone());
     let tray = crate::TrayApp::new()?;
     crate::i18n::select_ui();
-    // winit 在 didFinishLaunching 里把策略设回 Regular，所以要在事件循环起来之后再设
-    slint::Timer::single_shot(std::time::Duration::ZERO, crate::macos::set_accessory);
     let weak = tray.as_weak();
+    // winit 在 didFinishLaunching 里把策略设回 Regular，所以要在事件循环起来之后再设。热键同样要等事件循环
+    let (e, w) = (engine.clone(), weak.clone());
+    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+        crate::macos::set_accessory();
+        GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+            if ev.state == HotKeyState::Pressed {
+                let _ = w.upgrade_in_event_loop(move |t| press(&t, ev.id));
+            }
+        }));
+        register_hotkeys(&e);
+    });
     let (e, w) = (engine.clone(), weak.clone());
     crate::ipc::serve(
         engine.clone(),
@@ -180,6 +218,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             After::Changed => refresh(&e, &w),
             After::ShowWindow => {
                 let _ = w.upgrade_in_event_loop(|t| t.invoke_open_window());
+            }
+            After::Hotkeys => {
+                let (e, (done, wait)) = (e.clone(), std::sync::mpsc::channel());
+                let posted = slint::invoke_from_event_loop(move || {
+                    register_hotkeys(&e);
+                    let _ = done.send(());
+                });
+                // 应答发出之前注册完，窗口接着读到的状态里才带错误
+                if posted.is_ok() {
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+                }
             }
         },
     )?;
@@ -303,6 +352,8 @@ mod tests {
             lang: "zh".into(),
             test_url: String::new(),
             silent_start: false,
+            hotkeys: Default::default(),
+            hotkey_errors: Default::default(),
         }
     }
 

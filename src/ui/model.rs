@@ -494,6 +494,8 @@ mod tests {
             lang: "zh".into(),
             test_url: String::new(),
             silent_start: false,
+            hotkeys: Default::default(),
+            hotkey_errors: Default::default(),
         }
     }
 

@@ -2,6 +2,7 @@
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 use crate::config::{self, RunParams};
+use crate::hotkey;
 use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::mask;
 use crate::relay::RelayParams;
@@ -11,6 +12,7 @@ use crate::store::{RunInfo, Settings, Store, SubMeta, random_hex, write_private}
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -120,6 +122,9 @@ pub struct Status {
     pub lang: String,
     pub test_url: String,
     pub silent_start: bool,
+    pub hotkeys: BTreeMap<String, String>,
+    /// 动作 → 注册不上的原因
+    pub hotkey_errors: BTreeMap<String, String>,
 }
 
 /// 给窗口看的当前配置，口令已遮盖
@@ -170,6 +175,8 @@ pub struct Engine {
     svc: ServiceCfg,
     /// 开关 TUN、卸载服务一次只做一个：托盘菜单与窗口 IPC 可能同时来，不能弹两个授权框
     toggling: Mutex<()>,
+    /// 托盘注册热键时回报的错误。单独一把锁：UI 线程写它，不能去等引擎锁
+    hotkey_errors: Mutex<BTreeMap<String, String>>,
     version: OnceLock<String>,
     singbox_version: OnceLock<String>,
     inner: Mutex<Inner>,
@@ -339,6 +346,7 @@ impl Engine {
             proxy,
             svc,
             toggling: Mutex::new(()),
+            hotkey_errors: Mutex::default(),
             version: OnceLock::new(),
             singbox_version: OnceLock::new(),
             inner: Mutex::new(inner),
@@ -1303,6 +1311,48 @@ impl Engine {
         self.set_pref(|s| s.lang = lang.into())
     }
 
+    fn hotkey_errors(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
+        self.hotkey_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_hotkey_errors(&self, errors: BTreeMap<String, String>) {
+        *self.hotkey_errors() = errors;
+    }
+
+    pub fn hotkeys(&self) -> BTreeMap<String, String> {
+        self.store.load_settings().hotkeys
+    }
+
+    /// 绑定或清除（`keys` 为 None）一个动作的热键；注册是托盘的事
+    pub fn set_hotkey(&self, action: &str, keys: Option<&str>) -> Result<(), String> {
+        if !hotkey::ACTIONS.contains(&action) {
+            return Err(trf!("未知动作：{action}", "Unknown action: {action}"));
+        }
+        let parsed = keys.map(hotkey::parse).transpose()?;
+        let _g = self.g(); // 见 set_mode
+        let mut s = self.store.load_settings();
+        match parsed {
+            Some(k) => {
+                let used = s
+                    .hotkeys
+                    .iter()
+                    .any(|(a, v)| a != action && hotkey::parse(v).is_ok_and(|o| o.id() == k.id()));
+                if used {
+                    return Err(
+                        tr!("和别的动作用了同一组按键", "Another action uses these keys").into(),
+                    );
+                }
+                s.hotkeys.insert(action.into(), k.into_string());
+            }
+            None => {
+                s.hotkeys.remove(action);
+            }
+        }
+        self.store.save_settings(&s).map_err(|e| e.to_string())
+    }
+
     pub fn set_silent_start(&self, on: bool) -> Result<(), String> {
         self.set_pref(|s| s.silent_start = on)
     }
@@ -1454,6 +1504,8 @@ impl Engine {
             lang: s.lang,
             test_url: s.test_url,
             silent_start: s.silent_start,
+            hotkeys: s.hotkeys,
+            hotkey_errors: self.hotkey_errors().clone(),
         }
     }
 
@@ -2373,6 +2425,39 @@ mod tests {
             ("", "")
         );
         assert_eq!(about[1].path, "找不到 sing-box");
+    }
+
+    #[test]
+    fn set_hotkey_cases() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        let eng = engine_with_sb(
+            &store,
+            Path::new("/nonexistent/mihomo"),
+            Err("找不到 sing-box".into()),
+            &Default::default(),
+        );
+        let saved = || store.load_settings().hotkeys;
+        eng.set_hotkey("window", Some("control+alt+KeyP")).unwrap();
+        // 同一动作重设不算和自己撞，存成统一写法
+        eng.set_hotkey("window", Some("alt+control+KeyP")).unwrap();
+        assert_eq!(saved()["window"], "control+alt+KeyP");
+        for (action, keys) in [
+            ("tun", "alt+control+KeyP"),
+            ("tun", "KeyA"),
+            ("没有这个动作", "control+KeyB"),
+        ] {
+            assert!(
+                eng.set_hotkey(action, Some(keys)).is_err(),
+                "{action} {keys}"
+            );
+        }
+        assert_eq!(saved().len(), 1);
+        eng.set_hotkey("window", None).unwrap();
+        assert!(saved().is_empty());
+        // 注册失败由托盘回报，随状态带给窗口
+        eng.set_hotkey_errors([("tun".to_string(), "被占用".to_string())].into());
+        assert_eq!(eng.status().hotkey_errors["tun"], "被占用");
     }
 
     #[test]

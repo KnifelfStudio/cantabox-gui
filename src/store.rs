@@ -45,6 +45,8 @@ pub struct Settings {
     pub test_url: String,
     /// 静默启动：托盘启动后不顺带开窗（5b 设计 §2）
     pub silent_start: bool,
+    /// 全局热键：动作 → 组合键（`hotkey.rs`），没绑定的动作没有键
+    pub hotkeys: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -60,6 +62,7 @@ impl Default for Settings {
             lang: "zh".into(),
             test_url: String::new(),
             silent_start: false,
+            hotkeys: BTreeMap::new(),
         }
     }
 }

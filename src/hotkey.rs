@@ -1,4 +1,5 @@
 //! 全局热键（5b 设计 §4）：组合键的解析、录入、显示。注册在托盘进程。
+use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::{HotKey, Modifiers};
 use std::collections::BTreeMap;
 
@@ -138,6 +139,62 @@ pub fn plan(
         }
     }
     (ok, errors)
+}
+
+/// 注册在系统里的热键。要在主线程、事件循环起来之后建：macOS 的事件目标、Windows 的消息窗口都绑在线程上
+pub struct Registrar {
+    manager: Result<GlobalHotKeyManager, String>,
+    registered: Vec<(&'static str, HotKey)>,
+}
+
+impl Registrar {
+    pub fn new() -> Self {
+        // Linux 只支持 X11，纯 Wayland 下这里就失败
+        let manager = GlobalHotKeyManager::new().map_err(|e| {
+            trf!(
+                "这个系统用不了全局热键：{e}",
+                "Global hotkeys are not available here: {e}"
+            )
+        });
+        Self {
+            manager,
+            registered: vec![],
+        }
+    }
+
+    /// 换成 `cfg` 里的这一套，返回各动作的错误
+    pub fn apply(&mut self, cfg: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let (wanted, mut errors) = plan(cfg);
+        for (action, key) in self.registered.drain(..) {
+            if let Ok(m) = &self.manager
+                && let Err(e) = m.unregister(key)
+            {
+                eprintln!("cantabox-gui: 注销热键 {action} 失败: {e}");
+            }
+        }
+        for (action, key) in wanted {
+            let done = self.manager.as_ref().map_err(Clone::clone).and_then(|m| {
+                m.register(key).map_err(|e| {
+                    trf!(
+                        "注册失败，可能被别的程序占用：{e}",
+                        "Cannot register, another program may use it: {e}"
+                    )
+                })
+            });
+            match done {
+                Ok(()) => self.registered.push((action, key)),
+                Err(e) => {
+                    errors.insert(action.to_string(), e);
+                }
+            }
+        }
+        errors
+    }
+
+    pub fn action_of(&self, id: u32) -> Option<&'static str> {
+        let found = self.registered.iter().find(|(_, k)| k.id() == id);
+        found.map(|(action, _)| *action)
+    }
 }
 
 #[cfg(test)]

@@ -38,6 +38,11 @@ pub enum Req {
     SetSilentStart(bool),
     /// 再次启动应用时发给在跑的托盘
     ShowWindow,
+    SetHotkey {
+        action: String,
+        /// None = 清除
+        keys: Option<String>,
+    },
     SetTheme(String),
     SetLang(String),
     /// 当前配置（口令已遮盖）
@@ -70,12 +75,15 @@ pub enum After {
     /// 改过东西：刷新菜单（语言、节点、开关都可能变了）
     Changed,
     ShowWindow,
+    /// 热键改了，要重新注册
+    Hotkeys,
 }
 
 fn after(req: &Req) -> After {
     match req {
         Req::Status | Req::Subs | Req::Config | Req::About => After::Nothing,
         Req::ShowWindow => After::ShowWindow,
+        Req::SetHotkey { .. } => After::Hotkeys,
         _ => After::Changed,
     }
 }
@@ -132,6 +140,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetSilentStart(on) => unit(e.set_silent_start(on)),
         // 开窗是托盘的事，见 `After::ShowWindow`
         Req::ShowWindow => Resp::Ok,
+        Req::SetHotkey { action, keys } => unit(e.set_hotkey(&action, keys.as_deref())),
         Req::SetTheme(t) => unit(e.set_theme(&t)),
         // 全局语言在这里换而不在引擎里：引擎单测设英文时不能影响并行断言中文的测试
         Req::SetLang(l) => unit(e.set_lang(&l).inspect(|()| crate::i18n::set(&l))),
@@ -264,6 +273,13 @@ mod tests {
             (Req::Subs, After::Nothing),
             (Req::SetSilentStart(true), After::Changed),
             (Req::ShowWindow, After::ShowWindow),
+            (
+                Req::SetHotkey {
+                    action: "tun".into(),
+                    keys: None,
+                },
+                After::Hotkeys,
+            ),
         ] {
             call(d.path(), &token, &req).unwrap();
             // 应答发出之前就调过回调
