@@ -361,6 +361,7 @@ mod tests {
             active: active.map(Into::into),
             mixed_port: 7890,
             compat: None,
+            relay: None,
             mode_switch: true,
             tun: false,
             service: crate::service::ServiceState::NotInstalled,

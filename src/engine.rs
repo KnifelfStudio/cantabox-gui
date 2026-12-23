@@ -93,6 +93,8 @@ pub struct Status {
     pub mixed_port: u16,
     /// 兼容模式的原因（如 `naive ×1`）；没有中转节点时为 None（设计 §6）
     pub compat: Option<String>,
+    /// 兼容模式下 sing-box 中转的控制接口（端口, 密钥），窗口读它的日志流（4b 设计 §3）
+    pub relay: Option<(u16, String)>,
     /// 规则/全局/直连切换是否有效：sing-box 订阅没写 `clash_mode` 规则时切了没效果（设计 §9）
     pub mode_switch: bool,
     /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
@@ -996,6 +998,11 @@ impl Engine {
             active: s.active,
             mixed_port: s.mixed_port,
             compat: g.compat.clone().filter(|_| running),
+            relay: g
+                .relay
+                .as_ref()
+                .filter(|_| running)
+                .map(|r| (r.api.port, r.api.secret.clone())),
             mode_switch: !running || g.mode_switch,
             tun: s.tun,
             service,
@@ -1729,8 +1736,12 @@ mod tests {
         let (url, _) = serve(SUPERSET);
         t.eng.add_sub("x", &url, "cantabox", None).unwrap();
         let (_, pw) = relay_creds(&t);
-        let text = serde_json::to_string(&t.eng.status()).unwrap();
+        let status = t.eng.status();
+        let text = serde_json::to_string(&status).unwrap();
         assert!(!text.contains(&pw), "{text}");
+        // 日志页要读中转的日志流：控制接口给窗口，节点口令不给
+        let (port, secret) = status.relay.expect("兼容模式应带中转控制接口");
+        assert!(crate::kernel::Api { port, secret }.alive());
     }
 
     #[test]
@@ -1741,6 +1752,7 @@ mod tests {
         let s = t.eng.status();
         assert!(s.running, "{:?}", s.error);
         assert_eq!(s.active, Some(id));
+        assert_eq!(s.relay, None);
         assert_eq!(t.eng.subs()[0].name, "机场");
     }
 
