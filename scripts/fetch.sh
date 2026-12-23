@@ -25,6 +25,15 @@ locked() { # 名字 系统-架构 → 缓存里校验过的文件路径
   echo "$file"
 }
 
+# Windows runner 的 Git Bash 里没有 unzip，用系统自带的 tar.exe（它认 zip；应用里更新内核也用它）
+unzip_to() { # zip 目录
+  if command -v unzip >/dev/null; then
+    unzip -q "$1" -d "$2"
+  else
+    "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$1")" -C "$(cygpath -w "$2")"
+  fi
+}
+
 kernels() { # 系统-架构 目录
   local name file tmp exe=""
   case $1 in windows-*) exe=.exe ;; esac
@@ -34,7 +43,7 @@ kernels() { # 系统-架构 目录
     tmp=$(mktemp -d)
     case $file in
       *.tar.gz) tar -xzf "$file" -C "$tmp" --strip-components 1 ;;
-      *.zip) unzip -q "$file" -d "$tmp" ;;
+      *.zip) unzip_to "$file" "$tmp" ;;
       *.gz) gunzip -c "$file" >"$tmp/$name" ;;
     esac
     # 压缩包里有的套一层目录，mihomo 的 zip 里名字还带平台
