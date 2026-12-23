@@ -193,6 +193,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let store = Store::new(dir.clone())?;
     // 要在引擎起内核之前：启动时的报错也按选的语言
     crate::i18n::set(&store.load_settings().lang);
+    // 随包的地理数据要在内核起来之前放好（6a 设计 §3.2）；放不进去内核会自己下载
+    if let Some(from) = crate::kernel::bundled_geo_dir()
+        && let Err(e) = crate::kernel::seed_geodata(&from, &store.mihomo_dir())
+    {
+        eprintln!("cantabox-gui: 复制地理数据失败: {e}");
+    }
     let engine = Engine::new(store.clone());
     let tray = crate::TrayApp::new()?;
     crate::i18n::select_ui();

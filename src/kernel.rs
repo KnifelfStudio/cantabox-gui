@@ -90,6 +90,40 @@ pub fn find_binary(f: Flavor, store: &Store) -> Result<PathBuf, String> {
     })
 }
 
+/// 安装包随带的地理数据（`CantaBox.app/Contents/Resources/geo`）；直接跑编译产物时没有
+pub fn bundled_geo_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.parent()?.join("Resources/geo");
+    dir.is_dir().then_some(dir)
+}
+
+/// 把 `from` 里的地理数据放进 mihomo 家目录：缺了，或 `from` 的更新才放（6a 设计 §3.2）。
+/// 先复制到临时名再改名：托盘崩溃后留下的内核可能正映射着旧文件，就地覆盖会让它读到半截
+pub fn seed_geodata(from: &Path, home: &Path) -> std::io::Result<()> {
+    if !from.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.metadata()?;
+        if !src.is_file() {
+            continue;
+        }
+        let dest = home.join(entry.file_name());
+        let newer = match std::fs::metadata(&dest) {
+            Ok(old) => src.modified()? > old.modified()?,
+            Err(_) => true,
+        };
+        if newer {
+            let mut tmp = dest.clone().into_os_string();
+            tmp.push(".seed");
+            std::fs::copy(entry.path(), &tmp)?;
+            std::fs::rename(&tmp, &dest)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn quiet(c: &mut Command) -> &mut Command {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000); // CREATE_NO_WINDOW
@@ -992,6 +1026,44 @@ mod tests {
                 "{data:?} {bundled:?}"
             );
         }
+    }
+
+    /// 缺的、比随包旧的换成随包的；比随包新的（mihomo 自己更新过的）不动
+    #[test]
+    fn geodata_is_seeded_but_never_downgraded() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, home) = (d.path().join("geo"), d.path().join("mihomo"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        // 没有随包数据（开发时直接跑）：什么都不做
+        seed_geodata(&d.path().join("absent"), &home).unwrap();
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+
+        let at = |p: std::path::PathBuf, body: &str, secs: u64| {
+            std::fs::write(&p, body).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        for name in ["missing", "older", "newer"] {
+            at(from.join(name), "bundled", 2000);
+        }
+        at(home.join("older"), "mine", 1000);
+        at(home.join("newer"), "mine", 3000);
+        // 还在跑的内核开着旧文件：换文件不能就地改它
+        let mut held = std::fs::File::open(home.join("older")).unwrap();
+        seed_geodata(&from, &home).unwrap();
+
+        let read = |n: &str| std::fs::read_to_string(home.join(n)).unwrap();
+        assert_eq!(
+            [read("missing"), read("older"), read("newer")],
+            ["bundled", "bundled", "mine"]
+        );
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut held, &mut old).unwrap();
+        assert_eq!(old, "mine");
+        // 不留临时文件
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 3);
     }
 
     #[test]
