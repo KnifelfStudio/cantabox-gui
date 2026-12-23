@@ -4290,6 +4290,14 @@ mod tests {
         let Some(t) = t() else { return };
         let d = tempfile::tempdir().unwrap();
         let empty = Store::new(d.path().to_path_buf()).unwrap();
+        // 不用缺省的 7890：恢复时会探测备份里的端口，本机开着客户端就占着它
+        let mixed_port = t.store.load_settings().mixed_port;
+        empty
+            .save_settings(&Settings {
+                mixed_port,
+                ..Default::default()
+            })
+            .unwrap();
         let file = d.path().join("empty.json");
         std::fs::write(&file, crate::backup::export(&empty).unwrap()).unwrap();
         let (url, _) = serve(GOOD);
