@@ -1,6 +1,6 @@
 //! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
 use crate::hotkey;
-use crate::store::{Settings, Store, SubMeta, valid_test_url, write_private};
+use crate::store::{Settings, Store, SubMeta, check_sites, valid_test_url, write_private};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -105,6 +105,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         || !["zh", "en"].contains(&s.lang.as_str())
         || !valid_test_url(&s.test_url)
         || !hotkeys_ok
+        || check_sites(&s.test_sites).is_err()
     {
         return Err(bad(tr!("设置", "settings")));
     }
@@ -237,6 +238,13 @@ mod tests {
             ("主题", with("/settings/theme", json!("blue"))),
             ("语言", with("/settings/lang", json!("fr"))),
             ("测速地址", with("/settings/test_url", json!("ftp://x"))),
+            (
+                "测试网站",
+                with(
+                    "/settings/test_sites",
+                    json!([{"name": "a", "url": "file:///etc/passwd"}]),
+                ),
+            ),
             (
                 "热键动作",
                 with("/settings/hotkeys", json!({"boom": "control+KeyP"})),

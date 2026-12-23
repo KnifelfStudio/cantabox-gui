@@ -47,6 +47,8 @@ pub struct Settings {
     pub silent_start: bool,
     /// 全局热键：动作 → 组合键（`hotkey.rs`），没绑定的动作没有键
     pub hotkeys: BTreeMap<String, String>,
+    /// 测试页量延迟的网站（5d 设计 §3）。旧设置文件没有这个键，给缺省四项；删光了存的是空表
+    pub test_sites: Vec<Site>,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             test_url: String::new(),
             silent_start: false,
             hotkeys: BTreeMap::new(),
+            test_sites: default_sites(),
         }
     }
 }
@@ -142,6 +145,61 @@ pub struct RunInfo {
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+}
+
+/// 测试页的一个网站
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Site {
+    pub name: String,
+    pub url: String,
+}
+
+pub const MAX_SITES: usize = 20;
+
+fn default_sites() -> Vec<Site> {
+    [
+        ("Apple", "https://www.apple.com"),
+        ("GitHub", "https://www.github.com"),
+        ("Google", "https://www.google.com"),
+        ("YouTube", "https://www.youtube.com"),
+    ]
+    .map(|(name, url)| Site {
+        name: name.into(),
+        url: url.into(),
+    })
+    .into()
+}
+
+/// 整张网站表的规则，新增和恢复备份都走它。结果按名称记，所以名称不能重复
+pub fn check_sites(sites: &[Site]) -> Result<(), String> {
+    if sites.len() > MAX_SITES {
+        return Err(trf!("网站最多 {MAX_SITES} 个", "At most {MAX_SITES} sites"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for t in sites {
+        if t.name.is_empty() || t.name.chars().count() > 40 {
+            return Err(tr!(
+                "网站名称要填，最长 40 个字符",
+                "A site needs a name of at most 40 characters"
+            )
+            .into());
+        }
+        if !names.insert(&t.name) {
+            return Err(trf!(
+                "已经有叫 {} 的网站了",
+                "There is already a site named {}",
+                t.name
+            ));
+        }
+        if t.url.is_empty() || t.url.len() > 2048 || !valid_test_url(&t.url) {
+            return Err(tr!(
+                "网址要以 http:// 或 https:// 开头",
+                "The address must start with http:// or https://"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// 测速地址：空（用缺省）或一个 http(s) 地址
@@ -324,6 +382,63 @@ mod tests {
         assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);
+    }
+
+    #[test]
+    fn test_sites_default_and_stay_empty() {
+        let (d, s) = store();
+        let names = |s: &Store| {
+            let sites = s.load_settings().test_sites;
+            sites.into_iter().map(|t| t.name).collect::<Vec<_>>()
+        };
+        let four = ["Apple", "GitHub", "Google", "YouTube"];
+        assert_eq!(names(&s), four);
+        // 旧版本写的设置文件没有这个键
+        std::fs::write(d.path().join("settings.json"), r#"{"mixed_port": 7001}"#).unwrap();
+        assert_eq!(names(&s), four);
+        // 删光了不自动补回
+        let mut m = s.load_settings();
+        m.test_sites.clear();
+        s.save_settings(&m).unwrap();
+        assert!(names(&s).is_empty());
+    }
+
+    #[test]
+    fn site_rules() {
+        let site = |name: &str, url: &str| Site {
+            name: name.into(),
+            url: url.into(),
+        };
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| site(&i.to_string(), "https://a.example.com"))
+                .collect::<Vec<_>>()
+        };
+        for ok in [
+            vec![],
+            default_sites(),
+            many(MAX_SITES),
+            vec![site(&"名".repeat(40), "http://a.example.com:8080/x?y=1")],
+        ] {
+            assert!(check_sites(&ok).is_ok(), "{ok:?}");
+        }
+        let long = format!("https://a.example.com/{}", "x".repeat(2048));
+        for bad in [
+            many(MAX_SITES + 1),
+            vec![site("", "https://a.example.com")],
+            vec![site(&"名".repeat(41), "https://a.example.com")],
+            vec![site("a", "")],
+            vec![site("a", "ftp://a.example.com")],
+            vec![site("a", "a.example.com")],
+            vec![site("a", "https://a b")],
+            vec![site("a", &long)],
+            vec![
+                site("a", "https://a.example.com"),
+                site("a", "https://b.example.com"),
+            ],
+        ] {
+            assert!(check_sites(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
