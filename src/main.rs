@@ -1,3 +1,6 @@
+// 打包出来的程序不带控制台窗口（否则开应用会多一个黑框，关掉它托盘跟着退出）。调试构建保留，好看输出
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 slint::include_modules!();
 
 // 要排在前面：`tr!`、`trf!` 靠声明顺序对后面的模块可见
