@@ -225,12 +225,14 @@ export global Bridge {
     callback conns-clear();
     /// 当前订阅能加规则（sing-box 订阅不过覆写）
     in property <bool> can-add-rules;
-    /// 给一条连接加规则的表单。`rule-value` 非空 = 打开着，是要匹配的域名或 IP；`rule-conn` 是哪条连接，关了之后那一行拿回焦点再清
-    in-out property <string> rule-value;
+    /// 给一条连接加规则的表单。`rule-conn` 是哪条连接，关了之后那一行拿回焦点再清
+    in property <bool> rule-open;
     in-out property <string> rule-conn;
-    /// 只能按 IP 匹配
-    in property <bool> rule-by-ip;
-    in-out property <bool> rule-suffix;
+    /// 能匹配的域名和 IP，空 = 不能按它写
+    in property <string> rule-domain;
+    in property <string> rule-ip;
+    /// 0 仅此域名、1 域名及子域名、2 目标 IP
+    in-out property <int> rule-kind;
     in property <[string]> rule-targets;
     in-out property <string> rule-target;
     /// 将写入的那一行

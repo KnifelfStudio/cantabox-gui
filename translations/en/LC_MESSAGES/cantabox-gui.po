@@ -679,10 +679,10 @@ msgid "目标 IP"
 msgstr "Destination IP"
 
 msgid "仅此域名"
-msgstr "This domain only"
+msgstr "This domain"
 
 msgid "域名及子域名"
-msgstr "Domain and subdomains"
+msgstr "With subdomains"
 
 msgid "去向"
 msgstr "Send to"

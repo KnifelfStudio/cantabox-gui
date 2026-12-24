@@ -61,7 +61,7 @@ component ConnItem inherits Rectangle {
                 // 焦点同下面的 ×：在它上面时顺序也要定住
                 property <string> held-id;
                 /// 表单关了，焦点回到打开它的那一行
-                property <bool> back: Bridge.rule-value == "" && Bridge.rule-conn == root.conn.id;
+                property <bool> back: !Bridge.rule-open && Bridge.rule-conn == root.conn.id;
                 changed back => {
                     if (self.back) {
                         // 用过就清：行会换成别的连接，留着的话焦点会被抢走
@@ -103,22 +103,29 @@ component RuleForm inherits Card {
     VerticalLayout {
         padding: 14px;
         spacing: 10px;
-        Label { text: @tr("给 {} 加规则", Bridge.rule-value); font-weight: 700; overflow: elide; }
+        Label { text: @tr("给 {} 加规则", Bridge.rule-domain != "" ? Bridge.rule-domain : Bridge.rule-ip); font-weight: 700; overflow: elide; }
         HorizontalLayout {
             spacing: 12px;
             FormItem {
                 title: @tr("匹配");
-                if Bridge.rule-by-ip: Label { height: 32px; text: @tr("目标 IP"); vertical-alignment: center; }
-                if !Bridge.rule-by-ip: Segmented {
-                    Segment {
+                Segmented {
+                    if Bridge.rule-domain != "": Segment {
                         text: @tr("仅此域名");
-                        current: !Bridge.rule-suffix;
-                        picked => { Bridge.rule-suffix = false; Bridge.rule-changed(); }
+                        compact: true;
+                        current: Bridge.rule-kind == 0;
+                        picked => { Bridge.rule-kind = 0; Bridge.rule-changed(); }
                     }
-                    Segment {
+                    if Bridge.rule-domain != "": Segment {
                         text: @tr("域名及子域名");
-                        current: Bridge.rule-suffix;
-                        picked => { Bridge.rule-suffix = true; Bridge.rule-changed(); }
+                        compact: true;
+                        current: Bridge.rule-kind == 1;
+                        picked => { Bridge.rule-kind = 1; Bridge.rule-changed(); }
+                    }
+                    if Bridge.rule-ip != "": Segment {
+                        text: @tr("目标 IP");
+                        compact: true;
+                        current: Bridge.rule-kind == 2;
+                        picked => { Bridge.rule-kind = 2; Bridge.rule-changed(); }
                     }
                 }
             }
@@ -245,7 +252,7 @@ export component ConnsPage inherits VerticalLayout {
         }
     }
 
-    if Bridge.running && Bridge.rule-value != "": RuleForm { vertical-stretch: 0; }
+    if Bridge.running && Bridge.rule-open: RuleForm { vertical-stretch: 0; }
 
     if Bridge.running: Card {
         vertical-stretch: 1;

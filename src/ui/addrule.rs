@@ -1,5 +1,4 @@
 //! 连接页“加规则”的小表单（第七阶段设计 §3.2）。那一行怎么写由 `overlay` 定，写文件、应用都在托盘。
-use super::conns::Key;
 use super::{Link, STATE, ask, live, model, reload};
 use crate::engine::NewRule;
 use crate::ipc::Req;
@@ -12,7 +11,6 @@ use std::cell::RefCell;
 struct Form {
     /// 打开时用着的订阅
     sub: String,
-    key: Key,
     /// 还活着的连接，加好后断开
     conn: Option<String>,
 }
@@ -21,46 +19,47 @@ thread_local! {
     static FORM: RefCell<Option<Form>> = const { RefCell::new(None) };
 }
 
+/// 匹配方式，按界面上的顺序
+const KINDS: [Match; 3] = [Match::Domain, Match::Suffix, Match::Ip];
+
 fn open(b: &crate::Bridge<'_>, id: &str) {
     let Some((conn, alive)) = live::shown_conn(id) else {
         return;
     };
-    let sub = STATE.with_borrow(|s| s.active.clone());
-    let (Some(key), Some(sub)) = (conn.key, sub) else {
+    let Some(sub) = STATE.with_borrow(|s| s.active.clone()) else {
         return;
     };
     let targets = STATE.with_borrow(|s| model::rule_targets(&s.proxies));
     b.set_rule_target(targets[0].as_str().into());
     let targets: Vec<SharedString> = targets.into_iter().map(Into::into).collect();
     b.set_rule_targets(ModelRc::new(VecModel::from(targets)));
-    b.set_rule_by_ip(matches!(key, Key::Ip(_)));
-    b.set_rule_suffix(false);
+    b.set_rule_kind(if conn.key.domain.is_empty() { 2 } else { 0 });
+    b.set_rule_domain(conn.key.domain.into());
+    b.set_rule_ip(conn.key.ip.into());
     b.set_rule_error("".into());
     b.set_rule_busy(false);
-    let (Key::Domain(value) | Key::Ip(value)) = &key;
-    b.set_rule_value(value.into());
     b.set_rule_conn(id.into());
     FORM.set(Some(Form {
         sub,
-        key,
         conn: alive.then(|| id.to_string()),
     }));
     preview(b);
+    b.set_rule_open(true);
 }
 
 /// 表单现在填的
 fn filled(b: &crate::Bridge<'_>) -> Option<NewRule> {
+    let kind = *KINDS.get(usize::try_from(b.get_rule_kind()).ok()?)?;
+    let value = match kind {
+        Match::Ip => b.get_rule_ip(),
+        Match::Domain | Match::Suffix => b.get_rule_domain(),
+    };
     FORM.with_borrow(|f| {
         let f = f.as_ref()?;
-        let (kind, value) = match &f.key {
-            Key::Ip(ip) => (Match::Ip, ip),
-            Key::Domain(d) if b.get_rule_suffix() => (Match::Suffix, d),
-            Key::Domain(d) => (Match::Domain, d),
-        };
         Some(NewRule {
             sub: f.sub.clone(),
             kind,
-            value: value.clone(),
+            value: value.into(),
             target: b.get_rule_target().into(),
             conn: f.conn.clone(),
         })
@@ -74,7 +73,7 @@ fn preview(b: &crate::Bridge<'_>) {
 
 fn close(b: &crate::Bridge<'_>) {
     FORM.set(None);
-    b.set_rule_value("".into());
+    b.set_rule_open(false);
 }
 
 fn submit(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -90,7 +89,7 @@ fn submit(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     ask(w, l, Req::AddRule(new), move |w, resp| {
         let b = w.global::<crate::Bridge>();
         // 等应答期间用户可能已经关掉、又给别的连接打开了
-        let here = b.get_rule_conn() == id && !b.get_rule_value().is_empty();
+        let here = b.get_rule_conn() == id && b.get_rule_open();
         if here {
             b.set_rule_busy(false);
         }

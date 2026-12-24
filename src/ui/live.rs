@@ -432,7 +432,7 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
     // 指着的 × 就换成了别的连接。“加规则”的表单开着时也定住：那条连接断了行还在，关掉表单焦点才有处可回
     let hold = v.frozen.is_none()
         && !closed_tab
-        && (v.conns_hover || !v.conns_focus.is_empty() || !b.get_rule_value().is_empty())
+        && (v.conns_hover || !v.conns_focus.is_empty() || b.get_rule_open())
         && !v.shown_conns.is_empty();
     if hold {
         conns::refresh(&mut v.shown_conns, active, closed, now);
@@ -478,7 +478,7 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
                 up: t.up.into(),
                 sub: t.bottom.into(),
                 closed: e.ended.is_some(),
-                can_rule: e.conn.key.is_some(),
+                can_rule: e.conn.key != conns::Key::default(),
             }
         })
         .collect::<Vec<_>>();
