@@ -371,9 +371,15 @@ pub fn on_exit(f: impl Fn() + Send + Sync + 'static) {
     }
 }
 
-/// ponytail: Windows 的注销、关机要接窗口消息，这里先空着；从菜单退出不受影响
+/// Windows 上只管注销、关机（从菜单退出由调用方自己收尾）。收尾完立刻退出：系统结束进程前可能还有几秒，
+/// 看护线程会以为内核死了，又起一个、再把系统代理打开
 #[cfg(windows)]
-pub fn on_exit(_: impl Fn() + Send + Sync + 'static) {}
+pub fn on_exit(f: impl Fn() + Send + Sync + 'static) {
+    crate::windows::on_session_end(move || {
+        f();
+        std::process::exit(0);
+    });
+}
 
 /// 把内核的生命期绑在服务上：服务进程没了（正常退出、被杀、崩溃），内核也要跟着没。
 /// Unix 上 launchd 清进程组、systemd 清控制组，用不着做什么；Windows 不会清子进程，见 `windows::bind_to_service`

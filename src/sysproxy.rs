@@ -1,5 +1,6 @@
 //! 三平台开关系统代理（设计 §9）。HTTP、HTTPS、SOCKS 都指向 mixed-port。
 //! 只在 macOS 上验证过；Windows 与 Linux 分支未经测试。
+#[cfg(unix)]
 use std::process::Command;
 
 const HOST: &str = "127.0.0.1";
@@ -14,12 +15,10 @@ pub fn bypass_list() -> Vec<String> {
     v
 }
 
+#[cfg(unix)]
 fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
-    let mut c = Command::new(cmd);
-    c.args(args);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
-    let o = c
+    let o = Command::new(cmd)
+        .args(args)
         .output()
         .map_err(|e| trf!("无法运行 {cmd}：{e}", "Cannot run {cmd}: {e}"))?;
     if o.status.success() {
@@ -78,19 +77,21 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
 #[cfg(windows)]
 pub fn set(port: u16, on: bool) -> Result<(), String> {
     // ponytail: 不调用 InternetSetOption 通知，部分程序要重开才生效；要立即生效时改用 windows-sys
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    let reg = |name: &str, ty: &str, val: &str| {
-        run("reg", &["add", key, "/v", name, "/t", ty, "/d", val, "/f"])
+    use crate::windows::{Reg, reg_set};
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let set = |name: &str, value: Reg| match reg_set(KEY, name, value) {
+        0 => Ok(()),
+        code => Err(trf!(
+            "写系统代理设置失败：错误 {code}",
+            "Cannot write the system proxy settings: error {code}"
+        )),
     };
     if on {
-        reg("ProxyServer", "REG_SZ", &format!("{HOST}:{port}"))?;
-        reg(
-            "ProxyOverride",
-            "REG_SZ",
-            &format!("{};<local>", bypass_list().join(";")),
-        )?;
+        set("ProxyServer", Reg::Sz(&format!("{HOST}:{port}")))?;
+        let bypass = format!("{};<local>", bypass_list().join(";"));
+        set("ProxyOverride", Reg::Sz(&bypass))?;
     }
-    reg("ProxyEnable", "REG_DWORD", if on { "1" } else { "0" })
+    set("ProxyEnable", Reg::Dword(on.into()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

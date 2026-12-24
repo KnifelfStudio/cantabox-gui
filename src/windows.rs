@@ -49,25 +49,48 @@ pub fn autostart_enabled(exe: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub fn set_autostart(exe: &str, on: bool) -> Result<(), String> {
+pub enum Reg<'a> {
+    Sz(&'a str),
+    Dword(u32),
+}
+
+/// 写 `HKCU\<key>` 下的一个值，返回 Windows 错误码（0 = 成功）。
+/// 不用 `reg.exe`：关系统代理发生在注销、关机途中，那时系统可能不让再起进程
+#[cfg(windows)]
+pub fn reg_set(key: &str, name: &str, value: Reg) -> u32 {
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RegSetKeyValueW,
     };
-    let (key, name, value) = (wide(RUN_KEY), wide("CantaBox"), wide(&run_value(exe)));
-    // SAFETY: 三个字符串都以 0 结尾；长度是含结尾 0 的字节数
-    let code = unsafe {
-        if on {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                REG_SZ,
-                value.as_ptr().cast(),
-                (value.len() * 2) as u32,
-            )
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr())
-        }
+    let (key, name) = (wide(key), wide(name));
+    let (ty, data) = match value {
+        Reg::Sz(s) => (
+            REG_SZ,
+            wide(s).iter().flat_map(|c| c.to_le_bytes()).collect(),
+        ),
+        Reg::Dword(n) => (REG_DWORD, n.to_le_bytes().to_vec()),
+    };
+    // SAFETY: 名字都以 0 结尾；`data` 是字节，长度就是它的字节数（字符串含结尾 0）
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            ty,
+            data.as_ptr().cast(),
+            data.len() as u32,
+        )
+    }
+}
+
+#[cfg(windows)]
+pub fn set_autostart(exe: &str, on: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW};
+    let code = if on {
+        reg_set(RUN_KEY, "CantaBox", Reg::Sz(&run_value(exe)))
+    } else {
+        let (key, name) = (wide(RUN_KEY), wide("CantaBox"));
+        // SAFETY: 两个字符串都以 0 结尾
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
     };
     // 2 = ERROR_FILE_NOT_FOUND：关的时候本来就没有
     if code == 0 || (!on && code == 2) {
@@ -78,6 +101,84 @@ pub fn set_autostart(exe: &str, on: bool) -> Result<(), String> {
             "Cannot write the start-at-login entry: error {code}"
         ))
     }
+}
+
+#[cfg(windows)]
+const SESSION_CLASS: &str = "CantaBoxSessionEnd";
+#[cfg(windows)]
+static ON_SESSION_END: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "system" fn session_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    w: windows_sys::Win32::Foundation::WPARAM,
+    l: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
+    match msg {
+        WM_QUERYENDSESSION => 1,
+        // wParam 为 0：别的程序拦下了注销，会话不结束
+        WM_ENDSESSION if w == 0 => 0,
+        WM_ENDSESSION => {
+            if let Some(f) = ON_SESSION_END.get() {
+                f();
+            }
+            0
+        }
+        // SAFETY: 参数原样来自系统
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+/// 注销、关机时调用 `f`（系统只等几秒）。没有别的通知渠道：GUI 程序收不到控制台事件，会话结束时
+/// 系统给每个顶层窗口发消息，之后直接结束进程。所以自己建一个不显示的顶层窗口
+/// （只收消息的窗口 `HWND_MESSAGE` 收不到这种广播），在单独的线程里等
+#[cfg(windows)]
+pub fn on_session_end(f: impl Fn() + Send + Sync + 'static) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, WNDCLASSW,
+        WS_OVERLAPPED,
+    };
+    if ON_SESSION_END.set(Box::new(f)).is_err() {
+        return;
+    }
+    // SAFETY: 类名以 0 结尾、活到线程结束；结构体清零后只填必要的几项；窗口和消息循环在同一个线程
+    std::thread::spawn(|| unsafe {
+        let class = wide(SESSION_CLASS);
+        let instance = GetModuleHandleW(std::ptr::null());
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(session_proc);
+        wc.hInstance = instance;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            eprintln!("cantabox-gui: 注销时不会自动关系统代理：建不了窗口");
+            return;
+        }
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&m);
+        }
+    });
 }
 
 fn install_steps() -> [&'static str; 6] {
@@ -589,6 +690,78 @@ mod scm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 真的发一次会话结束消息：取消的注销不算，确定要结束才调
+    #[cfg(windows)]
+    #[test]
+    fn session_end_calls_the_hook() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        on_session_end(|| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        });
+        let class = wide(SESSION_CLASS);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let hwnd = loop {
+            // SAFETY: 类名以 0 结尾；窗口名不限
+            let h = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+            if !h.is_null() {
+                break h;
+            }
+            assert!(std::time::Instant::now() < deadline, "窗口没建起来");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // SAFETY: 窗口是上面刚找到的，参数是普通整数
+        let send = |msg, w| unsafe { SendMessageW(hwnd, msg, w, 0) };
+        assert_eq!(send(WM_QUERYENDSESSION, 0), 1, "不能拦着用户注销");
+        send(WM_ENDSESSION, 0);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0, "注销被取消");
+        send(WM_ENDSESSION, 1);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    /// 只写自己的测试键，不碰真的系统代理
+    #[cfg(windows)]
+    #[test]
+    fn registry_values_roundtrip() {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW,
+        };
+        const KEY: &str = r"Software\CantaBoxTest";
+        let read = |name: &str, ty: u32| {
+            let (key, name, mut buf) = (wide(KEY), wide(name), vec![0u8; 256]);
+            let mut n = buf.len() as u32;
+            // SAFETY: 名字以 0 结尾；`n` 是 `buf` 的字节长度
+            let code = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    ty,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut n,
+                )
+            };
+            assert_eq!(code, 0);
+            buf.truncate(n as usize);
+            buf
+        };
+        assert_eq!(reg_set(KEY, "s", Reg::Sz("127.0.0.1:7890")), 0);
+        assert_eq!(reg_set(KEY, "n", Reg::Dword(1)), 0);
+        let (s, n) = (read("s", RRF_RT_REG_SZ), read("n", RRF_RT_REG_DWORD));
+        // SAFETY: 键名以 0 结尾，只删自己的测试键
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(KEY).as_ptr()) };
+        let want: Vec<u8> = wide("127.0.0.1:7890")
+            .iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        assert_eq!(s, want);
+        assert_eq!(n, 1u32.to_le_bytes());
+    }
 
     /// 安装程序是静态脚本：卸载应用要删的服务与开机启动项得和这里一致；
     /// 应用不能装进服务目录（卸载服务会整个删掉它）
