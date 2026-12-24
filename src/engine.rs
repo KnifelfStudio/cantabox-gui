@@ -902,6 +902,13 @@ impl Engine {
     pub fn start(&self) -> Result<(), String> {
         let mut g = self.g();
         let s = self.store.load_settings();
+        if self.store.settings_broken() {
+            let e = tr!(
+                "设置文件损坏，已按缺省设置启动；下次改设置时原文件另存为 settings.bad.json",
+                "The settings file is damaged; using defaults. The old file is kept as settings.bad.json at the next change"
+            );
+            g.error = Some(e.into());
+        }
         if let Some(info) = self.store.load_run() {
             g.proxy_applied = info.proxy_applied;
             // 上次在换 sing-box 的过程中被杀：无法判断 mihomo 指向哪个，停掉换到一半的，整体重来
@@ -2939,6 +2946,18 @@ mod tests {
             good.contains("mixed-port") && !good.contains("EVIL"),
             "{good}"
         );
+    }
+
+    /// 设置读不出来时按缺省值启动，要让用户知道，而不是像刚装好一样
+    #[test]
+    fn unreadable_settings_show_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        std::fs::write(d.path().join("settings.json"), "{\"active\": \"a").unwrap();
+        let eng = engine_on(&store, Path::new("/nonexistent"), &Default::default());
+        eng.start().unwrap();
+        let e = eng.status().error.unwrap_or_default();
+        assert!(e.contains("settings.bad.json"), "{e}");
     }
 
     /// 给窗口看的配置里不能有任何口令：节点的、中转的、控制接口的
