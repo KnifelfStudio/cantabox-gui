@@ -98,11 +98,15 @@
 
 ### 2.2 局域网连接
 
-- `allow_lan`，缺省关。开：mihomo `allow-lan: true`、`bind-address: "*"`，另写 `lan-allowed-ips: [0.0.0.0/0, "::1/128"]`；sing-box 的本地入站听 `0.0.0.0`。控制接口永远只听 `127.0.0.1`。
-- **只收 IPv4**（2026-12-24 加）：mihomo 对局域网开着时连 IPv6 一起听，`bind-address` 写 `0.0.0.0` 也一样（实测 1.19.35）；家用宽带的 IPv6 多半是公网地址，等于对公网开了一个没有密码的代理。所以用 `lan-allowed-ips` 挡掉 `::1` 以外的 IPv6 来源。
+- `allow_lan`，缺省关。控制接口永远只听 `127.0.0.1`。开：
+  - mihomo：三个端口自己仍只听 `127.0.0.1`（`bind-address` 不变），再按本机的局域网 IPv4 地址逐个加 `listeners`，每个地址三种端口各一项，TCP、UDP 都收。写 `allow-lan: true` 只为让服务和引擎认出“局域网开着”，它不影响听在哪。
+  - sing-box：本地入站听 `0.0.0.0`，它只开 IPv4 的套接字，SOCKS 的 UDP 也只开在连进来的那个 IPv4 地址上（实测 1.14.10）。
+- **IPv6 上什么都不听**（2026-12-24 改）：mihomo 听通配地址时连 IPv6 一起听，`bind-address` 写 `0.0.0.0` 也一样（实测 1.19.35）；家用宽带的 IPv6 多半是公网地址，等于对公网开了一个没有密码的代理。原来的做法是听通配地址、用 `lan-allowed-ips` 挡掉 IPv6 来源，验收时发现它只管 TCP：直接往端口发 SOCKS UDP 包照样转发，目标还可以是本机的 `127.0.0.1`。`listeners` 也一样，TCP 受它管、UDP 不受（实测），所以不能靠过滤，只能不听。加规则也不行，全局和直连模式不看规则。
+- **地址跟着网络变**：托盘每 10 秒看一次本机地址（和看系统代理同一个线程，`Engine::watch_lan`），和在跑的配置不一样就热重载一遍，内核不重启，本机的连接不断。没跟上就 60 秒后再试。刚换网络时局域网设备最多要等 10 秒。
+- **听哪些地址**：和设置页显示的是同一份（`platform::lan_addrs`），不含 VPN 之类的点对点网卡、容器和虚拟机的网桥。代价：经 VPN（如 Tailscale）的地址连不进来，要用局域网地址。
 - **开关局域网、改端口都停旧内核起新的**，不热重载：热重载时端口绑不上也回 204；关掉局域网时已经连进来的设备也要断。连着的下载会断一次。
 - 界面写明“同一网络里的设备都能用你的代理，没有密码”，并显示 `本机局域网地址:端口`。
-- `harden` 只认布尔值 `allow-lan: true`，`bind-address`、`lan-allowed-ips` 由服务自己写，不照抄。订阅里的 `allow-lan`、`bind-address` 仍一律不算；`lan-allowed-ips`、`lan-disallowed-ips`、`skip-auth-prefixes` 加进 `STRIPPED`。
+- `harden` 只认布尔值 `allow-lan: true`，`bind-address`、`listeners` 由服务自己写，局域网地址也由服务自己查，不照抄。订阅里的 `allow-lan`、`bind-address` 仍一律不算；`lan-allowed-ips`、`lan-disallowed-ips`、`skip-auth-prefixes` 加进 `STRIPPED`，`listeners` 本来就在里面。
 - **恢复备份不改这一项**：和 TUN、系统代理一样保持本机现状，否则别人给的备份能打开局域网访问。
 
 ### 2.3 单独的端口
