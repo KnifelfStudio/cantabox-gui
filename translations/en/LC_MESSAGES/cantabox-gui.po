@@ -470,6 +470,9 @@ msgstr "Open window"
 msgid "模式"
 msgstr "Mode"
 
+msgid "断开全部连接"
+msgstr "Close all connections"
+
 msgid "更新当前订阅"
 msgstr "Update current subscription"
 

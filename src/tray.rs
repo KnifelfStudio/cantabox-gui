@@ -312,6 +312,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
             {
                 crate::i18n::select_ui();
                 t.set_status_text(text.into());
+                t.set_running(s.running);
                 t.set_sysproxy(s.system_proxy);
                 t.set_mode(s.mode.into());
                 t.set_mode_switch(s.mode_switch);
@@ -511,6 +512,8 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     tray.on_uninstall_service(move || {
         a(Box::new(|e| e.uninstall_service()));
     });
+    let a = action.clone();
+    tray.on_close_all(move || a(Box::new(|e| e.close_all())));
     let a = action.clone();
     let queue = Arc::new(Latest::default());
     tray.on_select_sub(move |id| {

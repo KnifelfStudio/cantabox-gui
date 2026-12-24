@@ -144,8 +144,8 @@ fn host(store: &Store, dev: bool, proxy: ProxyCtl) -> (ProxyCtl, ServiceCfg) {
 
 /// 断开 `old(chains)` 为真的连接，免得换了节点还走旧的（7a 设计 §1.3）。断不开不算切换失败。
 /// 要逐条发请求，调用时别拿着引擎锁
-fn close_conns(api: &kernel::Api, old: impl Fn(&[&str]) -> bool) {
-    let list = api.connections().unwrap_or_default();
+fn close_conns(api: &kernel::Api, old: impl Fn(&[&str]) -> bool) -> Result<(), String> {
+    let list = api.connections()?;
     for c in list["connections"].as_array().into_iter().flatten() {
         let chains = c["chains"].as_array().into_iter().flatten();
         let chains: Vec<&str> = chains.filter_map(|n| n.as_str()).collect();
@@ -153,6 +153,7 @@ fn close_conns(api: &kernel::Api, old: impl Fn(&[&str]) -> bool) {
             let _ = api.close_connection(id);
         }
     }
+    Ok(())
 }
 
 /// `chains` 从节点到最外层的组，组的前一项就是建立连接时它选的那个。只看“经过这个组”的话，
@@ -1949,7 +1950,7 @@ impl Engine {
             (changed && g.mode_switch && s.close_on_switch).then(|| k.api.clone())
         };
         if let Some(api) = api {
-            close_conns(&api, |_| true);
+            let _ = close_conns(&api, |_| true);
         }
         Ok(())
     }
@@ -2353,9 +2354,20 @@ impl Engine {
             s.close_on_switch.then_some(api)
         };
         if let Some(api) = api {
-            close_conns(&api, |chains| left_behind(chains, group, name));
+            let _ = close_conns(&api, |chains| left_behind(chains, group, name));
         }
         Ok(())
+    }
+
+    /// 断开全部连接，兼容模式下连中转的一起：主内核断开后，中转到服务器那一段要等对方先关，
+    /// 对方不关就一直挂着（实测 90 秒还在）。先断主内核的，免得中转断了它又拨一次
+    pub fn close_all(&self) -> Result<(), String> {
+        let api = self
+            .api()
+            .ok_or(tr!("内核未运行", "The core is not running"))?;
+        let relay = self.g().relay.as_ref().map(|r| r.api.clone());
+        close_conns(&api, |_| true)?;
+        relay.map_or(Ok(()), |relay| close_conns(&relay, |_| true))
     }
 
     /// 正在跑的主内核的控制接口。每次重启端口和密钥都会变，别存着
@@ -2659,7 +2671,7 @@ mod tests {
     use crate::kernel::{kill9, pid_alive};
     use crate::store::{RunInfo, Settings, Store};
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::sync::{Arc, Mutex};
 
     const GOOD: &str = "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a, b]}\nrules:\n  - MATCH,PROXY\n";
@@ -4265,6 +4277,103 @@ mod tests {
         assert_eq!(alive().len(), 2, "模式没变");
         t.eng.set_mode("global").unwrap();
         assert!(alive().is_empty(), "{:?}", alive());
+    }
+
+    /// 经混合端口开一条 TCP、一条 UDP，都挂着。返回的东西丢掉连接就断
+    fn hold_both(mixed: u16, to: u16) -> (TcpStream, TcpStream, UdpSocket) {
+        assert!(crate::kernel::wait_port(mixed));
+        let open = |cmd: u8| {
+            let mut c = TcpStream::connect(("127.0.0.1", mixed)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let [hi, lo] = to.to_be_bytes();
+            c.write_all(&[5, 1, 0]).unwrap();
+            c.read_exact(&mut [0; 2]).unwrap();
+            c.write_all(&[5, cmd, 0, 1, 127, 0, 0, 1, hi, lo]).unwrap();
+            let mut r = [0; 10];
+            c.read_exact(&mut r).unwrap();
+            assert_eq!(r[1], 0, "{r:?}");
+            (c, u16::from_be_bytes([r[8], r[9]]))
+        };
+        let (tcp, _) = open(1);
+        let (assoc, port) = open(3);
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let [hi, lo] = to.to_be_bytes();
+        let packet = [0, 0, 0, 1, 127, 0, 0, 1, hi, lo, b'x'];
+        udp.send_to(&packet, ("127.0.0.1", port)).unwrap();
+        (tcp, assoc, udp)
+    }
+
+    /// 连接表里每条是 tcp 还是 udp，等到和 `want` 一样
+    fn expect_conns(api: &Api, want: &[&str], what: &str) {
+        let mut now = Vec::new();
+        for _ in 0..150 {
+            let v = api.connections().unwrap();
+            let all = v["connections"].as_array().cloned().unwrap_or_default();
+            now = all
+                .iter()
+                .map(|c| c["metadata"]["network"].as_str().unwrap().to_string())
+                .collect();
+            now.sort();
+            if now == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{what}：{now:?}，应为 {want:?}");
+    }
+
+    /// 断开全部：两个内核、TCP 与 UDP，兼容模式下中转里的也要断
+    #[test]
+    fn close_all_closes_every_connection() {
+        let Some(t) = t2() else { return };
+        assert!(t.eng.close_all().is_err(), "内核没跑");
+        // 收下就挂着；既当目标网站，又当中转节点的服务器
+        let web = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = web.local_addr().unwrap().port();
+        std::thread::spawn(move || web.incoming().collect::<Vec<_>>());
+        let snell = format!(
+            "cantabox: 1\nproxies: [{{name: s, type: snell, server: 127.0.0.1, port: {port}, psk: p, userkey: u, version: 4, udp: true}}]\n\
+             proxy-groups: [{{name: PROXY, type: select, proxies: [s]}}]\nrules: ['MATCH,PROXY']\n"
+        );
+        for (kind, body) in [("mihomo", GOOD), ("singbox", SB), ("cantabox", &snell)] {
+            let (url, _) = serve(body);
+            let id = t.eng.add_sub(kind, &url, kind, None).unwrap();
+            t.eng.activate(&id).unwrap();
+            let _held = hold_both(t.store.load_settings().mixed_port, port);
+            let api = t.eng.api().unwrap();
+            let relay = t.eng.g().relay.as_ref().map(|r| r.api.clone());
+            assert_eq!(relay.is_some(), kind == "cantabox");
+            for api in [Some(&api), relay.as_ref()].into_iter().flatten() {
+                expect_conns(api, &["tcp", "udp"], kind);
+            }
+            t.eng.close_all().unwrap();
+            for api in [Some(&api), relay.as_ref()].into_iter().flatten() {
+                expect_conns(api, &[], kind);
+            }
+        }
+    }
+
+    /// 开着 TUN 时控制接口经过滤代理：断开全部、网速、内核内存都得在放行清单里
+    #[cfg(unix)]
+    #[test]
+    fn tray_requests_pass_the_guard() {
+        use std::io::BufRead;
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert!(main_in_service(&t.eng));
+        let web = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = web.local_addr().unwrap().port();
+        std::thread::spawn(move || web.incoming().collect::<Vec<_>>());
+        let _held = hold_both(t.store.load_settings().mixed_port, port);
+        let api = t.eng.api().unwrap();
+        expect_conns(&api, &["tcp", "udp"], "服务里的");
+        t.eng.close_all().unwrap();
+        expect_conns(&api, &[], "服务里的");
+        let line = api.traffic().unwrap().lines().next().unwrap().unwrap();
+        assert!(crate::ui::traffic::parse(&line).is_some(), "{line}");
+        assert!(!t.eng.groups().is_empty());
     }
 
     /// 规则写进当前订阅的覆写、马上生效，那条连接断开重连；不成就当没点过

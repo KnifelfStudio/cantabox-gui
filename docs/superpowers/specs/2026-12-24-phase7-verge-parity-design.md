@@ -167,7 +167,8 @@ tun: {}
 ## 4. 7d：托盘与首页
 
 - **订阅子菜单**：当前的带 ✓，点了即切换。和节点菜单一样，内容变了才换模型。
-- **断开全部连接**、**复制代理环境变量**（Unix 一项；Windows 分 PowerShell、CMD 两项）。复制走 `pbcopy`、`clip.exe`，Linux 依次试 `wl-copy`、`xclip`、`xsel`，都没有就报错。
+- **断开全部连接**：逐条断（清单不许一次断全部）。兼容模式下连中转的一起断：主内核断开后，中转到服务器那一段不会跟着断（7d 实测）。
+- **复制代理环境变量**（Unix 一项；Windows 分 PowerShell、CMD 两项）。复制走 `pbcopy`、`clip.exe`，Linux 依次试 `wl-copy`、`xclip`、`xsel`，都没有就报错。
 - **状态图标**：都没开 / 系统代理 / TUN，三种要在单色和色弱下也能分清，不能只靠颜色。基于 main 上的新图标做（另一个会话正在重画图标，开工前先把 main 合进来）。
 - **悬停提示**：状态、当前节点。
 - **网速** `tray_speed`，缺省关。开了托盘才读 `/traffic`。macOS 用 Slint 托盘的 `title` 显示在菜单栏；Windows、Linux 上 `title` 不显示，放进悬停提示。改 `title`、`icon` 不能引起菜单重建 **[验]**。
