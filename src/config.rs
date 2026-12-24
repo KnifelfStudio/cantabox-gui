@@ -5,7 +5,7 @@ use crate::store::Settings;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Default)]
 pub struct RunParams {
@@ -675,6 +675,28 @@ pub(crate) fn lan_listens(config: &str) -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
+/// `ip` 是这份配置里内核临时编给域名的假地址：下次就换了，不能拿来写规则
+pub(crate) fn is_fake_ip(config: &str, ip: IpAddr) -> bool {
+    let v: Value = serde_yaml_ng::from_str(config).unwrap_or_default();
+    let bits = |ip: IpAddr| match ip.to_canonical() {
+        // 左对齐，v4、v6 就能用同一种比法
+        IpAddr::V4(ip) => (u128::from(ip.to_bits()) << 96, 32),
+        IpAddr::V6(ip) => (ip.to_bits(), 128),
+    };
+    ["fake-ip-range", "fake-ip-range6"].iter().any(|key| {
+        let range = v.get("dns").and_then(|d| d.get(*key)?.as_str());
+        let Some((net, len)) = range.and_then(|r| r.split_once('/')) else {
+            return false;
+        };
+        let (Ok(net), Ok(len)) = (net.parse::<IpAddr>(), len.parse::<u32>()) else {
+            return false;
+        };
+        let ((net, size), (ip, ip_size)) = (bits(net), bits(ip));
+        // 移 128 位（/0）会溢出，得到 None：什么都算在内
+        size == ip_size && len <= size && (net ^ ip).checked_shr(128 - len).unwrap_or(0) == 0
+    })
+}
+
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
 fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), String> {
     for k in STRIPPED {
@@ -1291,6 +1313,31 @@ mod tests {
         let easytier = "prepend-proxies: [{name: e, type: easytier}]";
         let e = build(&custom(easytier, sub), &Settings::default(), &params()).unwrap_err();
         assert!(e.contains("easytier"), "{e}");
+    }
+
+    #[test]
+    fn fake_ip_ranges() {
+        let custom = "dns: {fake-ip-range: 10.9.200.1/20, fake-ip-range6: 'fdfe:dcba:9876::1/64'}";
+        for (config, ip, fake) in [
+            (custom, "10.9.192.0", true),
+            (custom, "10.9.207.255", true),
+            (custom, "10.9.208.0", false),
+            (custom, "fdfe:dcba:9876::ffff", true),
+            (custom, "fdfe:dcba:9876:1::1", false),
+            (custom, "198.18.0.1", false),
+            ("dns: {fake-ip-range: 1.2.3.4/32}", "1.2.3.4", true),
+            ("dns: {fake-ip-range: 1.2.3.4/32}", "1.2.3.5", false),
+            ("dns: {fake-ip-range: 0.0.0.0/0}", "9.9.9.9", true),
+            ("dns: {fake-ip-range: x/99}", "9.9.9.9", false),
+            ("dns: {fake-ip-range: 1.2.3.4/99}", "1.2.3.4", false),
+            ("{}", "1.2.3.4", false),
+        ] {
+            assert_eq!(
+                is_fake_ip(config, ip.parse().unwrap()),
+                fake,
+                "{config} {ip}"
+            );
+        }
     }
 
     fn sb(body: &str) -> serde_json::Value {

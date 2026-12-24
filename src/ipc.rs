@@ -1,6 +1,6 @@
 //! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
-use crate::engine::{ConfigView, Engine, KernelInfo, Status, SubEdit, UpdateCheck};
+use crate::engine::{ConfigView, Engine, KernelInfo, NewRule, Status, SubEdit, UpdateCheck};
 use crate::store::{PortKind, SubMeta};
 use crate::update::AppCheck;
 use interprocess::local_socket::{
@@ -37,6 +37,7 @@ pub enum Req {
     SetSystemProxy(bool),
     SetTun(bool),
     SetScript(bool),
+    AddRule(NewRule),
     UninstallService,
     /// 用现在的版本重装 TUN 服务，会弹系统授权框
     UpdateService,
@@ -171,6 +172,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
         Req::SetTun(on) => unit(e.set_tun(on)),
         Req::SetScript(on) => unit(e.set_script(on)),
+        Req::AddRule(new) => unit(e.add_rule(&new)),
         Req::UninstallService => unit(e.uninstall_service()),
         Req::UpdateService => unit(e.update_service()),
         Req::SetPort(kind, p) => unit(e.set_port(kind, p)),

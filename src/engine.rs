@@ -6,6 +6,7 @@ use crate::config::{self, Part, RunParams};
 use crate::hotkey;
 use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::mask;
+use crate::overlay::{self, Match};
 use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
@@ -233,6 +234,18 @@ pub struct Status {
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
     pub hotkey_errors: BTreeMap<String, String>,
+}
+
+/// 给一条连接加的规则
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NewRule {
+    /// 打开表单时用着的订阅：中途换了就不能写进别的订阅
+    pub sub: String,
+    pub kind: Match,
+    pub value: String,
+    pub target: String,
+    /// 加好后断开的那条连接，让它按新规则重连；已经关了的是 None
+    pub conn: Option<String>,
 }
 
 /// 给窗口看的当前配置，口令已遮盖
@@ -2050,6 +2063,74 @@ impl Engine {
         true
     }
 
+    /// 连接页的“加规则”（第七阶段设计 §3.2）
+    pub fn add_rule(&self, new: &NewRule) -> Result<(), String> {
+        let line = overlay::rule_line(new.kind, &new.value, &new.target)?;
+        let api = {
+            let mut g = self.g();
+            let sub = self
+                .customizable(&self.store.load_settings())
+                .filter(|m| m.id == new.sub)
+                .ok_or(tr!(
+                    "用着的订阅已经换了，没有加规则",
+                    "The active subscription has changed; no rule was added"
+                ))?;
+            if new.kind == Match::Ip && new.value.parse().is_ok_and(|ip| self.is_fake_ip(ip)) {
+                return Err(tr!(
+                    "这是内核临时分配的地址（fake-ip），不能用来写规则",
+                    "This address was made up by the core (fake-ip) and cannot be used in a rule"
+                )
+                .into());
+            }
+            let own = Some(sub.id.as_str());
+            let fail = |e: String| {
+                trf!(
+                    "没能改这份订阅的覆写：{e}",
+                    "Cannot change this subscription's override: {e}"
+                )
+            };
+            let old = self
+                .store
+                .read_override(own)
+                .map_err(|e| fail(e.to_string()))?;
+            let text =
+                overlay::add_rule(old.as_deref().unwrap_or_default(), &line).map_err(fail)?;
+            let seen = g.custom_seen.clone();
+            let errors = (
+                g.error.clone(),
+                g.script_error.clone(),
+                g.override_error.clone(),
+                g.sub_override_error.clone(),
+            );
+            self.store
+                .write_override(own, Some(&text))
+                .map_err(|e| fail(e.to_string()))?;
+            if let Err(e) = self.apply_locked(&mut g) {
+                // 当作没点过。文件要是放不回去，`poll_custom` 会发现它和 `seen` 不一样，再应用一次把错误显示出来
+                let _ = self.store.write_override(own, old.as_deref());
+                g.custom_seen = seen;
+                (
+                    g.error,
+                    g.script_error,
+                    g.override_error,
+                    g.sub_override_error,
+                ) = errors;
+                return Err(e);
+            }
+            g.kernel.as_ref().map(|k| k.api.clone())
+        };
+        if let (Some(api), Some(id)) = (api, &new.conn) {
+            // 断不开多半是已经自己断了，规则照样加好了
+            let _ = api.close_connection(id);
+        }
+        Ok(())
+    }
+
+    fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool {
+        let good = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
+        config::is_fake_ip(&good.unwrap_or_default(), ip)
+    }
+
     /// 内核没在跑时只记设置，内核起来后由 `after_start` 应用。
     pub fn set_system_proxy(&self, on: bool) -> Result<(), String> {
         let mut g = self.g(); // 见 set_mode
@@ -2866,6 +2947,19 @@ mod tests {
             t.store.write_override(own, Some("nonsense: 1")).unwrap();
         }
         assert!(!t.eng.poll_custom());
+        let rule = NewRule {
+            sub: id.clone(),
+            kind: Match::Domain,
+            value: "a.example".into(),
+            target: "DIRECT".into(),
+            conn: None,
+        };
+        t.store.write_override(Some(&id), None).unwrap();
+        assert!(t.eng.add_rule(&rule).is_err());
+        assert_eq!(t.store.read_override(Some(&id)).unwrap(), None);
+        t.store
+            .write_override(Some(&id), Some("nonsense: 1"))
+            .unwrap();
         t.eng.apply().unwrap();
         let st = t.eng.status();
         assert!(st.running);
@@ -4051,6 +4145,111 @@ mod tests {
         assert_eq!(alive().len(), 2, "模式没变");
         t.eng.set_mode("global").unwrap();
         assert!(alive().is_empty(), "{:?}", alive());
+    }
+
+    /// 规则写进当前订阅的覆写、马上生效，那条连接断开重连；不成就当没点过
+    #[test]
+    fn add_rule_applies_and_closes_the_connection() {
+        use std::io::{Read, Write};
+        let Some(t) = t() else { return };
+        let web = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = web.local_addr().unwrap().port();
+        std::thread::spawn(move || web.incoming().collect::<Vec<_>>());
+        let (url, _) = serve(
+            "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 10.9.0.1/16, nameserver: [127.0.0.1]}\n\
+             proxies:\n  - {name: a, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a]}\n\
+             \x20 - {name: OTHER, type: select, proxies: [a]}\nrules: ['MATCH,PROXY']\n",
+        );
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let mixed = t.store.load_settings().mixed_port;
+        assert!(crate::kernel::wait_port(mixed));
+        let api = t.eng.g().kernel.as_ref().unwrap().api.clone();
+        let list = || {
+            let v = api.connections().unwrap();
+            let conns = v["connections"].as_array().cloned().unwrap_or_default();
+            let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+            conns
+                .iter()
+                .map(|c| (text(&c["id"]), text(&c["chains"][1])))
+                .collect::<Vec<_>>()
+        };
+        let mut held = vec![];
+        let mut open = || {
+            let before = list();
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", mixed)).unwrap();
+            write!(c, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+            assert!(c.read(&mut [0; 256]).unwrap() > 0);
+            held.push(c);
+            let new = (0..100).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                list().into_iter().find(|c| !before.contains(c))
+            });
+            new.expect("连接没建起来")
+        };
+        let (one, group) = open();
+        let (two, _) = open();
+        assert_eq!(group, "PROXY");
+
+        let rule = |value: &str, target: &str| NewRule {
+            sub: id.clone(),
+            kind: Match::Ip,
+            value: value.into(),
+            target: target.into(),
+            conn: Some(one.clone()),
+        };
+        let file = || t.store.read_override(Some(&id)).unwrap();
+        // 去向不存在，内核自检不过：不留文件、不留错误，也不会 2 秒后又来一次
+        let e = t.eng.add_rule(&rule("127.0.0.1", "没有")).unwrap_err();
+        assert!(e.contains("没有"), "{e}");
+        assert_eq!((file(), t.eng.status().error), (None, None));
+        assert!(!t.eng.poll_custom());
+        // 自定义网段里的 fake-ip
+        assert!(t.eng.add_rule(&rule("10.9.3.4", "OTHER")).is_err());
+        let gone = NewRule {
+            sub: "zz".into(),
+            ..rule("127.0.0.1", "OTHER")
+        };
+        assert!(t.eng.add_rule(&gone).is_err());
+        assert_eq!((file(), list().len()), (None, 2));
+
+        t.eng.add_rule(&rule("127.0.0.1", "OTHER")).unwrap();
+        assert_eq!(rules_of(&t.eng), ["127.0.0.1/32>OTHER", ">PROXY"]);
+        assert!(!t.eng.poll_custom(), "已经应用过了");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = t.store.override_path(Some(&id)).metadata().unwrap();
+            assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        }
+        let ids: Vec<String> = list().into_iter().map(|c| c.0).collect();
+        assert_eq!(ids, [two], "只断开点的那条");
+        assert_eq!(open().1, "OTHER");
+
+        // 手写的内容不能丢；换不成时原样放回
+        let mine = file().unwrap() + "# 我的注释\n";
+        t.store.write_override(Some(&id), Some(&mine)).unwrap();
+        t.eng.poll_custom();
+        assert!(t.eng.add_rule(&rule("127.0.0.1", "没有")).is_err());
+        assert_eq!(file().unwrap(), mine);
+        // 连接早就没了不算错
+        t.eng.add_rule(&rule("127.0.0.1", "DIRECT")).unwrap();
+        assert_eq!(file().unwrap(), mine.replace("OTHER", "DIRECT"));
+
+        // 覆写本来就坏着：说原来的错，原来的提示也要留着
+        t.store
+            .write_override(Some(&id), Some("nonsense: 1"))
+            .unwrap();
+        t.eng.poll_custom();
+        assert!(t.eng.add_rule(&rule("127.0.0.1", "OTHER")).is_err());
+        assert_eq!(file().unwrap(), "nonsense: 1");
+        t.store.write_override(Some(&id), None).unwrap();
+        t.store.write_override(None, Some("nonsense: 1")).unwrap();
+        t.eng.poll_custom();
+        assert!(t.eng.add_rule(&rule("127.0.0.1", "OTHER")).is_err());
+        assert_eq!(file(), None);
+        let st = t.eng.status();
+        assert!(st.error.is_some() && st.override_error.is_some());
+        assert!(!t.eng.poll_custom());
     }
 
     /// 定时测的是正在用的那个节点，结果进内核历史，窗口从那里读（7a 设计 §1.5）
