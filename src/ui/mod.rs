@@ -381,6 +381,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_test_url(st.test_url.as_str().into());
     b.set_silent_start(st.silent_start);
     b.set_close_on_switch(st.close_on_switch);
+    b.set_tray_speed(st.tray_speed);
     b.set_node_sort(st.node_sort.as_str().into());
     b.set_auto_test(i32::try_from(st.auto_test_min).unwrap_or(0));
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
@@ -609,6 +610,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     bridge.set_data_dir(link.dir.display().to_string().into());
     bridge.set_app_version(env!("CARGO_PKG_VERSION").into());
     bridge.set_mono_font(crate::platform::MONO_FONT.into());
+    bridge.set_speed_in_title(crate::platform::SPEED_IN_TITLE);
     STATE.with_borrow(|s| {
         bridge.set_subs(ModelRc::from(s.subs.clone()));
         bridge.set_groups(ModelRc::from(s.groups.clone()));

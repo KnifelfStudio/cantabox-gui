@@ -353,6 +353,10 @@ export global Bridge {
     in-out property <bool> silent-start;
     callback set-autostart(bool);
     callback set-silent-start(bool);
+    /// 托盘上显示网速；`speed-in-title` = 写在图标旁边，否则在悬停提示里
+    in-out property <bool> tray-speed;
+    in property <bool> speed-in-title;
+    callback set-tray-speed(bool);
     /// 切节点、切模式后断开还走着旧节点的连接
     in-out property <bool> close-on-switch;
     callback set-close-on-switch(bool);

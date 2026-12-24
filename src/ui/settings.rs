@@ -558,6 +558,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }
         act(&wk, &l, Req::SetSilentStart(on), "");
     });
+    hook!(on_set_tray_speed, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_tray_speed(on);
+        }
+        act(&wk, &l, Req::SetTraySpeed(on), "");
+    });
     hook!(on_set_close_on_switch, |wk, l, on| {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_close_on_switch(on);

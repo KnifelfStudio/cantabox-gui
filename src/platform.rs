@@ -28,6 +28,9 @@ pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "DejaVu Sans Mono"
 };
 
+/// 网速写在托盘图标旁边（菜单栏放得下文字）。别的平台的托盘只有图标，写进悬停提示
+pub const SPEED_IN_TITLE: bool = cfg!(target_os = "macos");
+
 /// 开发实例：不碰整台机器共用的东西（见 `engine::host`）。设了就算，写成 `=true` 之类也不能漏
 pub fn dev_instance() -> bool {
     std::env::var_os("CANTABOX_DEV").is_some_and(|v| !v.is_empty())

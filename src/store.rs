@@ -64,6 +64,8 @@ pub struct Settings {
     pub proxy_guard: bool,
     /// 不走系统代理的地址，接在缺省名单后面
     pub proxy_bypass: Vec<String>,
+    /// 托盘上显示网速（7d 设计 §4）。关着时托盘一个 `/traffic` 连接都没有
+    pub tray_speed: bool,
 }
 
 impl Settings {
@@ -155,6 +157,7 @@ impl Default for Settings {
             socks_port: 0,
             proxy_guard: false,
             proxy_bypass: Vec::new(),
+            tray_speed: false,
         }
     }
 }
@@ -564,6 +567,7 @@ mod tests {
         assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
         assert!(old.close_on_switch, "缺省是开的，不能跟着 bool 的缺省值");
         assert!(!old.allow_lan && !old.proxy_guard && old.proxy_bypass.is_empty());
+        assert!(!old.tray_speed);
         assert_eq!(old.ports(), [7001, 0, 0]);
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);

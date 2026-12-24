@@ -250,6 +250,7 @@ mod tests {
             hotkeys: [("window".into(), "control+alt+KeyP".into())].into(),
             allow_lan: true,
             http_port: 7002,
+            tray_speed: true,
             proxy_bypass: vec!["*.corp.example".into()],
             ..Default::default()
         })
@@ -282,6 +283,7 @@ mod tests {
         assert_eq!(s.active.as_deref(), Some("a1"));
         assert_eq!(s.hotkeys["window"], "control+alt+KeyP");
         assert_eq!(s.ports(), [7001, 7002, 0]);
+        assert!(s.tray_speed);
         assert_eq!(s.proxy_bypass, ["*.corp.example"]);
         // 改的是整台机器的保持本机现状；别人给的备份也不能替用户打开局域网访问
         assert!(!s.tun && !s.system_proxy && !s.allow_lan);

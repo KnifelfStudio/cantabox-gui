@@ -432,6 +432,7 @@ mod tests {
             test_sites: Vec::new(),
             silent_start: false,
             close_on_switch: true,
+            tray_speed: false,
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),

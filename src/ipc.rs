@@ -63,6 +63,7 @@ pub enum Req {
     RemoveTestSite(String),
     SetSilentStart(bool),
     SetCloseOnSwitch(bool),
+    SetTraySpeed(bool),
     SetNodeSort(String),
     /// 分钟，0 = 关
     SetAutoTest(u32),
@@ -203,6 +204,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::RemoveTestSite(name) => unit(e.remove_test_site(&name)),
         Req::SetSilentStart(on) => unit(e.set_silent_start(on)),
         Req::SetCloseOnSwitch(on) => unit(e.set_close_on_switch(on)),
+        Req::SetTraySpeed(on) => unit(e.set_tray_speed(on)),
         Req::SetNodeSort(s) => unit(e.set_node_sort(&s)),
         Req::SetAutoTest(minutes) => unit(e.set_auto_test(minutes)),
         // 开窗是托盘的事，见 `After::ShowWindow`
@@ -402,6 +404,7 @@ mod tests {
             (Req::Status, After::Nothing),
             (Req::Subs, After::Nothing),
             (Req::SetSilentStart(true), After::Changed),
+            (Req::SetTraySpeed(true), After::Changed),
             (Req::ShowWindow, After::ShowWindow),
             (Req::OpenLink(Link("clash://x".into())), After::ShowWindow),
             (
@@ -416,7 +419,7 @@ mod tests {
             // 应答发出之前就调过回调
             assert_eq!(rx.try_recv(), Ok(want), "{req:?}");
         }
-        assert!(store.load_settings().silent_start);
+        assert!(store.load_settings().silent_start && store.load_settings().tray_speed);
     }
 
     /// 链接来自任意网页：确认之前不联网，窗口和日志里都看不到完整地址

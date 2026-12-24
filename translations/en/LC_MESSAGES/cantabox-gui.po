@@ -507,6 +507,15 @@ msgstr "Silent start"
 msgid "启动时只显示托盘图标，不打开窗口"
 msgstr "Show only the tray icon on launch"
 
+msgid "托盘显示网速"
+msgstr "Speed in the tray"
+
+msgid "在菜单栏图标旁边显示下载和上传速度"
+msgstr "Show download and upload speed next to the menu bar icon"
+
+msgid "鼠标停在托盘图标上时显示下载和上传速度"
+msgstr "Show download and upload speed when you point at the tray icon"
+
 msgid "热键"
 msgstr "Hotkeys"
 

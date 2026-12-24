@@ -205,6 +205,21 @@ export component SettingsPage inherits VerticalLayout {
                                 }
                             }
                         }
+                        Divider { }
+                        SettingRow {
+                            title: @tr("托盘显示网速");
+                            note: Bridge.speed-in-title ? @tr("在菜单栏图标旁边显示下载和上传速度") : @tr("鼠标停在托盘图标上时显示下载和上传速度");
+                            focused: speed.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            VerticalLayout {
+                                alignment: center;
+                                speed := Switch {
+                                    label: @tr("托盘显示网速");
+                                    checked: Bridge.tray-speed;
+                                    toggled(on) => { Bridge.set-tray-speed(on); }
+                                }
+                            }
+                        }
                     }
                 }
                 Card {

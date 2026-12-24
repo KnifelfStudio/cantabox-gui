@@ -231,6 +231,7 @@ pub struct Status {
     pub test_sites: Vec<Site>,
     pub silent_start: bool,
     pub close_on_switch: bool,
+    pub tray_speed: bool,
     pub node_sort: String,
     pub auto_test_min: u32,
     pub hotkeys: BTreeMap<String, String>,
@@ -2033,6 +2034,10 @@ impl Engine {
         self.store.save_settings(&s).map_err(|e| e.to_string())
     }
 
+    pub fn set_tray_speed(&self, on: bool) -> Result<(), String> {
+        self.set_pref(|s| s.tray_speed = on)
+    }
+
     pub fn set_close_on_switch(&self, on: bool) -> Result<(), String> {
         self.set_pref(|s| s.close_on_switch = on)
     }
@@ -2424,6 +2429,7 @@ impl Engine {
             test_sites: s.test_sites,
             silent_start: s.silent_start,
             close_on_switch: s.close_on_switch,
+            tray_speed: s.tray_speed,
             node_sort: s.node_sort,
             auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
