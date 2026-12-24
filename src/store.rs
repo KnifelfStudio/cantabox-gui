@@ -66,6 +66,8 @@ pub struct Settings {
     pub proxy_bypass: Vec<String>,
     /// 托盘上显示网速（7d 设计 §4）。关着时托盘一个 `/traffic` 连接都没有
     pub tray_speed: bool,
+    /// 每隔几小时存一份备份（7e 设计 §5.1），0 = 关，取值见 `BACKUP_EVERY`
+    pub backup_every_h: u32,
 }
 
 impl Settings {
@@ -133,6 +135,7 @@ pub fn check_bypass(list: &[String]) -> Result<(), String> {
 
 pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
 pub const AUTO_TESTS: [u32; 5] = [0, 5, 15, 30, 60];
+pub const BACKUP_EVERY: [u32; 6] = [0, 6, 12, 24, 72, 168];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -158,6 +161,7 @@ impl Default for Settings {
             proxy_guard: false,
             proxy_bypass: Vec::new(),
             tray_speed: false,
+            backup_every_h: 0,
         }
     }
 }
@@ -319,12 +323,15 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let mut f = o.open(&tmp)?;
-    io::Write::write_all(&mut f, data)?;
+    let written = io::Write::write_all(&mut f, data);
     // 改名可能比内容先落盘，此时断电就剩一个空的或截断的文件。
     // 不看结果：导出备份可能写到不支持它的网络盘上，那里照旧
     let _ = f.sync_all();
     drop(f);
-    std::fs::rename(tmp, path)
+    // 磁盘满时别留半截的占着地方：定时备份每次重试的文件名都不一样，会越堆越多
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
 }
 
 impl Store {

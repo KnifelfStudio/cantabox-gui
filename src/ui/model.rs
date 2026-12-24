@@ -11,7 +11,7 @@ fn gb(n: u64) -> String {
 }
 
 /// 秒 → `YYYY-MM-DD`（UTC）。不为一个日期格式引入日期库。
-fn ymd(secs: u64) -> String {
+pub fn ymd(secs: u64) -> String {
     let z = (secs / 86400) as i64 + 719468;
     let era = z.div_euclid(146097);
     let doe = z.rem_euclid(146097);

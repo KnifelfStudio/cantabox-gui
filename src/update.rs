@@ -206,6 +206,14 @@ fn io_err(e: std::io::Error) -> String {
     trf!("写内核文件失败：{e}", "Cannot write the core files: {e}")
 }
 
+fn hex(d: digest::Digest) -> String {
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, bytes))
+}
+
 /// 下到 `to`，边下边算摘要
 fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(), String> {
     // 几十 MB，慢网络也要下得完；卡死的连接靠它结束
@@ -228,13 +236,7 @@ fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(), String> 
         hash.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(io_err)?;
     }
-    let got: String = hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if got != rel.sha256 {
+    if hex(hash.finish()) != rel.sha256 {
         return Err(tr!(
             "下载的文件和发布的 sha256 摘要对不上",
             "The download does not match the published sha256 digest"
