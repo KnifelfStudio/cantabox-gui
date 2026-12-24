@@ -1188,6 +1188,10 @@ mod tests {
     fn oversize_request_is_dropped() {
         let (_d, o) = bare();
         let mut s = UnixStream::connect(&o.socket).unwrap();
+        // 服务读到上限就该立即断开，而不是等 30 秒空闲超时。
+        // 要赶在写之前设：macOS 上对端断开后再设会报 EINVAL
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         let chunk = vec![b'a'; 1 << 20];
         for _ in 0..64 {
             if s.write_all(&chunk).is_err() {
@@ -1195,9 +1199,6 @@ mod tests {
             }
         }
         let _ = s.write_all(b"a");
-        // 服务读到上限就该立即断开，而不是等 30 秒空闲超时
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
         let mut out = Vec::new();
         // ponytail: 等 EOF，同 hello_reports_proto：继承了这条连接的子进程会让它等到超时，可能偶发失败（已接受）
         let r = s.read_to_end(&mut out);
