@@ -1995,11 +1995,13 @@ mod tests {
                     .cloned()
                     .unwrap_or_default()
             };
-            // 读到日志不代表连接都登记上了，等齐
+            // 第一行日志可能是加载时打的：mihomo 加载完规则集、节点集之前，进来的请求一律回 502，
+            // 不会挂着（实测）。所以不够就接着发，要两个：断开一个时看得出另一个没跟着断
             for _ in 0..50 {
-                if list().len() >= held.len() {
+                if list().len() >= 2 {
                     break;
                 }
+                held.push(request());
                 std::thread::sleep(Duration::from_millis(100));
             }
             let c = list()
@@ -2016,10 +2018,16 @@ mod tests {
                 web_port.to_string(),
                 "{c}"
             );
-            let before = list().len();
+            let ids = || -> Vec<_> { list().iter().map(|c| c["id"].clone()).collect() };
+            let mut rest = ids();
+            rest.retain(|id| *id != c["id"]);
+            assert!(!rest.is_empty());
             k.api.close_connection(c["id"].as_str().unwrap()).unwrap();
             std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(list().len(), before - 1);
+            // 按编号比，不比个数：刚发的请求可能这时才登记上
+            let now = ids();
+            assert!(!now.contains(&c["id"]), "没断开");
+            assert!(rest.iter().all(|id| now.contains(id)), "别的也断了");
 
             let rules = k.api.rules().unwrap();
             let r = &rules["rules"][0];

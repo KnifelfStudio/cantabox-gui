@@ -303,9 +303,13 @@ mod tests {
     /// 真内核：四个文件里哪个坏了都要认得出来
     #[test]
     fn check_reads_every_file() {
-        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo");
+        let bin = std::env::var_os("CANTABOX_MIHOMO")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo")
+            });
         if !bin.exists() {
-            return eprintln!("跳过：找不到 mihomo");
+            return eprintln!("跳过：找不到 mihomo（设置 CANTABOX_MIHOMO）");
         }
         let d = tempfile::tempdir().unwrap();
         install(d.path(), &files("a.test"));
