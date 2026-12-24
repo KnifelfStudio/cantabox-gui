@@ -203,12 +203,19 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
     ))
 }
 
+/// 取一个 TCP、UDP 都空闲的本机端口。mihomo 的混合端口两个都要占，UDP 被别的程序占着时整个不监听
+/// （macOS 实测约 1/450 的 TCP 空闲端口 UDP 被占）
 /// ponytail: 先绑 0 端口再释放，到真正监听之间可能被别的程序（或本次 apply 里另一个 free_port）占走；
 /// 后果只是这次 apply 报错、60 秒后重试。要根治就让内核自己选端口并回读，或失败时换端口重试一次。
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
+    // 次数给足：Windows 的 UDP 保留端口成段出现，连着几百个都不能用
+    (0..1000)
+        .find_map(|_| {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+            let port = tcp.local_addr().ok()?.port();
+            std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+            Some(port)
+        })
         .unwrap_or(19090)
 }
 
@@ -521,6 +528,8 @@ impl Kernel {
             Flavor::SingBox => 30,
         };
         let deadline = Instant::now() + Duration::from_secs(secs);
+        // ponytail: 只等控制接口。mihomo 这时代理端口可能还没听（macOS 实测 60 次里 58 次，中位 0.7 毫秒、
+        // 最长 115 毫秒；sing-box 不会），系统代理早开这一下会有连接被拒。要补就把代理端口传进来一起等
         while Instant::now() < deadline {
             if k.api.alive() {
                 return Ok(k);
@@ -739,6 +748,39 @@ fn terminate(pid: u32) {
     } else {
         Command::new("kill").arg(&pid).output()
     };
+}
+
+/// 测试用。mihomo 的控制接口先通、代理端口后开（见 `spawn_with`），刚起内核就连代理端口要先等它
+#[cfg(test)]
+pub(crate) fn wait_port(port: u16) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 测试用。并行的测试在起子进程时，别的线程刚关掉的套接字在 fork 到 exec 之间还活着，`free_port` 刚给的端口
+/// 可能一时绑不上；等到 TCP、UDP 都能绑。真被别的程序占着的端口等多久都绑不上，返回 false
+#[cfg(test)]
+pub(crate) fn wait_bindable(port: u16) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// 测试用。Windows 上不能用 `kill`：runner 上那个是 Git 自带的，不认 Windows 进程号，静默失败
@@ -1254,6 +1296,11 @@ mod tests {
         std::fs::write(&cfg, text).unwrap();
         let log = d.path().join("k.log");
         let k = Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log).unwrap();
+        assert!(
+            wait_port(settings.mixed_port),
+            "{flavor:?} 混合端口没开：{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
         (d, k, settings.mixed_port)
     }
 
@@ -1336,6 +1383,17 @@ mod tests {
         assert_eq!(api.logs("debug").unwrap().lines().count(), 2);
         assert!(first().starts_with("GET /logs?level=debug "));
         assert!(api.logs("info").is_err());
+    }
+
+    #[test]
+    fn free_port_is_free_for_udp_too() {
+        // 先占一批 UDP 端口把撞上的机会抬高：只查 TCP 的话五千次里约二十次撞上
+        let _busy: Vec<_> = (0..64)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        // 一时绑不上的等一下就好（见 `wait_bindable`）；仍不要求一个都没有：并行的测试可能正好把它占住了
+        let bad = (0..5000).filter(|_| !wait_bindable(free_port())).count();
+        assert!(bad < 5, "{bad}");
     }
 
     /// 两个内核“连接、规则、日志”的应答形状（4b 设计 §3）：界面按这些字段解析
