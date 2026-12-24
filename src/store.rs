@@ -379,6 +379,7 @@ impl Store {
         write_private(&self.settings_path(), &serde_json::to_vec_pretty(s)?)
     }
 
+    /// 读订阅只有这一个出口。名称在这里清掉换行和看不见的字符：以前存下的、备份带来的、自己填的都经过它
     pub fn list_subs(&self) -> Vec<SubMeta> {
         let mut v: Vec<SubMeta> = std::fs::read_dir(self.dir.join("subs"))
             .into_iter()
@@ -387,6 +388,12 @@ impl Store {
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
             .collect();
+        for m in &mut v {
+            m.name = crate::deeplink::clean(&m.name, usize::MAX);
+            if m.name.is_empty() {
+                m.name = crate::subscription::host_of(&m.url);
+            }
+        }
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
     }
@@ -785,6 +792,24 @@ mod tests {
         assert_eq!(s.list_subs()[0].kind, "mihomo");
         s.remove_sub("a1");
         assert_eq!(s.list_subs().len(), 1);
+    }
+
+    /// 以前存下的、备份带来的、自己填的名字都从这里读出来，界面和菜单不用各自再清
+    #[test]
+    fn listed_names_have_no_odd_characters() {
+        let (_d, s) = store();
+        for (name, want) in [
+            ("机场 A", "机场 A"),
+            ("机场\nA", "机场A"),
+            ("a\u{202e}b\u{200b}", "ab"),
+            ("\u{202e}\n", "a.example.com"),
+            ("", "a.example.com"),
+        ] {
+            let mut m = sub("a1");
+            m.name = name.into();
+            s.save_sub(&m, None).unwrap();
+            assert_eq!(s.list_subs()[0].name, want, "{name:?}");
+        }
     }
 
     #[test]

@@ -224,17 +224,25 @@ pub(crate) fn percent_decode(s: &str) -> String {
 }
 
 /// `Profile-Title` 优先（可带 `base64:` 前缀），其次 Content-Disposition 的文件名。
+/// 清掉怪字符后什么都不剩的不算
 pub fn parse_title(
     content_disposition: Option<&str>,
     profile_title: Option<&str>,
 ) -> Option<String> {
-    if let Some(t) = profile_title.map(str::trim).filter(|t| !t.is_empty()) {
-        return Some(match t.strip_prefix("base64:").and_then(b64_decode) {
+    let clean = |t: String| Some(crate::deeplink::clean(&t, usize::MAX)).filter(|t| !t.is_empty());
+    let title = profile_title.map(str::trim).map(|t| {
+        match t.strip_prefix("base64:").and_then(b64_decode) {
             Some(b) => String::from_utf8_lossy(&b).into_owned(),
             None => t.to_string(),
-        });
-    }
-    let cd = content_disposition?;
+        }
+    });
+    title
+        .and_then(clean)
+        .or_else(|| file_name(content_disposition?).and_then(clean))
+}
+
+/// Content-Disposition 里的文件名，不带扩展名
+fn file_name(cd: &str) -> Option<String> {
     let strip_ext = |n: &str| {
         n.rsplit_once('.')
             .map_or(n.to_string(), |(a, _)| a.to_string())
@@ -414,6 +422,28 @@ mod tests {
         );
         assert_eq!(parse_title(None, Some("plain")).as_deref(), Some("plain"));
         assert_eq!(parse_title(None, None), None);
+    }
+
+    /// 标题是从网上来的：换行、改变书写方向、看不见的字符不能带进来，只剩这些的当作没有标题
+    #[test]
+    fn title_has_no_odd_characters() {
+        let file = Some("attachment; filename=\"file.yaml\"");
+        for (cd, title, want) in [
+            // “A”换行“B”
+            (None, Some("base64:QQpC"), Some("AB")),
+            (None, Some("a\u{202e}b\u{200b}c"), Some("abc")),
+            (None, Some("香港 01 🇭🇰"), Some("香港 01 🇭🇰")),
+            (file, Some("\u{202e}\u{200b}"), Some("file")),
+            (None, Some("\u{202e}"), None),
+            (
+                Some("attachment; filename*=UTF-8''a%0Ab%E2%80%AE.yaml"),
+                None,
+                Some("ab"),
+            ),
+            (Some("attachment; filename=\"\u{202e}.yaml\""), None, None),
+        ] {
+            assert_eq!(parse_title(cd, title).as_deref(), want, "{cd:?} {title:?}");
+        }
     }
 
     /// 要解的东西来自网页和面板，写坏了也不能崩
