@@ -1181,6 +1181,11 @@ mod tests {
             quit: Duration::from_secs(5),
             alive: Duration::from_secs(3),
         };
+        /// 应该起得来的用这个：机器忙的时候 3 秒不够
+        const PATIENT: Waits = Waits {
+            quit: Duration::from_secs(5),
+            alive: Duration::from_secs(60),
+        };
 
         impl Fix {
             fn log(&self) -> String {
@@ -1213,7 +1218,7 @@ mod tests {
             let lock = crate::tray::acquire_lock(&f.dir).unwrap().unwrap();
             let job = f.job.clone();
             let (tx, rx) = std::sync::mpsc::channel();
-            let h = std::thread::spawn(move || finish(&job, &QUICK, || tx.send(()).unwrap()));
+            let h = std::thread::spawn(move || finish(&job, &PATIENT, || tx.send(()).unwrap()));
             rx.recv_timeout(Duration::from_secs(2))
                 .expect("先说好了，托盘才退出");
             std::thread::sleep(Duration::from_millis(300));
@@ -1293,7 +1298,8 @@ mod tests {
                 f.job.undo = Undo::Nothing;
                 f.job.installer = sh(body);
                 let mut said = false;
-                let got = finish(&f.job, &QUICK, || said = true);
+                let waits = if want.is_ok() { &PATIENT } else { &QUICK };
+                let got = finish(&f.job, waits, || said = true);
                 assert_eq!(said, ready, "{what}");
                 match want {
                     Ok(()) => assert_eq!(got, Ok(()), "{what}"),

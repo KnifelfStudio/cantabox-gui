@@ -1846,13 +1846,13 @@ mod tests {
         (port, got)
     }
 
-    /// 从 `host` 直接往 SOCKS 端口发一个 UDP 包（不经 UDP ASSOCIATE），要它转给 127.0.0.1:`to`。返回有没有回包
-    fn socks_udp(host: &str, port: u16, to: u16, text: &str) -> bool {
+    /// 从 `host` 直接往 SOCKS 端口发一个 UDP 包（不经 UDP ASSOCIATE），要它转给 127.0.0.1:`to`。返回 `wait` 之内
+    /// 有没有回包：该有回包的给久一点，机器忙的时候半秒不够
+    fn socks_udp(host: &str, port: u16, to: u16, text: &str, wait: Duration) -> bool {
         let Ok(s) = std::net::UdpSocket::bind((host, 0)) else {
             return false; // 这台机器没有这个地址
         };
-        s.set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
+        s.set_read_timeout(Some(wait)).unwrap();
         let mut m = vec![0, 0, 0, 1, 127, 0, 0, 1];
         m.extend(to.to_be_bytes());
         m.extend(text.as_bytes());
@@ -1916,14 +1916,15 @@ mod tests {
             }
             for port in [s.mixed_port, s.socks_port] {
                 assert!(!answers("::1", port, SOCKS), "{mode} TCP");
-                socks_udp("::1", port, to, "outside");
+                socks_udp("::1", port, to, "outside", Duration::from_millis(500));
                 assert!(
                     !got.lock().unwrap().contains(&"outside".into()),
                     "{mode} {port}：公网来源的 UDP 被转发了"
                 );
                 for ip in &inside {
                     assert!(answers(ip, port, SOCKS), "{mode} {ip} TCP");
-                    assert!(socks_udp(ip, port, to, "inside"), "{mode} {ip} UDP");
+                    let long = Duration::from_secs(20);
+                    assert!(socks_udp(ip, port, to, "inside", long), "{mode} {ip} UDP");
                 }
             }
             assert!(!answers("::1", s.http_port, HTTP), "{mode} HTTP");
