@@ -2,7 +2,7 @@ use crate::deeplink::clean;
 use crate::engine::{Engine, Status};
 use crate::follow::Follow;
 use crate::hotkey::Registrar;
-use crate::ipc::{After, Link, Req};
+use crate::ipc::{After, Req, Secret};
 use crate::meter;
 use crate::service::ServiceState;
 use crate::store::{Store, SubMeta};
@@ -418,7 +418,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     let dir = crate::store::data_dir();
     // 用户又启动了一次：让在跑的那个托盘开窗（主设计 §10）
     let req = match &link {
-        Some(link) => Req::OpenLink(Link(link.clone())),
+        Some(link) => Req::OpenLink(Secret(link.clone())),
         None => Req::ShowWindow,
     };
     let Some(_lock) = lock_or_tell(&dir, &req, Duration::from_secs(5))? else {
@@ -1007,7 +1007,7 @@ mod tests {
     #[test]
     fn link_reaches_a_tray_that_is_still_starting() {
         let d = tempfile::tempdir().unwrap();
-        let req = Req::OpenLink(Link(
+        let req = Req::OpenLink(Secret(
             "clash://install-config?url=https://a.example/s".into(),
         ));
         let lock = acquire_lock(d.path()).unwrap();

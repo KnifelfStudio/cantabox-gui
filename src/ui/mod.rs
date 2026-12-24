@@ -764,7 +764,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let l = l.clone();
             // 托盘收到后会让我们到前台
             std::thread::spawn(move || {
-                let _ = l.call(Req::OpenLink(crate::ipc::Link(url)));
+                let _ = l.call(Req::OpenLink(crate::ipc::Secret(url)));
             });
         });
     }

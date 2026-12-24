@@ -16,13 +16,13 @@ use std::time::Duration;
 /// 请求行上限：最长的请求也就是一个订阅地址或文件路径
 const LINE_LIMIT: u64 = 1 << 20;
 
-/// `clash://` 链接。里面的订阅地址等同密码，不能跟着 `Req` 的调试输出漏出去
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Link(pub String);
+/// 不能跟着 `Req` 的调试输出漏出去的：`clash://` 链接（里面的订阅地址等同密码）、WebDAV 的用户名和密码
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+pub struct Secret(pub String);
 
-impl std::fmt::Debug for Link {
+impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Link(…)")
+        f.write_str("Secret(…)")
     }
 }
 
@@ -71,7 +71,7 @@ pub enum Req {
     /// 再次启动应用时发给在跑的托盘
     ShowWindow,
     /// 收到了一个 `clash://` 链接。也会开窗
-    OpenLink(Link),
+    OpenLink(Secret),
     /// 用户确认了 `Status.import` 里的那个
     AddImport {
         id: u64,
@@ -425,7 +425,7 @@ mod tests {
             (Req::Backups, After::Nothing),
             (Req::RestoreBackup("../x".into()), After::Hotkeys),
             (Req::ShowWindow, After::ShowWindow),
-            (Req::OpenLink(Link("clash://x".into())), After::ShowWindow),
+            (Req::OpenLink(Secret("clash://x".into())), After::ShowWindow),
             (
                 Req::SetHotkey {
                     action: "tun".into(),
@@ -467,7 +467,7 @@ mod tests {
         let ask = |req: Req| call(d.path(), &token, &req).unwrap();
         let open = |url: &str| {
             let link = format!("clash://install-config?name=N%20{port}&url={url}");
-            let req = Req::OpenLink(Link(link));
+            let req = Req::OpenLink(Secret(link));
             assert!(!format!("{req:?}").contains("SECRET"));
             ask(req);
         };

@@ -276,9 +276,9 @@ fn uninstall_steps() -> [&'static str; 2] {
 
 // ---- 纯函数：Base64、PowerShell 脚本、SDDL ----
 
-/// 标准 Base64（带填充）。PowerShell 的 `-EncodedCommand` 与脚本里的字符串都用它，
+/// 标准 Base64（带填充）。PowerShell 的 `-EncodedCommand`、脚本里的字符串、WebDAV 的认证头都用它，
 /// 为这点用处不引依赖（新依赖要有理由，见 CLAUDE.md）
-fn b64(data: &[u8]) -> String {
+pub(crate) fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
