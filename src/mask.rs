@@ -5,40 +5,45 @@ use serde_yaml_ng::Value;
 
 const MASK: &str = "••••••";
 
-/// 值要整个换掉的键（按小写比较）。宁可多遮：漏一个就是把口令摆到屏幕上
+/// 值要整个换掉的键。宁可多遮：漏一个就是把口令摆到屏幕上
 const SECRET_KEYS: &[&str] = &[
-    "password",
-    "obfs-password",
-    "obfs_password",
-    "passphrase",
-    "private-key-passphrase",
-    "private_key_passphrase",
-    "secret",
     "uuid",
     "psk",
     "userkey",
     // sudoku 的口令
     "key",
-    "private-key",
-    "private_key",
     "client-key",
-    "client_key",
-    "pre-shared-key",
-    "pre_shared_key",
+    "primary-key",
     "auth",
     "auth-str",
-    "auth_str",
     "auth-key",
-    "auth_key",
     "authentication",
     "authorization",
     "proxy-authorization",
     "cookie",
-    "token",
     "username",
     "short-id",
-    "short_id",
+    // mKCP 的混淆口令
+    "seed",
 ];
+
+/// 键名里带这些的一律遮：内核加协议时常见的命名（`network-secret`、`tls-crypt-v2`），自定义请求头也靠它（`X-Token`）
+const SECRET_PARTS: &[&str] = &[
+    "password",
+    "passphrase",
+    "secret",
+    "token",
+    "private-key",
+    "shared-key",
+    "api-key",
+    "tls-crypt",
+    "tls-auth",
+];
+
+/// `key` 已经转成小写、`_` 换成 `-`：mihomo 用连字符、sing-box 用下划线
+fn is_secret(key: &str) -> bool {
+    SECRET_KEYS.contains(&key) || SECRET_PARTS.iter().any(|p| key.contains(p))
+}
 
 fn walk(v: &mut Value) {
     match v {
@@ -47,7 +52,8 @@ fn walk(v: &mut Value) {
             let hysteria = m.get("type").and_then(Value::as_str) == Some("hysteria");
             for (k, v) in m.iter_mut() {
                 let key = k.as_str().unwrap_or("").to_ascii_lowercase();
-                if SECRET_KEYS.contains(&key.as_str()) || (hysteria && key == "obfs") {
+                let key = key.replace('_', "-");
+                if is_secret(&key) || (hysteria && key == "obfs") {
                     *v = MASK.into();
                 } else if let ("url", Some(url)) = (key.as_str(), v.as_str()) {
                     // 订阅与规则集地址常带 token
@@ -91,15 +97,20 @@ mod tests {
             "  - {name: h, type: hysteria, auth-str: S08, obfs: S09}\n",
             "  - {name: s, type: ss, obfs: http, plugin-opts: {mode: tls, headers: {Authorization: S10, cookie: S11}}}\n",
             "  - {name: k, type: sudoku, key: S16}\n",
+            "  - {name: z, type: zerotier, identity-secret: S17}\n",
+            "  - {name: o, type: openvpn, tls-crypt: S18, tls-crypt-v2: S19, tls-auth: S30}\n",
+            "  - {name: m, type: vmess, mkcp-opts: {seed: S31}, tlsmirror-opts: {primary-key: S32}}\n",
+            "  - {name: x, type: ss, local_private_key: S33, New-Token-Name: S34}\n",
             "authentication: ['u:S12']\n",
             "secret: S13\n",
             "proxy-providers:\n",
-            "  p: {type: http, url: 'https://user:S14@h.example.com:8443/s?token=S15'}\n",
+            "  p: {type: http, url: 'https://user:S14@h.example.com:8443/s?token=S15', ",
+            "age-secret-key: S35, header: {X-Token: [S36], X-Api-Key: [S37], User-Agent: [ua-kept]}}\n",
             "rules:\n",
             "  - MATCH,DIRECT\n",
         ))
         .unwrap();
-        for n in 1..=16 {
+        for n in (1..=19).chain(30..=37) {
             let secret = format!("S{n:02}");
             assert!(!y.contains(&secret), "{secret} 没遮住：\n{y}");
         }
@@ -110,6 +121,7 @@ mod tests {
             "mode: tls",
             "obfs: http",
             "MATCH,DIRECT",
+            "ua-kept",
             "••••••",
         ] {
             assert!(y.contains(keep), "缺 {keep}：\n{y}");
