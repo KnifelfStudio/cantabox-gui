@@ -1,6 +1,6 @@
 use crate::engine::{Engine, Status};
 use crate::hotkey::Registrar;
-use crate::ipc::{After, Req};
+use crate::ipc::{After, Link, Req};
 use crate::service::ServiceState;
 use crate::store::Store;
 use crate::ui::model::Group;
@@ -10,11 +10,12 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 单实例：持有返回的 File 期间锁有效；进程被杀后系统自动释放。
 pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
@@ -74,14 +75,21 @@ impl WindowHandle {
         Self { cmd, child: None }
     }
 
-    /// 拉起了新进程返回 true；原进程还活着返回 false。
+    /// 拉起了新进程返回 true；原进程还活着就往它的标准输入写一行、返回 false，窗口读到会到前台并刷新。
+    /// 走标准输入：窗口没有自己的套接字，而这条管道只有托盘写得进去
     pub fn ensure_open(&mut self) -> io::Result<bool> {
         if let Some(c) = &mut self.child
             && c.try_wait()?.is_none()
         {
+            if let Some(pipe) = &mut c.stdin {
+                // 写不进去就是它正在关，不算错
+                let _ = pipe.write_all(b"show\n");
+            }
             return Ok(false);
         }
-        self.child = Some(Command::new(&self.cmd[0]).args(&self.cmd[1..]).spawn()?);
+        let mut cmd = Command::new(&self.cmd[0]);
+        cmd.args(&self.cmd[1..]).stdin(Stdio::piped());
+        self.child = Some(cmd.spawn()?);
         Ok(true)
     }
 
@@ -182,12 +190,32 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     });
 }
 
-pub fn run() -> Result<(), Box<dyn Error>> {
+/// 抢到锁 = 自己就是托盘；没抢到就把 `req` 交给在跑的那个。
+/// 它可能刚启动、还没听套接字，也可能正在退出：等一等再试，两种情况都不能把链接弄丢
+fn lock_or_tell(dir: &Path, req: &Req, patience: Duration) -> Result<Option<File>, Box<dyn Error>> {
+    let deadline = Instant::now() + patience;
+    loop {
+        if let Some(lock) = acquire_lock(dir)? {
+            return Ok(Some(lock));
+        }
+        let token = Store::new(dir.into())?.token()?;
+        match crate::ipc::call(dir, &token, req) {
+            Ok(_) => return Ok(None),
+            Err(e) if Instant::now() >= deadline => return Err(e.into()),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// `link`：浏览器要打开的 `clash://` 链接
+pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     let dir = crate::store::data_dir();
-    let Some(_lock) = acquire_lock(&dir)? else {
-        // 用户又启动了一次：让在跑的那个托盘开窗（主设计 §10）
-        let token = Store::new(dir.clone())?.token()?;
-        crate::ipc::call(&dir, &token, &Req::ShowWindow)?;
+    // 用户又启动了一次：让在跑的那个托盘开窗（主设计 §10）
+    let req = match &link {
+        Some(link) => Req::OpenLink(Link(link.clone())),
+        None => Req::ShowWindow,
+    };
+    let Some(_lock) = lock_or_tell(&dir, &req, Duration::from_secs(5))? else {
         return Ok(());
     };
     let store = Store::new(dir.clone())?;
@@ -200,12 +228,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         eprintln!("cantabox-gui: 复制地理数据失败: {e}");
     }
     let engine = Engine::new(store.clone());
+    if let Some(link) = &link {
+        engine.open_link(link);
+    }
     // 注销、关机、被 SIGTERM 时不经过菜单里的退出，也要关系统代理、停内核
     let e = engine.clone();
     crate::platform::on_exit(move || e.shutdown());
     let tray = crate::TrayApp::new()?;
     crate::i18n::select_ui();
     let weak = tray.as_weak();
+    // macOS 上链接不是命令行参数，是系统发来的事件
+    let (e, w) = (engine.clone(), weak.clone());
+    crate::macos::on_open_url(move |link| {
+        e.open_link(&link);
+        let _ = w.upgrade_in_event_loop(|t| t.invoke_open_window());
+    });
     // winit 在 didFinishLaunching 里把策略设回 Regular，所以要在事件循环起来之后再设。热键同样要等事件循环
     let (e, w) = (engine.clone(), weak.clone());
     slint::Timer::single_shot(std::time::Duration::ZERO, move || {
@@ -302,8 +339,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             eprintln!("cantabox-gui: 打开窗口失败: {e}");
         }
     });
-    // 静默启动关着：顺带开窗（5b 设计 §2）
-    if !store.load_settings().silent_start {
+    // 静默启动关着：顺带开窗（5b 设计 §2）。有链接等着确认就一定要开
+    if link.is_some() || !store.load_settings().silent_start {
         tray.invoke_open_window();
     }
     // 动作在线程里做，做完刷新菜单
@@ -388,6 +425,7 @@ mod tests {
             script_error: None,
             override_error: None,
             sub_override_error: None,
+            import: None,
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
@@ -488,6 +526,66 @@ mod tests {
         crate::kernel::kill9(h.child.as_ref().unwrap().id()); // 句柄仍持有已死的子进程
         assert!(h.ensure_open().unwrap());
         h.kill();
+    }
+
+    /// 窗口已经开着时再开一次：给它捎个信让它到前台，不起第二个
+    #[cfg(unix)]
+    #[test]
+    fn open_window_pokes_the_running_one() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("got");
+        let script = format!("exec cat >> '{}'", out.display());
+        let mut h = WindowHandle::new(["/bin/sh", "-c", &script].map(Into::into).into());
+        assert!(h.ensure_open().unwrap());
+        assert!(!h.ensure_open().unwrap());
+        assert!(!h.ensure_open().unwrap());
+        let got = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::read_to_string(&out).is_ok_and(|s| s == "show\nshow\n")
+        });
+        // 先收掉再断言：留着的话它会占住测试的输出
+        h.kill();
+        assert!(got, "{:?}", std::fs::read_to_string(&out));
+    }
+
+    /// 浏览器带着链接把我们起起来时，另一个托盘可能刚拿到锁、还没听套接字，也可能正在退出：链接都不能丢
+    #[test]
+    fn link_reaches_a_tray_that_is_still_starting() {
+        let d = tempfile::tempdir().unwrap();
+        let req = Req::OpenLink(Link(
+            "clash://install-config?url=https://a.example/s".into(),
+        ));
+        let lock = acquire_lock(d.path()).unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        let engine = Engine::with(
+            store.clone(),
+            Err(String::new()),
+            Err(String::new()),
+            crate::engine::ProxyCtl::fake(|_, _| Ok(())),
+            crate::engine::ServiceCfg::noop(d.path().join("no-service.sock")),
+        );
+        let (e, dir) = (engine.clone(), d.path().to_path_buf());
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            crate::ipc::serve(e, &dir, store.token().unwrap(), |_| {}).unwrap();
+        });
+        let tell = |patience| lock_or_tell(d.path(), &req, patience);
+        assert!(tell(Duration::from_secs(5)).unwrap().is_none());
+        assert_eq!(engine.status().import.unwrap().host, "a.example");
+        late.join().unwrap();
+
+        // 没人应答，等到它退出就自己当托盘
+        let other = tempfile::tempdir().unwrap();
+        let held = acquire_lock(other.path()).unwrap();
+        assert!(lock_or_tell(other.path(), &req, Duration::from_millis(200)).is_err());
+        let quit = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        let got = lock_or_tell(other.path(), &req, Duration::from_secs(5)).unwrap();
+        assert!(got.is_some());
+        quit.join().unwrap();
+        drop(lock);
     }
 
     #[test]

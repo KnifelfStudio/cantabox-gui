@@ -24,7 +24,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::error::Error;
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -548,6 +548,30 @@ fn ask(
     });
 }
 
+/// 窗口已经开着时又要开窗：托盘往标准输入写一行（见 `tray::WindowHandle`），我们到前台并马上刷新
+fn come_forward_when_told(w: slint::Weak<crate::MainWindow>, l: Link) {
+    use slint::winit_030::WinitWindowAccessor;
+    // 从终端直接 `cargo run -- ui` 时不读：在后台读终端会被系统停住
+    if std::io::stdin().is_terminal() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            if line.is_err() {
+                return;
+            }
+            let _ = w.upgrade_in_event_loop(|w| {
+                w.window().with_winit_window(|w| {
+                    // 最小化着的时候 `focus_window` 什么都不做
+                    w.set_minimized(false);
+                    w.focus_window();
+                });
+            });
+            reload(&w, &l, None);
+        }
+    });
+}
+
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
 pub fn run() -> Result<(), Box<dyn Error>> {
     // 软件渲染比 femtovg 省约 70 MB（见 docs/superpowers/phase1/report.md）；SLINT_BACKEND 可覆盖
@@ -700,6 +724,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             Duration::from_secs(5),
             move || reload(&wk, &l, None),
         );
+    }
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        come_forward_when_told(wk, l);
+    }
+    // 窗口和托盘是同一个应用的两个进程，系统把链接交给哪个不一定
+    {
+        let l = link.clone();
+        crate::macos::on_open_url(move |url| {
+            let l = l.clone();
+            // 托盘收到后会让我们到前台
+            std::thread::spawn(move || {
+                let _ = l.call(Req::OpenLink(crate::ipc::Link(url)));
+            });
+        });
     }
     bridge.on_theme_applied(crate::macos::set_chrome);
     // 启动时的那次要等事件循环起来（winit 之后才认外观设置）

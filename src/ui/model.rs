@@ -731,6 +731,7 @@ mod tests {
             script_error: None,
             override_error: None,
             sub_override_error: None,
+            import: None,
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),

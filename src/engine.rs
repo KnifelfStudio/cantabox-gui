@@ -3,6 +3,7 @@
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 use crate::backup;
 use crate::config::{self, Part, RunParams};
+use crate::deeplink::Import;
 use crate::hotkey;
 use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::mask;
@@ -221,6 +222,7 @@ pub struct Status {
     /// 全局覆写、当前订阅自己的覆写上次出错原因（第七阶段设计 §3.1）
     pub override_error: Option<String>,
     pub sub_override_error: Option<String>,
+    pub import: Option<PendingImport>,
     /// 界面偏好（见 `Settings`），窗口据此显示
     pub theme: String,
     pub lang: String,
@@ -246,6 +248,16 @@ pub struct NewRule {
     pub target: String,
     /// 加好后断开的那条连接，让它按新规则重连；已经关了的是 None
     pub conn: Option<String>,
+}
+
+/// 等用户确认的 `clash://` 链接。完整地址不发给窗口：它等同密码，确认时按编号说是哪一个
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PendingImport {
+    pub id: u64,
+    pub host: String,
+    pub name: String,
+    /// 链接用不了的原因；这时上面两样是空的
+    pub error: Option<String>,
 }
 
 /// 给窗口看的当前配置，口令已遮盖
@@ -338,6 +350,15 @@ impl Releases {
     }
 }
 
+#[derive(Default)]
+struct ImportSlot {
+    /// 编号只增不减：窗口确认的必须就是它显示的那个
+    last_id: u64,
+    link: Option<Result<Import, String>>,
+    /// 正在添加：连点两下不能加出两份
+    adding: bool,
+}
+
 type LanAddrs = Box<dyn Fn() -> Vec<std::net::Ipv4Addr> + Send + Sync>;
 
 pub struct Engine {
@@ -356,6 +377,8 @@ pub struct Engine {
     toggling: Mutex<()>,
     /// 托盘注册热键时回报的错误。单独一把锁：UI 线程写它，不能去等引擎锁
     hotkey_errors: Mutex<BTreeMap<String, String>>,
+    /// 等用户确认的链接，只留最后一个。单独一把锁：UI 线程写它，不能去等引擎锁
+    import: Mutex<ImportSlot>,
     inner: Mutex<Inner>,
 }
 
@@ -554,6 +577,7 @@ impl Engine {
             svc,
             toggling: Mutex::new(()),
             hotkey_errors: Mutex::default(),
+            import: Mutex::default(),
             inner: Mutex::new(inner),
         })
     }
@@ -1620,6 +1644,32 @@ impl Engine {
         kind: &str,
         ua: Option<String>,
     ) -> Result<String, String> {
+        let id = self.save_new_sub(name, url, kind, ua)?;
+        self.start_first(&id)?;
+        Ok(id)
+    }
+
+    /// 还没有当前订阅就用刚加的这个
+    fn start_first(&self, id: &str) -> Result<(), String> {
+        if self.store.load_settings().active.is_some() {
+            return Ok(());
+        }
+        self.activate(id).map_err(|e| {
+            trf!(
+                "订阅已保存，但没能启动：{e}",
+                "The subscription is saved, but it could not start: {e}"
+            )
+        })
+    }
+
+    /// 拉取、检查、存下，不应用
+    fn save_new_sub(
+        &self,
+        name: &str,
+        url: &str,
+        kind: &str,
+        ua: Option<String>,
+    ) -> Result<String, String> {
         check_kind(kind)?;
         let mut m = SubMeta {
             id: random_hex(4),
@@ -1649,15 +1699,79 @@ impl Engine {
         self.store
             .save_sub(&m, Some(&f.body))
             .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
-        if self.store.load_settings().active.is_none() {
-            self.activate(&m.id).map_err(|e| {
-                trf!(
-                    "订阅已保存，但没能启动：{e}",
-                    "The subscription is saved, but it could not start: {e}"
-                )
-            })?;
-        }
         Ok(m.id)
+    }
+
+    fn import_slot(&self) -> MutexGuard<'_, ImportSlot> {
+        self.import.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 收到一个 `clash://` 链接：只记下来等用户在窗口里确认，不联网
+    pub fn open_link(&self, link: &str) {
+        let link = crate::deeplink::parse(link);
+        let mut slot = self.import_slot();
+        *slot = ImportSlot {
+            last_id: slot.last_id + 1,
+            link: Some(link),
+            adding: false,
+        };
+    }
+
+    fn pending_import(&self) -> Option<PendingImport> {
+        let slot = self.import_slot();
+        let id = slot.last_id;
+        Some(match slot.link.as_ref()? {
+            Ok(i) => PendingImport {
+                id,
+                host: subscription::host_of(&i.url),
+                name: i.name.clone(),
+                error: None,
+            },
+            Err(e) => PendingImport {
+                id,
+                host: String::new(),
+                name: String::new(),
+                error: Some(e.clone()),
+            },
+        })
+    }
+
+    /// 用户在窗口里确认了。名称、类型用窗口里改过的，地址用链接里的
+    pub fn add_import(&self, id: u64, name: &str, kind: &str) -> Result<(), String> {
+        let url = {
+            let mut slot = self.import_slot();
+            let current = slot.last_id == id && !slot.adding;
+            let url = match &slot.link {
+                Some(Ok(i)) if current => i.url.clone(),
+                _ => {
+                    return Err(tr!(
+                        "这个链接已经处理过，或者被新的换掉了",
+                        "This link was already handled or replaced by a newer one"
+                    )
+                    .into());
+                }
+            };
+            slot.adding = true;
+            url
+        };
+        let saved = self.save_new_sub(name, &url, kind, None);
+        let mut slot = self.import_slot();
+        // 拉取期间可能又来了新的
+        if slot.last_id == id {
+            slot.adding = false;
+            if saved.is_ok() {
+                slot.link = None;
+            }
+        }
+        drop(slot);
+        self.start_first(&saved?)
+    }
+
+    pub fn drop_import(&self, id: u64) {
+        let mut slot = self.import_slot();
+        if slot.last_id == id {
+            slot.link = None;
+        }
     }
 
     /// 拉取在锁外进行；任何一步失败都保持本地原样，只把原因记在订阅上
@@ -2303,6 +2417,7 @@ impl Engine {
             script_error: g.script_error.clone(),
             override_error: g.override_error.clone(),
             sub_override_error: g.sub_override_error.clone(),
+            import: self.pending_import(),
             theme: s.theme,
             lang: s.lang,
             test_url: s.test_url,

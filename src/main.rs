@@ -41,7 +41,8 @@ mod windows;
 
 #[derive(Debug)]
 enum Mode {
-    Tray,
+    /// 可以带一个 `clash://` 链接：浏览器就是这样起它的（Windows、Linux）
+    Tray(Option<String>),
     Ui,
     /// root/SYSTEM 常驻的 TUN 服务，只由系统的服务管理器（launchd、systemd、SCM）按安装时写的配置拉起。
     /// `owner`：Unix 上是 uid（`--owner-uid`），Windows 上是 SID（`--owner-sid`）
@@ -52,8 +53,9 @@ enum Mode {
 
 fn parse_mode(args: &[String]) -> Result<Mode, String> {
     match args {
-        [] => Ok(Mode::Tray),
+        [] => Ok(Mode::Tray(None)),
         [a] if a == "ui" => Ok(Mode::Ui),
+        [a] if deeplink::is_link(a) => Ok(Mode::Tray(Some(a.clone()))),
         [a, flag, uid] if a == "service" && flag == "--owner-uid" => {
             if platform::is_uid(uid) {
                 Ok(Mode::Service { owner: uid.clone() })
@@ -72,14 +74,24 @@ fn parse_mode(args: &[String]) -> Result<Mode, String> {
             "用法: service --owner-uid <uid>（macOS、Linux）或 --owner-sid <sid>（Windows），由系统服务管理器调用"
                 .into(),
         ),
-        _ => Err(format!("未知参数: {}", args.join(" "))),
+        _ => {
+            // 链接里的订阅地址等同密码，不能进报错
+            let shown = args.iter().map(|a| match deeplink::is_link(a) {
+                true => "clash://…",
+                false => a,
+            });
+            Err(format!(
+                "未知参数: {}",
+                shown.collect::<Vec<_>>().join(" ")
+            ))
+        }
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match parse_mode(&args) {
-        Ok(Mode::Tray) => tray::run().map_err(|e| e.to_string()),
+        Ok(Mode::Tray(link)) => tray::run(link).map_err(|e| e.to_string()),
         Ok(Mode::Ui) => ui::run().map_err(|e| e.to_string()),
         Ok(Mode::Service { owner }) => platform::run_service(owner),
         Err(e) => Err(e),
@@ -94,7 +106,10 @@ fn main() {
 mod tests {
     #[test]
     fn parse_mode_cases() {
-        assert!(matches!(super::parse_mode(&[]), Ok(super::Mode::Tray)));
+        assert!(matches!(
+            super::parse_mode(&[]),
+            Ok(super::Mode::Tray(None))
+        ));
         assert!(matches!(
             super::parse_mode(&["ui".into()]),
             Ok(super::Mode::Ui)
@@ -125,8 +140,19 @@ mod tests {
             &["service", "--uid", "501"],
             &["ui", "x"],
             &["bogus"],
+            &["clash:x"],
+            &["http://a.example"],
+            &["clash://secret", "x"],
+            &["x", "CLASH://secret"],
+            &["ui", "clash://secret"],
         ] {
-            assert!(super::parse_mode(&s(bad)).is_err(), "{bad:?}");
+            let e = super::parse_mode(&s(bad)).unwrap_err();
+            // 订阅地址等同密码，不能进报错
+            assert!(!e.contains("secret"), "{e}");
         }
+        assert!(matches!(
+            super::parse_mode(&s(&["clash://install-config?url=x"])),
+            Ok(super::Mode::Tray(Some(link))) if link == "clash://install-config?url=x"
+        ));
     }
 }

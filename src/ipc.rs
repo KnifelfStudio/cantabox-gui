@@ -15,6 +15,16 @@ use std::time::Duration;
 /// 请求行上限：最长的请求也就是一个订阅地址或文件路径
 const LINE_LIMIT: u64 = 1 << 20;
 
+/// `clash://` 链接。里面的订阅地址等同密码，不能跟着 `Req` 的调试输出漏出去
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Link(pub String);
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Link(…)")
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {
     Status,
@@ -58,6 +68,15 @@ pub enum Req {
     SetAutoTest(u32),
     /// 再次启动应用时发给在跑的托盘
     ShowWindow,
+    /// 收到了一个 `clash://` 链接。也会开窗
+    OpenLink(Link),
+    /// 用户确认了 `Status.import` 里的那个
+    AddImport {
+        id: u64,
+        name: String,
+        kind: String,
+    },
+    DropImport(u64),
     SetHotkey {
         action: String,
         /// None = 清除
@@ -113,7 +132,7 @@ fn after(req: &Req) -> After {
         Req::Status | Req::Subs | Req::Config | Req::About | Req::CheckUpdates | Req::Backup(_) => {
             After::Nothing
         }
-        Req::ShowWindow => After::ShowWindow,
+        Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
         Req::SetHotkey { .. } | Req::Restore(_) => After::Hotkeys,
         _ => After::Changed,
     }
@@ -188,6 +207,15 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetAutoTest(minutes) => unit(e.set_auto_test(minutes)),
         // 开窗是托盘的事，见 `After::ShowWindow`
         Req::ShowWindow => Resp::Ok,
+        Req::OpenLink(link) => {
+            e.open_link(&link.0);
+            Resp::Ok
+        }
+        Req::AddImport { id, name, kind } => unit(e.add_import(id, &name, &kind)),
+        Req::DropImport(id) => {
+            e.drop_import(id);
+            Resp::Ok
+        }
         Req::SetHotkey { action, keys } => unit(e.set_hotkey(&action, keys.as_deref())),
         Req::SetTheme(t) => unit(e.set_theme(&t)),
         // 全局语言在这里换而不在引擎里：引擎单测设英文时不能影响并行断言中文的测试
@@ -375,6 +403,7 @@ mod tests {
             (Req::Subs, After::Nothing),
             (Req::SetSilentStart(true), After::Changed),
             (Req::ShowWindow, After::ShowWindow),
+            (Req::OpenLink(Link("clash://x".into())), After::ShowWindow),
             (
                 Req::SetHotkey {
                     action: "tun".into(),
@@ -388,6 +417,91 @@ mod tests {
             assert_eq!(rx.try_recv(), Ok(want), "{req:?}");
         }
         assert!(store.load_settings().silent_start);
+    }
+
+    /// 链接来自任意网页：确认之前不联网，窗口和日志里都看不到完整地址
+    #[test]
+    fn import_waits_for_confirmation() {
+        let (d, store, _e, token) = setup();
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = web.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for mut c in web.incoming().flatten() {
+                let n = c.read(&mut [0u8; 4096]).unwrap_or(0);
+                assert!(n > 0);
+                // 第一次拉取失败，之后成功
+                let ok = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+                let head = if ok { "200 OK" } else { "404 Not Found" };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {head}\r\nContent-Length: 11\r\nConnection: close\r\n\r\nproxies: []"
+                );
+            }
+        });
+        let hits = || hits.load(std::sync::atomic::Ordering::SeqCst);
+        let ask = |req: Req| call(d.path(), &token, &req).unwrap();
+        let open = |url: &str| {
+            let link = format!("clash://install-config?name=N%20{port}&url={url}");
+            let req = Req::OpenLink(Link(link));
+            assert!(!format!("{req:?}").contains("SECRET"));
+            ask(req);
+        };
+        let pending = || match ask(Req::Status) {
+            Resp::Status(s) => {
+                assert!(!serde_json::to_string(&s).unwrap().contains("SECRET"));
+                s.import
+            }
+            other => panic!("{other:?}"),
+        };
+        let add = |id| Req::AddImport {
+            id,
+            name: "改过".into(),
+            kind: "mihomo".into(),
+        };
+        assert_eq!(pending(), None);
+
+        open("https://first.example/SECRET");
+        let first = pending().unwrap();
+        open(&format!("http://127.0.0.1:{port}/SECRET"));
+        let second = pending().unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            (second.host.as_str(), second.name, second.error),
+            ("127.0.0.1", format!("N {port}"), None),
+            "只留最后一个"
+        );
+        assert!(matches!(ask(add(first.id)), Resp::Err(_)), "编号对不上");
+        ask(Req::DropImport(first.id));
+        assert!(pending().is_some(), "取消的是早就换掉的那个");
+        assert_eq!((hits(), store.list_subs().len()), (0, 0));
+
+        // 拉取失败留着可以再试；添加成功就清掉（没有内核，起不来不算没加成）
+        match ask(add(second.id)) {
+            Resp::Err(e) => assert!(!e.contains("SECRET"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(pending().is_some() && store.list_subs().is_empty());
+        let Resp::Err(e) = ask(add(second.id)) else {
+            panic!("测试里没有内核")
+        };
+        assert!(e.contains("已保存"), "{e}");
+        let subs = store.list_subs();
+        assert_eq!((subs.len(), subs[0].name.as_str()), (1, "改过"));
+        assert!(subs[0].url.ends_with("/SECRET"));
+        assert_eq!(pending(), None);
+        assert!(matches!(ask(add(second.id)), Resp::Err(_)), "不能加两次");
+
+        open("https://third.example/SECRET");
+        ask(Req::DropImport(pending().unwrap().id));
+        assert_eq!(pending(), None);
+
+        // 用不了的链接要说出来，不能没反应
+        open("file:///SECRET");
+        let bad = pending().unwrap();
+        assert!(bad.error.is_some() && bad.host.is_empty() && bad.name.is_empty());
+        assert!(matches!(ask(add(bad.id)), Resp::Err(_)));
     }
 
     /// 令牌在请求里，读完整行才看得到：没令牌的程序不能靠一行发不完的内容吃光托盘的内存
