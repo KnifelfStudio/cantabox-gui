@@ -440,7 +440,7 @@ const LAUNCH_FAILED: &str = r"  $e = $_.Exception
 pub fn upgrade_script(setup: &str, sha256: &str, tray: u32) -> String {
     let setup = ps_str(setup);
     format!(
-        r#"{PS_HEAD}  $d = Join-Path $env:ProgramFiles ('CantaBox-upgrade-' + [Guid]::NewGuid())
+        r#"{PS_HEAD}  $d = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('CantaBox-upgrade-' + [Guid]::NewGuid())
   try {{
     $s = 1
     $acl = New-Object Security.AccessControl.DirectorySecurity
@@ -1144,7 +1144,7 @@ mod tests {
         let s = upgrade_script(path, &"a".repeat(64), 4321);
         assert!(!s.contains("it's") && s.contains(&ps_str(path)));
         let order = [
-            "$env:ProgramFiles",
+            "GetFolderPath('ProgramFiles')",
             "Copy-Item",
             "Get-FileHash",
             &"a".repeat(64),

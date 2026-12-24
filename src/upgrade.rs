@@ -253,12 +253,10 @@ fn install_app(dmg: &Path, app: &Path, version: &str, work: &Path) -> Result<Ins
                 )
                 .into());
             }
-            let mut ditto = Command::new("/usr/bin/ditto");
-            ditto.arg(&from).arg(&new);
-            tool(
-                &mut ditto,
-                tr!("复制新版失败", "Cannot copy the new version"),
-            )?;
+            // 不用 `ditto`：写满磁盘时它跳过那个文件接着来，退出码还是 0（实测）
+            let mut cp = Command::new("/bin/cp");
+            cp.arg("-Rp").arg(&from).arg(&new);
+            tool(&mut cp, tr!("复制新版失败", "Cannot copy the new version"))?;
         }
         // 核对的是复制出来的这份，就是待会儿要用的那份
         let id = plist(&new, "CFBundleIdentifier")?;
@@ -996,6 +994,59 @@ mod tests {
             );
             done.undo.run().unwrap();
             assert_eq!(note(&m.app), "old");
+        }
+
+        /// 真的把应用放在一个很小的卷上，写满它
+        #[test]
+        fn full_disk_changes_nothing() {
+            struct Volume(PathBuf);
+            impl Drop for Volume {
+                fn drop(&mut self) {
+                    let mut c = Command::new("hdiutil");
+                    let _ = c.args(["detach", "-quiet", "-force"]).arg(&self.0).output();
+                }
+            }
+            let mut m = Mac::new();
+            let small = m.work.join("small.dmg");
+            let mut c = Command::new("hdiutil");
+            c.args([
+                "create", "-quiet", "-size", "3m", "-fs", "HFS+", "-volname", "Small",
+            ]);
+            sh(c.arg(&small));
+            let vol = Volume(m.work.with_file_name("vol"));
+            std::fs::create_dir(&vol.0).unwrap();
+            let mut c = Command::new("hdiutil");
+            c.args([
+                "attach",
+                "-quiet",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+            ]);
+            sh(c.arg(&vol.0).arg(&small));
+            m.app = vol.0.join("CantaBox.app");
+            bundle(&m.app, ID, "1.0.0", "old");
+
+            let new = m.folder.join("CantaBox.app");
+            bundle(&new, ID, "2.0.0", "new");
+            let big = vec![7u8; 8 << 20];
+            std::fs::write(new.join("Contents/Resources/big"), &big).unwrap();
+            let e = m.install().unwrap_err();
+            assert!(e.contains("No space left"), "{e}");
+            assert_eq!(note(&m.app), "old");
+            assert!(!side_of(&m.app).exists());
+
+            let (target, file) = (vol.0.join("x.AppImage"), m.work.join("big"));
+            std::fs::write(&target, "old").unwrap();
+            std::fs::write(&file, &big).unwrap();
+            let rel = Release {
+                version: "2.0.0".into(),
+                url: String::new(),
+                sha256: crate::update::sha256(&big),
+            };
+            assert!(install_appimage(&file, &target, &rel).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+            assert!(!side_of(&target).exists());
         }
 
         #[test]
