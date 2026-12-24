@@ -25,11 +25,17 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// 直接调注册表 API 而不是 `reg.exe`：它的输出是本地代码页，中文用户名的路径读回来是乱码
 #[cfg(windows)]
 pub fn autostart_enabled(exe: &str) -> bool {
+    reg_get_sz(RUN_KEY, "CantaBox").is_some_and(|v| v == run_value(exe))
+}
+
+/// 读 `HKCU\<key>` 下的一个字符串，读不到是 None。
+/// 直接调注册表 API 而不是 `reg.exe`：它的输出是本地代码页，中文用户名的路径读回来是乱码
+#[cfg(windows)]
+pub fn reg_get_sz(key: &str, name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-    let (key, name) = (wide(RUN_KEY), wide("CantaBox"));
+    let (key, name) = (wide(key), wide(name));
     let mut buf = vec![0u16; 32768];
     let mut bytes = (buf.len() * 2) as u32;
     // SAFETY: 名字都以 0 结尾；`bytes` 是 `buf` 的字节长度，函数最多写这么多
@@ -45,7 +51,7 @@ pub fn autostart_enabled(exe: &str) -> bool {
         )
     };
     let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
-    code == 0 && String::from_utf16_lossy(&buf[..len]) == run_value(exe)
+    (code == 0).then(|| String::from_utf16_lossy(&buf[..len]))
 }
 
 #[cfg(windows)]
@@ -728,39 +734,31 @@ mod tests {
     #[test]
     fn registry_values_roundtrip() {
         use windows_sys::Win32::System::Registry::{
-            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW,
+            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegDeleteTreeW, RegGetValueW,
         };
         const KEY: &str = r"Software\CantaBoxTest";
-        let read = |name: &str, ty: u32| {
-            let (key, name, mut buf) = (wide(KEY), wide(name), vec![0u8; 256]);
-            let mut n = buf.len() as u32;
-            // SAFETY: 名字以 0 结尾；`n` 是 `buf` 的字节长度
-            let code = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    key.as_ptr(),
-                    name.as_ptr(),
-                    ty,
-                    std::ptr::null_mut(),
-                    buf.as_mut_ptr().cast(),
-                    &mut n,
-                )
-            };
-            assert_eq!(code, 0);
-            buf.truncate(n as usize);
-            buf
-        };
         assert_eq!(reg_set(KEY, "s", Reg::Sz("127.0.0.1:7890")), 0);
         assert_eq!(reg_set(KEY, "n", Reg::Dword(1)), 0);
-        let (s, n) = (read("s", RRF_RT_REG_SZ), read("n", RRF_RT_REG_DWORD));
+        let (key, name) = (wide(KEY), wide("n"));
+        let (mut n, mut bytes) = (0u32, 4u32);
+        // SAFETY: 名字以 0 结尾；`bytes` 是 `n` 的字节长度
+        let code = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut n).cast(),
+                &mut bytes,
+            )
+        };
+        let (s, missing) = (reg_get_sz(KEY, "s"), reg_get_sz(KEY, "没有"));
         // SAFETY: 键名以 0 结尾，只删自己的测试键
-        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(KEY).as_ptr()) };
-        let want: Vec<u8> = wide("127.0.0.1:7890")
-            .iter()
-            .flat_map(|c| c.to_le_bytes())
-            .collect();
-        assert_eq!(s, want);
-        assert_eq!(n, 1u32.to_le_bytes());
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
+        assert_eq!(s.as_deref(), Some("127.0.0.1:7890"));
+        assert_eq!(missing, None);
+        assert_eq!((code, n), (0, 1));
     }
 
     /// 安装程序是静态脚本：卸载应用要删的服务与开机启动项得和这里一致；

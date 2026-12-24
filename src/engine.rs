@@ -176,8 +176,9 @@ struct Inner {
     script_seen: Option<String>,
     params: Option<RunParams>,
     error: Option<String>,
-    /// 我们是否已设置系统代理（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）
-    proxy_applied: bool,
+    /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
+    /// 关的时候要按它关：设置里的混合端口可能已经改了
+    sysproxy_port: Option<u16>,
     tick_at: (Instant, SystemTime),
     retry_update_at: Option<Instant>,
     retry_apply_at: Option<Instant>,
@@ -391,7 +392,7 @@ impl Engine {
             script_seen: None,
             params: None,
             error: None,
-            proxy_applied: false,
+            sysproxy_port: None,
             tick_at: (Instant::now(), SystemTime::now()),
             retry_update_at: None,
             retry_apply_at: None,
@@ -683,7 +684,7 @@ impl Engine {
             ] {
                 let _ = std::fs::remove_file(good);
             }
-            if g.proxy_applied {
+            if g.sysproxy_port.is_some() {
                 let _ = self.set_proxy(&mut g, false);
             }
             self.persist_run(&g);
@@ -691,7 +692,7 @@ impl Engine {
         }
         let r = self.apply_locked(&mut g);
         // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
-        if g.proxy_applied {
+        if g.sysproxy_port.is_some() {
             let _ = self.set_proxy(&mut g, true);
         }
         r.and(taken.map_or(Ok(()), Err))
@@ -834,7 +835,8 @@ impl Engine {
                 pid: k.pid(),
                 port: p.controller_port,
                 secret: p.secret.clone(),
-                proxy_applied: g.proxy_applied,
+                proxy_applied: g.sysproxy_port.is_some(),
+                proxy_port: g.sysproxy_port,
                 relay: g.relay.as_ref().map(Kernel::proc_ref),
                 compat: g.compat.clone(),
                 relay_spare: g.relay_spare.clone(),
@@ -842,28 +844,35 @@ impl Engine {
                 singbox: k.flavor == Flavor::SingBox,
                 service: k.in_service(),
             },
-            _ if g.proxy_applied || g.relay_spare.is_some() || g.starting.is_some() => RunInfo {
-                pid: 0,
-                port: 0,
-                secret: String::new(),
-                proxy_applied: g.proxy_applied,
-                // 换主内核的半路上旧中转还活着，也要记着
-                relay: g.relay.as_ref().map(Kernel::proc_ref),
-                compat: None,
-                relay_spare: g.relay_spare.clone(),
-                starting: g.starting.clone(),
-                singbox: false,
-                service: false,
-            },
+            _ if g.sysproxy_port.is_some() || g.relay_spare.is_some() || g.starting.is_some() => {
+                RunInfo {
+                    pid: 0,
+                    port: 0,
+                    secret: String::new(),
+                    proxy_applied: g.sysproxy_port.is_some(),
+                    proxy_port: g.sysproxy_port,
+                    // 换主内核的半路上旧中转还活着，也要记着
+                    relay: g.relay.as_ref().map(Kernel::proc_ref),
+                    compat: None,
+                    relay_spare: g.relay_spare.clone(),
+                    starting: g.starting.clone(),
+                    singbox: false,
+                    service: false,
+                }
+            }
             _ => return self.store.clear_run(),
         };
         let _ = self.store.save_run(&r);
     }
 
     fn set_proxy(&self, g: &mut Inner, on: bool) -> Result<(), String> {
-        let r = (self.proxy)(self.store.load_settings().mixed_port, on);
+        let mut port = self.store.load_settings().mixed_port;
+        if !on {
+            port = g.sysproxy_port.unwrap_or(port);
+        }
+        let r = (self.proxy)(port, on);
         if r.is_ok() {
-            g.proxy_applied = on;
+            g.sysproxy_port = on.then_some(port);
         }
         self.persist_run(g);
         r
@@ -892,7 +901,7 @@ impl Engine {
                 let _ = k.api.select(group, name); // 组或节点已不存在是正常的
             }
         }
-        if s.system_proxy != g.proxy_applied
+        if s.system_proxy != g.sysproxy_port.is_some()
             && let Err(e) = self.set_proxy(g, s.system_proxy)
         {
             eprintln!("cantabox-gui: 设置系统代理失败: {e}");
@@ -910,7 +919,9 @@ impl Engine {
             g.error = Some(e.into());
         }
         if let Some(info) = self.store.load_run() {
-            g.proxy_applied = info.proxy_applied;
+            g.sysproxy_port = info
+                .proxy_applied
+                .then(|| info.proxy_port.unwrap_or(s.mixed_port));
             // 上次在换 sing-box 的过程中被杀：无法判断 mihomo 指向哪个，停掉换到一半的，整体重来
             let in_flight = info.relay_spare.is_some();
             let adopt = |r: &crate::store::ProcRef| Kernel::adopt(Flavor::SingBox, r, None);
@@ -1012,7 +1023,7 @@ impl Engine {
                 }
                 if !Self::running(g) {
                     g.retry_apply_at = Some(Instant::now() + Duration::from_secs(60));
-                    if self.store.load_settings().system_proxy || g.proxy_applied {
+                    if self.store.load_settings().system_proxy || g.sysproxy_port.is_some() {
                         let _ = self.set_proxy(g, false);
                     }
                 } else if g.relay.as_mut().is_some_and(|r| r.exited()) {
@@ -1641,7 +1652,7 @@ impl Engine {
             }
         }
         // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
-        if g.proxy_applied {
+        if g.sysproxy_port.is_some() {
             let _ = self.set_proxy(&mut g, true);
         }
         r
@@ -2055,7 +2066,7 @@ impl Engine {
     pub fn shutdown(&self) {
         let mut g = self.g();
         // 先关代理：注销、关机时系统只给几秒，停内核可能要等
-        if g.proxy_applied {
+        if g.sysproxy_port.is_some() {
             let _ = self.set_proxy(&mut g, false);
         }
         Self::stop_kernels(&mut g);
@@ -2680,6 +2691,7 @@ mod tests {
                 port: 0,
                 secret: String::new(),
                 proxy_applied: false,
+                proxy_port: None,
                 relay: None,
                 compat: None,
                 relay_spare: None,
@@ -3298,26 +3310,32 @@ mod tests {
         assert!(!t.eng.status().running);
     }
 
+    /// 关的是当初设上去的那个端口：期间设置里的端口可能改了，按新端口去关会当成别人的代理、不动它。
+    /// 旧版本写的记录没有端口，用设置里的
     #[test]
     fn stale_proxy_marker_cleared_on_start() {
         let Some(t) = t() else { return };
-        t.store
-            .save_run(&RunInfo {
-                pid: 0,
-                port: 0,
-                secret: String::new(),
-                proxy_applied: true,
-                relay: None,
-                compat: None,
-                relay_spare: None,
-                starting: None,
-                singbox: false,
-                service: false,
-            })
-            .unwrap();
-        t.eng.start().unwrap();
-        assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
-        assert!(t.store.load_run().is_none());
+        let current = t.store.load_settings().mixed_port;
+        for (proxy_port, want) in [(Some(4321), 4321), (None, current)] {
+            t.store
+                .save_run(&RunInfo {
+                    pid: 0,
+                    port: 0,
+                    secret: String::new(),
+                    proxy_applied: true,
+                    proxy_port,
+                    relay: None,
+                    compat: None,
+                    relay_spare: None,
+                    starting: None,
+                    singbox: false,
+                    service: false,
+                })
+                .unwrap();
+            t.eng.start().unwrap();
+            assert_eq!(t.calls.lock().unwrap().last(), Some(&(want, false)));
+            assert!(t.store.load_run().is_none());
+        }
     }
 
     #[test]
@@ -4733,11 +4751,11 @@ mod tests {
         let Some(t) = t() else { return };
         let d = tempfile::tempdir().unwrap();
         let empty = Store::new(d.path().to_path_buf()).unwrap();
-        // 不用缺省的 7890：恢复时会探测备份里的端口，本机开着客户端就占着它
-        let mixed_port = t.store.load_settings().mixed_port;
+        // 备份里是另一个端口（不用缺省的 7890：恢复时会探测它，本机开着客户端就占着）
+        let port = t.store.load_settings().mixed_port;
         empty
             .save_settings(&Settings {
-                mixed_port,
+                mixed_port: free_port(),
                 ..Default::default()
             })
             .unwrap();
@@ -4748,7 +4766,8 @@ mod tests {
         t.eng.set_system_proxy(true).unwrap();
         t.eng.restore(&file).unwrap();
         assert!(!t.eng.status().running);
-        assert!(!t.calls.lock().unwrap().last().unwrap().1);
+        // 关的是当初设上去的端口，不是备份里的
+        assert_eq!(t.calls.lock().unwrap().last(), Some(&(port, false)));
         assert!(!t.store.mihomo_dir().join("good.yaml").exists());
         assert!(t.store.load_run().is_none());
     }

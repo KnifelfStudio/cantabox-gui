@@ -124,6 +124,9 @@ pub struct RunInfo {
     pub secret: String,
     /// 我们是否设置过系统代理：托盘崩溃后下次启动据此恢复
     pub proxy_applied: bool,
+    /// 设上去的是哪个端口：只关自己设的，期间混合端口可能改了。旧版本写的没有
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
     /// 兼容模式下的 sing-box 中转进程（设计 §6）
     #[serde(default)]
     pub relay: Option<ProcRef>,
@@ -569,6 +572,7 @@ mod tests {
             port: 9,
             secret: "s".into(),
             proxy_applied: true,
+            proxy_port: Some(7890),
             relay: None,
             compat: None,
             relay_spare: None,

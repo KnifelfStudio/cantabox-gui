@@ -44,13 +44,25 @@ pub fn macos_services(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// `networksetup -get…proxy` 的输出：代理开着并且指向本机的 `port` 吗。认不出格式是 None
+fn macos_points_to(out: &str, port: u16) -> Option<bool> {
+    let field = |name: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .map(str::trim)
+    };
+    let enabled = field("Enabled")? == "Yes";
+    Some(enabled && field("Server")? == HOST && field("Port")? == port.to_string())
+}
+
 #[cfg(target_os = "macos")]
 pub fn set(port: u16, on: bool) -> Result<(), String> {
     macos_set(&|args| run("networksetup", args), port, on)
 }
 
 /// 每个网络服务都试一遍。开：有一个设成就算开了，不然一个设不了代理的服务（如某些 VPN）会让功能整个不能用；
-/// 一个都没成就把设到一半的收回来再报错。关：还开着代理却关不掉的才算失败，引擎会记着下次再关。
+/// 一个都没成就把设到一半的收回来再报错。关：只关还指着我们的（别的代理软件后来改过的不动，同 `sysdns::restore`），
+/// 读不出来的照样关；指着我们却关不掉的才算失败，引擎会记着下次再关。`port` 在关的时候是当初设上去的那个。
 /// `networksetup` 是参数，测试里换成假的
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn macos_set(
@@ -72,10 +84,14 @@ fn macos_set(
     let turn_off = |svc: &str| {
         let mut r = Ok(());
         for k in KINDS {
+            let now = networksetup(&[&format!("-get{k}"), svc]).ok();
+            let ours = now.as_deref().and_then(|o| macos_points_to(o, port));
+            if ours == Some(false) {
+                continue;
+            }
             if let Err(e) = networksetup(&[&format!("-set{k}state"), svc, "off"])
-                // 不支持代理的服务关的命令也报错，但它本来就没开
-                && networksetup(&[&format!("-get{k}"), svc])
-                    .is_ok_and(|o| o.contains("Enabled: Yes"))
+                // 状态都读不出来的，多半是不支持代理的服务
+                && ours.is_some()
             {
                 r = Err(e);
             }
@@ -110,7 +126,7 @@ fn macos_set(
 #[cfg(windows)]
 pub fn set(port: u16, on: bool) -> Result<(), String> {
     // ponytail: 不调用 InternetSetOption 通知，部分程序要重开才生效；要立即生效时改用 windows-sys
-    use crate::windows::{Reg, reg_set};
+    use crate::windows::{Reg, reg_get_sz, reg_set};
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     let set = |name: &str, value: Reg| match reg_set(KEY, name, value) {
         0 => Ok(()),
@@ -119,8 +135,12 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
             "Cannot write the system proxy settings: error {code}"
         )),
     };
+    let ours = format!("{HOST}:{port}");
+    if !on && reg_get_sz(KEY, "ProxyServer").is_some_and(|now| now != ours) {
+        return Ok(()); // 别的代理软件后来改过的不动（同 `macos_set`）
+    }
     if on {
-        set("ProxyServer", Reg::Sz(&format!("{HOST}:{port}")))?;
+        set("ProxyServer", Reg::Sz(&ours))?;
         let bypass = format!("{};<local>", bypass_list().join(";"));
         set("ProxyOverride", Reg::Sz(&bypass))?;
     }
@@ -129,14 +149,24 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn set(port: u16, on: bool) -> Result<(), String> {
-    // ponytail: 只支持 GNOME 系（gsettings）；KDE 等以后按桌面环境分支
-    let gs =
-        |schema: &str, key: &str, val: &str| run("gsettings", &["set", schema, key, val]).map(drop);
+    gnome_set(&|args| run("gsettings", args), port, on)
+}
+
+/// `gsettings` 是参数，理由同 `macos_set`
+// ponytail: 只支持 GNOME 系（gsettings）；KDE 等以后按桌面环境分支
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn gnome_set(
+    gsettings: &dyn Fn(&[&str]) -> Result<String, String>,
+    port: u16,
+    on: bool,
+) -> Result<(), String> {
+    const ROOT: &str = "org.gnome.system.proxy";
+    let set = |schema: &str, key: &str, val: &str| gsettings(&["set", schema, key, val]).map(drop);
     if on {
         for s in ["http", "https", "socks"] {
-            let schema = format!("org.gnome.system.proxy.{s}");
-            gs(&schema, "host", HOST)?;
-            gs(&schema, "port", &port.to_string())?;
+            let schema = format!("{ROOT}.{s}");
+            set(&schema, "host", HOST)?;
+            set(&schema, "port", &port.to_string())?;
         }
         let hosts: Vec<String> = [
             "localhost",
@@ -148,17 +178,21 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
         .iter()
         .map(|h| format!("'{h}'"))
         .collect();
-        gs(
-            "org.gnome.system.proxy",
-            "ignore-hosts",
-            &format!("[{}]", hosts.join(", ")),
-        )?;
+        set(ROOT, "ignore-hosts", &format!("[{}]", hosts.join(", ")))?;
+    } else {
+        // 读得出来、又不是我们设的样子：别的代理软件后来改过，不动（同 `macos_set`）
+        let changed = |schema: &str, key: &str, ours: &str| {
+            gsettings(&["get", schema, key]).is_ok_and(|v| v.trim().trim_matches('\'') != ours)
+        };
+        let http = format!("{ROOT}.http");
+        if changed(ROOT, "mode", "manual")
+            || changed(&http, "host", HOST)
+            || changed(&http, "port", &port.to_string())
+        {
+            return Ok(());
+        }
     }
-    gs(
-        "org.gnome.system.proxy",
-        "mode",
-        if on { "manual" } else { "none" },
-    )
+    set(ROOT, "mode", if on { "manual" } else { "none" })
 }
 
 #[cfg(test)]
@@ -208,7 +242,10 @@ mod tests {
                     }
                     calls.borrow_mut().push(args[..2].join(" "));
                     match args[0].starts_with("-get") {
-                        true => Ok(format!("Enabled: {}\n", if enabled { "Yes" } else { "No" })),
+                        true => Ok(format!(
+                            "Enabled: {}\nServer: 127.0.0.1\nPort: 7890\n",
+                            if enabled { "Yes" } else { "No" }
+                        )),
                         // http 那一样能设上，后面的才失败：正好停在一半
                         false if bad.contains(&args[1]) && !args[0].starts_with("-setwebproxy") => {
                             Err("模拟失败".into())
@@ -222,8 +259,13 @@ mod tests {
                     Ok(()) => assert!(r.is_ok(), "{what}"),
                     Err(w) => assert!(r.unwrap_err().contains(w), "{what}"),
                 }
-                // 关，或者开失败了要收回：每个服务的三样都要关到
-                if !on || want.is_err() {
+                // 关，或者开失败了要收回：开着的每个服务三样都要关到
+                if !enabled && !on {
+                    assert!(
+                        calls.borrow().iter().all(|c| !c.contains("state")),
+                        "{what}"
+                    );
+                } else if !on || want.is_err() {
                     for svc in ALL {
                         for k in ["webproxy", "securewebproxy", "socksfirewallproxy"] {
                             let c = format!("-set{k}state {svc}");
@@ -239,6 +281,61 @@ mod tests {
         let broken = |_: &[&str]| Err("列不出服务".to_string());
         for on in [true, false] {
             assert!(macos_set(&broken, 7890, on).is_err(), "列不出服务 on={on}");
+        }
+    }
+
+    /// 别的代理软件后来改过的不动，不然退出时会把它的代理关掉、流量悄悄直连。读不出来的照样关：
+    /// 留着一个指向空端口的代理，整台机器都上不了网
+    #[test]
+    fn turning_off_leaves_foreign_proxies_alone() {
+        // （现在的地址, 端口, 开着吗）；None = 读不出来
+        for (now, off) in [
+            (Some(("127.0.0.1", "7890", true)), true),
+            (Some(("127.0.0.1", "7897", true)), false),
+            (Some(("127.0.0.1", "78901", true)), false),
+            (Some(("10.0.0.1", "7890", true)), false),
+            (Some(("127.0.0.1", "7890", false)), false),
+            (None, true),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let macos = |args: &[&str]| {
+                if args[0] == "-listallnetworkservices" {
+                    return Ok("说明\nWi-Fi\n".to_string());
+                }
+                if !args[0].starts_with("-get") {
+                    calls.borrow_mut().push(args[0].to_string());
+                    return Ok(String::new());
+                }
+                let (host, port, on) = now.ok_or("模拟读不出来")?;
+                let on = if on { "Yes" } else { "No" };
+                Ok(format!(
+                    "Enabled: {on}\nServer: {host}\nPort: {port}\nAuthenticated Proxy Enabled: 0\n"
+                ))
+            };
+            macos_set(&macos, 7890, false).unwrap();
+            let want = if off { 3 } else { 0 };
+            assert_eq!(calls.borrow().len(), want, "macOS {now:?}: {calls:?}");
+
+            calls.borrow_mut().clear();
+            let gnome = |args: &[&str]| {
+                if args[0] == "set" {
+                    calls.borrow_mut().push(args[1..].join(" "));
+                    return Ok(String::new());
+                }
+                let (host, port, on) = now.ok_or("模拟读不出来")?;
+                Ok(match args[2] {
+                    "mode" => format!("'{}'\n", if on { "manual" } else { "none" }),
+                    "host" => format!("'{host}'\n"),
+                    _ => format!("{port}\n"),
+                })
+            };
+            gnome_set(&gnome, 7890, false).unwrap();
+            let want: &[&str] = if off {
+                &["org.gnome.system.proxy mode none"]
+            } else {
+                &[]
+            };
+            assert_eq!(*calls.borrow(), want, "GNOME {now:?}");
         }
     }
 
