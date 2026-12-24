@@ -2044,14 +2044,16 @@ impl Engine {
         }
     }
 
+    /// 托盘退出（含注销、关机，见 `platform::on_exit`）。可能被调用两次
     pub fn shutdown(&self) {
         let mut g = self.g();
-        Self::stop_kernels(&mut g);
+        // 先关代理：注销、关机时系统只给几秒，停内核可能要等
         if g.proxy_applied {
             let _ = self.set_proxy(&mut g, false);
         }
+        Self::stop_kernels(&mut g);
         g.params = None;
-        self.store.clear_run();
+        self.persist_run(&g); // 代理没关成就留着记录，下次启动再关
     }
 }
 
@@ -3274,6 +3276,41 @@ mod tests {
         t.eng.shutdown();
         assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
         assert!(!t.eng.status().running);
+    }
+
+    /// 注销、关机时系统只给几秒，所以先关代理再停内核；没关成就留着记录，下次启动再关
+    #[test]
+    fn shutdown_turns_proxy_off_first_and_remembers_failure() {
+        let Some(mut t) = t() else { return };
+        let off_with_kernel_up = Arc::new(Mutex::new(None));
+        let seen = off_with_kernel_up.clone();
+        t.eng = Engine::with(
+            t.store.clone(),
+            Ok(t.bin.clone()),
+            Err("测试里不用 sing-box".into()),
+            Box::new(move |port, on| {
+                if on {
+                    return Ok(());
+                }
+                let up = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+                seen.lock().unwrap().get_or_insert(up);
+                Err("模拟关代理失败".into())
+            }),
+            ServiceCfg::noop(t.store.dir().join("no-service.sock")),
+        );
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        assert!(crate::kernel::wait_port(t.store.load_settings().mixed_port));
+        t.eng.shutdown();
+        let up = *off_with_kernel_up.lock().unwrap();
+        assert_eq!(up, Some(true));
+        let left = t.store.load_run().expect("代理没关成，记录要留着");
+        assert!(left.proxy_applied && left.pid == 0);
+
+        let e2 = Down(engine_on(&t.store, &t.bin, &t.calls));
+        e2.start().unwrap();
+        assert!(!t.calls.lock().unwrap()[0].1, "先把上次没关成的关掉");
     }
 
     const SB: &str = r#"{"outbounds":[
