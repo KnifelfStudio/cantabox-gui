@@ -1,6 +1,6 @@
 # 二次审计修复报告
 
-日期：2026-12-24　开发机：macOS 27.3（M4）　分支：`fix/audit`　**Windows、Linux 只过了交叉编译检查，没有运行过。**
+日期：2026-12-24　开发机：macOS 27.3（M4）　分支：`fix/audit`　**Windows、Linux 的测试在 CI 上跑过，没有在真机上用过。**
 
 计划见 `docs/superpowers/plans/2026-12-24-audit2-fixes.md`。
 
@@ -29,6 +29,8 @@
 | 项 | 结果 |
 |---|---|
 | `cargo test` | 363 通过、2 忽略（动手前 358）；`clippy`、`fmt`、`CROSS_CMD=clippy scripts/check-cross.sh` 干净 |
+| CI（提交 `d53600d`） | macOS（Intel）363 通过、2 忽略；Windows 295 通过；Linux 359 通过、1 忽略；没有跳过的测试。Windows 上读写注册表的测试、三个平台上用真实内核自检清洗后的配置都在内 |
+| 依赖扫描（`audit.yml`） | 592 个包没有已知漏洞，8 条“无人维护”提示 |
 | 新测试 | 都先看着失败再实现；例外是 Windows 的注册表测试，只在 Windows 上能跑 |
 | wireguard（两个真实 sing-box，配置由正式代码生成） | 对端连受害者的回环服务：修之前 3/3 成功，修之后托盘、服务两份配置都是 0/3；经隧道出站照常通 |
 | 地理数据（真实 mihomo） | 修之前 `GeoSite.dat` 被换掉，修之后没有下载、文件没变 |
@@ -37,8 +39,8 @@
 ## 未验证
 
 - **TUN 服务真机**：服务端清洗只用单测和用户态内核验过，没有以 root 跑过。
-- **系统代理**：判断逻辑用假命令测，没有在真的系统设置上和 Clash Verge 来回切过；Windows、Linux 分支没运行过。
-- **`audit.yml`**：没推送过，没在 Actions 上跑过；同一条命令在本机跑过，没有已知漏洞。
+- **系统代理**：判断逻辑用假命令测，没有在真的系统设置上和 Clash Verge 来回切过；Windows 真正开关代理的那几行没运行过（只测了注册表读写），GNOME 分支只用假 `gsettings` 测过。
+- **`audit.yml` 的定时触发**：GitHub 只在默认分支上跑定时任务，合并到 `main` 之后才生效；推送触发的已跑过。
 
 ## 需要知道的
 
