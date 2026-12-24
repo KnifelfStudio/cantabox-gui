@@ -260,6 +260,41 @@ pub struct Api {
     pub secret: String,
 }
 
+#[allow(dead_code)] // 7a 后面的任务接上
+pub struct Nodes {
+    /// 形状同 `/proxies`；节点集里的节点带 `provider-name`
+    pub proxies: serde_json::Value,
+    /// 集名 → 内核给的那一项，只有真的节点集
+    pub sets: serde_json::Value,
+}
+
+/// 挑出真的节点集。mihomo 给每个写了 `proxies` 的组和 `default` 也各列一份完整的节点（`Compatible`），
+/// 组多时有好几兆，先看一眼类型，不是就不解析
+fn real_sets(text: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    use serde_json::value::RawValue;
+    #[derive(serde::Deserialize)]
+    struct All<'a> {
+        #[serde(borrow)]
+        providers: std::collections::BTreeMap<String, &'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Kind {
+        #[serde(default)]
+        vehicle_type: String,
+    }
+    let parse = || -> serde_json::Result<_> {
+        let mut sets = serde_json::Map::new();
+        for (name, raw) in serde_json::from_str::<All>(text)?.providers {
+            if serde_json::from_str::<Kind>(raw.get())?.vehicle_type != "Compatible" {
+                sets.insert(name, serde_json::from_str(raw.get())?);
+            }
+        }
+        Ok(sets)
+    };
+    parse().map_err(|e| e.to_string())
+}
+
 impl Api {
     fn agent(&self) -> ureq::Agent {
         self.agent_with(Some(Duration::from_secs(3)))
@@ -317,7 +352,7 @@ impl Api {
         )
     }
 
-    fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+    fn get_text(&self, path: &str) -> Result<String, String> {
         let mut r = self
             .agent()
             .get(&self.url(path))
@@ -326,21 +361,75 @@ impl Api {
             .map_err(|e| e.to_string())?;
         // 缺省只读 10 MiB，几万条规则就超了。应答来自自己起的内核
         // ponytail: 上限 64 MiB（约三十万条规则）；再大要改成边读边解析
-        let body = r
-            .body_mut()
+        r.body_mut()
             .with_config()
             .limit(64 << 20)
             .read_to_string()
-            .map_err(|e| e.to_string())?;
-        serde_json::from_str(&body).map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        serde_json::from_str(&self.get_text(path)?).map_err(|e| e.to_string())
     }
 
     pub fn proxies(&self) -> Result<serde_json::Value, String> {
         self.get_json("/proxies")
     }
 
+    /// 全部节点：`/proxies` 并进节点集里的节点（mihomo 只在 `/providers/proxies` 里给它们，延迟历史也在那里）
+    #[allow(dead_code)] // 7a 后面的任务接上
+    pub fn nodes(&self) -> Result<Nodes, String> {
+        let mut proxies = self.proxies()?;
+        // 拿不到节点集不该让整页空掉
+        let sets = self
+            .get_text("/providers/proxies")
+            .and_then(|t| real_sets(&t))
+            .unwrap_or_default();
+        if let Some(all) = proxies["proxies"].as_object_mut() {
+            for node in sets
+                .values()
+                .filter_map(|s| s["proxies"].as_array())
+                .flatten()
+            {
+                if let Some(name) = node["name"].as_str()
+                    && !all.contains_key(name)
+                {
+                    all.insert(name.into(), node.clone());
+                }
+            }
+        }
+        Ok(Nodes {
+            proxies,
+            sets: sets.into(),
+        })
+    }
+
     pub fn configs(&self) -> Result<serde_json::Value, String> {
         self.get_json("/configs")
+    }
+
+    /// 让内核测速。None = 没测通
+    fn delay(
+        &self,
+        path: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let wait = Duration::from_millis(timeout_ms.into()) + Duration::from_secs(3);
+        let path = format!("{path}?url={}&timeout={timeout_ms}", escape(url));
+        let req = self
+            .agent_with(Some(wait))
+            .get(&self.url(&path))
+            .header("Authorization", self.auth());
+        match req.call() {
+            Ok(mut r) => {
+                let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                serde_json::from_str(&body).map_err(|e| e.to_string())
+            }
+            // 503 = 连不上，504 = 超时
+            Err(ureq::Error::StatusCode(503 | 504)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// 整组测速：返回测通的节点和毫秒数，没出现的成员就是超时。
@@ -351,24 +440,56 @@ impl Api {
         url: &str,
         timeout_ms: u32,
     ) -> Result<HashMap<String, u32>, String> {
-        let wait = Duration::from_millis(timeout_ms.into()) + Duration::from_secs(3);
-        let path = format!(
-            "/group/{}/delay?url={}&timeout={timeout_ms}",
-            escape(group),
-            escape(url)
-        );
-        let req = self
-            .agent_with(Some(wait))
-            .get(&self.url(&path))
-            .header("Authorization", self.auth());
-        match req.call() {
-            Ok(mut r) => {
-                let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
-                serde_json::from_str(&body).map_err(|e| e.to_string())
-            }
-            Err(ureq::Error::StatusCode(504)) => Ok(HashMap::new()),
-            Err(e) => Err(e.to_string()),
+        let path = format!("/group/{}/delay", escape(group));
+        let v = self.delay(&path, url, timeout_ms)?;
+        v.map_or_else(
+            || Ok(HashMap::new()),
+            |v| serde_json::from_value(v).map_err(|e| e.to_string()),
+        )
+    }
+
+    /// 测一个节点，结果同时进内核的延迟历史。`set` 是它所在的节点集：那里的节点 `/proxies/{名}/delay` 回 404
+    #[allow(dead_code)] // 7a 后面的任务接上
+    pub fn node_delay(
+        &self,
+        set: Option<&str>,
+        name: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<Option<u32>, String> {
+        let path = match set {
+            Some(set) => format!(
+                "/providers/proxies/{}/{}/healthcheck",
+                escape(set),
+                escape(name)
+            ),
+            None => format!("/proxies/{}/delay", escape(name)),
+        };
+        let v = self.delay(&path, url, timeout_ms)?;
+        Ok(v.and_then(|v| v["delay"].as_u64()?.try_into().ok()))
+    }
+
+    /// 让内核重新下载一个节点集（`kind` = `proxies`）或规则集（`rules`），等它下完。失败时旧内容继续用
+    #[allow(dead_code)] // 7a 后面的任务接上
+    pub fn update_provider(&self, kind: &str, name: &str) -> Result<(), String> {
+        // 内核自己的下载时限是 20 秒，等够它，才拿得到它给的原因
+        let mut r = self
+            .agent_with(Some(Duration::from_secs(30)))
+            .put(&self.url(&format!("/providers/{kind}/{}", escape(name))))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Authorization", self.auth())
+            .send_empty()
+            .map_err(|e| e.to_string())?;
+        if r.status().is_success() {
+            return Ok(());
         }
+        let body = r.body_mut().read_to_string().unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        Err(v["message"]
+            .as_str()
+            .map_or_else(|| r.status().to_string(), str::to_string))
     }
 
     /// 当前连接的快照。没有连接时 mihomo 给 `null`、sing-box 给 `[]`
@@ -1299,6 +1420,83 @@ mod tests {
     }
 
     #[test]
+    fn node_delay_cases() {
+        let (api, rx) = fake_api(vec![
+            (200, r#"{"delay":12}"#),
+            (200, r#"{"delay":34}"#),
+            (503, r#"{"message":"An error occurred in the delay test"}"#),
+            (504, r#"{"message":"Timeout"}"#),
+            (404, r#"{"message":"Resource not found"}"#),
+        ]);
+        let test = |set, name| api.node_delay(set, name, "http://x/204", 5000);
+        assert_eq!(test(None, "港/1"), Ok(Some(12)));
+        assert_eq!(test(Some("集 a"), "港/1"), Ok(Some(34)));
+        for path in [
+            "/proxies/%E6%B8%AF%2F1/delay",
+            "/providers/proxies/%E9%9B%86%20a/%E6%B8%AF%2F1/healthcheck",
+        ] {
+            let line = rx.recv().unwrap();
+            let want = format!("GET {path}?url=http%3A%2F%2Fx%2F204&timeout=5000 ");
+            assert!(line.starts_with(&want), "{line}");
+        }
+        // 连不上 503、超时 504，都是“没测通”；别的是真出错
+        assert_eq!(test(None, "a"), Ok(None));
+        assert_eq!(test(None, "a"), Ok(None));
+        assert!(test(None, "a").is_err());
+    }
+
+    /// 更新失败时内核把原因写在正文里，要能给用户看到
+    #[test]
+    fn update_provider_cases() {
+        let (api, rx) = fake_api(vec![
+            (204, ""),
+            (503, r#"{"message":"404 File not found"}"#),
+            (404, "x"),
+        ]);
+        let update = |kind| api.update_provider(kind, "集/a");
+        assert_eq!(update("rules"), Ok(()));
+        assert!(
+            rx.recv()
+                .unwrap()
+                .starts_with("PUT /providers/rules/%E9%9B%86%2Fa ")
+        );
+        assert_eq!(update("proxies"), Err("404 File not found".into()));
+        assert!(update("proxies").unwrap_err().contains("404"));
+    }
+
+    /// 节点集里的节点不在 `/proxies` 里，要从 `/providers/proxies` 并进来；
+    /// 那里还混着每个策略组各一份的 `Compatible`，不是真的集（7a 计划的实测）
+    #[test]
+    fn set_nodes_are_merged_from_real_mihomo() {
+        let Some(bin) = bin() else { return };
+        let (_d, mut k, _) = real_mihomo(
+            &bin,
+            "proxies: [{name: a, type: direct}]\n\
+             proxy-providers: {S: {type: inline, payload: [{name: 集内, type: direct}]}}\n\
+             proxy-groups: [{name: G, type: select, proxies: [a], use: [S]}]\n\
+             rules: ['MATCH,G']\n",
+        );
+        let nodes = k.api.nodes().unwrap();
+        let of = |v: &serde_json::Value, name: &str| v["proxies"][name].clone();
+        assert_eq!(of(&nodes.proxies, "集内")["provider-name"], "S");
+        assert_eq!(of(&nodes.proxies, "a")["type"], "Direct");
+        assert_eq!(of(&nodes.proxies, "G")["now"], "a", "原来的不能被盖掉");
+        let sets: Vec<&String> = nodes.sets.as_object().unwrap().keys().collect();
+        assert_eq!(sets, ["S"]);
+
+        let url = no_content();
+        assert!(matches!(
+            k.api.node_delay(Some("S"), "集内", &url, 2000),
+            Ok(Some(_))
+        ));
+        let history = of(&k.api.nodes().unwrap().proxies, "集内")["history"].clone();
+        assert_eq!(history.as_array().unwrap().len(), 1, "{history}");
+        assert_eq!(k.api.update_provider("proxies", "S"), Ok(()));
+        assert!(k.api.update_provider("proxies", "没有").is_err());
+        k.stop();
+    }
+
+    #[test]
     fn traffic_streams_lines() {
         use std::io::BufRead;
         let (api, rx) = fake_api(vec![(
@@ -1310,8 +1508,12 @@ mod tests {
         assert!(rx.recv().unwrap().starts_with("GET /traffic "));
     }
 
-    /// 起一个真内核：组 `G` 里是直连和一个连不上的 socks5，规则兜底走 `G`
-    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Stopped, u16) {
+    /// 起一个真内核，配置由 `text` 给
+    fn real_with(
+        flavor: Flavor,
+        bin: &Path,
+        text: impl FnOnce(&Settings, &RunParams) -> String,
+    ) -> (tempfile::TempDir, Stopped, u16) {
         let d = tempfile::tempdir().unwrap();
         let params = RunParams {
             controller_port: free_port(),
@@ -1321,17 +1523,35 @@ mod tests {
             mixed_port: free_port(),
             ..Default::default()
         };
-        let text = match flavor {
-            Flavor::Mihomo => build(
+        let cfg = d.path().join("c.conf");
+        std::fs::write(&cfg, text(&settings, &params)).unwrap();
+        let log = d.path().join("k.log");
+        let k = Stopped(Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap());
+        assert!(
+            wait_port(settings.mixed_port),
+            "{flavor:?} 混合端口没开：{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        (d, k, settings.mixed_port)
+    }
+
+    fn real_mihomo(bin: &Path, sub: &str) -> (tempfile::TempDir, Stopped, u16) {
+        real_with(Flavor::Mihomo, bin, |s, p| build(sub, s, p).unwrap())
+    }
+
+    /// 组 `G` 里是直连和一个连不上的 socks5，规则兜底走 `G`
+    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Stopped, u16) {
+        if flavor == Flavor::Mihomo {
+            return real_mihomo(
+                bin,
                 "proxies: [{name: dead, type: socks5, server: 127.0.0.1, port: 1}]\n\
                  proxy-groups: [{name: G, type: select, proxies: [DIRECT, dead]}]\n\
                  rule-providers: {p: {type: inline, behavior: domain, payload: [a.invalid]}}\n\
                  rules: ['RULE-SET,p,DIRECT', 'MATCH,G']\n",
-                &settings,
-                &params,
-            )
-            .unwrap(),
-            Flavor::SingBox => serde_json::json!({
+            );
+        }
+        real_with(flavor, bin, |settings, params| {
+            serde_json::json!({
                 "log": {"level": "warn"},
                 "experimental": {"clash_api": {
                     "external_controller": format!("127.0.0.1:{}", params.controller_port),
@@ -1346,18 +1566,22 @@ mod tests {
                 ],
                 "route": {"rules": [{"domain": ["a.invalid"], "outbound": "G"}]},
             })
-            .to_string(),
-        };
-        let cfg = d.path().join("c.conf");
-        std::fs::write(&cfg, text).unwrap();
-        let log = d.path().join("k.log");
-        let k = Stopped(Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap());
-        assert!(
-            wait_port(settings.mixed_port),
-            "{flavor:?} 混合端口没开：{}",
-            std::fs::read_to_string(&log).unwrap_or_default()
-        );
-        (d, k, settings.mixed_port)
+            .to_string()
+        })
+    }
+
+    /// 只回 204 的本机网站，当测速目标，不访问外网
+    fn no_content() -> String {
+        use std::io::{Read, Write};
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/", web.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut c in web.incoming().flatten() {
+                let _ = c.read(&mut [0u8; 1024]);
+                let _ = c.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            }
+        });
+        url
     }
 
     fn real_kernels() -> impl Iterator<Item = (Flavor, PathBuf, &'static str)> {
@@ -1369,23 +1593,23 @@ mod tests {
         .filter_map(|(f, b, direct)| Some((f, b?, direct)))
     }
 
-    /// 两个内核“整组测速”和“流量”的应答形状（4a 设计 §4）。测速目标是本机假服务，不访问外网
+    /// 两个内核测速和“流量”的应答形状（4a 设计 §4）
     #[test]
-    fn group_delay_and_traffic_against_real_kernels() {
-        use std::io::{BufRead, Read, Write};
-        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}/", web.local_addr().unwrap().port());
-        std::thread::spawn(move || {
-            for mut c in web.incoming().flatten() {
-                let _ = c.read(&mut [0u8; 1024]);
-                let _ = c.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
-            }
-        });
+    fn delays_and_traffic_against_real_kernels() {
+        use std::io::BufRead;
+        let url = no_content();
         for (flavor, bin, direct) in real_kernels() {
             let (_d, mut k, _) = real(flavor, &bin);
             let delays = k.api.group_delay("G", &url, 2000).unwrap();
             assert!(delays.contains_key(direct), "{delays:?}");
             assert!(!delays.contains_key("dead"), "{delays:?}");
+            let one = |name| k.api.node_delay(None, name, &url, 2000);
+            assert!(matches!(one(direct), Ok(Some(_))), "{flavor:?}");
+            assert_eq!(one("dead"), Ok(None), "{flavor:?}");
+            assert!(one("没有").is_err(), "{flavor:?}");
+            let nodes = k.api.nodes().unwrap();
+            assert!(nodes.proxies["proxies"][direct].is_object());
+            assert_eq!(nodes.sets, serde_json::json!({}), "{flavor:?}");
             let line = k.api.traffic().unwrap().lines().next().unwrap().unwrap();
             let v: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert!(v["up"].is_u64() && v["down"].is_u64(), "{line}");

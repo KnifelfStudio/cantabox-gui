@@ -2931,6 +2931,8 @@ mod tests {
         t.store.save_settings(&s).unwrap();
         let (mu, _a) = serve(GOOD);
         let (su, _b) = serve(SB);
+        // 并行的测试可能正好临时占着它
+        assert!(crate::kernel::wait_bindable(s.mixed_port));
         let tcp = TcpListener::bind(("127.0.0.1", s.mixed_port)).unwrap();
         for (url, kind) in [(&mu, "mihomo"), (&su, "singbox")] {
             let e = t.eng.add_sub(kind, url, kind, None).unwrap_err();
