@@ -36,8 +36,8 @@ export CANTABOX_SINGBOX="${CANTABOX_SINGBOX:-$root/spikes/relay/bin/sing-box}"
 export HOME="$H"
 "$root/target/release/cantabox-gui" &
 tray=$!
-# 托盘收到 SIGTERM 不会停内核（已知欠账），一起结束。只匹配内核进程：单按目录匹配会误杀命令行里带这个路径的其他进程
-# 托盘可能已经先死了（验收“连不上托盘”时）：kill 失败不能让 set -e 跳过后面收内核
+# 托盘收到 SIGTERM 会自己停内核；它也可能已经先死了（验收“连不上托盘”时），所以内核再收一遍，kill 失败也不能让 set -e 跳过。
+# 只匹配内核进程：单按目录匹配会误杀命令行里带这个路径的其他进程
 trap 'kill $tray 2>/dev/null || true; pkill -f "/(mihomo|sing-box) .*$H/" 2>/dev/null || true' EXIT INT TERM
 sleep 2
 "$root/target/release/cantabox-gui" ui

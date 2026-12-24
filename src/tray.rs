@@ -200,6 +200,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         eprintln!("cantabox-gui: 复制地理数据失败: {e}");
     }
     let engine = Engine::new(store.clone());
+    // 注销、关机、被 SIGTERM 时不经过菜单里的退出，也要关系统代理、停内核
+    let e = engine.clone();
+    crate::platform::on_exit(move || e.shutdown());
     let tray = crate::TrayApp::new()?;
     crate::i18n::select_ui();
     let weak = tray.as_weak();

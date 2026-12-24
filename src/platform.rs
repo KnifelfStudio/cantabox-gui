@@ -286,30 +286,19 @@ pub fn registered() -> bool {
     imp::registered()
 }
 
-/// 安装者 = 数据目录的属主（托盘以用户身份建的）。
-/// ponytail: 不引入 libc 取 euid，借数据目录属主代替；数据目录所在卷挂成 noowners、或被搬到别的用户的卷上时
-/// uid 会错（服务只认错的人）。有了 libc/nix 依赖的理由后改用 getuid
+/// 安装者 = 运行托盘的用户
 #[cfg(unix)]
-pub fn current_owner(dir: &Path) -> Result<String, String> {
-    std::fs::metadata(dir)
-        .map(|m| std::os::unix::fs::MetadataExt::uid(&m).to_string())
-        .map_err(|e| {
-            trf!(
-                "无法读取数据目录：{e}",
-                "Cannot read the data directory: {e}"
-            )
-        })
+pub fn current_owner() -> Result<String, String> {
+    // SAFETY: 没有参数，不会失败
+    Ok(unsafe { libc::getuid() }.to_string())
 }
 
 /// 以 root 起 TUN 服务并永久阻塞（macOS 由 launchd、Linux 由 systemd 拉起）。
-/// 没有 libc 依赖，借 `id -u` 取有效用户；只是防手滑的栏杆，真正的信任边界是套接字权限与 euid 核对
+/// 查 root 只是防手滑的栏杆，真正的信任边界是套接字权限与 euid 核对
 #[cfg(unix)]
 pub fn run_service(owner: String) -> Result<(), String> {
-    let out = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .map_err(|e| format!("无法确认当前用户是否为 root: {e}"))?;
-    if String::from_utf8_lossy(&out.stdout).trim() != "0" {
+    // SAFETY: 没有参数，不会失败
+    if unsafe { libc::geteuid() } != 0 {
         return Err("service 必须以 root 运行（由安装的系统服务启动，不要手动运行）".into());
     }
     if !valid_owner(&owner) {
@@ -325,6 +314,60 @@ pub fn run_service(owner: String) -> Result<(), String> {
         dns: imp::dns_tool(),
     })
     .map_err(|e| e.to_string())
+}
+
+/// 本进程结束前调用 `f`：菜单退出、注销、关机、被 SIGTERM 都算。`f` 可能被调用不止一次。
+/// macOS 注销、关机时 AppKit 直接调 `exit()`，事件循环不会返回，只有 `atexit` 接得住
+#[cfg(unix)]
+pub fn on_exit(f: impl Fn() + Send + Sync + 'static) {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static F: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    static WAKE: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn run() {
+        if let Some(f) = F.get() {
+            f();
+        }
+    }
+    // 信号处理函数里几乎什么都不能做：只叫醒下面的线程，由它正常退出（触发上面的 `run`）
+    extern "C" fn signalled(_: libc::c_int) {
+        // SAFETY: `write` 可以在信号处理函数里调；描述符一直开着
+        unsafe { libc::write(WAKE.load(Ordering::Relaxed), b"x".as_ptr().cast(), 1) };
+    }
+    if F.set(Box::new(f)).is_err() {
+        return;
+    }
+    // SAFETY: `run` 不收参数、不展开
+    unsafe { libc::atexit(run) };
+    let Ok((mut woken, wake)) = std::os::unix::net::UnixStream::pair() else {
+        return;
+    };
+    WAKE.store(wake.into_raw_fd(), Ordering::Relaxed);
+    std::thread::spawn(move || {
+        if woken.read_exact(&mut [0]).is_ok() {
+            std::process::exit(0);
+        }
+    });
+    for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: `signalled` 只做信号处理函数里允许的事。原本被忽略的（nohup、后台任务）保持忽略
+        unsafe {
+            if libc::signal(s, signalled as *const () as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(s, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+/// Windows 上只管注销、关机（从菜单退出由调用方自己收尾）。收尾完立刻退出：系统结束进程前可能还有几秒，
+/// 看护线程会以为内核死了，又起一个、再把系统代理打开
+#[cfg(windows)]
+pub fn on_exit(f: impl Fn() + Send + Sync + 'static) {
+    crate::windows::on_session_end(move || {
+        f();
+        std::process::exit(0);
+    });
 }
 
 /// 把内核的生命期绑在服务上：服务进程没了（正常退出、被杀、崩溃），内核也要跟着没。
@@ -363,6 +406,55 @@ mod tests {
             let got = launch_path(exe.into(), appdir.map(Into::into), appimage.map(Into::into));
             assert_eq!(got, PathBuf::from(want), "{appdir:?} {appimage:?} {exe}");
         }
+    }
+
+    /// 只给下一个测试当子进程：信号处理是整个进程的，不能装在测试进程里
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn exit_hook_child() {
+        use std::io::Write;
+        let Some(log) = std::env::var_os("CANTABOX_EXIT_HOOK_LOG") else {
+            return;
+        };
+        let say = move |s: &str| {
+            let mut f = std::fs::OpenOptions::new();
+            let mut f = f.create(true).append(true).open(&log).unwrap();
+            f.write_all(s.as_bytes()).unwrap();
+        };
+        let hook = say.clone();
+        on_exit(move || hook("exit\n"));
+        say("ready\n");
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_hook_runs_on_sigterm() {
+        use std::time::{Duration, Instant};
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("log");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "platform::tests::exit_hook_child"])
+            .env("CANTABOX_EXIT_HOOK_LOG", &log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let said = || std::fs::read_to_string(&log).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while said() != "ready\n" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: 发给自己刚起、还没回收的子进程
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        assert_eq!(said(), "ready\nexit\n");
+        assert!(status.success(), "{status}");
     }
 
     /// 没拖进“应用程序”就打开的下载件跑在临时路径上，写进启动项下次就找不到了

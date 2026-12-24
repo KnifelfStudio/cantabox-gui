@@ -7,9 +7,13 @@ use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
 };
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// 请求行上限：最长的请求也就是一个订阅地址或文件路径
+const LINE_LIMIT: u64 = 1 << 20;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {
@@ -195,9 +199,12 @@ fn serve_conn(
     on_after: &dyn Fn(After),
     conn: Stream,
 ) -> io::Result<()> {
-    let mut line = String::new();
-    BufReader::new(&conn).read_line(&mut line)?;
-    let Ok(env) = serde_json::from_str::<Envelope>(&line) else {
+    // 令牌在请求里，读完才知道对不对：先限住长度，超过的当作解析不了、直接断开
+    let mut line = Vec::new();
+    BufReader::new(&conn)
+        .take(LINE_LIMIT)
+        .read_until(b'\n', &mut line)?;
+    let Ok(env) = serde_json::from_slice::<Envelope>(&line) else {
         return Ok(());
     };
     if env.token != token {
@@ -209,6 +216,24 @@ fn serve_conn(
     let mut out = serde_json::to_vec(&resp)?;
     out.push(b'\n');
     (&conn).write_all(&out)
+}
+
+/// 每个连接开一个线程处理，托盘与 TUN 服务共用。接受持续失败（如描述符耗尽）时歇一下，别空转占满 CPU；
+/// 起不了线程就丢掉这个连接，不能像 `thread::spawn` 那样 panic：release 下整个进程会退出
+pub(crate) fn serve_each<S: Send + 'static>(
+    incoming: impl Iterator<Item = io::Result<S>>,
+    serve: impl Fn(S) + Send + Sync + 'static,
+) {
+    let serve = Arc::new(serve);
+    for conn in incoming {
+        match conn {
+            Ok(conn) => {
+                let serve = serve.clone();
+                let _ = std::thread::Builder::new().spawn(move || serve(conn));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 /// `on_after`：每个请求处理完、应答发出之前调
@@ -227,14 +252,10 @@ pub fn serve(
         dir.join("tray.sock"),
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )?;
-    let on_after = Arc::new(on_after);
     std::thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
-            let (e, t, on_after) = (engine.clone(), token.clone(), on_after.clone());
-            std::thread::spawn(move || {
-                let _ = serve_conn(&e, &t, &*on_after, conn);
-            });
-        }
+        serve_each(listener.incoming(), move |conn| {
+            let _ = serve_conn(&engine, &token, &on_after, conn);
+        });
     });
     Ok(())
 }
@@ -352,6 +373,33 @@ mod tests {
             assert_eq!(rx.try_recv(), Ok(want), "{req:?}");
         }
         assert!(store.load_settings().silent_start);
+    }
+
+    /// 令牌在请求里，读完整行才看得到：没令牌的程序不能靠一行发不完的内容吃光托盘的内存
+    #[test]
+    fn oversized_request_is_dropped() {
+        let (d, _s, _e, _t) = setup();
+        let conn = Stream::connect(name(d.path()).unwrap()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // 托盘断开后写会失败，读会得到 0 字节或出错
+            let _ = (&conn).write_all(&vec![b'x'; 4 << 20]);
+            let _ = tx.send((&conn).read(&mut [0]).unwrap_or(0));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(got, Ok(0), "托盘还在等换行");
+    }
+
+    #[test]
+    fn failing_accept_does_not_spin() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        let fail = || Err(io::Error::other("描述符用完了"));
+        serve_each([fail(), fail(), Ok(7)].into_iter(), move |c| {
+            tx.send(c).unwrap()
+        });
+        assert_eq!(rx.recv(), Ok(7));
+        assert!(start.elapsed() >= Duration::from_millis(200));
     }
 
     #[test]

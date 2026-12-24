@@ -1,5 +1,6 @@
 //! 订阅内容 + 客户端设置 → 内核配置（设计 §4）。纯函数。
 //! 监听面（端口、控制接口、密钥）在订阅内容之后写入，订阅改不了。
+use crate::kernel::Flavor;
 use crate::store::Settings;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
@@ -39,6 +40,11 @@ pub(crate) const STRIPPED: &[&str] = &[
     // Linux：root 下 mihomo 会自己装 iptables 规则去接 redir/tproxy 端口——端口已被我们删掉，
     // 规则却还在，等于把流量黑洞化（3b 设计 §3）
     "iptables",
+    // 内核会按订阅给的地址下载，覆盖家目录里所有订阅共用的地理数据：换回别的订阅后 GEOSITE、GEOIP
+    // 规则仍按它的内容走（实测）。地理数据只随应用升级更新（6a 设计 §3.2）
+    "geox-url",
+    "geo-auto-update",
+    "geo-update-interval",
     // 超集标记在交给 mihomo 前要去掉（设计 §5）
     "cantabox",
 ];
@@ -131,9 +137,26 @@ pub fn run_script(
     serde_yaml_ng::to_string(&crate::script::run(script, &v)?).map_err(|e| e.to_string())
 }
 
+/// 内核配置里的本机入口端口：mihomo 的 `mixed-port`，sing-box 第一个带端口的入站
+pub(crate) fn entry_port(f: Flavor, config: &str) -> Option<u16> {
+    let port = match f {
+        Flavor::Mihomo => serde_yaml_ng::from_str::<Value>(config)
+            .ok()?
+            .get("mixed-port")?
+            .as_u64()?,
+        Flavor::SingBox => serde_json::from_str::<J>(config)
+            .ok()?
+            .get("inbounds")?
+            .as_array()?
+            .iter()
+            .find_map(|i| i.get("listen_port")?.as_u64())?,
+    };
+    u16::try_from(port).ok()
+}
+
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
     let mut v = parse(sub_yaml)?;
-    apply_settings(v.as_mapping_mut().expect("parse 已确认是映射"), s, r);
+    apply_settings(v.as_mapping_mut().expect("parse 已确认是映射"), s, r)?;
     serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
 }
 
@@ -154,16 +177,16 @@ pub fn build_cantabox(
     crate::subscription::check_version(&v)?;
     let m = v.as_mapping_mut().expect("parse 已确认是映射");
     let relay = crate::relay::split(m, rp)?;
-    apply_settings(m, s, r);
+    apply_settings(m, s, r)?;
     if s.tun && relay.is_some() {
         // 兜底：sing-box 主要靠 auto_detect_interface 绑物理网卡不回环（phase1 报告），
-        // 这条让万一进了 TUN 的 sing-box 流量也直连。
-        // ponytail: 进程名写死 `sing-box`；Windows 上叫 `sing-box.exe`，做 Windows 阶段时按平台取
+        // 这条让万一进了 TUN 的 sing-box 流量也直连
         let rules = m
             .entry("rules".into())
             .or_insert_with(|| Value::Sequence(vec![]));
         if let Some(r) = rules.as_sequence_mut() {
-            r.insert(0, "PROCESS-NAME,sing-box,DIRECT".into());
+            let rule = format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe());
+            r.insert(0, rule.into());
         }
     }
     Ok(Built {
@@ -231,11 +254,12 @@ pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
         return Err(tr!("订阅含 tor 出站（能执行本机程序），不支持", "The subscription has a tor outbound (it can run local programs), which is not supported").into());
     }
     // ponytail: 端点只放行 wireguard；tailscale 能开 SSH、openconnect 能跑外部脚本。要支持别的就逐个审字段
-    for e in out
+    for (i, e) in out
         .get_mut("endpoints")
         .and_then(J::as_array_mut)
         .into_iter()
         .flatten()
+        .enumerate()
     {
         let t = e["type"].as_str().unwrap_or("?");
         if t != "wireguard" {
@@ -247,12 +271,50 @@ pub(crate) fn sanitize_singbox(v: &J) -> Result<Map<String, J>, String> {
         if let Some(o) = e.as_object_mut() {
             o.remove("system"); // 建系统网卡
             o.remove("listen_port"); // 对外监听
+            // `reject_endpoint_inbound` 按 tag 拒绝，必须有；没写时 sing-box 自己也用序号
+            if o.get("tag").and_then(J::as_str).is_none_or(str::is_empty) {
+                o.insert("tag".into(), i.to_string().into());
+            }
         }
     }
     if let Some(n) = out.get_mut("ntp").and_then(J::as_object_mut) {
         n.remove("write_to_system"); // 改系统时钟
     }
     Ok(out)
+}
+
+/// 路由规则。订阅可能把 `route`/`rules` 写成 `null` 等非预期形状（Go 的空切片），sing-box 自检照样放行，
+/// 所以形状不对就整个换掉，保证我们的规则一定写得进去，不能“跳过”
+fn route_rules(out: &mut Map<String, J>) -> &mut Vec<J> {
+    let route = out.entry("route").or_insert(J::Null);
+    if !route.is_object() {
+        *route = json!({});
+    }
+    let rules = &mut route["rules"];
+    if !rules.is_array() {
+        *rules = json!([]);
+    }
+    rules.as_array_mut().expect("上面已保证是数组")
+}
+
+/// 拒绝从 wireguard 端点进来的连接。隧道是双向的：对端（订阅方定的）发起的连接也走路由规则，
+/// 落到直连出站就进了本机回环和局域网（实测 1.14.10），而且订阅一启用隧道就建立，不用选节点。
+/// 我们自己经隧道发出去的不受影响（实测）。必须是第一条，所以在别的规则都写完之后调；
+/// 托盘生成配置与服务 `harden` 都调它，重复调结果不变
+pub(crate) fn reject_endpoint_inbound(out: &mut Map<String, J>) {
+    let endpoints = out.get("endpoints").and_then(J::as_array);
+    let tags: Vec<J> = endpoints
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("tag").cloned())
+        .collect();
+    if tags.is_empty() {
+        return;
+    }
+    let block = json!({"inbound": tags, "action": "reject"});
+    let rules = route_rules(out);
+    rules.retain(|r| *r != block);
+    rules.insert(0, block);
 }
 
 /// sing-box `tun` 入站的白名单（设计 §4.4、§5）：订阅是不可信内容，`auto_redirect` 会装 nftables 规则、
@@ -324,24 +386,14 @@ pub fn build_singbox(
                 tun
             ]),
         );
-        // 绑物理网卡出站，sing-box 自己的流量才不会回环进 TUN（phase1 报告）。
-        // 订阅可能把 `route`/`rules` 写成 `null` 等非预期形状（Go 的空切片），sing-box 自检照样放行，
-        // 所以形状不对就整个换掉，保证这两项一定写进去，不能“跳过”
-        let route = out.entry("route").or_insert(J::Null);
-        if !route.is_object() {
-            *route = json!({});
-        }
-        route["auto_detect_interface"] = true.into();
-        if !route["rules"].is_array() {
-            route["rules"] = json!([]);
-        }
-        let rules = route["rules"].as_array_mut().expect("上面已保证是数组");
-        // 没有劫持规则，进 TUN 的 DNS 查询没人接。
-        // ponytail: `protocol: dns` 要前面有 sniff 才匹配；订阅没写 sniff 时这条可能不生效，
-        // 要换 `{"port":53}` 或补 sniff 规则就在真实订阅上验过再改（设计 §4.4 [验]）
+        let rules = route_rules(&mut out);
+        // 没有劫持规则，进 TUN 的 DNS 查询没人接。按端口匹配：`protocol: dns` 要前面有 sniff 才认得出来，
+        // 放在第一条永远不命中（实测）
         if !rules.iter().any(|x| x["action"] == "hijack-dns") {
-            rules.insert(0, json!({"protocol": "dns", "action": "hijack-dns"}));
+            rules.insert(0, json!({"port": 53, "action": "hijack-dns"}));
         }
+        // 绑物理网卡出站，sing-box 自己的流量才不会回环进 TUN（phase1 报告）
+        out["route"]["auto_detect_interface"] = true.into();
     } else {
         let tag = tag_of(&["mixed", "http", "socks", "tun"]).unwrap_or("mixed-in");
         out.insert(
@@ -349,9 +401,9 @@ pub fn build_singbox(
             json!([{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": s.mixed_port}]),
         );
     }
-    // log.output 会写任意文件，只留级别
-    let level = v["log"]["level"].as_str().unwrap_or("warn");
-    out.insert("log".into(), json!({"level": level, "timestamp": true}));
+    reject_endpoint_inbound(&mut out);
+    // log.output 会写任意文件，不沿用；级别见 `apply_settings` 里的 `log-level`
+    out.insert("log".into(), json!({"level": "warn", "timestamp": true}));
 
     let mut cache = v["experimental"]["cache_file"]
         .as_object()
@@ -376,12 +428,12 @@ pub fn build_singbox(
 
 /// 这份配置是不是要开 TUN：决定内核由谁起（TUN 要 root 服务起，设计 §4.3）。
 /// 解析失败当作不要，让后面的自检去报真正的格式错误。
-pub fn wants_tun(f: crate::kernel::Flavor, body: &str) -> bool {
+pub fn wants_tun(f: Flavor, body: &str) -> bool {
     match f {
-        crate::kernel::Flavor::Mihomo => {
+        Flavor::Mihomo => {
             serde_yaml_ng::from_str::<Value>(body).is_ok_and(|v| v["tun"]["enable"] == true)
         }
-        crate::kernel::Flavor::SingBox => serde_json::from_str::<J>(body).is_ok_and(|v| {
+        Flavor::SingBox => serde_json::from_str::<J>(body).is_ok_and(|v| {
             v["inbounds"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|i| i["type"] == "tun"))
@@ -420,11 +472,96 @@ pub(crate) fn clean_tun(t: &Mapping) -> Mapping {
     out
 }
 
+/// 会联网下载的 provider 不许自己定存哪：内核把下载内容写到 `path`，指向我们的 `candidate.yaml`、`good.yaml`
+/// 就能换掉已清洗、已自检的配置（实测能让订阅开出 0.0.0.0 监听）。去掉后内核按网址哈希自己存。
+/// 只有 `type: file`（只读不写）才留；键名不区分大小写，每个写法都看，不能让一个掩护另一个
+pub(crate) fn drop_provider_paths(m: &mut Mapping) {
+    let is = |k: &Value, want: &str| k.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+    for k in ["proxy-providers", "rule-providers"] {
+        let Some(all) = m.get_mut(k).and_then(Value::as_mapping_mut) else {
+            continue;
+        };
+        for p in all.values_mut().filter_map(Value::as_mapping_mut) {
+            if p.iter()
+                .any(|(k, v)| is(k, "type") && v.as_str() != Some("file"))
+            {
+                p.retain(|k, _| !is(k, "path"));
+            }
+        }
+    }
+}
+
+/// 拒绝 mihomo 的 EasyTier 节点：它是组网，不是单向出站，对端能经它反向连进本机回环和局域网，还按订阅给的地址
+/// 开监听（实测 1.19.35）。同类的 tailscale、zerotier 没有入向通道（看过同版本源码），照常放行。
+/// provider 的正文由内核自己下载、我们看不到，靠 `exclude-type` 让内核筛掉。但内核先筛、再执行 `override`，
+/// `override-expr` 能在筛过之后把类型改回来（实测），表达式又能拼字符串、没法静态判断，所以有它就整份拒绝。
+/// 键名不区分大小写的理由同 `drop_provider_paths`。托盘生成配置与服务 `harden` 都调它
+pub(crate) fn block_easytier(m: &mut Mapping) -> Result<(), String> {
+    const TYPE: &str = "easytier";
+    let is = |v: &Value, want: &str| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+    let nodes = m.get("proxies").and_then(Value::as_sequence);
+    if nodes
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_mapping)
+        .flatten()
+        .any(|(k, v)| is(k, "type") && is(v, TYPE))
+    {
+        return Err(tr!(
+            "订阅含 easytier 节点（对方能经它反向连进本机和局域网），不支持",
+            "The subscription has an easytier node (the other side can use it to reach this computer and your local network), which is not supported"
+        )
+        .into());
+    }
+    fn has_expr(v: &Value) -> bool {
+        match v {
+            Value::Mapping(m) => m.iter().any(|(k, v)| {
+                k.as_str()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("override-expr"))
+                    || has_expr(v)
+            }),
+            Value::Sequence(s) => s.iter().any(has_expr),
+            _ => false,
+        }
+    }
+    let Some(all) = m.get_mut("proxy-providers").and_then(Value::as_mapping_mut) else {
+        return Ok(());
+    };
+    for (name, p) in all.iter_mut() {
+        if has_expr(p) {
+            let name = name.as_str().unwrap_or("?");
+            return Err(trf!(
+                "proxy-providers 里 {name} 用了 override-expr（能改节点类型、绕过检查），不支持",
+                "In proxy-providers, {name} uses override-expr (it can change node types and bypass checks), which is not supported"
+            ));
+        }
+        let Some(p) = p.as_mapping_mut() else {
+            continue;
+        };
+        let mut types: Vec<String> = p
+            .iter()
+            .filter(|(k, _)| is(k, "exclude-type"))
+            .filter_map(|(_, v)| v.as_str())
+            .flat_map(|v| v.split('|'))
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect();
+        if !types.iter().any(|t| t.eq_ignore_ascii_case(TYPE)) {
+            types.push(TYPE.into());
+        }
+        p.retain(|k, _| !is(k, "exclude-type"));
+        p.insert("exclude-type".into(), types.join("|").into());
+    }
+    Ok(())
+}
+
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
-fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
+fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), String> {
     for k in STRIPPED {
         m.remove(*k);
     }
+    drop_provider_paths(m);
+    block_easytier(m)?;
     let mut set = |k: &str, val: Value| {
         m.insert(k.into(), val);
     };
@@ -437,8 +574,12 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
     );
     set("secret", r.secret.clone().into());
     set("mode", s.mode.clone().into());
-    if !m.contains_key("log-level") {
-        m.insert("log-level".into(), "warning".into());
+    // 不沿用订阅的：日志文件不轮转，`info` 每个连接记一行，常驻几周能涨到几百 MB。
+    // 日志页读控制接口的 `/logs`，不受它影响（实测）
+    set("log-level", "warning".into());
+    // 不然订阅能让内核在所有网卡上开一个 DNS 服务器
+    if let Some(d) = m.get_mut("dns").and_then(Value::as_mapping_mut) {
+        d.remove("listen");
     }
     // 内核缺省关：延迟会算上建连和握手，是开着它的 Clash Verge Rev 的两倍多
     if !m.contains_key("unified-delay") {
@@ -466,6 +607,7 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
         // 没开 TUN 时内核在用户权限下跑，订阅自带的 tun 会让它起不来
         t.insert("enable".into(), false.into());
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -478,6 +620,34 @@ mod tests {
         RunParams {
             controller_port: 12345,
             secret: "sek".into(),
+        }
+    }
+
+    #[test]
+    fn only_file_providers_keep_their_path() {
+        for (p, kept) in [
+            ("{type: http, url: u, path: ./good.yaml}", false),
+            ("{type: http, url: u, Path: ./a, PATH: ./b}", false),
+            ("{Type: http, url: u, path: ./a}", false),
+            ("{type: http, Type: file, path: ./a}", false),
+            ("{type: file, path: ./a}", true),
+        ] {
+            for k in ["proxy-providers", "rule-providers"] {
+                let sub = format!("proxies: []\n{k}:\n  p: {p}\n");
+                let out = build(&sub, &Settings::default(), &params()).unwrap();
+                let v: Value = serde_yaml_ng::from_str(&out).unwrap();
+                let has = v[k]["p"].as_mapping().unwrap().keys().any(|k| {
+                    let k = k.as_str().unwrap();
+                    k.eq_ignore_ascii_case("path")
+                });
+                assert_eq!(has, kept, "{k} {p}");
+                assert!(v[k]["p"].as_mapping().unwrap().len() >= 2, "别的键要留着");
+            }
+        }
+        // 形状不对的留给内核自检报错，这里不能崩
+        for odd in ["null", "5", "[1]", "{a: 1, b: null, c: [x]}"] {
+            let sub = format!("proxies: []\nproxy-providers: {odd}\n");
+            build(&sub, &Settings::default(), &params()).unwrap();
         }
     }
 
@@ -625,19 +795,31 @@ mod tests {
         }
     }
 
+    /// 日志文件不轮转：订阅写 `info` 时每个连接都记一行，常驻几周能涨到几百 MB。
+    /// 日志页读的是控制接口，不受这个级别影响（两个内核都实测过）
     #[test]
-    fn keeps_user_log_level_and_no_tun_key_added() {
-        let out: Value = serde_yaml_ng::from_str(
-            &build(
-                "log-level: debug\nproxies: []",
-                &Settings::default(),
-                &params(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(out["log-level"], "debug");
-        assert!(out.get("tun").is_none());
+    fn core_log_level_is_ours() {
+        for level in ["debug", "info", "silent"] {
+            let sub = format!("log-level: {level}\nproxies: []");
+            let out = built(&sub, &Settings::default());
+            assert_eq!(out["log-level"], "warning");
+            assert!(out.get("tun").is_none(), "没写 tun 就不添");
+            let out = sb(&format!(
+                r#"{{"log": {{"level": "{level}"}}, "outbounds": []}}"#
+            ));
+            assert_eq!(out["log"]["level"], "warn");
+        }
+    }
+
+    /// `dns.listen: 0.0.0.0:53` 会让内核在所有网卡上开一个 DNS 服务器（实测真的监听）
+    #[test]
+    fn dns_listen_is_dropped() {
+        let sub = "dns: {enable: true, listen: '0.0.0.0:1053', nameserver: [1.1.1.1]}\nproxies: []";
+        for s in [Settings::default(), tun_on()] {
+            let dns = built(sub, &s)["dns"].clone();
+            assert!(dns.get("listen").is_none(), "tun={}", s.tun);
+            assert_eq!(dns["nameserver"][0], "1.1.1.1", "别的键不动");
+        }
     }
 
     #[test]
@@ -692,7 +874,7 @@ mod tests {
         assert_eq!(out["proxies"][0]["name"], "n");
         assert_eq!(out["mixed-port"], 7890);
         assert_eq!(out["secret"], "sek");
-        assert_eq!(b.relay.unwrap().count, 1);
+        assert_eq!(b.relay.unwrap().summary, "naive ×1");
         assert!(
             !b.mihomo.contains("naive"),
             "mihomo 配置里不能再有 naive 节点"
@@ -726,7 +908,7 @@ mod tests {
         let source = "function main(c) { c.proxies.push({ name: 'n', type: 'naive', server: 'a', port: 1, username: 'u', password: 'p' }); return c }";
         let text = scripted("cantabox: 1\nproxies: []\n", source, true).unwrap();
         let b = build_cantabox(&text, &Settings::default(), &params(), &rp()).unwrap();
-        assert_eq!(b.relay.unwrap().count, 1);
+        assert_eq!(b.relay.unwrap().summary, "naive ×1");
     }
 
     /// 格式版本认不得时不能让脚本抹掉版本号再当普通配置用
@@ -783,7 +965,7 @@ mod tests {
         );
         assert_eq!(
             out["log"],
-            serde_json::json!({"level": "info", "timestamp": true})
+            serde_json::json!({"level": "warn", "timestamp": true})
         );
         assert_eq!(
             out["ntp"],
@@ -944,7 +1126,10 @@ mod tests {
         };
         assert_eq!(
             rules(&tun_on(), input),
-            ["PROCESS-NAME,sing-box,DIRECT", "MATCH,PROXY"]
+            [
+                format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe()),
+                "MATCH,PROXY".into()
+            ]
         );
         assert_eq!(rules(&Settings::default(), input), ["MATCH,PROXY"]);
         // 没有中转节点就不加
@@ -990,7 +1175,7 @@ mod tests {
         assert_eq!(out["route"]["auto_detect_interface"], true);
         assert_eq!(
             out["route"]["rules"],
-            json!([{"protocol": "dns", "action": "hijack-dns"}])
+            json!([{"port": 53, "action": "hijack-dns"}])
         );
     }
 
@@ -1055,7 +1240,7 @@ mod tests {
             assert_eq!(out["route"]["auto_detect_interface"], true, "{route}");
             assert_eq!(
                 out["route"]["rules"],
-                json!([{"protocol": "dns", "action": "hijack-dns"}]),
+                json!([{"port": 53, "action": "hijack-dns"}]),
                 "{route}"
             );
         }

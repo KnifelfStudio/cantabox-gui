@@ -124,6 +124,9 @@ pub struct RunInfo {
     pub secret: String,
     /// 我们是否设置过系统代理：托盘崩溃后下次启动据此恢复
     pub proxy_applied: bool,
+    /// 设上去的是哪个端口：只关自己设的，期间混合端口可能改了。旧版本写的没有
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
     /// 兼容模式下的 sing-box 中转进程（设计 §6）
     #[serde(default)]
     pub relay: Option<ProcRef>,
@@ -134,6 +137,9 @@ pub struct RunInfo {
     /// 重启时无法判断 mihomo 到底指向哪个，所以不接管、停掉它、整体重来
     #[serde(default)]
     pub relay_spare: Option<ProcRef>,
+    /// 正在启动、控制接口还没应答的主内核。托盘此时没了，下次启动凭它停掉，不然它一直占着混合端口
+    #[serde(default)]
+    pub starting: Option<ProcRef>,
     /// 主内核是 sing-box（接管时要知道是哪种）
     #[serde(default)]
     pub singbox: bool,
@@ -220,7 +226,12 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    io::Write::write_all(&mut o.open(&tmp)?, data)?;
+    let mut f = o.open(&tmp)?;
+    io::Write::write_all(&mut f, data)?;
+    // 改名可能比内容先落盘，此时断电就剩一个空的或截断的文件。
+    // 不看结果：导出备份可能写到不支持它的网络盘上，那里照旧
+    let _ = f.sync_all();
+    drop(f);
     std::fs::rename(tmp, path)
 }
 
@@ -236,18 +247,34 @@ impl Store {
         &self.dir
     }
 
+    fn settings_path(&self) -> PathBuf {
+        self.dir.join("settings.json")
+    }
+
+    /// 还没有文件是正常的（None）；读不了、解析不了是另一回事
+    fn read_settings(&self) -> io::Result<Option<Settings>> {
+        match std::fs::read(self.settings_path()) {
+            Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 读不出来就给缺省值，见 `settings_broken`
     pub fn load_settings(&self) -> Settings {
-        std::fs::read(self.dir.join("settings.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.read_settings().ok().flatten().unwrap_or_default()
+    }
+
+    pub fn settings_broken(&self) -> bool {
+        self.read_settings().is_err()
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
-        write_private(
-            &self.dir.join("settings.json"),
-            &serde_json::to_vec_pretty(s)?,
-        )
+        // `s` 多半是从缺省值改出来的，直接写就把用户的设置冲掉了：原文件留一份
+        if self.settings_broken() {
+            std::fs::rename(self.settings_path(), self.dir.join("settings.bad.json"))?;
+        }
+        write_private(&self.settings_path(), &serde_json::to_vec_pretty(s)?)
     }
 
     pub fn list_subs(&self) -> Vec<SubMeta> {
@@ -351,6 +378,29 @@ mod tests {
             r#"{{"id":"{id}","name":"n","url":"https://a.example.com/x?token=S","updated_at":1,"interval_h":24}}"#
         ))
         .unwrap()
+    }
+
+    /// 读不出来的设置（断电截断、手改写坏）不能被下一次保存冲掉：另存一份，用户还能找回
+    #[test]
+    fn unreadable_settings_are_kept_aside() {
+        let half = r#"{"mixed_port": 7001, "active": "a1", "test_si"#;
+        for (before, kept) in [
+            (Some(half), true),
+            (Some(""), true),
+            (Some(r#"{"mixed_port": 7001}"#), false),
+            (None, false),
+        ] {
+            let (d, s) = store();
+            if let Some(b) = before {
+                std::fs::write(d.path().join("settings.json"), b).unwrap();
+            }
+            let mut m = s.load_settings();
+            m.mode = "global".into();
+            s.save_settings(&m).unwrap();
+            assert_eq!(s.load_settings().mode, "global", "{before:?}");
+            let bad = std::fs::read_to_string(d.path().join("settings.bad.json")).ok();
+            assert_eq!(bad.as_deref(), before.filter(|_| kept), "{before:?}");
+        }
     }
 
     #[test]
@@ -522,9 +572,11 @@ mod tests {
             port: 9,
             secret: "s".into(),
             proxy_applied: true,
+            proxy_port: Some(7890),
             relay: None,
             compat: None,
             relay_spare: None,
+            starting: None,
             singbox: false,
             service: true,
         })

@@ -21,7 +21,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 scripts/fetch.sh kernels "macos-$arch" "$app/Contents/MacOS"
 scripts/fetch.sh geo "$app/Contents/Resources/geo"
 
-MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release --target "$target"
+MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --locked --release --target "$target"
 cp "target/$target/release/cantabox-gui" "$app/Contents/MacOS/"
 sed "s/@VERSION@/$version/" packaging/Info.plist >"$app/Contents/Info.plist"
 cp LICENSE packaging/THIRD-PARTY.md "$app/Contents/Resources/"

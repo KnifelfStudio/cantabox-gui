@@ -219,6 +219,40 @@ pub fn free_port() -> u16 {
         .unwrap_or(19090)
 }
 
+/// 端口哪一样绑不上：`Some("TCP")`、`Some("UDP")`，都空着给 None。
+/// mihomo 的混合端口两样都要，缺一样就整个不监听；sing-box 只要 TCP
+pub(crate) fn port_taken(port: u16, udp: bool) -> Option<&'static str> {
+    if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return Some("TCP");
+    }
+    (udp && std::net::UdpSocket::bind(("127.0.0.1", port)).is_err()).then_some("UDP")
+}
+
+pub(crate) fn busy_error(port: u16, proto: &str) -> String {
+    trf!(
+        "端口 {port}（{proto}）用不了：被别的程序占用，或被系统保留。退出占用它的程序，或到设置页换一个混合端口",
+        "Port {port} ({proto}) is unavailable: another program uses it, or the system reserves it. Quit that program, or pick another mixed port in Settings"
+    )
+}
+
+/// 端口被占时 mihomo 只记一行日志、照常运行，看起来像启动成功，所以起之前先查。
+/// 刚停掉的内核可能晚一点才放开端口，等它 1 秒
+fn wait_entry_free(f: Flavor, config: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(config)
+        .map_err(|e| trf!("读取配置失败：{e}", "Cannot read the config: {e}"))?;
+    let Some(port) = crate::config::entry_port(f, &text) else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Some(proto) = port_taken(port, f == Flavor::Mihomo) {
+        if Instant::now() >= deadline {
+            return Err(busy_error(port, proto));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 /// Clash API 客户端。只连 127.0.0.1，不走任何代理（含环境变量里的）。
 #[derive(Clone)]
 pub struct Api {
@@ -454,6 +488,7 @@ pub(crate) fn kernel_command(
 }
 
 impl Kernel {
+    /// `started` 在进程一起来、还没应答时调用：调用方先记下它，等应答的这几秒里自己没了才不会留下孤儿
     pub fn spawn(
         f: Flavor,
         bin: &Path,
@@ -461,14 +496,11 @@ impl Kernel {
         config: &Path,
         p: &RunParams,
         log: &Path,
+        started: impl FnOnce(ProcRef),
     ) -> Result<Kernel, String> {
-        Self::spawn_with(
-            kernel_command(f, bin, home, config, false),
-            f,
-            p,
-            log,
-            false,
-        )
+        wait_entry_free(f, config)?;
+        let cmd = kernel_command(f, bin, home, config, false);
+        Self::spawn_with(cmd, f, p, log, false, started)
     }
 
     /// 服务（root）起内核：同 `spawn`，只是环境清空、只留 `HOME`
@@ -480,7 +512,9 @@ impl Kernel {
         p: &RunParams,
         log: &Path,
     ) -> Result<Kernel, String> {
-        Self::spawn_with(kernel_command(f, bin, home, config, true), f, p, log, true)
+        wait_entry_free(f, config)?;
+        let cmd = kernel_command(f, bin, home, config, true);
+        Self::spawn_with(cmd, f, p, log, true, |_| {})
     }
 
     /// `in_service`：这是服务（root/SYSTEM）起的内核，要把它的生命期绑在服务进程上（Windows 的 Job Object）
@@ -490,6 +524,7 @@ impl Kernel {
         p: &RunParams,
         log: &Path,
         in_service: bool,
+        started: impl FnOnce(ProcRef),
     ) -> Result<Kernel, String> {
         let logf = || {
             std::fs::OpenOptions::new()
@@ -522,6 +557,7 @@ impl Kernel {
             child: Some(child),
             svc: None,
         };
+        started(k.proc_ref());
         // sing-box 首次启动要先下载远程规则集才应答，给久一点
         let secs = match f {
             Flavor::Mihomo => 15,
@@ -736,18 +772,20 @@ impl Kernel {
     }
 }
 
-/// 请进程退出：Unix 发 SIGTERM（不引入 libc，用 `kill` 命令），Windows 只有 `taskkill /F`
+/// 请进程退出：Unix 发 SIGTERM，Windows 只有 `taskkill /F`
 fn terminate(pid: u32) {
     #[cfg(test)]
     tests::SIGNALLED.with(|s| s.borrow_mut().push(pid));
-    let pid = pid.to_string();
-    let _ = if cfg!(windows) {
-        quiet(&mut Command::new("taskkill"))
-            .args(["/PID", &pid, "/F"])
-            .output()
-    } else {
-        Command::new("kill").arg(&pid).output()
-    };
+    #[cfg(windows)]
+    let _ = quiet(&mut Command::new("taskkill"))
+        .args(["/PID", &pid.to_string(), "/F"])
+        .output();
+    // 0 和负数指的是一整组进程，不能发
+    #[cfg(unix)]
+    if let Ok(pid @ 1..) = i32::try_from(pid) {
+        // SAFETY: 只传整数；进程已经没了就返回错误，不用管
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
 }
 
 /// 测试用。mihomo 的控制接口先通、代理端口后开（见 `spawn_with`），刚起内核就连代理端口要先等它
@@ -770,17 +808,13 @@ pub(crate) fn wait_port(port: u16) -> bool {
 #[cfg(test)]
 pub(crate) fn wait_bindable(port: u16) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-        {
-            return true;
-        }
+    while port_taken(port, true).is_some() {
         if Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    true
 }
 
 /// 测试用。Windows 上不能用 `kill`：runner 上那个是 Git 自带的，不认 Windows 进程号，静默失败
@@ -924,19 +958,39 @@ mod tests {
         check(Flavor::Mihomo, &b, &e.home, &cfg).unwrap();
     }
 
+    /// 断言失败也停掉内核：留下的会一直占着端口，Windows 的 CI 上还会拖住输出管道、让整步卡死
+    struct Stopped(Kernel);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+    impl std::ops::Deref for Stopped {
+        type Target = Kernel;
+        fn deref(&self) -> &Kernel {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for Stopped {
+        fn deref_mut(&mut self) -> &mut Kernel {
+            &mut self.0
+        }
+    }
+
     #[test]
     fn spawn_reload_stop() {
         let Some(b) = bin() else { return };
         let e = env();
-        let mut k = Kernel::spawn(
+        let k = Kernel::spawn(
             Flavor::Mihomo,
             &b,
             &e.home,
             &e.cfg,
             &e.params,
             &e.home.join("k.log"),
-        )
-        .unwrap();
+            |_| {},
+        );
+        let mut k = Stopped(k.unwrap());
         assert!(k.api.alive());
         assert!(!k.exited());
         let cfg2 = e.home.join("c2.yaml");
@@ -965,6 +1019,7 @@ mod tests {
             &e.cfg,
             &e.params,
             &e.home.join("k.log"),
+            |_| {},
         )
         .unwrap();
         let info = k.proc_ref();
@@ -1012,15 +1067,16 @@ mod tests {
         );
         std::fs::write(&cfg, good).unwrap();
         check(Flavor::SingBox, &b, home, &cfg).unwrap();
-        let mut k = Kernel::spawn(
+        let k = Kernel::spawn(
             Flavor::SingBox,
             &b,
             home,
             &cfg,
             &params,
             &home.join("sb.log"),
-        )
-        .unwrap();
+            |_| {},
+        );
+        let mut k = Stopped(k.unwrap());
         assert!(k.api.alive());
         k.stop();
         assert!(!k.api.alive());
@@ -1255,7 +1311,7 @@ mod tests {
     }
 
     /// 起一个真内核：组 `G` 里是直连和一个连不上的 socks5，规则兜底走 `G`
-    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Kernel, u16) {
+    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Stopped, u16) {
         let d = tempfile::tempdir().unwrap();
         let params = RunParams {
             controller_port: free_port(),
@@ -1295,7 +1351,7 @@ mod tests {
         let cfg = d.path().join("c.conf");
         std::fs::write(&cfg, text).unwrap();
         let log = d.path().join("k.log");
-        let k = Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log).unwrap();
+        let k = Stopped(Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap());
         assert!(
             wait_port(settings.mixed_port),
             "{flavor:?} 混合端口没开：{}",

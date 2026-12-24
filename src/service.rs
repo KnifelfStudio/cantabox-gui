@@ -23,7 +23,9 @@ use std::time::Duration;
 /// `Status`、`Stop` 的形状永远保持兼容：新托盘读不懂旧服务的 Status 会把它的 TUN 内核当成已退出，再也不去停它
 /// 2：控制接口改经过滤代理（4c 设计 §2）
 /// 3：开 TUN 时服务改系统 DNS（不升级的话旧服务照样起内核，域名全是污染结果）
-pub const PROTO: u32 = 3;
+/// 4：订阅里会下载的 provider 不许自己定存哪（能盖掉服务已检查过的配置）；起内核前查混合端口
+/// 5：禁 easytier 节点、拒绝从 wireguard 端点进来的连接（订阅方能反向连进来）；订阅不能换地理数据
+pub const PROTO: u32 = 5;
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
 /// 单份配置上限：`harden` 解析 YAML 时别名展开会放大内存，先挡住大块输入
@@ -506,21 +508,11 @@ pub fn serve(o: Opts) -> io::Result<Handle> {
     // 重启、重装、服务被杀时内核没走正常停止，这里补还原
     s.restore_dns();
     std::thread::Builder::new().spawn(move || {
-        for conn in listener.incoming() {
-            match conn {
-                // 起不了线程（资源耗尽）就丢掉这个连接，不能像 `thread::spawn` 那样 panic。
-                // ponytail: 每个连接一个线程、没有并发上限，同用户程序开很多连接、各灌 64 MiB 能吃掉不少内存；
-                // 只是同用户自己打自己（服务被杀后 launchd 会拉起），要防就加连接数上限
-                Ok(c) => {
-                    let s = s.clone();
-                    let _ = std::thread::Builder::new().spawn(move || {
-                        let _ = serve_conn(&s, c);
-                    });
-                }
-                // accept 持续失败（如描述符耗尽）时别空转占满 CPU
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
-        }
+        // ponytail: 每个连接一个线程、没有并发上限，同用户程序开很多连接、各灌 64 MiB 能吃掉不少内存；
+        // 只是同用户自己打自己（服务被杀后 launchd 会拉起），要防就加连接数上限
+        crate::ipc::serve_each(listener.incoming(), move |c| {
+            let _ = serve_conn(&s, c);
+        });
     })?;
     Ok(handle)
 }

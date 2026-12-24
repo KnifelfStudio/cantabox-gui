@@ -5,7 +5,10 @@
 //! 只返回 `Ok`/`Err`，不 `unwrap`、不对可能不是对象的值做 `[]` 赋值。
 //! 输出一律是“解析后重新序列化”的结果：我们检查的就是内核读到的，数字写法（`010` 之类）、
 //! 重复键这类解析器差异在重新序列化后不复存在。
-use crate::config::{STRIPPED, clean_tun, clean_tun_inbound, expand_merge, sanitize_singbox};
+use crate::config::{
+    STRIPPED, block_easytier, clean_tun, clean_tun_inbound, drop_provider_paths, expand_merge,
+    reject_endpoint_inbound, sanitize_singbox,
+};
 use crate::kernel::Flavor;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::Value;
@@ -104,6 +107,8 @@ fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
             }
         }
     }
+    drop_provider_paths(m);
+    block_easytier(m)?;
     // 只有开着的 tun 才按白名单留下；harden 自己不会把 TUN 打开
     match m.get("tun").and_then(Value::as_mapping) {
         Some(t) if t.get("enable") == Some(&Value::Bool(true)) => {
@@ -134,6 +139,7 @@ fn singbox(config: &str, port: u16, secret: &str) -> Result<String, String> {
     })?;
     // 与托盘共用：字段名大小写、顶层白名单、tor 与非 wireguard 端点、ntp.write_to_system
     let mut out = sanitize_singbox(&v)?;
+    reject_endpoint_inbound(&mut out);
 
     // 入站由服务重建：只放 tun（白名单）与 mixed（只听本机，端口 ≥ 1024），沿用原顺序与 tag
     let (mut has_tun, mut has_mixed) = (false, false);
@@ -266,6 +272,9 @@ mod tests {
             "tuic-server",
             "iptables",
             "external-controller-pipe",
+            "geox-url",
+            "geo-auto-update",
+            "geo-update-interval",
         ];
         let mut keys: Vec<&str> = STRIPPED.iter().chain(EXTRA).copied().collect();
         keys.sort_unstable();
@@ -358,6 +367,57 @@ proxies: []
                 "{kind}:\n  a: {{type: file, path: ./providers/a.yaml}}\n  b: {{type: http, url: 'https://x/y'}}\n  c: 5\n"
             ));
             assert_eq!(ok[kind]["a"]["path"], "./providers/a.yaml");
+            // 会下载的不许指定存哪，能写到服务自己的 candidate.yaml 上（规则与边界见 config 里的测试）
+            let http = "{type: http, url: 'https://x/y', path: ./candidate.yaml}";
+            let ok = hm(&format!("{kind}:\n  p: {http}\n"));
+            assert!(ok[kind]["p"].get("path").is_none());
+        }
+    }
+
+    /// EasyTier 节点能让对端反向连进来（见 `config::block_easytier`）。托盘和服务两条路都要挡
+    #[test]
+    fn easytier_nodes_are_blocked() {
+        let both = |sub: &str| {
+            let tray = config::build(sub, &tun(true), &params());
+            [tray, harden(Mihomo, sub, PORT, SECRET)]
+        };
+        for sub in [
+            "proxies: [{name: a, type: easytier}]",
+            "proxies: [{name: a, type: direct}, {name: b, type: EasyTier}]",
+            // 内核先按 exclude-type 筛、再执行 override，表达式能在筛过之后把类型改回来
+            "proxy-providers: {p: {type: http, url: u, override: {override-expr: ['.udp = true']}}}",
+            "proxy-providers: {p: {type: http, url: u, Override: {Override-Expr: ['.udp = true']}}}",
+        ] {
+            for r in both(sub) {
+                let e = r.unwrap_err();
+                assert!(
+                    e.contains("easytier") || e.contains("override-expr"),
+                    "{sub}: {e}"
+                );
+            }
+        }
+        // provider 的正文我们看不到，靠内核按类型筛；订阅自己写的要留着
+        for (given, want) in [
+            ("", "easytier"),
+            (", exclude-type: ss|http", "ss|http|easytier"),
+            (", Exclude-Type: ss", "ss|easytier"),
+            (", exclude-type: EasyTier|ss", "EasyTier|ss"),
+            // 内核按 `|` 切开后不去空格
+            (", exclude-type: 'ss| easytier'", "ss| easytier|easytier"),
+            (", exclude-type: [1]", "easytier"),
+        ] {
+            let sub = format!(
+                "proxy-providers: {{p: {{type: http, url: u, override: {{udp: true}}{given}}}}}"
+            );
+            for r in both(&sub) {
+                let p = &y(&r.unwrap())["proxy-providers"]["p"];
+                assert_eq!(p["exclude-type"], want, "{sub}");
+                assert_eq!(p.as_mapping().unwrap().len(), 4, "{sub}");
+            }
+        }
+        // 同类的 tailscale、zerotier 没有入向通道，照常能用
+        for r in both("proxies: [{name: a, type: tailscale}, {name: b, type: zerotier}]") {
+            r.unwrap();
         }
     }
 
@@ -582,6 +642,35 @@ proxies: []
         assert!(out.get("log").is_none());
     }
 
+    /// wireguard 端点是双向的（见 `config::reject_endpoint_inbound`）：对端发来的连接在第一条规则就要拒掉
+    #[test]
+    fn singbox_endpoint_inbound_is_rejected() {
+        let sub = r#"{"endpoints": [{"type": "wireguard", "tag": "w"}, {"type": "wireguard"}, {"type": "wireguard", "tag": ""}],
+            "outbounds": [], "route": {"rules": [{"action": "sniff"}]}}"#;
+        // 没写 tag 的，sing-box 用它的序号当 tag
+        let block = json!({"inbound": ["w", "1", "2"], "action": "reject"});
+        let tray = |on| config::build_singbox(sub, &tun(on), &params(), "s").unwrap();
+        for (body, len) in [
+            (tray(false), 2),
+            // 开 TUN 时多一条 DNS 劫持，也不能排在前面
+            (tray(true), 3),
+            (harden(SingBox, sub, PORT, SECRET).unwrap(), 2),
+        ] {
+            let v: J = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["route"]["rules"][0], block, "{body}");
+            assert_eq!(v["route"]["rules"].as_array().unwrap().len(), len, "{body}");
+            assert_eq!(v["endpoints"][1]["tag"], "1");
+        }
+        // 形状不对的 route 不能让规则写不进去
+        for route in ["null", "[]", r#"{"rules": null}"#, r#"{"rules": {}}"#] {
+            let out = hs(&format!(
+                r#"{{"endpoints": [{{"type": "wireguard", "tag": "w"}}], "route": {route}}}"#
+            ));
+            assert_eq!(out["route"]["rules"][0]["action"], "reject", "{route}");
+        }
+        assert!(hs(r#"{"endpoints": []}"#).get("route").is_none());
+    }
+
     // ---- 契约：托盘自己生成的配置，服务不能拒绝，也不该改动 ----
 
     fn params() -> RunParams {
@@ -617,6 +706,7 @@ proxies: []
           "experimental": {"cache_file": {"path": "/tmp/c.db", "store_fakeip": true}}
         }"#;
         let sb_tun = |on| config::build_singbox(sb, &tun(on), &params(), "sub1").unwrap();
+        let wg = r#"{"endpoints": [{"type": "wireguard", "address": ["10.0.0.2/32"], "private_key": "kCWoTaz88Jga2t4faL/OoVxSs2CotZhVMxTB73oF8Hk=", "peers": []}], "outbounds": [{"type": "direct", "tag": "d"}]}"#;
         vec![
             (
                 Mihomo,
@@ -632,6 +722,11 @@ proxies: []
             ),
             (SingBox, "build_singbox tun", sb_tun(true)),
             (SingBox, "build_singbox no tun", sb_tun(false)),
+            (
+                SingBox,
+                "build_singbox endpoint",
+                config::build_singbox(wg, &tun(true), &params(), "sub2").unwrap(),
+            ),
         ]
     }
 

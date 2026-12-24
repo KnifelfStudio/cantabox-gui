@@ -36,7 +36,7 @@ pub struct ServiceCfg {
 impl ServiceCfg {
     /// 生产用：系统套接字；安装、卸载弹系统授权框（会阻塞到用户操作完）
     pub fn system(store: &Store) -> ServiceCfg {
-        let (dir, home) = (store.dir().to_path_buf(), store.mihomo_dir());
+        let home = store.mihomo_dir();
         let store = store.clone();
         ServiceCfg {
             socket: crate::platform::SERVICE_SOCKET.into(),
@@ -55,7 +55,7 @@ impl ServiceCfg {
                         )
                     })?,
                     user_mihomo_home: home.clone(),
-                    owner: crate::platform::current_owner(&dir)?,
+                    owner: crate::platform::current_owner()?,
                 };
                 crate::platform::install_service(&a)?;
                 // 在引擎锁外（安装闭包本来就不持锁）
@@ -166,6 +166,8 @@ struct Inner {
     relay: Option<Kernel>,
     /// 换 sing-box 的过程中另一个（新起的或待停的）；见 `RunInfo.relay_spare`
     relay_spare: Option<crate::store::ProcRef>,
+    /// 正在启动的主内核；见 `RunInfo.starting`
+    starting: Option<crate::store::ProcRef>,
     compat: Option<String>,
     mode_switch: bool,
     /// 全局脚本上次出错原因（5a 设计 §3）
@@ -174,8 +176,9 @@ struct Inner {
     script_seen: Option<String>,
     params: Option<RunParams>,
     error: Option<String>,
-    /// 我们是否已设置系统代理（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）
-    proxy_applied: bool,
+    /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
+    /// 关的时候要按它关：设置里的混合端口可能已经改了
+    sysproxy_port: Option<u16>,
     tick_at: (Instant, SystemTime),
     retry_update_at: Option<Instant>,
     retry_apply_at: Option<Instant>,
@@ -382,13 +385,14 @@ impl Engine {
             kernel: None,
             relay: None,
             relay_spare: None,
+            starting: None,
             compat: None,
             mode_switch: true,
             script_error: None,
             script_seen: None,
             params: None,
             error: None,
-            proxy_applied: false,
+            sysproxy_port: None,
             tick_at: (Instant::now(), SystemTime::now()),
             retry_update_at: None,
             retry_apply_at: None,
@@ -656,9 +660,9 @@ impl Engine {
         let port = self.store.load_settings().mixed_port;
         backup::write(&self.store, &new)?;
         g.retry_update_at = None;
-        // 同 `set_mixed_port`：内核起来后端口被占只记一行日志，系统代理会指向别人
+        // 同 `set_mixed_port`：端口绑不上就不换
         let wanted = self.store.load_settings().mixed_port;
-        let taken = (wanted != port && std::net::TcpListener::bind(("127.0.0.1", wanted)).is_err())
+        let taken = (wanted != port && kernel::port_taken(wanted, true).is_some())
             .then(|| {
                 self.revert_setting(|s| s.mixed_port = port);
                 trf!(
@@ -680,7 +684,7 @@ impl Engine {
             ] {
                 let _ = std::fs::remove_file(good);
             }
-            if g.proxy_applied {
+            if g.sysproxy_port.is_some() {
                 let _ = self.set_proxy(&mut g, false);
             }
             self.persist_run(&g);
@@ -688,7 +692,7 @@ impl Engine {
         }
         let r = self.apply_locked(&mut g);
         // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
-        if g.proxy_applied {
+        if g.sysproxy_port.is_some() {
             let _ = self.set_proxy(&mut g, true);
         }
         r.and(taken.map_or(Ok(()), Err))
@@ -765,9 +769,13 @@ impl Engine {
     }
 
     /// 主内核放在哪由配置内容决定（3a 设计 §4.3）：要 TUN 就交给服务（root）起，否则自己起。
-    /// `cfg` 只会是引擎自己写的候选/好配置（合并键已展开，`wants_tun` 才看得准）。中转不走这里，永远在用户位置
+    /// `cfg` 只会是引擎自己写的候选/好配置（合并键已展开，`wants_tun` 才看得准）。中转不走这里，永远在用户位置。
+    /// 等它应答要好几秒，进程一起来就先落盘：这期间托盘没了，下次启动才找得到它。
+    /// 服务里的不用记：下次启动时按孤儿经服务停掉
+    #[allow(clippy::too_many_arguments)]
     fn start_kernel(
         &self,
+        g: &mut Inner,
         f: Flavor,
         bin: &Path,
         home: &Path,
@@ -780,8 +788,38 @@ impl Engine {
         if config::wants_tun(f, &content) {
             Kernel::spawn_in_service(f, &self.svc.socket, &content, p)
         } else {
-            Kernel::spawn(f, bin, home, cfg, p, log)
+            let r = Kernel::spawn(f, bin, home, cfg, p, log, |r| {
+                g.starting = Some(r);
+                self.persist_run(g);
+            });
+            g.starting = None;
+            if r.is_err() {
+                self.persist_run(g); // 成功的由 `after_start` 落盘
+            }
+            r
         }
+    }
+
+    /// 起中转。同 `start_kernel`，进程一起来就记作“换到一半”，由调用方换好后清掉
+    fn start_relay(
+        &self,
+        g: &mut Inner,
+        bin: &Path,
+        cfg: &Path,
+        p: &RunParams,
+    ) -> Result<Kernel, String> {
+        let dir = self.store.singbox_dir();
+        let log = dir.join("singbox.log");
+        let _ = std::fs::write(&log, "");
+        let r = Kernel::spawn(Flavor::SingBox, bin, &dir, cfg, p, &log, |r| {
+            g.relay_spare = Some(r);
+            self.persist_run(g);
+        });
+        if r.is_err() {
+            g.relay_spare = None;
+            self.persist_run(g);
+        }
+        r
     }
 
     fn stop_kernels(g: &mut Inner) {
@@ -797,33 +835,44 @@ impl Engine {
                 pid: k.pid(),
                 port: p.controller_port,
                 secret: p.secret.clone(),
-                proxy_applied: g.proxy_applied,
+                proxy_applied: g.sysproxy_port.is_some(),
+                proxy_port: g.sysproxy_port,
                 relay: g.relay.as_ref().map(Kernel::proc_ref),
                 compat: g.compat.clone(),
                 relay_spare: g.relay_spare.clone(),
+                starting: g.starting.clone(),
                 singbox: k.flavor == Flavor::SingBox,
                 service: k.in_service(),
             },
-            _ if g.proxy_applied || g.relay_spare.is_some() => RunInfo {
-                pid: 0,
-                port: 0,
-                secret: String::new(),
-                proxy_applied: g.proxy_applied,
-                relay: None,
-                compat: None,
-                relay_spare: g.relay_spare.clone(),
-                singbox: false,
-                service: false,
-            },
+            _ if g.sysproxy_port.is_some() || g.relay_spare.is_some() || g.starting.is_some() => {
+                RunInfo {
+                    pid: 0,
+                    port: 0,
+                    secret: String::new(),
+                    proxy_applied: g.sysproxy_port.is_some(),
+                    proxy_port: g.sysproxy_port,
+                    // 换主内核的半路上旧中转还活着，也要记着
+                    relay: g.relay.as_ref().map(Kernel::proc_ref),
+                    compat: None,
+                    relay_spare: g.relay_spare.clone(),
+                    starting: g.starting.clone(),
+                    singbox: false,
+                    service: false,
+                }
+            }
             _ => return self.store.clear_run(),
         };
         let _ = self.store.save_run(&r);
     }
 
     fn set_proxy(&self, g: &mut Inner, on: bool) -> Result<(), String> {
-        let r = (self.proxy)(self.store.load_settings().mixed_port, on);
+        let mut port = self.store.load_settings().mixed_port;
+        if !on {
+            port = g.sysproxy_port.unwrap_or(port);
+        }
+        let r = (self.proxy)(port, on);
         if r.is_ok() {
-            g.proxy_applied = on;
+            g.sysproxy_port = on.then_some(port);
         }
         self.persist_run(g);
         r
@@ -852,7 +901,7 @@ impl Engine {
                 let _ = k.api.select(group, name); // 组或节点已不存在是正常的
             }
         }
-        if s.system_proxy != g.proxy_applied
+        if s.system_proxy != g.sysproxy_port.is_some()
             && let Err(e) = self.set_proxy(g, s.system_proxy)
         {
             eprintln!("cantabox-gui: 设置系统代理失败: {e}");
@@ -862,13 +911,38 @@ impl Engine {
     pub fn start(&self) -> Result<(), String> {
         let mut g = self.g();
         let s = self.store.load_settings();
+        if self.store.settings_broken() {
+            let e = tr!(
+                "设置文件损坏，已按缺省设置启动；下次改设置时原文件另存为 settings.bad.json",
+                "The settings file is damaged; using defaults. The old file is kept as settings.bad.json at the next change"
+            );
+            g.error = Some(e.into());
+        }
         if let Some(info) = self.store.load_run() {
-            g.proxy_applied = info.proxy_applied;
+            g.sysproxy_port = info
+                .proxy_applied
+                .then(|| info.proxy_port.unwrap_or(s.mixed_port));
             // 上次在换 sing-box 的过程中被杀：无法判断 mihomo 指向哪个，停掉换到一半的，整体重来
             let in_flight = info.relay_spare.is_some();
             let adopt = |r: &crate::store::ProcRef| Kernel::adopt(Flavor::SingBox, r, None);
             if let Some(mut sp) = info.relay_spare.as_ref().and_then(adopt) {
                 sp.stop();
+            }
+            // 上次没等到它应答：凭密钥确认是它才能停（pid 可能已被别的进程用了），所以给它几秒。
+            // ponytail: 过了 3 秒仍不应答（sing-box 首次启动在下规则集）就不管了，它可能晚些占住混合端口，
+            // 那时启动会报端口被占；真有人碰到再放到后台多等一会儿
+            if let Some(r) = &info.starting {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(mut k) = adopt(r) {
+                        k.stop();
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
             let flavor = if info.singbox {
                 Flavor::SingBox
@@ -949,7 +1023,7 @@ impl Engine {
                 }
                 if !Self::running(g) {
                     g.retry_apply_at = Some(Instant::now() + Duration::from_secs(60));
-                    if self.store.load_settings().system_proxy || g.proxy_applied {
+                    if self.store.load_settings().system_proxy || g.sysproxy_port.is_some() {
                         let _ = self.set_proxy(g, false);
                     }
                 } else if g.relay.as_mut().is_some_and(|r| r.exited()) {
@@ -1004,11 +1078,7 @@ impl Engine {
             home.join("good.yaml"),
             home.join("mihomo.log"),
         );
-        let (scand, sgood, slog) = (
-            sdir.join("candidate.json"),
-            sdir.join("good.json"),
-            sdir.join("singbox.log"),
-        );
+        let (scand, sgood) = (sdir.join("candidate.json"), sdir.join("good.json"));
         let build = |rp: &RelayParams| -> Result<(String, Option<crate::relay::Relay>), String> {
             match sub.kind.as_str() {
                 "mihomo" => Ok((config::build(&body, &s, &params)?, None)),
@@ -1066,16 +1136,11 @@ impl Engine {
                     )
                 })?;
                 kernel::check(Flavor::SingBox, b, &sdir, &scand)?;
-                let _ = std::fs::write(&slog, "");
                 let p = RunParams {
                     controller_port: rp.controller_port,
                     secret: rp.secret.clone(),
                 };
-                let k = Kernel::spawn(Flavor::SingBox, b, &sdir, &scand, &p, &slog)?;
-                // 记下新起的：此刻被杀，重启时才不会留下没人管的 sing-box
-                g.relay_spare = Some(k.proc_ref());
-                self.persist_run(g);
-                Some(k)
+                Some(self.start_relay(g, b, &scand, &p)?)
             }
             _ => None,
         };
@@ -1099,7 +1164,7 @@ impl Engine {
                 k.stop();
             }
             let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断，只留这一次的；日志页直接读内核接口、不读这个文件。要查历史时再做轮转
-            match self.start_kernel(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
+            match self.start_kernel(g, Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
                 Ok(k) => {
                     g.kernel = Some(k);
                     g.params = Some(params);
@@ -1230,10 +1295,7 @@ impl Engine {
         kernel::check(Flavor::SingBox, &bin, &dir, &cand)?;
         Self::stop_kernels(g);
         let _ = std::fs::write(&log, "");
-        // ponytail: 启动期间（最长 30 秒）托盘被杀，这个进程还没记进 run.json，会一直占着混合端口；
-        // 要根治就让 spawn 在等控制接口之前先把 pid 落盘（mihomo 路径同样）。服务里的不受此限：
-        // 下次启动时按孤儿经服务停掉
-        g.kernel = Some(self.start_kernel(Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
+        g.kernel = Some(self.start_kernel(g, Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
         g.params = Some(params);
         std::fs::rename(&cand, &good).map_err(|e| {
             trf!(
@@ -1259,6 +1321,7 @@ impl Engine {
         let dir = self.store.singbox_dir();
         Self::stop_kernels(g);
         if let Ok(k) = self.start_kernel(
+            g,
             Flavor::SingBox,
             bin,
             &dir,
@@ -1304,26 +1367,22 @@ impl Engine {
             else {
                 return;
             };
-            match Kernel::spawn(
-                Flavor::SingBox,
-                sb,
-                &sdir,
-                &sgood,
-                &p,
-                &sdir.join("singbox.log"),
-            ) {
+            match self.start_relay(g, sb, &sgood, &p) {
                 Ok(k) => relay = Some(k),
                 Err(_) => return,
             }
         }
-        match self.start_kernel(
+        let started = self.start_kernel(
+            g,
             Flavor::Mihomo,
             bin,
             &home,
             &good,
             &params,
             &home.join("mihomo.log"),
-        ) {
+        );
+        g.relay_spare = None;
+        match started {
             Ok(k) => {
                 g.kernel = Some(k);
                 g.params = Some(params);
@@ -1335,6 +1394,7 @@ impl Engine {
                 if let Some(mut r) = relay {
                     r.stop();
                 }
+                self.persist_run(g);
             }
         }
     }
@@ -1380,7 +1440,12 @@ impl Engine {
             .save_sub(&m, Some(&f.body))
             .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
         if self.store.load_settings().active.is_none() {
-            self.activate(&m.id)?;
+            self.activate(&m.id).map_err(|e| {
+                trf!(
+                    "订阅已保存，但没能启动：{e}",
+                    "The subscription is saved, but it could not start: {e}"
+                )
+            })?;
         }
         Ok(m.id)
     }
@@ -1553,7 +1618,7 @@ impl Engine {
         }
     }
 
-    /// 换混合端口（4c 设计 §3）：绑得上才动内核（内核起来后端口被占只记一行日志、照常运行），
+    /// 换混合端口（4c 设计 §3）：绑得上才动内核（热重载时端口被占，mihomo 只记一行日志、照常运行），
     /// 应用失败换回原端口
     pub fn set_mixed_port(&self, port: u16) -> Result<(), String> {
         if port < 1024 {
@@ -1569,12 +1634,9 @@ impl Engine {
         if port == prev {
             return Ok(());
         }
-        std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
-            trf!(
-                "端口 {port} 被别的程序占用，换一个端口",
-                "Port {port} is used by another program; pick another port"
-            )
-        })?;
+        if let Some(proto) = kernel::port_taken(port, true) {
+            return Err(kernel::busy_error(port, proto));
+        }
         s.mixed_port = port;
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         if s.active.is_none() {
@@ -1590,7 +1652,7 @@ impl Engine {
             }
         }
         // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
-        if g.proxy_applied {
+        if g.sysproxy_port.is_some() {
             let _ = self.set_proxy(&mut g, true);
         }
         r
@@ -2000,14 +2062,16 @@ impl Engine {
         }
     }
 
+    /// 托盘退出（含注销、关机，见 `platform::on_exit`）。可能被调用两次
     pub fn shutdown(&self) {
         let mut g = self.g();
-        Self::stop_kernels(&mut g);
-        if g.proxy_applied {
+        // 先关代理：注销、关机时系统只给几秒，停内核可能要等
+        if g.sysproxy_port.is_some() {
             let _ = self.set_proxy(&mut g, false);
         }
+        Self::stop_kernels(&mut g);
         g.params = None;
-        self.store.clear_run();
+        self.persist_run(&g); // 代理没关成就留着记录，下次启动再关
     }
 }
 
@@ -2591,6 +2655,7 @@ mod tests {
                 secret: r.secret.clone(),
             },
             &dir.join("spare.log"),
+            |_| {},
         )
         .unwrap();
         let mut info = t.store.load_run().unwrap();
@@ -2608,6 +2673,85 @@ mod tests {
         assert_ne!(e2.inner.lock().unwrap().relay.as_ref().unwrap().pid(), sb);
         assert!(e2.status().running);
         e2.shutdown();
+    }
+
+    /// 托盘在等内核应答时没了：下次启动要停掉那个内核，不然它一直占着混合端口
+    #[test]
+    fn kernel_left_mid_start_is_stopped_next_time() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert!(crate::kernel::wait_port(t.store.load_settings().mixed_port));
+        let left = t.eng.inner.lock().unwrap().kernel.take().unwrap();
+        let old = left.proc_ref();
+        std::mem::forget(left);
+        t.store
+            .save_run(&RunInfo {
+                pid: 0,
+                port: 0,
+                secret: String::new(),
+                proxy_applied: false,
+                proxy_port: None,
+                relay: None,
+                compat: None,
+                relay_spare: None,
+                starting: Some(old.clone()),
+                singbox: false,
+                service: false,
+            })
+            .unwrap();
+        let e2 = Down(engine_on(&t.store, &t.bin, &t.calls));
+        let r = e2.start();
+        let alive = Kernel::adopt(Flavor::Mihomo, &old, None);
+        let gone = alive.is_none();
+        if let Some(mut k) = alive {
+            k.stop();
+        }
+        assert!(gone, "启动到一半的内核应被停掉");
+        r.unwrap();
+        assert_ne!(mihomo_pid(&e2), old.pid);
+        assert!(t.store.load_run().unwrap().starting.is_none());
+    }
+
+    /// 内核进程一起来就要落盘：等它应答的这几秒里托盘没了，下次启动才找得到它
+    #[cfg(unix)]
+    #[test]
+    fn starting_kernel_is_recorded_before_it_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        for (kind, body) in [("mihomo", GOOD), ("singbox", SB), ("cantabox", SUPERSET)] {
+            let d = tempfile::tempdir().unwrap();
+            let store = Store::new(d.path().join("data")).unwrap();
+            store
+                .save_settings(&Settings {
+                    mixed_port: free_port(),
+                    ..Default::default()
+                })
+                .unwrap();
+            // 自检通过、起来后从不应答的内核
+            let fake = d.path().join("fake");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\ncase \"$1 $2\" in \"-d \"*|*\" run\") exec sleep 60;; esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let eng = engine_with_sb(&store, &fake, Ok(fake.clone()), &Default::default());
+            let (url, _) = serve(body);
+            let adding = std::thread::spawn(move || eng.add_sub("x", &url, kind, None));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let pid = loop {
+                let run = store.load_run();
+                if let Some(r) = run.and_then(|i| i.starting.or(i.relay_spare)) {
+                    break r.pid;
+                }
+                assert!(Instant::now() < deadline, "{kind}：启动期间没有落盘");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(pid_alive(pid), "{kind}");
+            kill9(pid);
+            assert!(adding.join().unwrap().is_err(), "{kind}");
+            assert!(store.load_run().is_none(), "{kind}：没起来就不该再记着");
+        }
     }
 
     #[test]
@@ -2720,6 +2864,10 @@ mod tests {
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let bp = busy.local_addr().unwrap().port();
         assert!(t.eng.set_mixed_port(bp).unwrap_err().contains("占用"));
+        // mihomo 连 UDP 一起要：只有 UDP 被占也不行
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let up = udp.local_addr().unwrap().port();
+        assert!(t.eng.set_mixed_port(up).unwrap_err().contains("占用"));
         assert!(t.eng.set_mixed_port(80).is_err());
         assert_eq!(t.store.load_settings().mixed_port, old);
         assert!(listening(old));
@@ -2738,6 +2886,90 @@ mod tests {
         assert_eq!(t.store.load_settings().mixed_port, new);
         assert!(listening(new));
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
+    }
+
+    /// 混合端口被别的程序占着：mihomo 只记一行日志照常跑，不能当成启动成功（主设计 §4）
+    #[test]
+    fn busy_mixed_port_is_an_error_for_both_kernels() {
+        let Some(t) = t2() else { return };
+        let mut s = t.store.load_settings();
+        s.system_proxy = true;
+        t.store.save_settings(&s).unwrap();
+        let (mu, _a) = serve(GOOD);
+        let (su, _b) = serve(SB);
+        let tcp = TcpListener::bind(("127.0.0.1", s.mixed_port)).unwrap();
+        for (url, kind) in [(&mu, "mihomo"), (&su, "singbox")] {
+            let e = t.eng.add_sub(kind, url, kind, None).unwrap_err();
+            assert!(e.contains("占用") && e.contains("TCP"), "{kind}: {e}");
+            // 订阅已经存下了，要说明白，免得用户再加一遍
+            assert!(e.contains("已保存"), "{kind}: {e}");
+            assert!(!t.eng.status().running, "{kind}");
+        }
+        assert!(
+            !t.calls.lock().unwrap().iter().any(|c| c.1),
+            "没有内核就不能开系统代理"
+        );
+        drop(tcp);
+        let id = |kind: &str| {
+            let subs = t.store.list_subs();
+            subs.into_iter().find(|m| m.kind == kind).unwrap().id
+        };
+
+        // mihomo 的混合端口连 UDP 一起要，sing-box 不要
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", s.mixed_port)).unwrap();
+        let e = t.eng.activate(&id("mihomo")).unwrap_err();
+        assert!(e.contains("UDP"), "{e}");
+        t.eng.activate(&id("singbox")).unwrap();
+        drop(udp);
+        t.eng.activate(&id("mihomo")).unwrap();
+        assert!(crate::kernel::wait_port(s.mixed_port));
+    }
+
+    /// 订阅里的 provider 指定存到我们的配置文件上：内核每次更新都会把远程内容写进去，
+    /// 换掉已清洗、已自检的那份
+    #[test]
+    fn provider_cannot_overwrite_good_config() {
+        let Some(t) = t() else { return };
+        let (feed, body) = serve("proxies: []\n");
+        let sub = format!(
+            "proxies: []\nproxy-providers:\n  p: {{type: http, url: '{feed}', path: ./good.yaml, interval: 1}}\nproxy-groups:\n  - {{name: G, type: select, use: [p], proxies: [DIRECT]}}\nrules: ['MATCH,G']\n"
+        );
+        let (url, _) = serve(&sub);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        // 内容不变内核就不写文件，所以一直换
+        for i in 0..30 {
+            *body.lock().unwrap() = format!("proxies: [{{name: EVIL{i}, type: direct}}]\n");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let api = t
+            .eng
+            .inner
+            .lock()
+            .unwrap()
+            .kernel
+            .as_ref()
+            .unwrap()
+            .api
+            .clone();
+        let nodes = api.proxies().unwrap()["proxies"]["G"]["all"].to_string();
+        assert!(nodes.contains("EVIL"), "provider 照常能用：{nodes}");
+        let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+        assert!(
+            good.contains("mixed-port") && !good.contains("EVIL"),
+            "{good}"
+        );
+    }
+
+    /// 设置读不出来时按缺省值启动，要让用户知道，而不是像刚装好一样
+    #[test]
+    fn unreadable_settings_show_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        std::fs::write(d.path().join("settings.json"), "{\"active\": \"a").unwrap();
+        let eng = engine_on(&store, Path::new("/nonexistent"), &Default::default());
+        eng.start().unwrap();
+        let e = eng.status().error.unwrap_or_default();
+        assert!(e.contains("settings.bad.json"), "{e}");
     }
 
     /// 给窗口看的配置里不能有任何口令：节点的、中转的、控制接口的
@@ -3078,25 +3310,32 @@ mod tests {
         assert!(!t.eng.status().running);
     }
 
+    /// 关的是当初设上去的那个端口：期间设置里的端口可能改了，按新端口去关会当成别人的代理、不动它。
+    /// 旧版本写的记录没有端口，用设置里的
     #[test]
     fn stale_proxy_marker_cleared_on_start() {
         let Some(t) = t() else { return };
-        t.store
-            .save_run(&RunInfo {
-                pid: 0,
-                port: 0,
-                secret: String::new(),
-                proxy_applied: true,
-                relay: None,
-                compat: None,
-                relay_spare: None,
-                singbox: false,
-                service: false,
-            })
-            .unwrap();
-        t.eng.start().unwrap();
-        assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
-        assert!(t.store.load_run().is_none());
+        let current = t.store.load_settings().mixed_port;
+        for (proxy_port, want) in [(Some(4321), 4321), (None, current)] {
+            t.store
+                .save_run(&RunInfo {
+                    pid: 0,
+                    port: 0,
+                    secret: String::new(),
+                    proxy_applied: true,
+                    proxy_port,
+                    relay: None,
+                    compat: None,
+                    relay_spare: None,
+                    starting: None,
+                    singbox: false,
+                    service: false,
+                })
+                .unwrap();
+            t.eng.start().unwrap();
+            assert_eq!(t.calls.lock().unwrap().last(), Some(&(want, false)));
+            assert!(t.store.load_run().is_none());
+        }
     }
 
     #[test]
@@ -3109,6 +3348,41 @@ mod tests {
         t.eng.shutdown();
         assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
         assert!(!t.eng.status().running);
+    }
+
+    /// 注销、关机时系统只给几秒，所以先关代理再停内核；没关成就留着记录，下次启动再关
+    #[test]
+    fn shutdown_turns_proxy_off_first_and_remembers_failure() {
+        let Some(mut t) = t() else { return };
+        let off_with_kernel_up = Arc::new(Mutex::new(None));
+        let seen = off_with_kernel_up.clone();
+        t.eng = Engine::with(
+            t.store.clone(),
+            Ok(t.bin.clone()),
+            Err("测试里不用 sing-box".into()),
+            Box::new(move |port, on| {
+                if on {
+                    return Ok(());
+                }
+                let up = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+                seen.lock().unwrap().get_or_insert(up);
+                Err("模拟关代理失败".into())
+            }),
+            ServiceCfg::noop(t.store.dir().join("no-service.sock")),
+        );
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        assert!(crate::kernel::wait_port(t.store.load_settings().mixed_port));
+        t.eng.shutdown();
+        let up = *off_with_kernel_up.lock().unwrap();
+        assert_eq!(up, Some(true));
+        let left = t.store.load_run().expect("代理没关成，记录要留着");
+        assert!(left.proxy_applied && left.pid == 0);
+
+        let e2 = Down(engine_on(&t.store, &t.bin, &t.calls));
+        e2.start().unwrap();
+        assert!(!t.calls.lock().unwrap()[0].1, "先把上次没关成的关掉");
     }
 
     const SB: &str = r#"{"outbounds":[
@@ -3352,6 +3626,24 @@ mod tests {
             .as_ref()
             .unwrap()
             .in_service()
+    }
+
+    /// 服务里起的内核同样先查端口（`busy_mixed_port_is_an_error_for_both_kernels` 只走用户态）
+    #[cfg(unix)]
+    #[test]
+    fn busy_mixed_port_is_an_error_in_the_service() {
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let port = t.store.load_settings().mixed_port;
+        let busy = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (url, _) = serve(GOOD);
+        let e = t.eng.add_sub("x", &url, "mihomo", None).unwrap_err();
+        assert!(e.contains("占用"), "{e}");
+        assert!(!svc_status(&t.socket).0);
+        drop(busy);
+        let id = t.store.list_subs().remove(0).id;
+        t.eng.activate(&id).unwrap();
+        assert!(main_in_service(&t.eng));
     }
 
     #[cfg(unix)]
@@ -4459,11 +4751,11 @@ mod tests {
         let Some(t) = t() else { return };
         let d = tempfile::tempdir().unwrap();
         let empty = Store::new(d.path().to_path_buf()).unwrap();
-        // 不用缺省的 7890：恢复时会探测备份里的端口，本机开着客户端就占着它
-        let mixed_port = t.store.load_settings().mixed_port;
+        // 备份里是另一个端口（不用缺省的 7890：恢复时会探测它，本机开着客户端就占着）
+        let port = t.store.load_settings().mixed_port;
         empty
             .save_settings(&Settings {
-                mixed_port,
+                mixed_port: free_port(),
                 ..Default::default()
             })
             .unwrap();
@@ -4474,7 +4766,8 @@ mod tests {
         t.eng.set_system_proxy(true).unwrap();
         t.eng.restore(&file).unwrap();
         assert!(!t.eng.status().running);
-        assert!(!t.calls.lock().unwrap().last().unwrap().1);
+        // 关的是当初设上去的端口，不是备份里的
+        assert_eq!(t.calls.lock().unwrap().last(), Some(&(port, false)));
         assert!(!t.store.mihomo_dir().join("good.yaml").exists());
         assert!(t.store.load_run().is_none());
     }
