@@ -1,15 +1,17 @@
+use crate::TraySub;
+use crate::deeplink::clean;
 use crate::engine::{Engine, Status};
 use crate::follow::Follow;
 use crate::hotkey::Registrar;
 use crate::ipc::{After, Link, Req};
 use crate::meter;
 use crate::service::ServiceState;
-use crate::store::Store;
-use crate::ui::model::Group;
+use crate::store::{Store, SubMeta};
+use crate::ui::model::{Group, headline};
 use crate::ui::traffic;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use slint::{ModelRc, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -17,7 +19,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 单实例：持有返回的 File 期间锁有效；进程被杀后系统自动释放。
@@ -35,22 +38,23 @@ pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// 错误只取首行并截断，菜单放不下长文本。
+/// 错误只取一行并截断，菜单放不下长文本。
 fn brief(e: &str) -> String {
-    e.lines().next().unwrap_or("").chars().take(40).collect()
+    headline(e).chars().take(40).collect()
 }
 
-/// 菜单第一行的状态文字。
-pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
+/// 菜单第一行的状态文字。`failed` 是刚才那次菜单动作为什么没成
+pub fn status_text(s: &Status, active_name: Option<&str>, failed: Option<&str>) -> String {
+    let error = failed.or(s.error.as_deref());
     if s.running {
         let base = trf!("运行中 · {}", "Running · {}", active_name.unwrap_or(""));
         // 内核在跑但上一次应用失败（如后台重启中转失败），或系统代理设不回去：不能只显示“运行中”
-        return match s.error.as_ref().or(s.proxy_error.as_ref()) {
+        return match error.or(s.proxy_error.as_deref()) {
             Some(e) => trf!("{base} · 有错误：{}", "{base} · error: {}", brief(e)),
             None => base,
         };
     }
-    match (&s.error, &s.active) {
+    match (error, &s.active) {
         (Some(e), _) => trf!("未运行：{}", "Not running: {}", brief(e)),
         (None, None) => tr!(
             "未运行 · 请先在窗口里添加订阅",
@@ -65,6 +69,69 @@ pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
 /// 别的用户的服务不提供卸载项，免得本用户的菜单删掉别人的服务。
 fn service_installed(s: ServiceState) -> bool {
     !matches!(s, ServiceState::NotInstalled | ServiceState::OtherUser)
+}
+
+/// 失败原因在菜单里留多久。之后可能已经在窗口里改好了，再挂着就是误导
+const SHOW_FAILED: Duration = Duration::from_secs(60);
+
+/// 最近一次菜单动作的失败原因。从 Finder、launchd 起的托盘没有 stderr 可看，托盘也弹不出提示。
+/// 不写进引擎的 `error`：那个会让首页出“上次应用失败”的横幅，复制失败之类不是那回事
+#[derive(Default)]
+struct Failed(Mutex<Option<(String, Instant)>>);
+
+impl Failed {
+    fn set(&self, r: &Result<(), String>, now: Instant) {
+        let failed = r.as_ref().err().map(|e| (e.clone(), now));
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = failed;
+    }
+
+    fn get(&self, now: Instant) -> Option<String> {
+        let failed = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (e, at) = failed.as_ref()?;
+        (now.duration_since(*at) <= SHOW_FAILED).then(|| e.clone())
+    }
+}
+
+/// 要切到的订阅。切一次要几秒，期间又点了别的：一次只切一个，中间的跳过，最后点的那个最后切。
+/// 每次点击各起一个线程去抢引擎的锁的话，谁先谁后不一定
+#[derive(Default)]
+struct Latest(Mutex<(bool, Option<String>)>);
+
+impl Latest {
+    /// 返回 true = 现在没人在切，由调用者反复取 `next` 来切
+    fn push(&self, id: String) -> bool {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.1 = Some(id);
+        !std::mem::replace(&mut q.0, true)
+    }
+
+    /// 没有了就算切完
+    fn next(&self) -> Option<String> {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let next = q.1.take();
+        q.0 = next.is_some();
+        next
+    }
+}
+
+/// 菜单里订阅名最多几个字
+const SUB_NAME: usize = 40;
+
+/// 菜单里的订阅。名称是从网上来的，换行和看不见的字符会把菜单弄乱
+fn sub_items(subs: &[SubMeta], active: Option<&str>) -> Vec<TraySub> {
+    let item = |m: &SubMeta| {
+        let name = clean(&m.name, SUB_NAME);
+        TraySub {
+            id: m.id.as_str().into(),
+            name: if name.is_empty() {
+                tr!("未命名", "Untitled").into()
+            } else {
+                name.into()
+            },
+            current: active == Some(&m.id),
+        }
+    };
+    subs.iter().map(item).collect()
 }
 
 /// 记录托盘拉起的窗口进程，已在运行就不重复拉起。
@@ -109,6 +176,29 @@ type Action = Box<dyn FnOnce(&Engine) -> Result<(), String> + Send>;
 thread_local! {
     /// 菜单里现在这份节点，只在 UI 线程上用
     static NODES: RefCell<Vec<Group>> = const { RefCell::new(Vec::new()) };
+    /// 同上，订阅
+    static SUBS: RefCell<Vec<TraySub>> = const { RefCell::new(Vec::new()) };
+    /// 画上去的是第几次刷新
+    static SHOWN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// 发起过几次刷新
+static REFRESHES: AtomicU64 = AtomicU64::new(0);
+static FAILED: Failed = Failed(Mutex::new(None));
+
+/// 第 `n` 次刷新的结果该不该画：晚开始的已经画过就不画，不然刚切完的订阅又会标回旧的
+fn newer(shown: &Cell<u64>, n: u64) -> bool {
+    n > shown.replace(shown.get().max(n))
+}
+
+/// 变了才换，理由同 `set_groups`
+fn set_subs(t: &crate::TrayApp, subs: Vec<TraySub>) {
+    SUBS.with_borrow_mut(|last| {
+        if *last != subs {
+            t.set_subs(ModelRc::new(VecModel::from(subs.clone())));
+            *last = subs;
+        }
+    });
 }
 
 /// 变了才换：换一次模型菜单就重建一次，会打断正打开着的菜单
@@ -209,17 +299,17 @@ fn show_speed(t: &crate::TrayApp, speed: Option<(u64, u64)>) {
 /// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
 fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     let (e, w) = (engine.clone(), tray.clone());
+    let n = REFRESHES.fetch_add(1, Relaxed) + 1;
     std::thread::spawn(move || {
         let s = e.status();
-        let name = s
-            .active
-            .as_deref()
-            .and_then(|id| e.subs().into_iter().find(|m| m.id == id))
-            .map(|m| m.name);
-        let text = status_text(&s, name.as_deref());
+        let subs = sub_items(&e.subs(), s.active.as_deref());
+        let name = subs.iter().find(|m| m.current).map(|m| m.name.as_str());
+        let text = status_text(&s, name, FAILED.get(Instant::now()).as_deref());
         let groups = e.groups();
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(t) = w.upgrade() {
+            if let Some(t) = w.upgrade()
+                && SHOWN.with(|shown| newer(shown, n))
+            {
                 crate::i18n::select_ui();
                 t.set_status_text(text.into());
                 t.set_sysproxy(s.system_proxy);
@@ -227,6 +317,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_mode_switch(s.mode_switch);
                 t.set_tun(s.tun);
                 t.set_service_installed(service_installed(s.service));
+                set_subs(&t, subs);
                 set_groups(&t, groups);
                 follow_speed(s.tray_speed, &e, &t);
             }
@@ -391,11 +482,11 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     let action = move |f: Action| {
         let (e, w) = (engine.clone(), weak.clone());
         std::thread::spawn(move || {
-            // ponytail: 开关 TUN/卸载服务的失败已由引擎记进状态头；其余动作（update_sub、set_system_proxy、set_mode）
-            // 的失败仍只有 stderr，从 Finder/launchd 启动时看不到。要补就把最近一次动作的错误显示在状态头或发系统通知
-            if let Err(err) = f(&e) {
+            let r = f(&e);
+            if let Err(err) = &r {
                 eprintln!("cantabox-gui: {err}");
             }
+            FAILED.set(&r, Instant::now());
             refresh(&e, &w);
         });
     };
@@ -421,6 +512,21 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
         a(Box::new(|e| e.uninstall_service()));
     });
     let a = action.clone();
+    let queue = Arc::new(Latest::default());
+    tray.on_select_sub(move |id| {
+        if !queue.push(id.into()) {
+            return;
+        }
+        let queue = queue.clone();
+        a(Box::new(move |e| {
+            let mut r = Ok(());
+            while let Some(id) = queue.next() {
+                r = e.activate(&id);
+            }
+            r
+        }));
+    });
+    let a = action.clone();
     tray.on_select_node(move |group, name| {
         let (group, name) = (group.to_string(), name.to_string());
         a(Box::new(move |e| e.select(&group, &name)));
@@ -443,6 +549,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn st(running: bool, error: Option<&str>, active: Option<&str>) -> crate::engine::Status {
         crate::engine::Status {
@@ -487,13 +594,14 @@ mod tests {
     #[test]
     fn status_text_cases() {
         assert_eq!(
-            status_text(&st(true, None, Some("a")), Some("机场")),
+            status_text(&st(true, None, Some("a")), Some("机场"), None),
             "运行中 · 机场"
         );
         assert_eq!(
             status_text(
                 &st(false, Some("配置自检失败：x\n第二行"), Some("a")),
-                Some("机场")
+                Some("机场"),
+                None
             ),
             "未运行：配置自检失败：x"
         );
@@ -501,7 +609,8 @@ mod tests {
         assert_eq!(
             status_text(
                 &st(true, Some("sing-box 启动失败\n第二行"), Some("a")),
-                Some("机场")
+                Some("机场"),
+                None
             ),
             "运行中 · 机场 · 有错误：sing-box 启动失败"
         );
@@ -509,23 +618,133 @@ mod tests {
         let mut fought = st(true, None, Some("a"));
         fought.proxy_error = Some("已停手".into());
         assert_eq!(
-            status_text(&fought, Some("机场")),
+            status_text(&fought, Some("机场"), None),
             "运行中 · 机场 · 有错误：已停手"
         );
+        // 内核自检的输出头一行是时间戳，要挑出原因
+        let check = "配置自检失败：time=\"T\" level=info msg=\"Start\"\n\
+                     time=\"T\" level=error msg=\"proxy [没有的组] not found\"";
         assert_eq!(
-            status_text(&st(false, None, None), None),
+            status_text(&st(false, Some(check), Some("a")), None, None),
+            "未运行：配置自检失败：proxy [没有的组] not found"
+        );
+        // 刚才那次菜单动作没成：比原来就有的错误先说
+        assert_eq!(
+            status_text(
+                &st(true, Some("旧的"), Some("a")),
+                Some("机场"),
+                Some("找不到 xclip")
+            ),
+            "运行中 · 机场 · 有错误：找不到 xclip"
+        );
+        assert_eq!(
+            status_text(&st(false, None, Some("a")), None, Some("内核未运行")),
+            "未运行：内核未运行"
+        );
+        assert_eq!(
+            status_text(&st(false, None, None), None, None),
             "未运行 · 请先在窗口里添加订阅"
         );
         assert_eq!(
-            status_text(&st(false, None, Some("a")), Some("机场")),
+            status_text(&st(false, None, Some("a")), Some("机场"), None),
             "未运行"
         );
         assert!(
-            status_text(&st(false, Some(&"长".repeat(100)), None), None)
+            status_text(&st(false, Some(&"长".repeat(100)), None), None, None)
                 .chars()
                 .count()
                 < 50
         );
+    }
+
+    #[test]
+    fn failed_action_shows_for_a_while() {
+        let (f, t) = (Failed::default(), Instant::now());
+        assert_eq!(f.get(t), None);
+        f.set(&Err("甲".into()), t);
+        assert_eq!(f.get(t + SHOW_FAILED).as_deref(), Some("甲"));
+        assert_eq!(f.get(t + SHOW_FAILED + Duration::from_secs(1)), None);
+        f.set(&Err("乙".into()), t);
+        f.set(&Ok(()), t);
+        assert_eq!(f.get(t), None, "下一次成了就不再说");
+    }
+
+    /// 订阅名是从网上来的
+    #[test]
+    fn sub_items_cases() {
+        let sub = |id: &str, name: &str| -> crate::store::SubMeta {
+            serde_json::from_value(serde_json::json!({"id": id, "name": name, "url": "x"})).unwrap()
+        };
+        let long = "长".repeat(100);
+        let subs = [
+            sub("a", "机场\n甲"),
+            sub("b", "机场\u{202e}乙"),
+            sub("c", " \t"),
+            sub("d", &long),
+        ];
+        let got = |active| {
+            let items = sub_items(&subs, active);
+            items
+                .into_iter()
+                .map(|s| (s.id, s.name, s.current))
+                .collect::<Vec<_>>()
+        };
+        let want = |current: &str| {
+            [
+                ("a", "机场甲"),
+                ("b", "机场乙"),
+                ("c", "未命名"),
+                ("d", &long[..40 * 3]),
+            ]
+            .map(|(id, name)| (id.into(), name.into(), id == current))
+            .to_vec()
+        };
+        assert_eq!(got(Some("b")), want("b"));
+        assert_eq!(got(None), want(""));
+        assert_eq!(got(Some("删掉了的")), want(""));
+    }
+
+    /// 切订阅要几秒，等不及又点了别的：一次只切一个，中间的跳过，最后点的那个最后切
+    #[test]
+    fn latest_click_wins() {
+        let q = Arc::new(Latest::default());
+        assert!(q.push("a".into()));
+        assert_eq!(q.next().as_deref(), Some("a"));
+        // a 还没切完
+        assert!(!q.push("b".into()) && !q.push("c".into()));
+        assert_eq!(q.next().as_deref(), Some("c"));
+        assert_eq!(q.next(), None);
+        assert!(q.push("d".into()), "切完了，下一次点又要有人做");
+        assert_eq!((q.next().as_deref(), q.next()), (Some("d"), None));
+
+        // 并发着点：做的人同时只有一个，点完之后做的最后一个就是最后点的
+        let done = Arc::new((AtomicBool::new(false), Mutex::new(Vec::new())));
+        let mut clicks = Vec::new();
+        for i in 0..200 {
+            if q.push(i.to_string()) {
+                let (q, done) = (q.clone(), done.clone());
+                clicks.push(std::thread::spawn(move || {
+                    while let Some(id) = q.next() {
+                        assert!(!done.0.swap(true, Relaxed), "两个同时在切");
+                        done.1.lock().unwrap().push(id);
+                        std::thread::yield_now();
+                        done.0.store(false, Relaxed);
+                    }
+                }));
+            }
+        }
+        for c in clicks {
+            c.join().unwrap();
+        }
+        assert_eq!(done.1.lock().unwrap().last().unwrap(), "199");
+    }
+
+    /// 两次刷新各在一个线程里取状态，早开始的可能晚到，不能把旧的盖上去
+    #[test]
+    fn stale_refresh_is_dropped() {
+        let last = Cell::new(0);
+        let got = [1, 3, 2, 3, 4].map(|n| newer(&last, n));
+        assert_eq!(got, [true, true, false, false, true]);
     }
 
     #[test]

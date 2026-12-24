@@ -45,7 +45,10 @@ pub fn parse(link: &str) -> Result<Import, String> {
     let name = param(query, "name=").and_then(|n| n.split('&').next());
     Ok(Import {
         url,
-        name: clean_name(&percent_decode(&name.unwrap_or_default().replace('+', " "))),
+        name: clean(
+            &percent_decode(&name.unwrap_or_default().replace('+', " ")),
+            MAX_NAME,
+        ),
     })
 }
 
@@ -92,15 +95,16 @@ fn is_http(s: &str) -> bool {
         .any(|p| s.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
 }
 
-/// 名称来自网页：控制字符、看不见的字符、改变书写方向的字符会让确认框显示成别的样子
-fn clean_name(name: &str) -> String {
+/// 从网上来的一行文字（链接里的名称、订阅名、节点名、查 IP 的应答）拿去显示之前：
+/// 去掉控制字符、看不见的字符、改变书写方向的字符，它们会让确认框和菜单显示成别的样子；最多 `max` 个字
+pub fn clean(name: &str, max: usize) -> String {
     let odd = |c: char| {
         c.is_control()
             || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     };
     let clean: String = name.chars().filter(|c| !odd(*c)).collect();
-    let clean: String = clean.trim().chars().take(MAX_NAME).collect();
+    let clean: String = clean.trim().chars().take(max).collect();
     clean.trim_end().into()
 }
 
