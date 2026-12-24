@@ -765,6 +765,8 @@ mod tests {
             silent_start: false,
             close_on_switch: true,
             tray_speed: false,
+            backup_every_h: 0,
+            backup_error: None,
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),

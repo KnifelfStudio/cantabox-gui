@@ -2,6 +2,7 @@
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 use crate::backup;
+use crate::chores::{self, Chores};
 use crate::config::{self, Part, RunParams};
 use crate::deeplink::Import;
 use crate::hotkey;
@@ -12,8 +13,8 @@ use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    AUTO_TESTS, NODE_SORTS, PortKind, RunInfo, Settings, Site, Store, SubMeta, check_bypass,
-    check_ports, check_sites, random_hex, valid_test_url, write_private,
+    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, PortKind, RunInfo, Settings, Site, Store, SubMeta,
+    check_bypass, check_ports, check_sites, random_hex, valid_test_url, write_private,
 };
 use crate::subscription;
 use crate::sysproxy;
@@ -233,6 +234,9 @@ pub struct Status {
     pub silent_start: bool,
     pub close_on_switch: bool,
     pub tray_speed: bool,
+    pub backup_every_h: u32,
+    /// 定时备份没存成的原因，存成了才清掉
+    pub backup_error: Option<String>,
     pub node_sort: String,
     pub auto_test_min: u32,
     pub hotkeys: BTreeMap<String, String>,
@@ -361,6 +365,18 @@ struct ImportSlot {
     adding: bool,
 }
 
+/// 定时杂事的状态。拿着这把锁时不联网、不去等引擎锁
+#[derive(Default)]
+struct ChoreState {
+    saved: Chores,
+    backup_error: Option<String>,
+    /// 没做成的，什么时候可以再试
+    retry_backup_at: Option<Instant>,
+}
+
+/// 定时杂事没做成，隔多久再试
+const CHORE_RETRY: Duration = Duration::from_secs(600);
+
 type LanAddrs = Box<dyn Fn() -> Vec<std::net::Ipv4Addr> + Send + Sync>;
 
 pub struct Engine {
@@ -381,6 +397,7 @@ pub struct Engine {
     hotkey_errors: Mutex<BTreeMap<String, String>>,
     /// 等用户确认的链接，只留最后一个。单独一把锁：UI 线程写它，不能去等引擎锁
     import: Mutex<ImportSlot>,
+    chores: Mutex<ChoreState>,
     inner: Mutex<Inner>,
 }
 
@@ -568,6 +585,10 @@ impl Engine {
             retry_apply_at: None,
             retry_lan_at: None,
         };
+        let chores = ChoreState {
+            saved: Chores::load(store.dir()),
+            ..Default::default()
+        };
         Arc::new(Engine {
             releases: OnceLock::new(),
             lan: OnceLock::new(),
@@ -580,6 +601,7 @@ impl Engine {
             toggling: Mutex::new(()),
             hotkey_errors: Mutex::default(),
             import: Mutex::default(),
+            chores: Mutex::new(chores),
             inner: Mutex::new(inner),
         })
     }
@@ -802,14 +824,97 @@ impl Engine {
 
     /// 导出到 `path`（5c 设计 §2）
     pub fn backup(&self, path: &Path) -> Result<(), String> {
-        let bytes = {
-            let _g = self.g(); // 设置与订阅的改动在这把锁里
-            backup::export(&self.store)?
-        };
+        let bytes = self.export()?;
         // 覆写是手写的，可能正坏着：恢复时整份都会被拒绝，那时才发现就晚了
         backup::parse(&bytes)?;
         write_private(path, &bytes)
             .map_err(|e| trf!("写备份失败：{e}", "Cannot write the backup: {e}"))
+    }
+
+    fn export(&self) -> Result<Vec<u8>, String> {
+        let _g = self.g(); // 设置与订阅的改动在这把锁里
+        backup::export(&self.store)
+    }
+
+    fn chores(&self) -> MutexGuard<'_, ChoreState> {
+        self.chores.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.store.dir().join("backups")
+    }
+
+    /// 定时存下来的备份，新的在前
+    pub fn backups(&self) -> Vec<backup::File> {
+        backup::list(&self.backups_dir())
+    }
+
+    /// 小时，0 = 关。用户在场时改的：之前没存成的马上再试
+    pub fn set_backup_every(&self, hours: u32) -> Result<(), String> {
+        if !BACKUP_EVERY.contains(&hours) {
+            return Err(trf!(
+                "不能每 {hours} 小时备份一次",
+                "Cannot back up every {hours} hours"
+            ));
+        }
+        self.set_pref(|s| s.backup_every_h = hours)?;
+        let mut c = self.chores();
+        (c.backup_error, c.retry_backup_at) = (None, None);
+        Ok(())
+    }
+
+    /// 名字从窗口来：只认我们自己的写法，而且要真的在那个目录里
+    fn backup_path(&self, name: &str) -> Result<PathBuf, String> {
+        let path = self.backups_dir().join(name);
+        if backup::time_of(name).is_some() && path.is_file() {
+            Ok(path)
+        } else {
+            Err(tr!("这份备份已经不在了", "This backup is gone").into())
+        }
+    }
+
+    pub fn restore_backup(&self, name: &str) -> Result<(), String> {
+        self.restore(&self.backup_path(name)?)
+    }
+
+    pub fn remove_backup(&self, name: &str) -> Result<(), String> {
+        std::fs::remove_file(self.backup_path(name)?)
+            .map_err(|e| trf!("删除备份失败：{e}", "Cannot delete the backup: {e}"))
+    }
+
+    /// 到点了就存一份，托盘定时调（7e 设计 §5.1）。没存成的原因一直留在状态里，存成了才清掉
+    pub fn backup_due(&self) {
+        let every = u64::from(self.store.load_settings().backup_every_h) * 3600;
+        {
+            let c = self.chores();
+            if !chores::due(c.saved.backup_at, every, now())
+                || c.retry_backup_at.is_some_and(|t| Instant::now() < t)
+            {
+                return;
+            }
+        }
+        let r = self.back_up();
+        let mut c = self.chores();
+        c.retry_backup_at = r.is_err().then(|| Instant::now() + CHORE_RETRY);
+        c.backup_error = r.err();
+    }
+
+    fn back_up(&self) -> Result<(), String> {
+        let bytes = self.export()?;
+        let print = backup::parse(&bytes)?.fingerprint();
+        let at = now();
+        let fail = |e| trf!("写备份失败：{e}", "Cannot write the backup: {e}");
+        let last = self.chores().saved.clone();
+        let same = last.backup_print == print && self.backup_path(&last.backup_file).is_ok();
+        let file = if same {
+            last.backup_file
+        } else {
+            backup::save(&self.backups_dir(), at, &bytes).map_err(fail)?
+        };
+        // 先记在内存里再落盘：这个文件写不了的话，也不能每 10 秒多存一份
+        let mut c = self.chores();
+        (c.saved.backup_at, c.saved.backup_file, c.saved.backup_print) = (at, file, print);
+        c.saved.save(self.store.dir()).map_err(fail)
     }
 
     /// 整个覆盖本机数据后按恢复出来的当前订阅应用。应用失败时数据仍是恢复出来的
@@ -2440,6 +2545,8 @@ impl Engine {
             silent_start: s.silent_start,
             close_on_switch: s.close_on_switch,
             tray_speed: s.tray_speed,
+            backup_every_h: s.backup_every_h,
+            backup_error: self.chores().backup_error.clone(),
             node_sort: s.node_sort,
             auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
@@ -6250,5 +6357,139 @@ mod tests {
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(port, false)));
         assert!(!t.store.mihomo_dir().join("good.yaml").exists());
         assert!(t.store.load_run().is_none());
+    }
+
+    // ---- 定时备份（7e 设计 §5.1）----
+
+    fn no_service() -> ServiceCfg {
+        ServiceCfg::noop("/nonexistent/no-service.sock".into())
+    }
+
+    /// 同一份数据上的新引擎：托盘重启过
+    fn restarted(eng: &Engine) -> Arc<Engine> {
+        Engine::with(
+            eng.store.clone(),
+            Err("测试里没有内核".into()),
+            Err("测试里没有 sing-box".into()),
+            ProxyCtl::fake(|_, _| Ok(())),
+            no_service(),
+        )
+    }
+
+    /// 当作上次备份是 `hours` 小时之前做的
+    fn age_backup(eng: &Engine, hours: u64) {
+        let mut c = eng.chores();
+        let at = c.saved.backup_at - hours * 3600;
+        let name = backup::file_name(at);
+        let dir = eng.backups_dir();
+        let _ = std::fs::rename(dir.join(&c.saved.backup_file), dir.join(&name));
+        (c.saved.backup_at, c.saved.backup_file) = (at, name);
+        c.saved.save(eng.store.dir()).unwrap();
+    }
+
+    #[test]
+    fn scheduled_backup_runs_once_per_period() {
+        let (_d, eng) = bare(no_service());
+        let count = |e: &Engine| {
+            e.backup_due();
+            e.backups().len()
+        };
+        assert_eq!(count(&eng), 0, "缺省是关的");
+        assert!(eng.set_backup_every(5).is_err());
+        eng.set_backup_every(24).unwrap();
+        assert_eq!(eng.status().backup_every_h, 24);
+        assert_eq!(count(&eng), 1);
+
+        // 没到点；托盘重启也不多存
+        eng.set_theme("light").unwrap();
+        assert_eq!(count(&eng), 1);
+        assert_eq!(count(&restarted(&eng)), 1);
+
+        // 睡了三天，内容变了：补一份，不是三份
+        age_backup(&eng, 72);
+        let e2 = restarted(&eng);
+        assert_eq!(count(&e2), 2);
+        assert_eq!(count(&e2), 2);
+
+        // 到点了但和上一份一样：不存，也不能每 10 秒重新算一遍
+        age_backup(&e2, 24);
+        assert_eq!(count(&e2), 2);
+        assert!(now() - e2.chores().saved.backup_at < 60);
+
+        // 上一份被删掉了：没变也重新存
+        age_backup(&e2, 24);
+        for f in e2.backups() {
+            e2.remove_backup(&f.name).unwrap();
+        }
+        assert_eq!(count(&e2), 1);
+        let file = e2.backups_dir().join(&e2.backups()[0].name);
+        assert!(crate::backup::parse(&std::fs::read(file).unwrap()).is_ok());
+    }
+
+    /// 覆写坏着时存的备份恢复不了。不能悄悄不备份，也不能每 10 秒试一次
+    #[test]
+    fn broken_override_is_reported_not_skipped() {
+        let (_d, eng) = bare(no_service());
+        eng.store.write_override(None, Some("nonsense: 1")).unwrap();
+        eng.backup_due();
+        assert_eq!(eng.status().backup_error, None, "关着就没有错可报");
+        eng.set_backup_every(6).unwrap();
+        eng.backup_due();
+        assert!(eng.backups().is_empty());
+        let e = eng.status().backup_error.expect("要看得见");
+        assert!(e.contains("nonsense"), "{e}");
+
+        eng.store.write_override(None, Some("dns: {}")).unwrap();
+        eng.backup_due();
+        assert!(eng.backups().is_empty(), "10 分钟后才再试");
+        assert!(eng.status().backup_error.is_some());
+        eng.chores().retry_backup_at = Some(Instant::now());
+        eng.backup_due();
+        assert_eq!(eng.backups().len(), 1);
+        assert_eq!(eng.status().backup_error, None);
+
+        // 改设置是用户在场的操作：马上重试；关掉就不再报
+        age_backup(&eng, 6);
+        eng.store.write_override(None, Some("nonsense: 1")).unwrap();
+        eng.backup_due();
+        assert!(eng.status().backup_error.is_some());
+        eng.store.write_override(None, Some("rules: {}")).unwrap();
+        eng.set_backup_every(12).unwrap();
+        assert!(eng.chores().retry_backup_at.is_none());
+        eng.set_backup_every(0).unwrap();
+        assert_eq!(eng.status().backup_error, None);
+    }
+
+    /// 名字从窗口来，会拼进路径
+    #[test]
+    fn backups_are_picked_by_name_only() {
+        let (_d, eng) = bare(no_service());
+        eng.set_backup_every(24).unwrap();
+        eng.backup_due();
+        let good = eng.backups()[0].name.clone();
+        eng.set_theme("light").unwrap();
+        let settings = eng.store.dir().join("settings.json");
+        // 内容是好的备份、只是不在那个目录里
+        let outside = eng.store.dir().join("x.json");
+        eng.backup(&outside).unwrap();
+        for name in [
+            "../settings.json",
+            "../x.json",
+            outside.to_str().unwrap(),
+            "",
+            ".",
+            &format!("../backups/{good}"),
+            &format!("./{good}"),
+            "cantabox-19700101T000000Z.json",
+        ] {
+            assert!(eng.restore_backup(name).is_err(), "{name}");
+            assert!(eng.remove_backup(name).is_err(), "{name}");
+        }
+        assert!(settings.exists() && outside.exists());
+        assert_eq!(eng.status().theme, "light");
+        eng.restore_backup(&good).unwrap();
+        assert_eq!(eng.status().theme, "dark");
+        eng.remove_backup(&good).unwrap();
+        assert!(eng.backups().is_empty());
     }
 }

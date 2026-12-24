@@ -1,5 +1,6 @@
 //! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
+use crate::backup::File;
 use crate::engine::{ConfigView, Engine, KernelInfo, NewRule, Status, SubEdit, UpdateCheck};
 use crate::store::{PortKind, SubMeta};
 use crate::update::AppCheck;
@@ -97,6 +98,12 @@ pub enum Req {
     Backup(PathBuf),
     /// 用这个备份整个覆盖本机数据
     Restore(PathBuf),
+    /// 每隔几小时存一份备份，0 = 关
+    SetBackupEvery(u32),
+    /// 定时存下来的备份。后两个给的是列表里的文件名，不是路径
+    Backups,
+    RestoreBackup(String),
+    RemoveBackup(String),
     Select {
         group: String,
         name: String,
@@ -115,6 +122,7 @@ pub enum Resp {
     Config(ConfigView),
     About(Vec<KernelInfo>),
     Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
+    Backups(Vec<File>),
 }
 
 /// 请求处理完托盘还要做什么
@@ -130,11 +138,15 @@ pub enum After {
 
 fn after(req: &Req) -> After {
     match req {
-        Req::Status | Req::Subs | Req::Config | Req::About | Req::CheckUpdates | Req::Backup(_) => {
-            After::Nothing
-        }
+        Req::Status
+        | Req::Subs
+        | Req::Config
+        | Req::About
+        | Req::CheckUpdates
+        | Req::Backup(_)
+        | Req::Backups => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
-        Req::SetHotkey { .. } | Req::Restore(_) => After::Hotkeys,
+        Req::SetHotkey { .. } | Req::Restore(_) | Req::RestoreBackup(_) => After::Hotkeys,
         _ => After::Changed,
     }
 }
@@ -164,6 +176,11 @@ fn pipe_name(user: &str, dir: &Path) -> String {
 
 fn handle(e: &Engine, req: Req) -> Resp {
     let unit = |r: Result<(), String>| r.map_or_else(Resp::Err, |()| Resp::Ok);
+    // 应用失败数据也已经换了，语言照换
+    let restored = |e: &Engine, r| {
+        crate::i18n::set(&e.lang());
+        unit(r)
+    };
     match req {
         Req::Status => Resp::Status(e.status()),
         // 窗口用不着完整订阅地址，少一处泄漏
@@ -228,12 +245,11 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
         Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
         Req::Backup(path) => unit(e.backup(&path)),
-        // 应用失败数据也已经换了，语言照换
-        Req::Restore(path) => {
-            let r = e.restore(&path);
-            crate::i18n::set(&e.lang());
-            unit(r)
-        }
+        Req::Restore(path) => restored(e, e.restore(&path)),
+        Req::RestoreBackup(name) => restored(e, e.restore_backup(&name)),
+        Req::SetBackupEvery(hours) => unit(e.set_backup_every(hours)),
+        Req::Backups => Resp::Backups(e.backups()),
+        Req::RemoveBackup(name) => unit(e.remove_backup(&name)),
         Req::Select { group, name } => unit(e.select(&group, &name)),
     }
 }
@@ -405,6 +421,9 @@ mod tests {
             (Req::Subs, After::Nothing),
             (Req::SetSilentStart(true), After::Changed),
             (Req::SetTraySpeed(true), After::Changed),
+            (Req::SetBackupEvery(24), After::Changed),
+            (Req::Backups, After::Nothing),
+            (Req::RestoreBackup("../x".into()), After::Hotkeys),
             (Req::ShowWindow, After::ShowWindow),
             (Req::OpenLink(Link("clash://x".into())), After::ShowWindow),
             (
@@ -420,6 +439,7 @@ mod tests {
             assert_eq!(rx.try_recv(), Ok(want), "{req:?}");
         }
         assert!(store.load_settings().silent_start && store.load_settings().tray_speed);
+        assert_eq!(store.load_settings().backup_every_h, 24);
     }
 
     /// 链接来自任意网页：确认之前不联网，窗口和日志里都看不到完整地址

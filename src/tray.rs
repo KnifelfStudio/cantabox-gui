@@ -44,8 +44,20 @@ fn brief(e: &str) -> String {
     headline(e).chars().take(40).collect()
 }
 
-/// 菜单第一行的状态文字。`failed` 是刚才那次菜单动作为什么没成
+/// 菜单第一行。后台定时做的事没做成也接在后面：窗口可能好几天不开，原因到窗口里看
 pub fn status_text(s: &Status, active_name: Option<&str>, failed: Option<&str>) -> String {
+    let text = main_status(s, active_name, failed);
+    if s.backup_error.is_some() {
+        return trf!(
+            "{text} · 定时备份没有存成",
+            "{text} · the scheduled backup failed"
+        );
+    }
+    text
+}
+
+/// `failed` 是刚才那次菜单动作为什么没成
+fn main_status(s: &Status, active_name: Option<&str>, failed: Option<&str>) -> String {
     let base = if s.running {
         trf!("运行中 · {}", "Running · {}", active_name.unwrap_or(""))
     } else {
@@ -496,6 +508,14 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                     e2.update_due();
                 }
             });
+            // 杂事也单独一个：传备份、查更新等网络时，不耽误订阅更新
+            let e2 = e.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    e2.backup_due();
+                }
+            });
             // 换没换网络、系统代理有没有被改。读系统代理要等外部命令（Linux 上还要等 D-Bus），也不能耽误看护内核
             let e2 = e.clone();
             std::thread::spawn(move || {
@@ -733,6 +753,8 @@ mod tests {
             silent_start: false,
             close_on_switch: true,
             tray_speed: false,
+            backup_every_h: 0,
+            backup_error: None,
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),
@@ -816,6 +838,26 @@ mod tests {
         f.set(&Err("乙".into()), t);
         f.set(&Ok(()), t);
         assert_eq!(f.get(t), None, "下一次成了就不再说");
+    }
+
+    /// 定时备份在后台做，窗口可能好几天不开：托盘里要看得到没存成。接在后面，不盖住别的
+    #[test]
+    fn failed_backup_shows_in_the_menu() {
+        let mut s = st(true, None, Some("a"));
+        s.backup_error = Some("磁盘满".into());
+        assert_eq!(
+            status_text(&s, Some("机场"), None),
+            "运行中 · 机场 · 定时备份没有存成"
+        );
+        s.error = Some("中转起不来".into());
+        assert_eq!(
+            status_text(&s, Some("机场"), None),
+            "运行中 · 机场 · 有错误：中转起不来 · 定时备份没有存成"
+        );
+        assert_eq!(
+            status_text(&s, Some("机场"), Some("没切成")),
+            "运行中 · 机场 · 上次操作失败：没切成 · 定时备份没有存成"
+        );
     }
 
     /// 订阅名是从网上来的

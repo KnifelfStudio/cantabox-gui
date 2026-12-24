@@ -7,6 +7,7 @@ slint::include_modules!();
 #[macro_use]
 mod i18n;
 mod backup;
+mod chores;
 mod config;
 mod deeplink;
 mod engine;
