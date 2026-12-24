@@ -508,21 +508,11 @@ pub fn serve(o: Opts) -> io::Result<Handle> {
     // 重启、重装、服务被杀时内核没走正常停止，这里补还原
     s.restore_dns();
     std::thread::Builder::new().spawn(move || {
-        for conn in listener.incoming() {
-            match conn {
-                // 起不了线程（资源耗尽）就丢掉这个连接，不能像 `thread::spawn` 那样 panic。
-                // ponytail: 每个连接一个线程、没有并发上限，同用户程序开很多连接、各灌 64 MiB 能吃掉不少内存；
-                // 只是同用户自己打自己（服务被杀后 launchd 会拉起），要防就加连接数上限
-                Ok(c) => {
-                    let s = s.clone();
-                    let _ = std::thread::Builder::new().spawn(move || {
-                        let _ = serve_conn(&s, c);
-                    });
-                }
-                // accept 持续失败（如描述符耗尽）时别空转占满 CPU
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
-        }
+        // ponytail: 每个连接一个线程、没有并发上限，同用户程序开很多连接、各灌 64 MiB 能吃掉不少内存；
+        // 只是同用户自己打自己（服务被杀后 launchd 会拉起），要防就加连接数上限
+        crate::ipc::serve_each(listener.incoming(), move |c| {
+            let _ = serve_conn(&s, c);
+        });
     })?;
     Ok(handle)
 }
