@@ -49,9 +49,52 @@ Check ((Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode -ne 0)
 Ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Start-Sleep -Seconds 3
 
-Write-Host '== 卸载连 TUN 服务一起移除'
 New-Service -Name CantaBoxTun -BinaryPathName "$env:SystemRoot\System32\cmd.exe" | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $serviceDir 'bin') | Out-Null
+
+Write-Host '== 应用内升级（TUN 服务在跑，它的程序也叫 cantabox-gui.exe）'
+Copy-Item "$env:SystemRoot\System32\ping.exe" "$serviceDir\bin\cantabox-gui.exe"
+$service = Start-Process "$serviceDir\bin\cantabox-gui.exe" -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden -PassThru
+# 扮演托盘的是单测里的 smoke_upgrade：正式程序只认 GitHub 上的发布，不留别的入口
+$driver = cargo test --locked --no-run --bin cantabox-gui --message-format=json |
+  ForEach-Object { $_ | ConvertFrom-Json } |
+  Where-Object { $_.executable -and $_.profile.test } |
+  ForEach-Object { $_.executable }
+Check ($driver) '单测程序没编出来'
+$env:SMOKE_KIND = 'setup'
+$env:SMOKE_TARGET = $app
+$upgrade = Join-Path $env:APPDATA 'cantabox-gui\upgrade'
+function Upgrade($file, $version) {
+  $env:SMOKE_FILE = $file
+  $env:SMOKE_VERSION = $version
+  & $driver --ignored --exact upgrade::tests::smoke_upgrade --nocapture
+  Check ($LASTEXITCODE -eq 0) '升级没有开始'
+}
+function Running($dir) {
+  @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$dir\*" -and $_.CommandLine -match ' ui$' }).Count -ge 1
+}
+# 新旧是同一个安装程序：改掉一个装好的文件，看它有没有被换回来
+Set-Content "$app\THIRD-PARTY.md" 'old'
+Upgrade $setup ((Get-Content Cargo.toml | Select-String '^version = "(.*)"').Matches[0].Groups[1].Value)
+for ($i = 0; $i -lt 120 -and -not (Running $app); $i++) { Start-Sleep -Seconds 1 }
+Check (Running $app) '升级之后应用没起来'
+Check ((Get-Item "$app\THIRD-PARTY.md").Length -gt 100) '文件没有换成新版的'
+# 新版起来 10 秒后清掉旧的
+Start-Sleep -Seconds 15
+Check (-not (Test-Path $upgrade)) '旧版副本没有清掉'
+Check (-not $service.HasExited) 'TUN 服务的程序被停掉了'
+Ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Seconds 3
+
+Write-Host '== 新版装不上：打开旧版的副本'
+Upgrade "$env:SystemRoot\System32\hostname.exe" '99.0.0'
+for ($i = 0; $i -lt 120 -and -not (Running "$upgrade\old"); $i++) { Start-Sleep -Seconds 1 }
+Check (Running "$upgrade\old") '旧版副本没打开'
+Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$upgrade\*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Stop-Process -Id $service.Id -Force
+Start-Sleep -Seconds 3
+
+Write-Host '== 卸载连 TUN 服务一起移除'
 # NSIS 的卸载程序先把自己拷走再退出，要等目录消失
 Start-Process "$app\uninstall.exe" -ArgumentList '/S' -Wait
 for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) { Start-Sleep -Seconds 1 }

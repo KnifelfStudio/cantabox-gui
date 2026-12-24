@@ -1348,4 +1348,35 @@ mod tests {
         assert!(!old_dir.join("uninstall.exe").exists());
         assert!(keep_old(&d.path().join("no"), &work).is_err());
     }
+
+    /// 冒烟脚本用（`scripts/smoke-*`）：扮演拿着锁的托盘，把真的安装包换上去，然后退出，
+    /// 剩下的由装着的那份程序收尾。正式程序只认 GitHub 上的发布，不为测试留别的入口
+    #[test]
+    #[ignore = "会真的安装软件，由冒烟脚本带着环境变量跑"]
+    fn smoke_upgrade() {
+        let var = |n: &str| std::env::var(n).expect(n);
+        let target = PathBuf::from(var("SMOKE_TARGET"));
+        let kind = match var("SMOKE_KIND").as_str() {
+            "app" => Kind::App(target),
+            "appimage" => Kind::AppImage(target),
+            "deb" => Kind::Deb,
+            "setup" => Kind::Setup(target),
+            other => panic!("{other}"),
+        };
+        let data = crate::store::data_dir();
+        let lock = crate::tray::acquire_lock(&data).unwrap();
+        assert!(lock.is_some(), "还有一个在跑");
+        let work = data.join(WORK);
+        fresh(&work).unwrap();
+        let version = var("SMOKE_VERSION");
+        let file = work.join(kind.asset(std::env::consts::ARCH, &version).unwrap());
+        std::fs::copy(var("SMOKE_FILE"), &file).unwrap();
+        let rel = Release {
+            sha256: update::sha256(&std::fs::read(&file).unwrap()),
+            url: String::new(),
+            version,
+        };
+        let job = install(&kind, &file, &rel, &data).unwrap();
+        hand_over(&job).unwrap();
+    }
 }
