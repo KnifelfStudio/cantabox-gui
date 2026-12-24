@@ -141,21 +141,45 @@ pub fn run_script(
     serde_yaml_ng::to_string(&crate::script::run(script, &v)?).map_err(|e| e.to_string())
 }
 
-/// 内核配置里的本机入口端口：mihomo 的 `mixed-port`，sing-box 第一个带端口的入站
-pub(crate) fn entry_port(f: Flavor, config: &str) -> Option<u16> {
-    let port = match f {
-        Flavor::Mihomo => serde_yaml_ng::from_str::<Value>(config)
-            .ok()?
-            .get("mixed-port")?
-            .as_u64()?,
-        Flavor::SingBox => serde_json::from_str::<J>(config)
-            .ok()?
-            .get("inbounds")?
-            .as_array()?
-            .iter()
-            .find_map(|i| i.get("listen_port")?.as_u64())?,
-    };
-    u16::try_from(port).ok()
+/// 本机的一个入口端口
+#[derive(Debug, PartialEq)]
+pub(crate) struct Entry {
+    pub port: u16,
+    /// UDP 也由这个端口收
+    pub udp: bool,
+    /// 对局域网监听
+    pub lan: bool,
+}
+
+/// 内核配置里的本机入口，起内核前逐个查占用。读不懂的不算，留给内核自己报
+pub(crate) fn entries(f: Flavor, config: &str) -> Vec<Entry> {
+    let port = |p: Option<u64>| u16::try_from(p?).ok();
+    match f {
+        Flavor::Mihomo => {
+            let v: Value = serde_yaml_ng::from_str(config).unwrap_or_default();
+            let lan = v.get("allow-lan") == Some(&true.into());
+            [("mixed-port", true), ("port", false), ("socks-port", true)]
+                .into_iter()
+                .filter_map(|(k, udp)| {
+                    let port = port(v.get(k)?.as_u64())?;
+                    Some(Entry { port, udp, lan })
+                })
+                .collect()
+        }
+        Flavor::SingBox => {
+            let v: J = serde_json::from_str(config).unwrap_or_default();
+            let inbounds = v["inbounds"].as_array().into_iter().flatten();
+            inbounds
+                .filter_map(|i| {
+                    Some(Entry {
+                        port: port(i["listen_port"].as_u64())?,
+                        udp: false,
+                        lan: i["listen"] == LAN_V4,
+                    })
+                })
+                .collect()
+        }
+    }
 }
 
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
@@ -920,6 +944,59 @@ mod tests {
                     out["experimental"]["clash_api"]["external_controller"],
                     "127.0.0.1:12345"
                 );
+            }
+        }
+    }
+
+    /// 起内核前要逐个查的入口：mihomo 的混合、SOCKS 端口连 UDP 一起要，别的只要 TCP
+    #[test]
+    fn entries_cases() {
+        let built = |f, s: &Settings| match f {
+            Flavor::Mihomo => build("proxies: []", s, &params()).unwrap(),
+            Flavor::SingBox => build_singbox(r#"{"outbounds": []}"#, s, &params(), "c").unwrap(),
+        };
+        let e = |port, udp, lan| Entry { port, udp, lan };
+        for (f, s, want) in [
+            (
+                Flavor::Mihomo,
+                with(false, 0, 0),
+                vec![e(7890, true, false)],
+            ),
+            (
+                Flavor::Mihomo,
+                with(true, 7891, 7892),
+                vec![
+                    e(7890, true, true),
+                    e(7891, false, true),
+                    e(7892, true, true),
+                ],
+            ),
+            (
+                Flavor::SingBox,
+                with(false, 0, 7892),
+                vec![e(7890, false, false), e(7892, false, false)],
+            ),
+            (
+                Flavor::SingBox,
+                Settings {
+                    tun: true,
+                    ..with(true, 7891, 0)
+                },
+                vec![e(7890, false, true), e(7891, false, true)],
+            ),
+        ] {
+            assert_eq!(entries(f, &built(f, &s)), want, "{f:?} {s:?}");
+        }
+        for junk in [
+            "",
+            "[]",
+            "5",
+            "{",
+            "mixed-port: x",
+            r#"{"inbounds": [1, {}]}"#,
+        ] {
+            for f in [Flavor::Mihomo, Flavor::SingBox] {
+                assert_eq!(entries(f, junk), [], "{junk}");
             }
         }
     }

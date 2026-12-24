@@ -219,19 +219,33 @@ pub fn free_port() -> u16 {
         .unwrap_or(19090)
 }
 
-/// 端口哪一样绑不上：`Some("TCP")`、`Some("UDP")`，都空着给 None。
-/// mihomo 的混合端口两样都要，缺一样就整个不监听；sing-box 只要 TCP
-pub(crate) fn port_taken(port: u16, udp: bool) -> Option<&'static str> {
-    if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-        return Some("TCP");
-    }
-    (udp && std::net::UdpSocket::bind(("127.0.0.1", port)).is_err()).then_some("UDP")
+/// 端口哪一样用不了：`Some("TCP")`、`Some("UDP")`，都空着给 None。
+/// mihomo 的混合、SOCKS 端口两样都要，缺一样就整个不监听；别的入口只要 TCP。
+/// `lan`：要对局域网监听，连 IPv6 一起查
+pub(crate) fn port_taken(port: u16, udp: bool, lan: bool) -> Option<&'static str> {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let hosts = if lan { &[v4, v6][..] } else { &[v4] };
+    hosts.iter().find_map(|at| {
+        // 没有 IPv6 的机器绑 `::1` 报的是别的错，不算
+        let busy =
+            |e: std::io::Error| at.is_ipv4() || matches!(e.kind(), AddrInUse | PermissionDenied);
+        // 别的程序听着 `0.0.0.0` 时 macOS 照样让我们绑 127.0.0.1（实测），只听本机不冲突，对局域网监听就会抢。
+        // 连一下就知道；不去绑 `0.0.0.0` 试：系统防火墙会替托盘弹框
+        let answered = || lan && TcpStream::connect_timeout(at, Duration::from_millis(200)).is_ok();
+        if TcpListener::bind(at).is_err_and(busy) || answered() {
+            return Some("TCP");
+        }
+        (udp && UdpSocket::bind(at).is_err_and(busy)).then_some("UDP")
+    })
 }
 
 pub(crate) fn busy_error(port: u16, proto: &str) -> String {
     trf!(
-        "端口 {port}（{proto}）用不了：被别的程序占用，或被系统保留。退出占用它的程序，或到设置页换一个混合端口",
-        "Port {port} ({proto}) is unavailable: another program uses it, or the system reserves it. Quit that program, or pick another mixed port in Settings"
+        "端口 {port}（{proto}）用不了：被别的程序占用，或被系统保留。退出占用它的程序，或到设置页换一个端口",
+        "Port {port} ({proto}) is unavailable: another program uses it, or the system reserves it. Quit that program, or pick another port in Settings"
     )
 }
 
@@ -240,15 +254,14 @@ pub(crate) fn busy_error(port: u16, proto: &str) -> String {
 fn wait_entry_free(f: Flavor, config: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(config)
         .map_err(|e| trf!("读取配置失败：{e}", "Cannot read the config: {e}"))?;
-    let Some(port) = crate::config::entry_port(f, &text) else {
-        return Ok(());
-    };
     let deadline = Instant::now() + Duration::from_secs(1);
-    while let Some(proto) = port_taken(port, f == Flavor::Mihomo) {
-        if Instant::now() >= deadline {
-            return Err(busy_error(port, proto));
+    for e in crate::config::entries(f, &text) {
+        while let Some(proto) = port_taken(e.port, e.udp, e.lan) {
+            if Instant::now() >= deadline {
+                return Err(busy_error(e.port, proto));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }
@@ -935,7 +948,7 @@ pub(crate) fn wait_port(port: u16) -> bool {
 #[cfg(test)]
 pub(crate) fn wait_bindable(port: u16) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
-    while port_taken(port, true).is_some() {
+    while port_taken(port, true, false).is_some() {
         if Instant::now() >= deadline {
             return false;
         }
@@ -1669,6 +1682,23 @@ mod tests {
         assert_eq!(api.logs("debug").unwrap().lines().count(), 2);
         assert!(first().starts_with("GET /logs?level=debug "));
         assert!(api.logs("info").is_err());
+    }
+
+    /// 对局域网开着的内核连 IPv6 一起听。`::1` 上的占用就代表它，测试不真的对外监听
+    #[test]
+    fn lan_ports_are_checked_on_ipv6_too() {
+        let Ok(tcp) = std::net::TcpListener::bind("[::1]:0") else {
+            return eprintln!("跳过：没有 IPv6");
+        };
+        let port = tcp.local_addr().unwrap().port();
+        assert!(wait_bindable(port), "只听本机的不受影响");
+        assert_eq!(port_taken(port, false, true), Some("TCP"));
+
+        let udp = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        assert!(wait_bindable(port));
+        assert_eq!(port_taken(port, true, true), Some("UDP"));
+        assert_ne!(port_taken(port, false, true), Some("UDP"));
     }
 
     #[test]

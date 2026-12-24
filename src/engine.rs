@@ -723,7 +723,7 @@ impl Engine {
         g.retry_update_at.clear();
         // 同 `set_mixed_port`：端口绑不上就不换
         let wanted = self.store.load_settings().mixed_port;
-        let taken = (wanted != port && kernel::port_taken(wanted, true).is_some())
+        let taken = (wanted != port && kernel::port_taken(wanted, true, false).is_some())
             .then(|| {
                 self.revert_setting(|s| s.mixed_port = port);
                 trf!(
@@ -1702,7 +1702,7 @@ impl Engine {
         if port == prev {
             return Ok(());
         }
-        if let Some(proto) = kernel::port_taken(port, true) {
+        if let Some(proto) = kernel::port_taken(port, true, false) {
             return Err(kernel::busy_error(port, proto));
         }
         s.mixed_port = port;
@@ -3026,12 +3026,13 @@ mod tests {
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
     }
 
-    /// 混合端口被别的程序占着：mihomo 只记一行日志照常跑，不能当成启动成功（主设计 §4）
+    /// 入口端口被别的程序占着：mihomo 只记一行日志照常跑，不能当成启动成功（主设计 §4）
     #[test]
-    fn busy_mixed_port_is_an_error_for_both_kernels() {
+    fn busy_ports_are_errors_for_both_kernels() {
         let Some(t) = t2() else { return };
         let mut s = t.store.load_settings();
         s.system_proxy = true;
+        s.http_port = free_port();
         t.store.save_settings(&s).unwrap();
         let (mu, _a) = serve(GOOD);
         let (su, _b) = serve(SB);
@@ -3063,6 +3064,21 @@ mod tests {
         drop(udp);
         t.eng.activate(&id("mihomo")).unwrap();
         assert!(crate::kernel::wait_port(s.mixed_port));
+        assert!(crate::kernel::wait_port(s.http_port));
+        t.eng.shutdown();
+
+        // 单独的 HTTP 端口同样要查，只要 TCP
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", s.http_port));
+        assert!(crate::kernel::wait_bindable(s.mixed_port));
+        t.eng.activate(&id("mihomo")).unwrap();
+        t.eng.shutdown();
+        drop(udp);
+        assert!(crate::kernel::wait_bindable(s.http_port));
+        let _tcp = TcpListener::bind(("127.0.0.1", s.http_port)).unwrap();
+        for kind in ["mihomo", "singbox"] {
+            let e = t.eng.activate(&id(kind)).unwrap_err();
+            assert!(e.contains(&s.http_port.to_string()), "{kind}: {e}");
+        }
     }
 
     /// 订阅里的 provider 指定存到我们的配置文件上：内核每次更新都会把远程内容写进去，

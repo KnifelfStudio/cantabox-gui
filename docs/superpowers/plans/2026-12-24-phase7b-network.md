@@ -68,7 +68,7 @@ pub(crate) fn set_listen(m: &mut Mapping, lan: bool)
 文件：`src/config.rs`（`entry_port` → `entries`）、`src/kernel.rs`
 
 - [ ] 测试 `config::tests::entries_cases`：两种内核各自解出（端口, 要不要 UDP, 是不是对局域网）。`kernel::tests::lan_ports_are_checked_on_every_address`（Unix）：占住 `[::1]:P` 的 UDP，只听本机时算空闲，开局域网时算被占。`engine::tests::busy_port_is_an_error_for_both_kernels`：把现有的混合端口测试扩到 HTTP 端口。
-- [ ] 实现：`port_taken(port, udp, lan)`；`lan` 时再试 `0.0.0.0` 和 `[::]`。没有 IPv6 的机器绑 `[::]` 会报别的错，只有“已被占用”“没有权限”（Windows 的保留端口）才算。
+- [ ] 实现：`port_taken(port, udp, lan)`；`lan` 时连 `::1` 一起查，再各连一下。别的程序听着 `0.0.0.0` 时 macOS 照样让绑 `127.0.0.1`，只有连一下看得出来；不去绑 `0.0.0.0` 试，系统防火墙会替托盘弹框。没有 IPv6 的机器绑 `::1` 会报别的错，只有“已被占用”“没有权限”（Windows 的保留端口）才算。
 - [ ] 提交 `feat: check every local port before starting a core`
 
 ### 任务 4：引擎里改端口、开关局域网、恢复备份
