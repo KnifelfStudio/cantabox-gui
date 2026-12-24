@@ -30,8 +30,6 @@ pub struct Relay {
     pub singbox_json: String,
     /// 界面上的“兼容模式”原因，如 `naive ×2、snell ×1`
     pub summary: String,
-    #[allow(dead_code)] // 目前只有测试读；界面要显示节点数时用
-    pub count: usize,
 }
 
 fn name_of(n: &Mapping) -> &str {
@@ -205,7 +203,6 @@ pub fn split(root: &mut Mapping, p: &RelayParams) -> Result<Option<Relay>, Strin
             .map(|(l, c)| format!("{l} ×{c}"))
             .collect::<Vec<_>>()
             .join(tr!("、", ", ")),
-        count: outbounds.len(),
     }))
 }
 
@@ -309,7 +306,6 @@ mod tests {
         );
         let before_groups = r["proxy-groups"].clone();
         let relay = split(&mut r, &rp()).unwrap().unwrap();
-        assert_eq!(relay.count, 2);
         assert_eq!(relay.summary, "naive ×1、snell ×1");
         assert_eq!(r["proxy-groups"], before_groups);
         let ps = r["proxies"].as_sequence().unwrap();

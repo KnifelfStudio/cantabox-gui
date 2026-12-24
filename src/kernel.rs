@@ -772,18 +772,20 @@ impl Kernel {
     }
 }
 
-/// 请进程退出：Unix 发 SIGTERM（不引入 libc，用 `kill` 命令），Windows 只有 `taskkill /F`
+/// 请进程退出：Unix 发 SIGTERM，Windows 只有 `taskkill /F`
 fn terminate(pid: u32) {
     #[cfg(test)]
     tests::SIGNALLED.with(|s| s.borrow_mut().push(pid));
-    let pid = pid.to_string();
-    let _ = if cfg!(windows) {
-        quiet(&mut Command::new("taskkill"))
-            .args(["/PID", &pid, "/F"])
-            .output()
-    } else {
-        Command::new("kill").arg(&pid).output()
-    };
+    #[cfg(windows)]
+    let _ = quiet(&mut Command::new("taskkill"))
+        .args(["/PID", &pid.to_string(), "/F"])
+        .output();
+    // 0 和负数指的是一整组进程，不能发
+    #[cfg(unix)]
+    if let Ok(pid @ 1..) = i32::try_from(pid) {
+        // SAFETY: 只传整数；进程已经没了就返回错误，不用管
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
 }
 
 /// 测试用。mihomo 的控制接口先通、代理端口后开（见 `spawn_with`），刚起内核就连代理端口要先等它

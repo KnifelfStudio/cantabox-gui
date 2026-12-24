@@ -772,7 +772,7 @@ mod tests {
         assert_eq!(out["proxies"][0]["name"], "n");
         assert_eq!(out["mixed-port"], 7890);
         assert_eq!(out["secret"], "sek");
-        assert_eq!(b.relay.unwrap().count, 1);
+        assert_eq!(b.relay.unwrap().summary, "naive ×1");
         assert!(
             !b.mihomo.contains("naive"),
             "mihomo 配置里不能再有 naive 节点"
@@ -806,7 +806,7 @@ mod tests {
         let source = "function main(c) { c.proxies.push({ name: 'n', type: 'naive', server: 'a', port: 1, username: 'u', password: 'p' }); return c }";
         let text = scripted("cantabox: 1\nproxies: []\n", source, true).unwrap();
         let b = build_cantabox(&text, &Settings::default(), &params(), &rp()).unwrap();
-        assert_eq!(b.relay.unwrap().count, 1);
+        assert_eq!(b.relay.unwrap().summary, "naive ×1");
     }
 
     /// 格式版本认不得时不能让脚本抹掉版本号再当普通配置用

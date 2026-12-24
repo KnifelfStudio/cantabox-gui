@@ -286,30 +286,19 @@ pub fn registered() -> bool {
     imp::registered()
 }
 
-/// 安装者 = 数据目录的属主（托盘以用户身份建的）。
-/// ponytail: 不引入 libc 取 euid，借数据目录属主代替；数据目录所在卷挂成 noowners、或被搬到别的用户的卷上时
-/// uid 会错（服务只认错的人）。有了 libc/nix 依赖的理由后改用 getuid
+/// 安装者 = 运行托盘的用户
 #[cfg(unix)]
-pub fn current_owner(dir: &Path) -> Result<String, String> {
-    std::fs::metadata(dir)
-        .map(|m| std::os::unix::fs::MetadataExt::uid(&m).to_string())
-        .map_err(|e| {
-            trf!(
-                "无法读取数据目录：{e}",
-                "Cannot read the data directory: {e}"
-            )
-        })
+pub fn current_owner() -> Result<String, String> {
+    // SAFETY: 没有参数，不会失败
+    Ok(unsafe { libc::getuid() }.to_string())
 }
 
 /// 以 root 起 TUN 服务并永久阻塞（macOS 由 launchd、Linux 由 systemd 拉起）。
-/// 没有 libc 依赖，借 `id -u` 取有效用户；只是防手滑的栏杆，真正的信任边界是套接字权限与 euid 核对
+/// 查 root 只是防手滑的栏杆，真正的信任边界是套接字权限与 euid 核对
 #[cfg(unix)]
 pub fn run_service(owner: String) -> Result<(), String> {
-    let out = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .map_err(|e| format!("无法确认当前用户是否为 root: {e}"))?;
-    if String::from_utf8_lossy(&out.stdout).trim() != "0" {
+    // SAFETY: 没有参数，不会失败
+    if unsafe { libc::geteuid() } != 0 {
         return Err("service 必须以 root 运行（由安装的系统服务启动，不要手动运行）".into());
     }
     if !valid_owner(&owner) {

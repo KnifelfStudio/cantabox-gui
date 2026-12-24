@@ -290,8 +290,8 @@ fn run_privileged(script: &str, prompt: &str) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn run_privileged(_script: &str, _prompt: &str) -> Result<(), String> {
     Err(tr!(
-        "TUN 服务暂只支持 macOS",
-        "The TUN service only supports macOS for now"
+        "macOS 的 TUN 服务只能在 macOS 上安装",
+        "The macOS TUN service can only be installed on macOS"
     )
     .into())
 }

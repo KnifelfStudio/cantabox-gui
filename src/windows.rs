@@ -467,7 +467,7 @@ fn run_privileged(_script: &str, _steps: &[&str], _what: &str) -> Result<(), Str
 /// 安装者 SID：托盘用户的，不是提权后的账户的（标准用户在 UAC 里输入管理员密码时二者不同）。
 /// 用 `whoami` 取，不引依赖
 #[cfg(windows)]
-pub fn current_owner(_data_dir: &Path) -> Result<String, String> {
+pub fn current_owner() -> Result<String, String> {
     let out = quiet(&mut std::process::Command::new(system32("whoami.exe")))
         .args(["/user", "/fo", "csv", "/nh"])
         .output()

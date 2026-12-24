@@ -28,7 +28,6 @@ pub fn cantabox_ua() -> String {
 }
 
 /// 不是 http(s) 开头的绝对路径视为本地文件（设计 §4 允许导入本地文件）。
-/// ponytail: 只能手填路径，没有文件选择对话框；要做再引入 rfd
 fn is_local(url: &str) -> bool {
     !url.starts_with("http://")
         && !url.starts_with("https://")

@@ -36,7 +36,7 @@ pub struct ServiceCfg {
 impl ServiceCfg {
     /// 生产用：系统套接字；安装、卸载弹系统授权框（会阻塞到用户操作完）
     pub fn system(store: &Store) -> ServiceCfg {
-        let (dir, home) = (store.dir().to_path_buf(), store.mihomo_dir());
+        let home = store.mihomo_dir();
         let store = store.clone();
         ServiceCfg {
             socket: crate::platform::SERVICE_SOCKET.into(),
@@ -55,7 +55,7 @@ impl ServiceCfg {
                         )
                     })?,
                     user_mihomo_home: home.clone(),
-                    owner: crate::platform::current_owner(&dir)?,
+                    owner: crate::platform::current_owner()?,
                 };
                 crate::platform::install_service(&a)?;
                 // 在引擎锁外（安装闭包本来就不持锁）

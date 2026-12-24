@@ -17,6 +17,8 @@ const SECRET_KEYS: &[&str] = &[
     "uuid",
     "psk",
     "userkey",
+    // sudoku 的口令
+    "key",
     "private-key",
     "private_key",
     "client-key",
@@ -88,6 +90,7 @@ mod tests {
             "  - {name: w, type: wireguard, private-key: S05, PRE_SHARED_KEY: S06, peers: [{pre-shared-key: S07}]}\n",
             "  - {name: h, type: hysteria, auth-str: S08, obfs: S09}\n",
             "  - {name: s, type: ss, obfs: http, plugin-opts: {mode: tls, headers: {Authorization: S10, cookie: S11}}}\n",
+            "  - {name: k, type: sudoku, key: S16}\n",
             "authentication: ['u:S12']\n",
             "secret: S13\n",
             "proxy-providers:\n",
@@ -96,7 +99,7 @@ mod tests {
             "  - MATCH,DIRECT\n",
         ))
         .unwrap();
-        for n in 1..=15 {
+        for n in 1..=16 {
             let secret = format!("S{n:02}");
             assert!(!y.contains(&secret), "{secret} 没遮住：\n{y}");
         }

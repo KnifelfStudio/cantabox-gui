@@ -28,7 +28,7 @@ slint-build = "1.19.1"
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
-# 日志时间（`localtime_r`）、退出时的清理（`atexit`、信号）；依赖树里本来就有
+# 日志时间、退出时的清理（`atexit`、信号）、取用户号；依赖树里本来就有
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
