@@ -13,6 +13,9 @@ CantaBox GUI is released under GPL-3.0 (see `LICENSE`). The package also contain
 版本与下载地址见本项目的 `packaging/kernels.lock`。
 Versions and download URLs are in `packaging/kernels.lock` of this project.
 
+在应用里更新的内核和地理数据，由应用从上面各项目的官方 GitHub 发布下载，版本会比安装包里的新。
+Cores and geo data updated from within the app are downloaded from the official GitHub releases of the projects above, and are newer than the ones in the package.
+
 Rust 依赖的清单与许可证原文见同目录的 `THIRD-PARTY-RUST.txt`。
 Rust dependencies and their license texts are in `THIRD-PARTY-RUST.txt` next to this file.
 
