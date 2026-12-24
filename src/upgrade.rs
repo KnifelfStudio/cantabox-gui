@@ -914,6 +914,7 @@ mod tests {
             assert!(made);
         }
 
+        /// 不用等的那种，但里面的文件都带着 Finder 信息，`codesign --strict` 不认
         fn rough_dmg(folder: &Path, to: &Path) {
             let mut c = Command::new("hdiutil");
             c.args(["makehybrid", "-quiet", "-hfs", "-o"]);
@@ -1000,8 +1001,9 @@ mod tests {
         #[test]
         fn bad_dmgs_change_nothing() {
             type Make = fn(&Mac);
-            let cases: [(&str, Make); 7] = [
-                ("标识不对", |m| {
+            // 原因也要对得上：别的原因碰巧拦下的不算（`rough_dmg` 里的文件过不了 `--strict`）
+            let cases: [(&str, &str, Make); 7] = [
+                ("标识不对", "不是 CantaBox", |m| {
                     bundle(
                         &m.folder.join("CantaBox.app"),
                         "test.invalid.x",
@@ -1009,36 +1011,38 @@ mod tests {
                         "",
                     )
                 }),
-                ("版本不对", |m| {
+                ("版本不对", "不是 CantaBox", |m| {
                     bundle(&m.folder.join("CantaBox.app"), ID, "1.9.0", "")
                 }),
-                ("里面没有应用", |m| {
+                ("里面没有应用", "没有 CantaBox.app", |m| {
                     std::fs::write(m.folder.join("x"), "").unwrap()
                 }),
-                ("是符号链接", |m| {
+                ("是符号链接", "没有 CantaBox.app", |m| {
                     let real = m.folder.join("real");
                     bundle(&real, ID, "2.0.0", "");
                     std::os::unix::fs::symlink("real", m.folder.join("CantaBox.app")).unwrap();
                 }),
-                ("签名之后被改过", |m| {
+                ("签名之后被改过", "sealed resource", |m| {
                     let app = m.folder.join("CantaBox.app");
                     bundle(&app, ID, "2.0.0", "");
                     std::fs::write(app.join("Contents/Resources/note.txt"), "evil").unwrap();
+                    dmg(&m.folder, &m.work.join("x.dmg"));
                 }),
-                ("程序不见了", |m| {
+                ("程序不见了", "not signed", |m| {
                     let app = m.folder.join("CantaBox.app");
                     bundle(&app, ID, "2.0.0", "");
                     std::fs::remove_file(app.join("Contents/MacOS/cantabox-gui")).unwrap();
+                    dmg(&m.folder, &m.work.join("x.dmg"));
                 }),
-                ("不是 dmg", |m| {
+                ("不是 dmg", "打不开", |m| {
                     std::fs::write(m.work.join("x.dmg"), "junk").unwrap()
                 }),
             ];
-            for (what, make) in cases {
+            for (what, why, make) in cases {
                 let m = Mac::new();
                 make(&m);
                 let e = m.install().unwrap_err();
-                assert!(!e.is_empty(), "{what}");
+                assert!(e.contains(why), "{what}: {e}");
                 assert_eq!(note(&m.app), "old", "{what}");
                 let left = std::fs::read_dir(m.app.parent().unwrap()).unwrap().count();
                 assert_eq!(left, 1, "{what}：没收拾干净");
