@@ -35,9 +35,9 @@ KDE 的写法对着源码核过：值是 `http://127.0.0.1 7890`（地址和端�
 
 文件：`src/store.rs`、`src/config.rs`
 
-- [ ] 测试 `store::tests::port_rules`、`bypass_rules`（表驱动）：混合端口不能是 0，另两个可以；1023 不行、1024 行；两两不同（都是 0 不算相同）。绕过项：`example.com`、`*.corp.example`、`10.8.0.0/16`、`[fd00::1]`、中文域名可以；空、`a;b`、`a,b`、带引号、空格、换行、控制字符、`<-loopback>`（Windows 上会取消“本机不走代理”）、`*`（等于全都不走代理）、254 个字符、101 条不行。`settings_roundtrip_and_defaults` 加：旧文件没有这几个键时 `allow_lan`、`proxy_guard` 关、端口 0、名单空。
-- [ ] 测试 `config::tests::lan_and_ports`：两种内核 × 局域网开关 × 单独端口开关，核对整组监听字段；订阅自己写的 `allow-lan`、`bind-address`、`lan-allowed-ips`、`lan-disallowed-ips`、`skip-auth-prefixes`、`port`、`socks-port` 一律不算。`singbox_tags_stay_unique`：订阅的入站或端点叫 `http-in`、`mixed-in` 时不重名。
-- [ ] 实现：
+- [x] 测试 `store::tests::port_rules`、`bypass_rules`（表驱动）：混合端口不能是 0，另两个可以；1023 不行、1024 行；两两不同（都是 0 不算相同）。绕过项：`example.com`、`*.corp.example`、`10.8.0.0/16`、`[fd00::1]`、中文域名可以；空、`a;b`、`a,b`、带引号、空格、换行、控制字符、`<-loopback>`（Windows 上会取消“本机不走代理”）、`*`（等于全都不走代理）、254 个字符、101 条不行。`settings_roundtrip_and_defaults` 加：旧文件没有这几个键时 `allow_lan`、`proxy_guard` 关、端口 0、名单空。
+- [x] 测试 `config::tests::lan_and_ports`：两种内核 × 局域网开关 × 单独端口开关，核对整组监听字段；订阅自己写的 `allow-lan`、`bind-address`、`lan-allowed-ips`、`lan-disallowed-ips`、`skip-auth-prefixes`、`port`、`socks-port` 一律不算。`singbox_tags_stay_unique`：订阅的入站或端点叫 `http-in`、`mixed-in` 时不重名。
+- [x] 实现：
 
 ```rust
 // store.rs
@@ -51,34 +51,34 @@ pub fn check_bypass(list: &[String]) -> Result<(), String>
 pub(crate) fn set_listen(m: &mut Mapping, lan: bool)
 ```
 
-- [ ] 提交 `feat: generate configs with LAN access and separate HTTP/SOCKS ports`
+- [x] 提交 `feat: generate configs with LAN access and separate HTTP/SOCKS ports`
 
 ### 任务 2：`harden`
 
 文件：`src/harden.rs`、`src/service.rs`（只有注释）、主设计 §8
 
-- [ ] 改 `own_configs_pass_unchanged`：`tray_configs` 按 TUN × 局域网 × 单独端口的全部组合生成，两种内核、中转、wireguard 端点、provider 都在里面。先看它因为 `allow-lan` 被改回 `false`、`http` 入站被拒而失败。
-- [ ] 测试 `lan_is_only_a_boolean`：`allow-lan: "true"`、`1`、`[true]` 都当关；`allow-lan: true` 加 `bind-address: 1.2.3.4`、`lan-allowed-ips: ["::/0"]` 时后两项由服务重写。sing-box 的 `listen` 只有恰好是 `0.0.0.0` 才放行，`::`、`192.168.1.2` 都写回 `127.0.0.1`。端口：三个都过 `user_port`。`http`、`socks`、`mixed` 各至多一个。
-- [ ] 实现：`port`、`socks-port` 从“删掉”改成“校验后留下”；入站分支按类型合并成一条。
-- [ ] `PROTO` 仍是 6，注释写全。
-- [ ] 提交 `feat: let the service pass LAN access and the extra ports`
+- [x] 改 `own_configs_pass_unchanged`：`tray_configs` 按 TUN × 局域网 × 单独端口的全部组合生成，两种内核、中转、wireguard 端点、provider 都在里面。先看它因为 `allow-lan` 被改回 `false`、`http` 入站被拒而失败。
+- [x] 测试 `lan_is_only_a_boolean`：`allow-lan: "true"`、`1`、`[true]` 都当关；`allow-lan: true` 加 `bind-address: 1.2.3.4`、`lan-allowed-ips: ["::/0"]` 时后两项由服务重写。sing-box 的 `listen` 只有恰好是 `0.0.0.0` 才放行，`::`、`192.168.1.2` 都写回 `127.0.0.1`。端口：三个都过 `user_port`。`http`、`socks`、`mixed` 各至多一个。
+- [x] 实现：`port`、`socks-port` 从“删掉”改成“校验后留下”；入站分支按类型合并成一条。
+- [x] `PROTO` 仍是 6，注释写全。
+- [x] 提交 `feat: let the service pass LAN access and the extra ports`
 
 ### 任务 3：起内核前查全部入口
 
 文件：`src/config.rs`（`entry_port` → `entries`）、`src/kernel.rs`
 
-- [ ] 测试 `config::tests::entries_cases`：两种内核各自解出（端口, 要不要 UDP, 是不是对局域网）。`kernel::tests::lan_ports_are_checked_on_every_address`（Unix）：占住 `[::1]:P` 的 UDP，只听本机时算空闲，开局域网时算被占。`engine::tests::busy_port_is_an_error_for_both_kernels`：把现有的混合端口测试扩到 HTTP 端口。
-- [ ] 实现：`port_taken(port, udp, lan)`；`lan` 时连 `::1` 一起查，再各连一下。别的程序听着 `0.0.0.0` 时 macOS 照样让绑 `127.0.0.1`，只有连一下看得出来；不去绑 `0.0.0.0` 试，系统防火墙会替托盘弹框。没有 IPv6 的机器绑 `::1` 会报别的错，只有“已被占用”“没有权限”（Windows 的保留端口）才算。
-- [ ] 提交 `feat: check every local port before starting a core`
+- [x] 测试 `config::tests::entries_cases`：两种内核各自解出（端口, 要不要 UDP, 是不是对局域网）。`kernel::tests::lan_ports_are_checked_on_every_address`（Unix）：占住 `[::1]:P` 的 UDP，只听本机时算空闲，开局域网时算被占。`engine::tests::busy_port_is_an_error_for_both_kernels`：把现有的混合端口测试扩到 HTTP 端口。
+- [x] 实现：`port_taken(port, udp, lan)`；`lan` 时连 `::1` 一起查，再各连一下。别的程序听着 `0.0.0.0` 时 macOS 照样让绑 `127.0.0.1`，只有连一下看得出来；不去绑 `0.0.0.0` 试，系统防火墙会替托盘弹框。没有 IPv6 的机器绑 `::1` 会报别的错，只有“已被占用”“没有权限”（Windows 的保留端口）才算。
+- [x] 提交 `feat: check every local port before starting a core`
 
 ### 任务 4：引擎里改端口、开关局域网、恢复备份
 
 文件：`src/engine.rs`、`src/backup.rs`、`src/ipc.rs`、`src/ui/settings.rs`（调用处跟着改名）
 
-- [ ] 测试（真内核，只听本机）：`mixed_port_change` 改用 `set_port`；`extra_ports`：开、换、关，和别的端口相同被拒，被占被拒，应用失败换回，都不动系统代理。
-- [ ] 测试 `allow_lan_restarts_the_kernel`（Unix）：内核换成一个脚本，起之前把配置里的 `allow-lan: true` 改回 `false` 再交给真内核，测试就不会真的对局域网监听。断言进程换了、可用配置里是开的；订阅改坏后开关失败，设置和内核都回原样。
-- [ ] 测试 `backup`：`parse` 拒绝端口相同、特权端口、坏的绕过项；备份里 `allow_lan: true` 恢复后仍是本机的关。引擎侧 `restore_…`：备份的 HTTP 端口被占时三个端口都保持本机的；两个端口互换的备份恢复后两个都在听；应用失败时端口和系统代理都还指着在跑的那个。
-- [ ] 实现：
+- [x] 测试（真内核，只听本机）：`mixed_port_change` 改用 `set_port`；`extra_ports`：开、换、关，和别的端口相同被拒，被占被拒，应用失败换回，都不动系统代理。
+- [x] 测试 `allow_lan_restarts_the_kernel`（Unix）：内核换成一个脚本，起之前把配置里的 `allow-lan: true` 改回 `false` 再交给真内核，测试就不会真的对局域网监听。断言进程换了、可用配置里是开的；订阅改坏后开关失败，设置和内核都回原样。
+- [x] 测试 `backup`：`parse` 拒绝端口相同、特权端口、坏的绕过项；备份里 `allow_lan: true` 恢复后仍是本机的关。引擎侧 `restore_…`：备份的 HTTP 端口被占时三个端口都保持本机的；两个端口互换的备份恢复后两个都在听；应用失败时端口和系统代理都还指着在跑的那个。
+- [x] 实现：
 
 ```rust
 pub fn set_port(&self, kind: PortKind, port: u16) -> Result<(), String>
@@ -87,18 +87,18 @@ pub fn set_allow_lan(&self, on: bool) -> Result<(), String>
 fn apply_or_revert(&self, g: &mut Inner, revert: impl FnOnce(&mut Settings)) -> Result<(), String>
 ```
 
-- [ ] 提交 `feat: switch LAN access and the HTTP/SOCKS ports at runtime`
+- [x] 提交 `feat: switch LAN access and the HTTP/SOCKS ports at runtime`
 
 ### 任务 5：系统代理——名单、KDE、读现状
 
 文件：`src/sysproxy.rs`、`src/windows.rs`、`Cargo.toml`
 
-- [ ] 测试（全用假命令）：
+- [x] 测试（全用假命令）：
   - 现有的 macOS、GNOME 测试加上绕过名单：缺省的一直在，用户的接在后面。
   - `kde_cases`：开写哪些键、最后才写 `ProxyType`、发信号；`kwriteconfig6` 跑不起来换 `5`，都没有报错；信号发不出去不算失败；关的时候只关还指着我们的，读不出来的照关。
   - `macos_state`：真 `scutil` 的样本（开着、关着、没网、`__SCOPED__` 里才有代理、只有 IPv6 主服务）。
   - `watch_cases`：主服务没变 + 不是我们 + 没开防篡改 → 不动；变了 → 重设；开了防篡改 → 重设；是我们 → 不动；1 分钟内第 4 次 → 停手；隔开 1 分钟以上的不算。
-- [ ] 实现：
+- [x] 实现：
 
 ```rust
 pub fn set(port: u16, on: bool, bypass: &[String]) -> Result<(), String>
@@ -111,14 +111,14 @@ impl Watch { pub fn check(&mut self, now: &Now, guard: bool, at: Instant) -> boo
 ```
 
   Windows：设完调 `InternetSetOptionW`（`SETTINGS_CHANGED`、`REFRESH`）。
-- [ ] 提交 `feat: support KDE, extra bypass entries and reading the system proxy state`
+- [x] 提交 `feat: support KDE, extra bypass entries and reading the system proxy state`
 
 ### 任务 6：看护系统代理
 
 文件：`src/engine.rs`、`src/ipc.rs`、`src/tray.rs`
 
-- [ ] 测试：`dev_instance_never_touches_the_machine` 加“读现状”也不碰本机、恒为 None。`watch_proxy_cases`（真内核 + 假的系统代理）：系统代理关着、开发实例、已停手时不读；换网络重设一次；防篡改；停手后 `status().proxy_error` 有说明，再拨开关重新计数。`proxy_bypass_reapplies`：开着时改名单立即重设，坏的名单不落盘。
-- [ ] 实现：
+- [x] 测试：`dev_instance_never_touches_the_machine` 加“读现状”也不碰本机、恒为 None。`watch_proxy_cases`（真内核 + 假的系统代理）：系统代理关着、开发实例、已停手时不读；换网络重设一次；防篡改；停手后 `status().proxy_error` 有说明，再拨开关重新计数。`proxy_bypass_reapplies`：开着时改名单立即重设，坏的名单不落盘。
+- [x] 实现：
 
 ```rust
 /// 系统代理怎么设、现在是什么样
@@ -128,18 +128,18 @@ pub fn watch_proxy(&self); pub fn set_proxy_guard(&self, on: bool); pub fn set_p
 ```
 
   读在引擎锁外。托盘单独起一个线程每 10 秒调一次。
-- [ ] 提交 `feat: keep the system proxy in place across network changes`
+- [x] 提交 `feat: keep the system proxy in place across network changes`
 
 ### 任务 7：界面
 
 文件：`ui/{bridge,settings,home}.slint`、`src/ui/{mod,model,settings}.rs`、`src/platform.rs`、`.po`
 
-- [ ] 测试 `model::tests::parse_port_cases`（可关的端口：空和 0 是关）、`split_bypass_cases`（逗号、中文逗号、空格、换行都能分）、`platform::tests::lan_addrs_skip_tunnels`（纯函数筛：回环、链路本地、TUN、容器网桥、虚拟机网桥不要）。
-- [ ] 三个端口共用一个 `PortRow` 组件；新卡片“系统代理”（防篡改、绕过名单）；局域网开关写明没有密码，打开后显示 `地址:端口`。首页系统代理那行、托盘状态行显示停手说明。
-- [ ] 提交 `feat: network settings for LAN access, ports and the system proxy`
+- [x] 测试 `model::tests::parse_port_cases`（可关的端口：空和 0 是关）、`split_bypass_cases`（逗号、中文逗号、空格、换行都能分）、`platform::tests::lan_addrs_skip_tunnels`（纯函数筛：回环、链路本地、TUN、容器网桥、虚拟机网桥不要）。
+- [x] 三个端口共用一个 `PortRow` 组件；新卡片“系统代理”（防篡改、绕过名单）；局域网开关写明没有密码，打开后显示 `地址:端口`。首页系统代理那行、托盘状态行显示停手说明。
+- [x] 提交 `feat: network settings for LAN access, ports and the system proxy`
 
 ### 任务 8：验证与收尾
 
-- [ ] 开发实例里看、点一遍：中英文、亮暗色、最小宽度、键盘焦点；局域网开关在开发实例里只在 REJECT 订阅上短暂打开，核对监听地址后立刻关。前后各记一次 `networksetup -get…`、`scutil --dns`、正在用的内核 pid，确认没变。
-- [ ] `machine-checklist.md` 加真机项目；报告 `phase7/report-7b.md`；`CLAUDE.md` 进度与模块说明；设计文档 §2、主设计 §4、§8、§9。
-- [ ] 提交 `docs: report phase 7b`
+- [x] 开发实例里看、点一遍：中英文、亮暗色、最小宽度、键盘焦点；局域网开关在开发实例里只在 REJECT 订阅上短暂打开，核对监听地址后立刻关。前后各记一次 `networksetup -get…`、`scutil --dns`、正在用的内核 pid，确认没变。
+- [x] `machine-checklist.md` 加真机项目；报告 `phase7/report-7b.md`；`CLAUDE.md` 进度与模块说明；设计文档 §2、主设计 §4、§8、§9。
+- [x] 提交 `docs: report phase 7b`
