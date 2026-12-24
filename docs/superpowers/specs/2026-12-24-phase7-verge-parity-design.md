@@ -83,7 +83,7 @@
 
 `guard::allowed` 加：`GET /proxies/{名}/delay`、`GET /providers/proxies`、`GET /providers/proxies/{集}/{名}/healthcheck`、`PUT /providers/proxies/{名}`、`PUT /providers/rules/{名}`（后两个请求体必须为空）。`PROTO` 加到 6，注释写明第 6 版包含 7b 的 `harden` 改动。主设计 §8 的清单同步改。
 
-首页要的内核内存和连接数在 `/connections` 的应答里（两个内核都有 `memory`），不用新接口。
+原来以为首页要的内核内存在 `/connections` 的应答里、不用新接口，7d 实测不成立（见 §4），清单再加只读的 `GET /memory`。协议号不变：第 6 版还没有发布过。
 
 ## 2. 7b：网络
 
@@ -171,7 +171,10 @@ tun: {}
 - **状态图标**：都没开 / 系统代理 / TUN，三种要在单色和色弱下也能分清，不能只靠颜色。基于 main 上的新图标做（另一个会话正在重画图标，开工前先把 main 合进来）。
 - **悬停提示**：状态、当前节点。
 - **网速** `tray_speed`，缺省关。开了托盘才读 `/traffic`。macOS 用 Slint 托盘的 `title` 显示在菜单栏；Windows、Linux 上 `title` 不显示，放进悬停提示。改 `title`、`icon` 不能引起菜单重建 **[验]**。
-- **首页**：内核内存、连接数从 `/connections` 取，只在首页可见时取。
+- **首页**：内核内存、连接数，只在首页看得见时更新。
+  - **实测**（2026-12-25，mihomo 1.19.35、sing-box 1.14.10）：mihomo 的 `/connections` 里 `memory` 一直是 0，要有人读过 `GET /memory` 才变成那一刻的值，之后又不动；sing-box 的是实时的。`GET /memory` 两个内核都是每秒一行的流 `{"inuse":字节,"oslimit":0}`，第一行恒为 0。所以内存读 `/memory`：首页看得见才开着这条流，离开、最小化就断。
+  - 放行清单加 `GET /memory`：TUN 开着时内核在服务里，不加就 403。它只读，只回一个数字，给不出比已放行的 `/connections` 更多的东西。
+  - 连接数不另发请求：窗口为连接页的“已关闭”本来就每秒读一次 `/connections`（4b 设计），首页看得见时从那份结果里数。
 - **出口 IP [定]**：点“查询”才发，应用不主动联网。经混合端口问 `https://api.ip.sb/geoip`，失败再问 `https://ipwho.is/` **[提]**。显示 IP、国家城市、运营商。切了节点或模式后标“可能已变”。
 - 结束时量内存：开网速后托盘多出来的不超过 5 MB。
 
