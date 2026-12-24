@@ -67,11 +67,11 @@ export component MainWindow inherits Window {
                     alignment: start;
                     VerticalLayout {
                         alignment: center;
-                        Rectangle {
+                        // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
+                        Image {
+                            source: @image-url("../assets/icon.svg");
                             width: 20px;
                             height: 20px;
-                            border-radius: 6px;
-                            background: @linear-gradient(135deg, #1a5cff 0%, #8e2fc4 50%, #0093a8 100%);
                         }
                     }
                     Label { text: "CantaBox"; font-size: 15px; font-weight: 700; vertical-alignment: center; }

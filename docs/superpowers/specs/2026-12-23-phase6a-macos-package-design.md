@@ -56,7 +56,7 @@ macOS 不会起第二个进程，只给在跑的那个发 reopen 事件。托盘
 
 ### 3.5 图标 [定]
 
-原创图标，由 `packaging/icon.swift` 画，生成物入库：`assets/app-icon.png`（1024）和 `assets/icon.png`（托盘用）。
+原创图标，源文件是 `assets/icon.svg`（一只打开盖子在唱歌的纸箱，2026-12-24 换），由 `packaging/icon.swift` 出图，生成物入库：`assets/app-icon.png`（1024）和 `assets/icon.png`（托盘用）。
 
 ## 4. 测试
 
