@@ -279,7 +279,8 @@ impl Server {
         if config.len() > CONFIG_LIMIT {
             return Err(tr!("配置超过 16 MiB", "The config is larger than 16 MiB").into());
         }
-        let mut body = harden(f, config, port, secret)?;
+        // 局域网地址自己查，不用调用方给的
+        let mut body = harden(f, config, port, secret, &crate::platform::lan_addrs())?;
         if self.o.no_tun {
             body = strip_tun(f, &body)?;
         }
@@ -322,6 +323,7 @@ impl Server {
         let p = RunParams {
             controller_port: kernel::free_port(),
             secret: private_secret()?,
+            ..Default::default()
         };
         let (bin, home, cand) = self.prepare(f, config, p.controller_port, &p.secret)?;
         // 自检过了才停旧的：新配置不合格时旧内核照常跑；新的起不来就什么都不跑
@@ -760,6 +762,7 @@ mod tests {
         let p = RunParams {
             controller_port: port,
             secret: secret.into(),
+            ..Default::default()
         };
         config::build("proxies: []\nrules: []\n", &s, &p).unwrap()
     }
@@ -1063,6 +1066,7 @@ mod tests {
             &RunParams {
                 controller_port: sp,
                 secret: SECRET.into(),
+                ..Default::default()
             },
             "t",
         )

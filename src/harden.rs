@@ -12,6 +12,7 @@ use crate::config::{
 use crate::kernel::Flavor;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::Value;
+use std::net::Ipv4Addr;
 use std::path::{Component, Path};
 
 /// 控制端口与三个入口端口必须 ≥ 1024：root 能绑特权端口（设计 §4.2）
@@ -35,11 +36,17 @@ pub fn check_control(port: u16, secret: &str) -> Result<(), String> {
 }
 
 /// 服务端强制覆盖（设计 §5）：删字段、强制监听面、校验端口与路径、tun/入站按白名单重建。
-/// `port`、`secret` 是服务自己与内核约定的控制接口，配置里写的一律不算。
-pub fn harden(f: Flavor, config: &str, port: u16, secret: &str) -> Result<String, String> {
+/// `port`、`secret` 是服务自己与内核约定的控制接口，`lan` 是服务自己查到的局域网地址，配置里写的一律不算。
+pub fn harden(
+    f: Flavor,
+    config: &str,
+    port: u16,
+    secret: &str,
+    lan: &[Ipv4Addr],
+) -> Result<String, String> {
     check_control(port, secret)?;
     match f {
-        Flavor::Mihomo => mihomo(config, port, secret),
+        Flavor::Mihomo => mihomo(config, port, secret, lan),
         Flavor::SingBox => singbox(config, port, secret),
     }
 }
@@ -54,7 +61,7 @@ fn path_inside(p: &str) -> bool {
 
 // ponytail: 字段清单来自 macOS 实测，Linux/Windows 只按文档补了 `iptables`、`external-controller-pipe`（见 `STRIPPED`），
 // 没在这两个平台上实测过有没有别的会写文件或监听的键；有真机后对着内核文档与源码再过一遍
-fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
+fn mihomo(config: &str, port: u16, secret: &str, addrs: &[Ipv4Addr]) -> Result<String, String> {
     let mut v: Value = serde_yaml_ng::from_str(config).map_err(|e| {
         trf!(
             "配置不是合法 YAML：{e}",
@@ -124,9 +131,9 @@ fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
         }
     }
 
-    // 局域网开关是用户的选择，只收布尔值；听在哪、收谁的连接由服务写
+    // 局域网开关是用户的选择，只收布尔值；听在哪由服务写
     let lan = m.get("allow-lan") == Some(&Value::Bool(true));
-    set_listen(m, lan);
+    set_listen(m, lan, addrs);
     m.insert(
         "external-controller".into(),
         format!("127.0.0.1:{port}").into(),
@@ -245,25 +252,26 @@ mod tests {
 
     const PORT: u16 = 12345;
     const SECRET: &str = "sek";
+    const LAN: [Ipv4Addr; 2] = [Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(10, 0, 0, 2)];
 
     fn y(s: &str) -> Value {
         serde_yaml_ng::from_str(s).unwrap()
     }
 
     fn hm(input: &str) -> Value {
-        y(&harden(Mihomo, input, PORT, SECRET).unwrap())
+        y(&harden(Mihomo, input, PORT, SECRET, &LAN).unwrap())
     }
 
     fn hm_err(input: &str) -> String {
-        harden(Mihomo, input, PORT, SECRET).unwrap_err()
+        harden(Mihomo, input, PORT, SECRET, &LAN).unwrap_err()
     }
 
     fn hs(input: &str) -> J {
-        serde_json::from_str(&harden(SingBox, input, PORT, SECRET).unwrap()).unwrap()
+        serde_json::from_str(&harden(SingBox, input, PORT, SECRET, &LAN).unwrap()).unwrap()
     }
 
     fn hs_err(input: &str) -> String {
-        harden(SingBox, input, PORT, SECRET).unwrap_err()
+        harden(SingBox, input, PORT, SECRET, &LAN).unwrap_err()
     }
 
     #[test]
@@ -317,7 +325,7 @@ proxies: []
         assert_eq!(out["ntp"]["server"], "time.apple.com");
     }
 
-    /// 局域网开关只认布尔值；听在哪、收谁的连接由服务写，调用方写的不算
+    /// 局域网开关只认布尔值；听在哪由服务写，调用方写的不算
     #[test]
     fn lan_is_only_a_boolean() {
         for (given, lan) in [
@@ -329,12 +337,14 @@ proxies: []
             ("", false),
         ] {
             let out = hm(&format!(
-                "allow-lan: {given}\nbind-address: 1.2.3.4\nlan-allowed-ips: ['::/0']\nskip-auth-prefixes: ['::/0']\n"
+                "allow-lan: {given}\nbind-address: 1.2.3.4\nlan-allowed-ips: ['::/0']\nskip-auth-prefixes: ['::/0']\nmixed-port: 7890\nlisteners: [{{name: x, type: mixed, listen: '::', port: 7890}}]\n"
             ));
             let want = if lan {
-                "{allow-lan: true, bind-address: '*', lan-allowed-ips: [0.0.0.0/0, '::1/128'], external-controller: '127.0.0.1:12345', secret: sek}"
+                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', secret: sek, mixed-port: 7890, listeners: [
+                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 7890, udp: true},
+                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 7890, udp: true}]}"
             } else {
-                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', secret: sek}"
+                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', secret: sek, mixed-port: 7890}"
             };
             assert_eq!(out, y(want), "allow-lan: {given}");
         }
@@ -370,12 +380,12 @@ proxies: []
             assert_eq!(hm(&format!("{key}: 7891"))[key], 7891);
         }
         assert!(
-            harden(Mihomo, "mixed-port: 7890", 80, SECRET)
+            harden(Mihomo, "mixed-port: 7890", 80, SECRET, &LAN)
                 .unwrap_err()
                 .contains("1024")
         );
         assert!(
-            harden(SingBox, "{}", 80, SECRET)
+            harden(SingBox, "{}", 80, SECRET, &LAN)
                 .unwrap_err()
                 .contains("1024")
         );
@@ -429,7 +439,7 @@ proxies: []
     fn easytier_nodes_are_blocked() {
         let both = |sub: &str| {
             let tray = config::build(sub, &tun(true), &params());
-            [tray, harden(Mihomo, sub, PORT, SECRET)]
+            [tray, harden(Mihomo, sub, PORT, SECRET, &LAN)]
         };
         for sub in [
             "proxies: [{name: a, type: easytier}]",
@@ -544,7 +554,7 @@ proxies: []
             out["proxy-groups"][0],
             y("{type: select, proxies: [a], name: PROXY}")
         );
-        let text = harden(Mihomo, "x: &b {k: v}\ny: {<<: *b}\n", PORT, SECRET).unwrap();
+        let text = harden(Mihomo, "x: &b {k: v}\ny: {<<: *b}\n", PORT, SECRET, &LAN).unwrap();
         assert!(!text.contains("<<"), "{text}");
 
         // 顶层合并键带 listeners
@@ -572,26 +582,26 @@ proxies: []
     #[test]
     fn rejects_bad_params_and_garbage() {
         assert!(
-            harden(Mihomo, "proxies: []", 1023, SECRET)
+            harden(Mihomo, "proxies: []", 1023, SECRET, &LAN)
                 .unwrap_err()
                 .contains("1024")
         );
         assert!(
-            harden(Mihomo, "proxies: []", PORT, "")
+            harden(Mihomo, "proxies: []", PORT, "", &LAN)
                 .unwrap_err()
                 .contains("密钥")
         );
         assert!(
-            harden(SingBox, "{}", PORT, "")
+            harden(SingBox, "{}", PORT, "", &LAN)
                 .unwrap_err()
                 .contains("密钥")
         );
-        assert!(harden(Mihomo, "proxies: []", 1024, SECRET).is_ok());
+        assert!(harden(Mihomo, "proxies: []", 1024, SECRET, &LAN).is_ok());
         for bad in ["- a", "5", "", "x: [", "~"] {
-            assert!(harden(Mihomo, bad, PORT, SECRET).is_err(), "{bad:?}");
+            assert!(harden(Mihomo, bad, PORT, SECRET, &LAN).is_err(), "{bad:?}");
         }
         for bad in ["[]", "5", "", "{", "null", "\"x\""] {
-            assert!(harden(SingBox, bad, PORT, SECRET).is_err(), "{bad:?}");
+            assert!(harden(SingBox, bad, PORT, SECRET, &LAN).is_err(), "{bad:?}");
         }
     }
 
@@ -710,7 +720,7 @@ proxies: []
             (tray(false), 2),
             // 开 TUN 时多一条 DNS 劫持，也不能排在前面
             (tray(true), 3),
-            (harden(SingBox, sub, PORT, SECRET).unwrap(), 2),
+            (harden(SingBox, sub, PORT, SECRET, &LAN).unwrap(), 2),
         ] {
             let v: J = serde_json::from_str(&body).unwrap();
             assert_eq!(v["route"]["rules"][0], block, "{body}");
@@ -733,6 +743,7 @@ proxies: []
         RunParams {
             controller_port: PORT,
             secret: SECRET.into(),
+            lan: LAN.into(),
         }
     }
 
@@ -804,9 +815,14 @@ proxies: []
     #[test]
     fn own_configs_pass_unchanged() {
         for (f, name, input) in tray_configs() {
-            let out = harden(f, &input, PORT, SECRET).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let out =
+                harden(f, &input, PORT, SECRET, &LAN).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(parsed(f, &out), parsed(f, &input), "{name} 被改动");
-            assert_eq!(harden(f, &out, PORT, SECRET).unwrap(), out, "{name} 不幂等");
+            assert_eq!(
+                harden(f, &out, PORT, SECRET, &LAN).unwrap(),
+                out,
+                "{name} 不幂等"
+            );
         }
     }
 
@@ -839,7 +855,7 @@ proxies: []
             let cfg = dir
                 .path()
                 .join(format!("{f:?}-{}.cfg", name.replace(' ', "_")));
-            std::fs::write(&cfg, harden(f, &input, PORT, SECRET).unwrap()).unwrap();
+            std::fs::write(&cfg, harden(f, &input, PORT, SECRET, &LAN).unwrap()).unwrap();
             crate::kernel::check(f, bin, dir.path(), &cfg)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         }
@@ -883,7 +899,7 @@ proxies: []
             "\u{feff}a: 1",
             "a: \u{0}",
         ] {
-            let _ = harden(Mihomo, body, PORT, SECRET);
+            let _ = harden(Mihomo, body, PORT, SECRET, &LAN);
         }
         // 别名炸弹：序列化库按事件数的 100 倍限制展开次数，这里确认到不了吃光内存
         let mut bomb = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
@@ -891,7 +907,7 @@ proxies: []
             let refs = vec![format!("*a{}", i - 1); 10].join(", ");
             bomb += &format!("a{i}: &a{i} [{refs}]\n");
         }
-        assert!(harden(Mihomo, &bomb, PORT, SECRET).is_err());
+        assert!(harden(Mihomo, &bomb, PORT, SECRET, &LAN).is_err());
         for body in [
             r#"{"inbounds": {}}"#,
             r#"{"inbounds": "x"}"#,
@@ -918,7 +934,7 @@ proxies: []
             "{\"a\": 1, \"a\": 2}",
             "\u{feff}{}",
         ] {
-            let _ = harden(SingBox, body, PORT, SECRET);
+            let _ = harden(SingBox, body, PORT, SECRET, &LAN);
         }
     }
 }

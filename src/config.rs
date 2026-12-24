@@ -4,11 +4,15 @@ use crate::kernel::Flavor;
 use crate::store::Settings;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RunParams {
     pub controller_port: u16,
     pub secret: String,
+    /// 本机的局域网地址，局域网开着时 mihomo 逐个监听（见 `set_listen`）
+    pub lan: Vec<Ipv4Addr>,
 }
 
 /// 订阅不得带进来的字段：额外监听端口与入站、外部界面目录、Unix 控制套接字、本机代理认证等
@@ -601,18 +605,51 @@ pub(crate) const LOOPBACK: &str = "127.0.0.1";
 /// sing-box 的入站对局域网开着时听这个
 pub(crate) const LAN_V4: &str = "0.0.0.0";
 
-/// 三个入口端口听在哪（7b 设计 §2.2）。托盘生成配置与服务 `harden` 都调它，订阅和调用方写的地址一律不算。
-/// mihomo 对局域网开着时连 IPv6 一起听（`bind-address` 写 `0.0.0.0` 也一样，实测），家用宽带的 IPv6 多半是公网
-/// 地址，等于对公网开了个没有密码的代理：所以只收 IPv4 来源，和 sing-box 一致。`::1` 要放行，不然连接
-/// 被接受再断开，用 `localhost` 的程序不会退回 `127.0.0.1`
-pub(crate) fn set_listen(m: &mut Mapping, lan: bool) {
+/// 三个入口端口听在哪（7b 设计 §2.2），端口写好之后调。托盘生成配置与服务 `harden` 都调它，
+/// 订阅和调用方写的地址一律不算（`STRIPPED` 先删掉 `listeners`）。
+/// 端口自己永远只听本机，局域网开着时再按 `addrs` 逐个加监听。不能听通配地址：mihomo 会连 IPv6 一起听
+/// （`bind-address` 写 `0.0.0.0` 也一样），家用宽带的 IPv6 多半是公网地址，等于对公网开了个没有密码的代理；
+/// `lan-allowed-ips` 只管 TCP，直接往端口发的 SOCKS UDP 包照样转发（实测 1.19.35）
+pub(crate) fn set_listen(m: &mut Mapping, lan: bool, addrs: &[Ipv4Addr]) {
+    // 听在哪不看它，留着给服务和 `entries` 认“局域网开着”
     m.insert("allow-lan".into(), lan.into());
-    let bind = if lan { "*" } else { LOOPBACK };
-    m.insert("bind-address".into(), bind.into());
-    if lan {
-        let from = [format!("{LAN_V4}/0"), "::1/128".into()].map(Value::String);
-        m.insert("lan-allowed-ips".into(), Value::Sequence(from.into()));
+    m.insert("bind-address".into(), LOOPBACK.into());
+    if !lan {
+        return;
     }
+    let mut list = Vec::new();
+    // 两块网卡可能有同一个地址，而监听的名字不能重
+    for ip in addrs.iter().collect::<BTreeSet<_>>() {
+        for (key, kind) in [
+            ("mixed-port", "mixed"),
+            ("port", "http"),
+            ("socks-port", "socks"),
+        ] {
+            let Some(port) = m.get(key) else { continue };
+            let fields: [(&str, Value); 5] = [
+                ("name", format!("lan-{kind}-{ip}").into()),
+                ("type", kind.into()),
+                ("listen", ip.to_string().into()),
+                ("port", port.clone()),
+                ("udp", (kind != "http").into()),
+            ];
+            let fields = fields.map(|(k, v)| (Value::from(k), v));
+            list.push(Value::Mapping(fields.into_iter().collect()));
+        }
+    }
+    if !list.is_empty() {
+        m.insert("listeners".into(), Value::Sequence(list));
+    }
+}
+
+/// mihomo 配置里听着哪些局域网地址，和现在的一比就知道换没换网络
+pub(crate) fn lan_listens(config: &str) -> BTreeSet<Ipv4Addr> {
+    let v: Value = serde_yaml_ng::from_str(config).unwrap_or_default();
+    let list = v.get("listeners").and_then(Value::as_sequence);
+    list.into_iter()
+        .flatten()
+        .filter_map(|l| l.get("listen")?.as_str()?.parse().ok())
+        .collect()
 }
 
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
@@ -622,7 +659,6 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
     }
     drop_provider_paths(m);
     block_easytier(m)?;
-    set_listen(m, s.allow_lan);
     let mut set = |k: &str, val: Value| {
         m.insert(k.into(), val);
     };
@@ -632,6 +668,10 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
             set(k, port.into());
         }
     }
+    set_listen(m, s.allow_lan, &r.lan);
+    let mut set = |k: &str, val: Value| {
+        m.insert(k.into(), val);
+    };
     set(
         "external-controller",
         format!("127.0.0.1:{}", r.controller_port).into(),
@@ -684,6 +724,10 @@ mod tests {
         RunParams {
             controller_port: 12345,
             secret: "sek".into(),
+            // 没排序、还有重的
+            lan: ["192.168.1.5", "10.0.0.2", "192.168.1.5"]
+                .map(|ip| ip.parse().unwrap())
+                .into(),
         }
     }
 
@@ -887,13 +931,14 @@ mod tests {
     /// 监听面全由设置决定：局域网开关、三个端口，两种内核都是。订阅自己写的一律不算
     #[test]
     fn listeners_follow_settings_only() {
-        let sub = "allow-lan: true\nbind-address: 10.0.0.1\nlan-allowed-ips: ['::/0']\nlan-disallowed-ips: [192.168.0.0/16]\nskip-auth-prefixes: [0.0.0.0/0]\nport: 1\nsocks-port: 2\nproxies: []\n";
+        let sub = "allow-lan: true\nbind-address: 10.0.0.1\nlan-allowed-ips: ['::/0']\nlan-disallowed-ips: [192.168.0.0/16]\nskip-auth-prefixes: [0.0.0.0/0]\nlisteners: [{name: x, type: mixed, listen: '::', port: 1}]\nport: 1\nsocks-port: 2\nproxies: []\n";
         let keys = [
             "allow-lan",
             "bind-address",
             "lan-allowed-ips",
             "lan-disallowed-ips",
             "skip-auth-prefixes",
+            "listeners",
             "external-controller",
             "mixed-port",
             "port",
@@ -906,7 +951,19 @@ mod tests {
             ),
             (
                 with(true, 0, 0),
-                "{allow-lan: true, bind-address: '*', lan-allowed-ips: [0.0.0.0/0, '::1/128'], external-controller: '127.0.0.1:12345', mixed-port: 7890}",
+                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, listeners: [
+                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 7890, udp: true},
+                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 7890, udp: true}]}",
+            ),
+            (
+                with(true, 7891, 7892),
+                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, port: 7891, socks-port: 7892, listeners: [
+                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 7890, udp: true},
+                    {name: lan-http-10.0.0.2, type: http, listen: 10.0.0.2, port: 7891, udp: false},
+                    {name: lan-socks-10.0.0.2, type: socks, listen: 10.0.0.2, port: 7892, udp: true},
+                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 7890, udp: true},
+                    {name: lan-http-192.168.1.5, type: http, listen: 192.168.1.5, port: 7891, udp: false},
+                    {name: lan-socks-192.168.1.5, type: socks, listen: 192.168.1.5, port: 7892, udp: true}]}",
             ),
             (
                 with(false, 7891, 7892),

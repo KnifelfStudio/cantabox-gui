@@ -383,9 +383,9 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
     Ok(())
 }
 
-// ---- 本机的局域网地址（7b 设计 §2.2）：只用来显示给用户抄到别的设备上 ----
+// ---- 本机的局域网地址（7b 设计 §2.2）：显示给用户抄到别的设备上，mihomo 对局域网也只听这几个 ----
 
-/// 别的设备连得到吗。TUN 与虚拟机、容器的网段它们到不了，显示出来会误导
+/// 别的设备连得到吗。TUN 与虚拟机、容器的网段它们到不了，显示出来会误导，也不监听
 fn is_lan(name: &str, ip: Ipv4Addr) -> bool {
     const VIRTUAL: [&str; 6] = ["bridge", "br-", "docker", "veth", "virbr", "vmnet"];
     // 198.18.0.0/15 是 mihomo 给 TUN 用的
@@ -426,8 +426,8 @@ pub fn lan_addrs() -> Vec<Ipv4Addr> {
     found
 }
 
-// ponytail: 按计算机名解析，拿不到网卡名，虚拟机网卡（Hyper-V、WSL）和 sing-box 的 TUN 会混进来，多显示几个
-// 连不上的地址；有人被误导再换成 `GetAdaptersAddresses`
+// ponytail: 按计算机名解析，拿不到网卡名，虚拟机网卡（Hyper-V、WSL）和 sing-box 的 TUN 会混进来，多显示、多监听几个
+// 别的设备连不上的地址；有人被误导、或者有地址查漏了，再换成 `GetAdaptersAddresses`
 #[cfg(windows)]
 pub fn lan_addrs() -> Vec<Ipv4Addr> {
     use std::net::{IpAddr, ToSocketAddrs};

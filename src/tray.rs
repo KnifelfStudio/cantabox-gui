@@ -264,11 +264,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     e2.update_due();
                 }
             });
-            // 读系统代理要等外部命令（Linux 上还要等 D-Bus），也不能耽误看护内核
+            // 换没换网络、系统代理有没有被改。读系统代理要等外部命令（Linux 上还要等 D-Bus），也不能耽误看护内核
             let e2 = e.clone();
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
+                    e2.watch_lan();
                     e2.watch_proxy();
                 }
             });

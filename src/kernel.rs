@@ -221,25 +221,19 @@ pub fn free_port() -> u16 {
 
 /// 端口哪一样用不了：`Some("TCP")`、`Some("UDP")`，都空着给 None。
 /// mihomo 的混合、SOCKS 端口两样都要，缺一样就整个不监听；别的入口只要 TCP。
-/// `lan`：要对局域网监听，连 IPv6 一起查
+/// `lan`：还要对局域网监听。两个内核都只听 IPv4，`::1` 上有没有人不用管
+// ponytail: 别的程序只占着局域网地址上的同一个端口时查不出来，mihomo 只记一行日志：本机照常用，局域网连不上。
+// 真有人碰到再逐个地址试连
 pub(crate) fn port_taken(port: u16, udp: bool, lan: bool) -> Option<&'static str> {
-    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-    let hosts = if lan { &[v4, v6][..] } else { &[v4] };
-    hosts.iter().find_map(|at| {
-        // 没有 IPv6 的机器绑 `::1` 报的是别的错，不算
-        let busy =
-            |e: std::io::Error| at.is_ipv4() || matches!(e.kind(), AddrInUse | PermissionDenied);
-        // 别的程序听着 `0.0.0.0` 时 macOS 照样让我们绑 127.0.0.1（实测），只听本机不冲突，对局域网监听就会抢。
-        // 连一下就知道；不去绑 `0.0.0.0` 试：系统防火墙会替托盘弹框
-        let answered = || lan && TcpStream::connect_timeout(at, Duration::from_millis(200)).is_ok();
-        if TcpListener::bind(at).is_err_and(busy) || answered() {
-            return Some("TCP");
-        }
-        (udp && UdpSocket::bind(at).is_err_and(busy)).then_some("UDP")
-    })
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    // 别的程序听着 `0.0.0.0` 时 macOS 照样让我们绑 127.0.0.1（实测），只听本机不冲突，对局域网监听就会抢。
+    // 连一下就知道；不去绑 `0.0.0.0` 试：系统防火墙会替托盘弹框
+    let answered = || lan && TcpStream::connect_timeout(&at, Duration::from_millis(200)).is_ok();
+    if TcpListener::bind(at).is_err() || answered() {
+        return Some("TCP");
+    }
+    (udp && UdpSocket::bind(at).is_err()).then_some("UDP")
 }
 
 pub(crate) fn busy_error(port: u16, proto: &str) -> String {
@@ -1030,6 +1024,7 @@ mod tests {
         let params = RunParams {
             controller_port: free_port(),
             secret: "sek".into(),
+            ..Default::default()
         };
         let settings = Settings {
             mixed_port: free_port(),
@@ -1199,6 +1194,7 @@ mod tests {
         let params = RunParams {
             controller_port: free_port(),
             secret: "sek".into(),
+            ..Default::default()
         };
         let cfg = home.join("sb.json");
         let good = format!(
@@ -1537,6 +1533,7 @@ mod tests {
         let params = RunParams {
             controller_port: free_port(),
             secret: "sek".into(),
+            ..Default::default()
         };
         let settings = Settings {
             mixed_port: free_port(),
@@ -1684,21 +1681,108 @@ mod tests {
         assert!(api.logs("info").is_err());
     }
 
-    /// 对局域网开着的内核连 IPv6 一起听。`::1` 上的占用就代表它，测试不真的对外监听
-    #[test]
-    fn lan_ports_are_checked_on_ipv6_too() {
-        let Ok(tcp) = std::net::TcpListener::bind("[::1]:0") else {
-            return eprintln!("跳过：没有 IPv6");
-        };
-        let port = tcp.local_addr().unwrap().port();
-        assert!(wait_bindable(port), "只听本机的不受影响");
-        assert_eq!(port_taken(port, false, true), Some("TCP"));
+    /// 收到什么就原样发回，记下都收到过什么
+    fn udp_echo() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = s.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 1024];
+            while let Ok((n, from)) = s.recv_from(&mut b) {
+                let text = String::from_utf8_lossy(&b[..n]).into_owned();
+                seen.lock().unwrap().push(text);
+                let _ = s.send_to(&b[..n], from);
+            }
+        });
+        (port, got)
+    }
 
-        let udp = std::net::UdpSocket::bind("[::1]:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        assert!(wait_bindable(port));
-        assert_eq!(port_taken(port, true, true), Some("UDP"));
-        assert_ne!(port_taken(port, false, true), Some("UDP"));
+    /// 从 `host` 直接往 SOCKS 端口发一个 UDP 包（不经 UDP ASSOCIATE），要它转给 127.0.0.1:`to`。返回有没有回包
+    fn socks_udp(host: &str, port: u16, to: u16, text: &str) -> bool {
+        let Ok(s) = std::net::UdpSocket::bind((host, 0)) else {
+            return false; // 这台机器没有这个地址
+        };
+        s.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut m = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        m.extend(to.to_be_bytes());
+        m.extend(text.as_bytes());
+        let _ = s.send_to(&m, (host, port));
+        let mut b = [0; 1024];
+        s.recv(&mut b)
+            .is_ok_and(|n| b[..n].ends_with(text.as_bytes()))
+    }
+
+    /// 代理端口有没有理会这个 TCP 连接
+    fn answers(host: &str, port: u16, hello: &[u8]) -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut s) = std::net::TcpStream::connect((host, port)) else {
+            return false;
+        };
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(hello).is_ok() && s.read(&mut [0; 64]).is_ok_and(|n| n > 0)
+    }
+
+    /// 对局域网开着时，公网 IPv6 来源的 TCP、UDP 都不转发，本机和局域网的 IPv4 照常。全局、直连模式不看规则，
+    /// 三种模式都要试。`::1` 扮演公网来源；万一又监听通配地址，换成只听 `::1` 并且不放行它，测试也不会真的
+    /// 对外开代理。127.0.0.2 扮演局域网地址，macOS 上绑不上，只看它不连累别的
+    #[test]
+    fn lan_forwards_nothing_from_ipv6() {
+        let Some(bin) = bin() else { return };
+        const SOCKS: &[u8] = &[5, 1, 0];
+        const HTTP: &[u8] = b"GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: x\r\n\r\n";
+        let mut inside = vec!["127.0.0.1"];
+        if std::net::TcpListener::bind("127.0.0.2:0").is_ok() {
+            inside.push("127.0.0.2");
+        }
+        let (to, got) = udp_echo();
+        for mode in ["rule", "global", "direct"] {
+            let mut e = env();
+            e.params.lan = vec!["127.0.0.2".parse().unwrap()];
+            let s = Settings {
+                allow_lan: true,
+                mode: mode.into(),
+                http_port: free_port(),
+                socks_port: free_port(),
+                ..e.settings
+            };
+            let text = build("proxies: []\nrules: ['MATCH,DIRECT']\n", &s, &e.params)
+                .unwrap()
+                .replace("bind-address: '*'", "bind-address: '[::1]'")
+                .replace("::1/128", "::2/128");
+            std::fs::write(&e.cfg, text).unwrap();
+            let log = e.home.join("k.log");
+            let k = Kernel::spawn(
+                Flavor::Mihomo,
+                &bin,
+                &e.home,
+                &e.cfg,
+                &e.params,
+                &log,
+                |_| {},
+            );
+            let _k = Stopped(k.unwrap());
+            for port in s.ports() {
+                wait_port(port); // 没开的话由下面的断言说清是哪一样
+            }
+            for port in [s.mixed_port, s.socks_port] {
+                assert!(!answers("::1", port, SOCKS), "{mode} TCP");
+                socks_udp("::1", port, to, "outside");
+                assert!(
+                    !got.lock().unwrap().contains(&"outside".into()),
+                    "{mode} {port}：公网来源的 UDP 被转发了"
+                );
+                for ip in &inside {
+                    assert!(answers(ip, port, SOCKS), "{mode} {ip} TCP");
+                    assert!(socks_udp(ip, port, to, "inside"), "{mode} {ip} UDP");
+                }
+            }
+            assert!(!answers("::1", s.http_port, HTTP), "{mode} HTTP");
+            for ip in &inside {
+                assert!(answers(ip, s.http_port, HTTP), "{mode} {ip} HTTP");
+            }
+        }
     }
 
     #[test]
@@ -1959,6 +2043,7 @@ mod tests {
         let p2 = RunParams {
             controller_port: free_port(),
             secret: "sek2".into(),
+            ..Default::default()
         };
         let cfg2 = build("proxies: []\nrules: []\n", &e.settings, &p2).unwrap();
         let new = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg2, &p2).unwrap();

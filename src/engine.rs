@@ -279,6 +279,8 @@ struct Inner {
     /// 订阅 → 自动更新失败后，什么时候可以再试
     retry_update_at: BTreeMap<String, Instant>,
     retry_apply_at: Option<Instant>,
+    /// 局域网监听没跟上换了的网络，什么时候可以再试
+    retry_lan_at: Option<Instant>,
 }
 
 /// 内核从哪下载。测试换成本机的假下载源
@@ -307,8 +309,12 @@ impl Releases {
     }
 }
 
+type LanAddrs = Box<dyn Fn() -> Vec<std::net::Ipv4Addr> + Send + Sync>;
+
 pub struct Engine {
     releases: OnceLock<Releases>,
+    /// 本机现在的局域网地址。没设就是没有：测试漏了设，也不会真的对外监听
+    lan: OnceLock<LanAddrs>,
     /// 一次只更新一个内核
     updating: Mutex<()>,
     store: Store,
@@ -342,6 +348,7 @@ fn singbox_run_params(path: &Path) -> Option<RunParams> {
             .parse()
             .ok()?,
         secret: api["secret"].as_str()?.to_string(),
+        ..Default::default()
     })
 }
 
@@ -382,6 +389,7 @@ fn mihomo_run_params(path: &Path) -> Option<RunParams> {
             .parse()
             .ok()?,
         secret: v.get("secret")?.as_str()?.to_string(),
+        ..Default::default()
     })
 }
 
@@ -472,7 +480,9 @@ impl Engine {
         let singbox = kernel::find_binary(Flavor::SingBox, &store);
         let dev = crate::platform::dev_instance();
         let (proxy, svc) = host(&store, dev, ProxyCtl::system());
-        Self::with(store, bin, singbox, proxy, svc)
+        let e = Self::with(store, bin, singbox, proxy, svc);
+        let _ = e.lan.set(Box::new(crate::platform::lan_addrs));
+        e
     }
 
     pub fn with(
@@ -500,9 +510,11 @@ impl Engine {
             tested_at: None,
             retry_update_at: BTreeMap::new(),
             retry_apply_at: None,
+            retry_lan_at: None,
         };
         Arc::new(Engine {
             releases: OnceLock::new(),
+            lan: OnceLock::new(),
             updating: Mutex::new(()),
             store,
             bins: Mutex::new([bin, singbox]),
@@ -883,12 +895,8 @@ impl Engine {
     /// 起之前才查得准（主设计 §4）；关掉局域网时，已经连进来的设备也要断
     fn same_entries(&self, s: &Settings) -> bool {
         let entries = |config: &str| config::entries(Flavor::Mihomo, config);
-        let none = RunParams {
-            controller_port: 0,
-            secret: String::new(),
-        };
         let good = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
-        let want = config::build("{}", s, &none);
+        let want = config::build("{}", s, &RunParams::default());
         want.is_ok_and(|w| entries(&w) == entries(&good.unwrap_or_default()))
     }
 
@@ -1092,6 +1100,7 @@ impl Engine {
                     g.params = Some(RunParams {
                         controller_port: info.port,
                         secret: info.secret,
+                        ..Default::default()
                     });
                     g.kernel = Some(k);
                     g.relay = relay.flatten();
@@ -1190,14 +1199,18 @@ impl Engine {
             r.stop();
             g.compat = None;
         }
-        // 内核在跑就沿用它的控制接口与密钥，重载时不改监听
-        let params = match (&g.params, running) {
+        // 内核在跑就沿用它的控制接口与密钥；局域网地址每次都看现在的
+        let mut params = match (&g.params, running) {
             (Some(p), true) => p.clone(),
             _ => RunParams {
                 controller_port: kernel::free_port(),
                 secret: random_hex(16),
+                ..Default::default()
             },
         };
+        if s.allow_lan {
+            params.lan = self.lan_addrs();
+        }
         let (cand, good, log) = (
             home.join("candidate.yaml"),
             home.join("good.yaml"),
@@ -1264,6 +1277,7 @@ impl Engine {
                 let p = RunParams {
                     controller_port: rp.controller_port,
                     secret: rp.secret.clone(),
+                    ..Default::default()
                 };
                 Some(self.start_relay(g, b, &scand, &p)?)
             }
@@ -1397,6 +1411,7 @@ impl Engine {
             _ => RunParams {
                 controller_port: kernel::free_port(),
                 secret: random_hex(16),
+                ..Default::default()
             },
         };
         let json = config::build_singbox(body, s, &params, id)?;
@@ -2035,6 +2050,29 @@ impl Engine {
                 "Another program keeps changing the system proxy; toggle it again to retry"
             );
             g.proxy_error = Some(e.into());
+        }
+    }
+
+    fn lan_addrs(&self) -> Vec<std::net::Ipv4Addr> {
+        self.lan.get().map_or(vec![], |f| f())
+    }
+
+    /// 换了网络，局域网地址跟着变，而 mihomo 是逐个地址监听的（见 `config::set_listen`）：热重载一遍，
+    /// 本机的连接不断。sing-box 听 `0.0.0.0`，不用管。托盘每 10 秒调一次
+    pub fn watch_lan(&self) {
+        let mut g = self.g();
+        let skip = !self.store.load_settings().allow_lan
+            || g.retry_lan_at.is_some_and(|t| Instant::now() < t)
+            || !Self::running(&mut g)
+            || !Self::main_is(&g, Flavor::Mihomo);
+        if skip {
+            return;
+        }
+        let good = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
+        let now = self.lan_addrs().into_iter().collect();
+        if config::lan_listens(&good.unwrap_or_default()) != now {
+            let failed = self.apply_locked(&mut g).is_err();
+            g.retry_lan_at = failed.then(|| Instant::now() + Duration::from_secs(60));
         }
     }
 
@@ -2928,6 +2966,7 @@ mod tests {
             &RunParams {
                 controller_port: r.controller_port,
                 secret: r.secret.clone(),
+                ..Default::default()
             },
             &dir.join("spare.log"),
             |_| {},
@@ -3212,20 +3251,10 @@ mod tests {
     }
 
     /// 开关局域网要停旧起新：热重载时端口绑不上 mihomo 也回成功，关掉后已经连进来的设备也不会断。
-    /// 内核换成一个脚本，起之前把配置改回只听本机，测试不真的对局域网监听
-    #[cfg(unix)]
+    /// 测试里没有局域网地址（见 `Engine.lan`），不会真的对外监听
     #[test]
     fn allow_lan_restarts_the_kernel() {
-        use std::os::unix::fs::PermissionsExt;
-        let Some(mut t) = t() else { return };
-        let bin = t.store.dir().join("loopback-mihomo");
-        let real = crate::platform::sh_quote(&t.bin.to_string_lossy());
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = -d ]; then\n  sed 's/^allow-lan: true$/allow-lan: false/; s/^bind-address: .*$/bind-address: 127.0.0.1/' \"$4\" > \"$4.local\"\n  exec {real} -d \"$2\" -f \"$4.local\"\nfi\nexec {real} \"$@\"\n"
-        );
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        t.eng = engine_on(&t.store, &bin, &t.calls);
+        let Some(t) = t() else { return };
         let lan = |t: &T| {
             let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
             (t.eng.status().allow_lan, good.contains("allow-lan: true"))
@@ -3258,21 +3287,77 @@ mod tests {
         assert_ne!(main_pid(&t.eng), opened);
     }
 
-    /// 停掉旧内核后才查得出端口在别的地址上被占：换回只听本机的
+    /// 旧内核已经停了、新的起不来：换回只听本机的
+    #[cfg(unix)]
     #[test]
-    fn allow_lan_falls_back_when_the_port_is_taken_elsewhere() {
-        let Some(t) = t() else { return };
+    fn allow_lan_falls_back_when_the_kernel_cannot_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(mut t) = t() else { return };
+        let bin = t.store.dir().join("no-lan-mihomo");
+        let real = crate::platform::sh_quote(&t.bin.to_string_lossy());
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = -d ] && grep -q '^allow-lan: true$' \"$4\" && exit 1\nexec {real} \"$@\"\n"
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        t.eng = engine_on(&t.store, &bin, &t.calls);
         let (url, _) = serve(GOOD);
         t.eng.add_sub("x", &url, "mihomo", None).unwrap();
-        let port = t.store.load_settings().mixed_port;
-        let Ok(_other) = TcpListener::bind(("::1", port)) else {
-            return eprintln!("跳过：没有 IPv6");
-        };
         let e = t.eng.set_allow_lan(true).unwrap_err();
-        assert!(e.contains("占用"), "{e}");
+        assert!(e.contains("启动失败"), "{e}");
         let st = t.eng.status();
         assert!(st.running && !st.allow_lan);
-        assert!(crate::kernel::wait_port(port));
+        assert!(crate::kernel::wait_port(st.mixed_port));
+    }
+
+    /// 换了网络，局域网监听跟着换，内核不重启。地址用 127.0.0.2：macOS 上绑不上，内核只记日志，
+    /// Linux、Windows 上真的能连
+    #[test]
+    fn lan_addresses_are_followed() {
+        let Some(t) = t() else { return };
+        let now = Arc::new(Mutex::new(Vec::new()));
+        let n = now.clone();
+        let read = move || n.lock().unwrap().clone();
+        assert!(t.eng.lan.set(Box::new(read)).is_ok());
+        let ip = std::net::Ipv4Addr::new(127, 0, 0, 2);
+        let bindable = TcpListener::bind((ip, 0)).is_ok();
+        let listens = |on: bool| {
+            let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+            assert_eq!(config::lan_listens(&good).contains(&ip), on);
+            let port = t.eng.status().mixed_port;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while bindable && std::net::TcpStream::connect((ip, port)).is_ok() != on {
+                assert!(Instant::now() < deadline, "监听没跟上：{on}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        *now.lock().unwrap() = vec![ip];
+        t.eng.watch_lan(); // 局域网没开，不管
+        listens(false);
+        t.eng.set_allow_lan(true).unwrap();
+        listens(true);
+        let pid = main_pid(&t.eng);
+
+        now.lock().unwrap().clear(); // 断网
+        t.eng.watch_lan();
+        listens(false);
+
+        // 跟不上（订阅内容被改坏）就过一会再试，别每 10 秒来一遍；修好后自己跟上
+        let m = t.store.list_subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        *now.lock().unwrap() = vec![ip];
+        t.eng.watch_lan();
+        listens(false);
+        t.store.save_sub(&m, Some(GOOD)).unwrap();
+        t.eng.watch_lan();
+        listens(false);
+        t.eng.inner.lock().unwrap().retry_lan_at = Some(Instant::now());
+        t.eng.watch_lan();
+        listens(true);
+        assert_eq!(main_pid(&t.eng), pid);
+        assert_eq!(t.eng.status().error, None);
     }
 
     /// 入口端口被别的程序占着：mihomo 只记一行日志照常跑，不能当成启动成功（主设计 §4）
@@ -4646,6 +4731,7 @@ mod tests {
                     &crate::config::RunParams {
                         controller_port: free_port(),
                         secret: "s".into(),
+                        ..Default::default()
                     },
                 )
                 .unwrap(),
