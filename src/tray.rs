@@ -1,9 +1,12 @@
 use crate::engine::{Engine, Status};
+use crate::follow::Follow;
 use crate::hotkey::Registrar;
 use crate::ipc::{After, Link, Req};
+use crate::meter;
 use crate::service::ServiceState;
 use crate::store::Store;
 use crate::ui::model::Group;
+use crate::ui::traffic;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use slint::{ModelRc, VecModel};
 use std::cell::RefCell;
@@ -163,6 +166,46 @@ fn press(t: &crate::TrayApp, id: u32) {
     }
 }
 
+thread_local! {
+    /// 只在 UI 线程上用
+    static SPEED: RefCell<Follow> = RefCell::default();
+}
+
+/// 按设置开关网速。关着时一个 `/traffic` 连接都没有
+fn follow_speed(on: bool, engine: &Arc<Engine>, tray: &crate::TrayApp) {
+    if on {
+        crate::macos::mono_title();
+    }
+    let (e, w) = (engine.clone(), tray.as_weak());
+    SPEED.with_borrow_mut(|f| {
+        f.set(
+            on,
+            move || e.api()?.traffic().ok(),
+            move |turn, line| {
+                let speed = line.as_deref().map(traffic::parse);
+                let turn = turn.clone();
+                let _ = w.upgrade_in_event_loop(move |t| {
+                    if turn.valid() {
+                        show_speed(&t, speed.flatten());
+                    }
+                });
+            },
+        )
+    });
+    if !on {
+        show_speed(tray, None);
+    }
+}
+
+fn show_speed(t: &crate::TrayApp, speed: Option<(u64, u64)>) {
+    let text = |f: fn(u64, u64) -> String| speed.map_or(String::new(), |(up, down)| f(up, down));
+    if crate::platform::SPEED_IN_TITLE {
+        t.set_speed_title(text(meter::title).into());
+    } else {
+        t.set_speed_tip(text(meter::tip).into());
+    }
+}
+
 /// 在后台线程里取状态，再回到 UI 线程刷新菜单。菜单回调在 UI 线程，不能阻塞。
 fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
     let (e, w) = (engine.clone(), tray.clone());
@@ -185,6 +228,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_tun(s.tun);
                 t.set_service_installed(service_installed(s.service));
                 set_groups(&t, groups);
+                follow_speed(s.tray_speed, &e, &t);
             }
         });
     });

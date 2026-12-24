@@ -14,6 +14,38 @@ pub fn set_accessory() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_accessory() {}
 
+/// 菜单栏上的网速用等宽字体：系统字体里 `1` 和空格比别的数字窄，每秒变一次宽度就跳一次。
+/// Slint 不给状态栏按钮，从自己的窗口里找；找不到就还用系统字体
+#[cfg(target_os = "macos")]
+pub fn mono_title() {
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_app_kit::{NSApplication, NSFont, NSFontWeightRegular, NSStatusBarButton, NSView};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: AppKit 导出的常量
+    let font = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular });
+    fn each(view: Retained<NSView>, font: &NSFont, depth: u32) {
+        match view.downcast::<NSStatusBarButton>() {
+            Ok(button) => button.setFont(Some(font)),
+            Err(view) if depth < 8 => {
+                for sub in view.subviews() {
+                    each(sub, font, depth + 1);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    for window in NSApplication::sharedApplication(mtm).windows() {
+        if let Some(view) = window.contentView() {
+            each(view, &font, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn mono_title() {}
+
 /// 收系统发来的事件（Apple Event、通知）。应用代理被 winit 占着不能换，所以都绕开它单独装。
 /// 只能在主线程上调用
 #[cfg(target_os = "macos")]

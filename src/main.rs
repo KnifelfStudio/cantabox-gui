@@ -17,6 +17,7 @@ mod hotkey;
 mod ipc;
 mod kernel;
 mod mask;
+mod meter;
 mod overlay;
 mod platform;
 mod probe;

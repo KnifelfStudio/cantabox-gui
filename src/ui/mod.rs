@@ -9,7 +9,8 @@ mod sets;
 mod settings;
 mod subs;
 mod testpage;
-mod traffic;
+// 托盘的网速复用 `parse`、`speed`
+pub(crate) mod traffic;
 
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
