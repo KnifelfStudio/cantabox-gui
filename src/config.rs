@@ -175,13 +175,13 @@ pub fn build_cantabox(
     apply_settings(m, s, r);
     if s.tun && relay.is_some() {
         // 兜底：sing-box 主要靠 auto_detect_interface 绑物理网卡不回环（phase1 报告），
-        // 这条让万一进了 TUN 的 sing-box 流量也直连。
-        // ponytail: 进程名写死 `sing-box`；Windows 上叫 `sing-box.exe`，做 Windows 阶段时按平台取
+        // 这条让万一进了 TUN 的 sing-box 流量也直连
         let rules = m
             .entry("rules".into())
             .or_insert_with(|| Value::Sequence(vec![]));
         if let Some(r) = rules.as_sequence_mut() {
-            r.insert(0, "PROCESS-NAME,sing-box,DIRECT".into());
+            let rule = format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe());
+            r.insert(0, rule.into());
         }
     }
     Ok(Built {
@@ -354,11 +354,10 @@ pub fn build_singbox(
             route["rules"] = json!([]);
         }
         let rules = route["rules"].as_array_mut().expect("上面已保证是数组");
-        // 没有劫持规则，进 TUN 的 DNS 查询没人接。
-        // ponytail: `protocol: dns` 要前面有 sniff 才匹配；订阅没写 sniff 时这条可能不生效，
-        // 要换 `{"port":53}` 或补 sniff 规则就在真实订阅上验过再改（设计 §4.4 [验]）
+        // 没有劫持规则，进 TUN 的 DNS 查询没人接。按端口匹配：`protocol: dns` 要前面有 sniff 才认得出来，
+        // 放在第一条永远不命中（实测）
         if !rules.iter().any(|x| x["action"] == "hijack-dns") {
-            rules.insert(0, json!({"protocol": "dns", "action": "hijack-dns"}));
+            rules.insert(0, json!({"port": 53, "action": "hijack-dns"}));
         }
     } else {
         let tag = tag_of(&["mixed", "http", "socks", "tun"]).unwrap_or("mixed-in");
@@ -367,9 +366,8 @@ pub fn build_singbox(
             json!([{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": s.mixed_port}]),
         );
     }
-    // log.output 会写任意文件，只留级别
-    let level = v["log"]["level"].as_str().unwrap_or("warn");
-    out.insert("log".into(), json!({"level": level, "timestamp": true}));
+    // log.output 会写任意文件，不沿用；级别见 `apply_settings` 里的 `log-level`
+    out.insert("log".into(), json!({"level": "warn", "timestamp": true}));
 
     let mut cache = v["experimental"]["cache_file"]
         .as_object()
@@ -475,8 +473,12 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
     );
     set("secret", r.secret.clone().into());
     set("mode", s.mode.clone().into());
-    if !m.contains_key("log-level") {
-        m.insert("log-level".into(), "warning".into());
+    // 不沿用订阅的：日志文件不轮转，`info` 每个连接记一行，常驻几周能涨到几百 MB。
+    // 日志页读控制接口的 `/logs`，不受它影响（实测）
+    set("log-level", "warning".into());
+    // 不然订阅能让内核在所有网卡上开一个 DNS 服务器
+    if let Some(d) = m.get_mut("dns").and_then(Value::as_mapping_mut) {
+        d.remove("listen");
     }
     // 内核缺省关：延迟会算上建连和握手，是开着它的 Clash Verge Rev 的两倍多
     if !m.contains_key("unified-delay") {
@@ -691,19 +693,31 @@ mod tests {
         }
     }
 
+    /// 日志文件不轮转：订阅写 `info` 时每个连接都记一行，常驻几周能涨到几百 MB。
+    /// 日志页读的是控制接口，不受这个级别影响（两个内核都实测过）
     #[test]
-    fn keeps_user_log_level_and_no_tun_key_added() {
-        let out: Value = serde_yaml_ng::from_str(
-            &build(
-                "log-level: debug\nproxies: []",
-                &Settings::default(),
-                &params(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(out["log-level"], "debug");
-        assert!(out.get("tun").is_none());
+    fn core_log_level_is_ours() {
+        for level in ["debug", "info", "silent"] {
+            let sub = format!("log-level: {level}\nproxies: []");
+            let out = built(&sub, &Settings::default());
+            assert_eq!(out["log-level"], "warning");
+            assert!(out.get("tun").is_none(), "没写 tun 就不添");
+            let out = sb(&format!(
+                r#"{{"log": {{"level": "{level}"}}, "outbounds": []}}"#
+            ));
+            assert_eq!(out["log"]["level"], "warn");
+        }
+    }
+
+    /// `dns.listen: 0.0.0.0:53` 会让内核在所有网卡上开一个 DNS 服务器（实测真的监听）
+    #[test]
+    fn dns_listen_is_dropped() {
+        let sub = "dns: {enable: true, listen: '0.0.0.0:1053', nameserver: [1.1.1.1]}\nproxies: []";
+        for s in [Settings::default(), tun_on()] {
+            let dns = built(sub, &s)["dns"].clone();
+            assert!(dns.get("listen").is_none(), "tun={}", s.tun);
+            assert_eq!(dns["nameserver"][0], "1.1.1.1", "别的键不动");
+        }
     }
 
     #[test]
@@ -849,7 +863,7 @@ mod tests {
         );
         assert_eq!(
             out["log"],
-            serde_json::json!({"level": "info", "timestamp": true})
+            serde_json::json!({"level": "warn", "timestamp": true})
         );
         assert_eq!(
             out["ntp"],
@@ -1010,7 +1024,10 @@ mod tests {
         };
         assert_eq!(
             rules(&tun_on(), input),
-            ["PROCESS-NAME,sing-box,DIRECT", "MATCH,PROXY"]
+            [
+                format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe()),
+                "MATCH,PROXY".into()
+            ]
         );
         assert_eq!(rules(&Settings::default(), input), ["MATCH,PROXY"]);
         // 没有中转节点就不加
@@ -1056,7 +1073,7 @@ mod tests {
         assert_eq!(out["route"]["auto_detect_interface"], true);
         assert_eq!(
             out["route"]["rules"],
-            json!([{"protocol": "dns", "action": "hijack-dns"}])
+            json!([{"port": 53, "action": "hijack-dns"}])
         );
     }
 
@@ -1121,7 +1138,7 @@ mod tests {
             assert_eq!(out["route"]["auto_detect_interface"], true, "{route}");
             assert_eq!(
                 out["route"]["rules"],
-                json!([{"protocol": "dns", "action": "hijack-dns"}]),
+                json!([{"port": 53, "action": "hijack-dns"}]),
                 "{route}"
             );
         }
