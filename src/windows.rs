@@ -54,6 +54,39 @@ pub fn reg_get_sz(key: &str, name: &str) -> Option<String> {
     (code == 0).then(|| String::from_utf16_lossy(&buf[..len]))
 }
 
+/// 读 `HKCU\<key>` 下的一个整数，读不到是 None
+#[cfg(windows)]
+pub fn reg_get_dword(key: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let (key, name) = (wide(key), wide(name));
+    let (mut n, mut bytes) = (0u32, 4u32);
+    // SAFETY: 名字都以 0 结尾；`bytes` 是 `n` 的字节长度
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut n).cast(),
+            &mut bytes,
+        )
+    };
+    (code == 0).then_some(n)
+}
+
+/// 告诉正在跑的程序系统代理变了；不通知的话部分程序要重开才生效
+#[cfg(windows)]
+pub fn proxy_changed() {
+    use windows_sys::Win32::Networking::WinInet::{
+        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+    };
+    for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
+        // SAFETY: 这两项都不带数据，句柄为空表示对整个系统
+        unsafe { InternetSetOptionW(std::ptr::null(), option, std::ptr::null(), 0) };
+    }
+}
+
 #[cfg(windows)]
 pub enum Reg<'a> {
     Sz(&'a str),
@@ -733,32 +766,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn registry_values_roundtrip() {
-        use windows_sys::Win32::System::Registry::{
-            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegDeleteTreeW, RegGetValueW,
-        };
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
         const KEY: &str = r"Software\CantaBoxTest";
         assert_eq!(reg_set(KEY, "s", Reg::Sz("127.0.0.1:7890")), 0);
         assert_eq!(reg_set(KEY, "n", Reg::Dword(1)), 0);
-        let (key, name) = (wide(KEY), wide("n"));
-        let (mut n, mut bytes) = (0u32, 4u32);
-        // SAFETY: 名字以 0 结尾；`bytes` 是 `n` 的字节长度
-        let code = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&raw mut n).cast(),
-                &mut bytes,
-            )
-        };
+        let (n, no_n) = (reg_get_dword(KEY, "n"), reg_get_dword(KEY, "s"));
         let (s, missing) = (reg_get_sz(KEY, "s"), reg_get_sz(KEY, "没有"));
+        let key = wide(KEY);
         // SAFETY: 键名以 0 结尾，只删自己的测试键
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
         assert_eq!(s.as_deref(), Some("127.0.0.1:7890"));
         assert_eq!(missing, None);
-        assert_eq!((code, n), (0, 1));
+        assert_eq!((n, no_n), (Some(1), None));
     }
 
     /// 安装程序是静态脚本：卸载应用要删的服务与开机启动项得和这里一致；

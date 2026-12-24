@@ -40,8 +40,8 @@ fn brief(e: &str) -> String {
 pub fn status_text(s: &Status, active_name: Option<&str>) -> String {
     if s.running {
         let base = trf!("运行中 · {}", "Running · {}", active_name.unwrap_or(""));
-        // 内核在跑但上一次应用失败（如后台重启中转失败）：不能只显示“运行中”
-        return match &s.error {
+        // 内核在跑但上一次应用失败（如后台重启中转失败），或系统代理设不回去：不能只显示“运行中”
+        return match s.error.as_ref().or(s.proxy_error.as_ref()) {
             Some(e) => trf!("{base} · 有错误：{}", "{base} · error: {}", brief(e)),
             None => base,
         };
@@ -264,6 +264,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     e2.update_due();
                 }
             });
+            // 读系统代理要等外部命令（Linux 上还要等 D-Bus），也不能耽误看护内核
+            let e2 = e.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    e2.watch_proxy();
+                }
+            });
             loop {
                 refresh(&e, &w);
                 for _ in 0..5 {
@@ -367,6 +375,9 @@ mod tests {
             http_port: 0,
             socks_port: 0,
             allow_lan: false,
+            proxy_guard: false,
+            proxy_bypass: Vec::new(),
+            proxy_error: None,
             compat: None,
             relay: None,
             mode_switch: true,
@@ -407,6 +418,13 @@ mod tests {
                 Some("机场")
             ),
             "运行中 · 机场 · 有错误：sing-box 启动失败"
+        );
+        // 系统代理被别的程序改掉、已经停手：开关看着是开的，要说出来
+        let mut fought = st(true, None, Some("a"));
+        fought.proxy_error = Some("已停手".into());
+        assert_eq!(
+            status_text(&fought, Some("机场")),
+            "运行中 · 机场 · 有错误：已停手"
         );
         assert_eq!(
             status_text(&st(false, None, None), None),

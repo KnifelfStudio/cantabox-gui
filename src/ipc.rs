@@ -42,6 +42,8 @@ pub enum Req {
     UpdateService,
     SetPort(PortKind, u16),
     SetAllowLan(bool),
+    SetProxyGuard(bool),
+    SetProxyBypass(Vec<String>),
     SetTestUrl(String),
     AddTestSite {
         name: String,
@@ -173,6 +175,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::UpdateService => unit(e.update_service()),
         Req::SetPort(kind, p) => unit(e.set_port(kind, p)),
         Req::SetAllowLan(on) => unit(e.set_allow_lan(on)),
+        Req::SetProxyGuard(on) => unit(e.set_proxy_guard(on)),
+        Req::SetProxyBypass(list) => unit(e.set_proxy_bypass(list)),
         Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
         Req::AddTestSite { name, url } => unit(e.add_test_site(&name, &url)),
         Req::RemoveTestSite(name) => unit(e.remove_test_site(&name)),
@@ -290,7 +294,7 @@ pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::ServiceCfg;
+    use crate::engine::{ProxyCtl, ServiceCfg};
     use crate::store::{Settings, Store, SubMeta};
 
     fn setup() -> (tempfile::TempDir, Store, Arc<Engine>, String) {
@@ -314,7 +318,7 @@ mod tests {
             store.clone(),
             Err("测试里没有内核".into()),
             Err("测试里没有 sing-box".into()),
-            Box::new(|_, _| Ok(())),
+            ProxyCtl::fake(|_, _| Ok(())),
             svc(d.path()),
         );
         let token = store.token().unwrap();

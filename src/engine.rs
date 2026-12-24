@@ -10,10 +10,11 @@ use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    AUTO_TESTS, NODE_SORTS, PortKind, RunInfo, Settings, Site, Store, SubMeta, check_ports,
-    check_sites, random_hex, valid_test_url, write_private,
+    AUTO_TESTS, NODE_SORTS, PortKind, RunInfo, Settings, Site, Store, SubMeta, check_bypass,
+    check_ports, check_sites, random_hex, valid_test_url, write_private,
 };
 use crate::subscription;
+use crate::sysproxy;
 use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
 use crate::update::{self, AppCheck, Source};
 use serde::{Deserialize, Serialize};
@@ -25,9 +26,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// sing-box 当主内核时的可用配置（在 `singbox_dir` 下）
 const SB_GOOD: &str = "main-good.json";
 
-pub type ProxyFn = Box<dyn Fn(u16, bool) -> Result<(), String> + Send + Sync>;
+type SetProxy = Box<dyn Fn(u16, bool, &[String]) -> Result<(), String> + Send + Sync>;
+type ProxyNow = Box<dyn Fn(u16, bool) -> Option<sysproxy::Now> + Send + Sync>;
 
-/// TUN 服务在哪、怎么装卸（3a 设计 §4.1、§8 建议像 `ProxyFn` 一样注入，测试指向临时服务）
+/// 系统代理怎么设、现在是什么样（`sysproxy::set`、`sysproxy::now`）。注入，测试换成假的
+pub struct ProxyCtl {
+    pub set: SetProxy,
+    pub now: ProxyNow,
+}
+
+impl ProxyCtl {
+    fn system() -> ProxyCtl {
+        ProxyCtl {
+            set: Box::new(sysproxy::set),
+            now: Box::new(sysproxy::now),
+        }
+    }
+
+    /// 测试用：不看绕过名单，读不到现状
+    #[cfg(test)]
+    pub fn fake(set: impl Fn(u16, bool) -> Result<(), String> + Send + Sync + 'static) -> ProxyCtl {
+        ProxyCtl {
+            set: Box::new(move |port, on, _| set(port, on)),
+            now: Box::new(|_, _| None),
+        }
+    }
+}
+
+/// TUN 服务在哪、怎么装卸（3a 设计 §4.1、§8 建议像 `ProxyCtl` 一样注入，测试指向临时服务）
 pub struct ServiceCfg {
     pub socket: PathBuf,
     pub install: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
@@ -81,8 +107,9 @@ impl ServiceCfg {
 }
 
 /// 引擎改整台机器的两条路：系统代理（`proxy`）和 TUN 服务。开发实例两条都断开（7a 设计 §1.1）：
-/// 服务的套接字全机共用，托盘启动时会把服务里在跑的内核当孤儿停掉，直接断了正在用的那个 CantaBox 的网
-fn host(store: &Store, dev: bool, proxy: ProxyFn) -> (ProxyFn, ServiceCfg) {
+/// 服务的套接字全机共用，托盘启动时会把服务里在跑的内核当孤儿停掉，直接断了正在用的那个 CantaBox 的网。
+/// 系统代理的现状也不读：设是空操作，读到真的就会以为被别人改掉
+fn host(store: &Store, dev: bool, proxy: ProxyCtl) -> (ProxyCtl, ServiceCfg) {
     if !dev {
         return (proxy, ServiceCfg::system(store));
     }
@@ -93,10 +120,13 @@ fn host(store: &Store, dev: bool, proxy: ProxyFn) -> (ProxyFn, ServiceCfg) {
         )
         .to_string())
     };
-    let proxy: ProxyFn = Box::new(|port, on| {
-        eprintln!("cantabox-gui: 开发实例，没有改系统代理（端口 {port}，开 = {on}）");
-        Ok(())
-    });
+    let proxy = ProxyCtl {
+        set: Box::new(|port, on, _| {
+            eprintln!("cantabox-gui: 开发实例，没有改系统代理（端口 {port}，开 = {on}）");
+            Ok(())
+        }),
+        now: Box::new(|_, _| None),
+    };
     let svc = ServiceCfg {
         // 没人在听的地址，状态就是“未安装”。Windows 上套接字是命名管道，不在目录里
         socket: if cfg!(windows) {
@@ -171,6 +201,10 @@ pub struct Status {
     pub http_port: u16,
     pub socks_port: u16,
     pub allow_lan: bool,
+    pub proxy_guard: bool,
+    pub proxy_bypass: Vec<String>,
+    /// 系统代理被改掉又设不回去的原因（7b 设计 §2.1）
+    pub proxy_error: Option<String>,
     /// 兼容模式的原因（如 `naive ×1`）；没有中转节点时为 None（设计 §6）
     pub compat: Option<String>,
     /// 兼容模式下 sing-box 中转的控制接口（端口, 密钥），窗口读它的日志流（4b 设计 §3）
@@ -236,6 +270,9 @@ struct Inner {
     /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
     /// 关的时候要按它关：设置里的混合端口可能已经改了
     sysproxy_port: Option<u16>,
+    watch: sysproxy::Watch,
+    /// 看护系统代理时设不回去的原因
+    proxy_error: Option<String>,
     tick_at: (Instant, SystemTime),
     /// 上次自动测速
     tested_at: Option<Instant>,
@@ -278,7 +315,7 @@ pub struct Engine {
     /// 两个内核的位置与版本（按 `Flavor` 排）：更新内核后会变
     bins: Mutex<[Result<PathBuf, String>; 2]>,
     versions: Mutex<[Option<String>; 2]>,
-    proxy: ProxyFn,
+    proxy: ProxyCtl,
     svc: ServiceCfg,
     /// 开关 TUN、卸载服务一次只做一个：托盘菜单与窗口 IPC 可能同时来，不能弹两个授权框
     toggling: Mutex<()>,
@@ -434,7 +471,7 @@ impl Engine {
         // 找不到 sing-box 不算错：只有订阅里真有中转节点时才需要它
         let singbox = kernel::find_binary(Flavor::SingBox, &store);
         let dev = crate::platform::dev_instance();
-        let (proxy, svc) = host(&store, dev, Box::new(crate::sysproxy::set));
+        let (proxy, svc) = host(&store, dev, ProxyCtl::system());
         Self::with(store, bin, singbox, proxy, svc)
     }
 
@@ -442,7 +479,7 @@ impl Engine {
         store: Store,
         bin: Result<PathBuf, String>,
         singbox: Result<PathBuf, String>,
-        proxy: ProxyFn,
+        proxy: ProxyCtl,
         svc: ServiceCfg,
     ) -> Arc<Engine> {
         let inner = Inner {
@@ -457,6 +494,8 @@ impl Engine {
             params: None,
             error: None,
             sysproxy_port: None,
+            watch: Default::default(),
+            proxy_error: None,
             tick_at: (Instant::now(), SystemTime::now()),
             tested_at: None,
             retry_update_at: BTreeMap::new(),
@@ -766,7 +805,7 @@ impl Engine {
             keep_ports(); // 还在跑的是原来的内核，系统代理也还指着它
             return Err(e);
         }
-        self.repoint_proxy(&mut g);
+        let _ = self.resync_proxy(&mut g);
         taken.map_or(Ok(()), Err)
     }
 
@@ -951,11 +990,12 @@ impl Engine {
     }
 
     fn set_proxy(&self, g: &mut Inner, on: bool) -> Result<(), String> {
-        let mut port = self.store.load_settings().mixed_port;
+        let s = self.store.load_settings();
+        let mut port = s.mixed_port;
         if !on {
             port = g.sysproxy_port.unwrap_or(port);
         }
-        let r = (self.proxy)(port, on);
+        let r = (self.proxy.set)(port, on, &s.proxy_bypass);
         if r.is_ok() {
             g.sysproxy_port = on.then_some(port);
         }
@@ -1729,11 +1769,12 @@ impl Engine {
         r
     }
 
-    /// `after_start` 只在开关状态变化时动系统代理，混合端口变了要自己重指
-    fn repoint_proxy(&self, g: &mut Inner) {
-        let port = self.store.load_settings().mixed_port;
-        if g.sysproxy_port.is_some_and(|p| p != port) {
-            let _ = self.set_proxy(g, true);
+    /// 系统代理开着就按现在的设置再设一遍。`after_start` 只在开关状态变化时动它，
+    /// 混合端口、绕过名单变了要自己来
+    fn resync_proxy(&self, g: &mut Inner) -> Result<(), String> {
+        match g.sysproxy_port {
+            Some(_) => self.set_proxy(g, true),
+            None => Ok(()),
         }
     }
 
@@ -1762,7 +1803,9 @@ impl Engine {
             return Ok(());
         }
         self.apply_or_revert(&mut g, |s| s.set_ports(prev))?;
-        self.repoint_proxy(&mut g);
+        if kind == PortKind::Mixed {
+            let _ = self.resync_proxy(&mut g);
+        }
         Ok(())
     }
 
@@ -1937,10 +1980,61 @@ impl Engine {
         let mut s = self.store.load_settings();
         s.system_proxy = on;
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        Self::forget_fight(&mut g);
         if Self::running(&mut g) {
             self.set_proxy(&mut g, on)
         } else {
             Ok(())
+        }
+    }
+
+    /// 防篡改（7b 设计 §2.1）。拨一次就重新计数
+    pub fn set_proxy_guard(&self, on: bool) -> Result<(), String> {
+        self.set_pref(|s| s.proxy_guard = on)?;
+        Self::forget_fight(&mut self.g());
+        Ok(())
+    }
+
+    fn forget_fight(g: &mut Inner) {
+        g.watch = Default::default();
+        g.proxy_error = None;
+    }
+
+    pub fn set_proxy_bypass(&self, list: Vec<String>) -> Result<(), String> {
+        check_bypass(&list)?;
+        self.set_pref(|s| s.proxy_bypass = list)?;
+        self.resync_proxy(&mut self.g())
+    }
+
+    /// 系统代理被改掉就按需要设回去（7b 设计 §2.1）。托盘每 10 秒在单独的线程里调一次：
+    /// 读现状要等外部命令，不能耽误看护内核，也不能拿着引擎锁读
+    pub fn watch_proxy(&self) {
+        let port = {
+            let g = self.g();
+            g.sysproxy_port.filter(|_| !g.watch.gave_up)
+        };
+        let Some(port) = port else { return };
+        let guard = self.store.load_settings().proxy_guard;
+        let Some(now) = (self.proxy.now)(port, guard) else {
+            return;
+        };
+        let mut g = self.g();
+        if g.sysproxy_port != Some(port) {
+            return; // 读的时候刚关掉或换了端口
+        }
+        let again = g.watch.check(&now, guard, Instant::now());
+        if again || now.ours {
+            g.proxy_error = None;
+        }
+        if again && let Err(e) = self.set_proxy(&mut g, true) {
+            g.proxy_error = Some(e);
+        }
+        if g.watch.gave_up {
+            let e = tr!(
+                "系统代理被别的程序反复改掉，已停手；再拨一次开关重试",
+                "Another program keeps changing the system proxy; toggle it again to retry"
+            );
+            g.proxy_error = Some(e.into());
         }
     }
 
@@ -2013,6 +2107,9 @@ impl Engine {
             http_port: s.http_port,
             socks_port: s.socks_port,
             allow_lan: s.allow_lan,
+            proxy_guard: s.proxy_guard,
+            proxy_bypass: s.proxy_bypass,
+            proxy_error: g.proxy_error.clone(),
             compat: g.compat.clone().filter(|_| running),
             relay: g
                 .relay
@@ -2359,7 +2456,7 @@ mod tests {
             store.clone(),
             Ok(bin.to_path_buf()),
             sb,
-            Box::new(move |p, on| {
+            ProxyCtl::fake(move |p, on| {
                 c.lock().unwrap().push((p, on));
                 Ok(())
             }),
@@ -3836,7 +3933,7 @@ mod tests {
             t.store.clone(),
             Ok(t.bin.clone()),
             Err("测试里不用 sing-box".into()),
-            Box::new(move |port, on| {
+            ProxyCtl::fake(move |port, on| {
                 if on {
                     return Ok(());
                 }
@@ -4409,7 +4506,7 @@ mod tests {
             store,
             Err("测试里没有内核".into()),
             Err("测试里没有 sing-box".into()),
-            Box::new(|_, _| Ok(())),
+            ProxyCtl::fake(|_, _| Ok(())),
             svc,
         );
         (d, e)
@@ -4644,15 +4741,23 @@ mod tests {
         for dev in [true, false] {
             let calls: Calls = Default::default();
             let seen = calls.clone();
-            let real: ProxyFn = Box::new(move |port, on| {
-                seen.lock().unwrap().push((port, on));
-                Ok(())
-            });
+            let read = calls.clone();
+            let real = ProxyCtl {
+                set: Box::new(move |port, on, _| {
+                    seen.lock().unwrap().push((port, on));
+                    Ok(())
+                }),
+                now: Box::new(move |port, guard| {
+                    read.lock().unwrap().push((port, guard));
+                    None
+                }),
+            };
             let (proxy, svc) = host(&store, dev, real);
-            proxy(7890, true).unwrap();
-            proxy(7890, false).unwrap();
+            (proxy.set)(7890, true, &[]).unwrap();
+            (proxy.set)(7890, false, &[]).unwrap();
+            assert_eq!((proxy.now)(7890, true), None);
             if !dev {
-                assert_eq!(calls.lock().unwrap().len(), 2);
+                assert_eq!(calls.lock().unwrap().len(), 3);
                 assert_eq!(svc.socket, Path::new(crate::platform::SERVICE_SOCKET));
                 continue;
             }
@@ -4661,6 +4766,80 @@ mod tests {
             assert_eq!(service::state(&svc.socket), ServiceState::NotInstalled);
             assert!((svc.install)().is_err() && (svc.uninstall)().is_err());
         }
+    }
+
+    /// 看护系统代理（7b 设计 §2.1）。假的系统代理记下每次设的（端口, 名单），读的次数单独数
+    #[test]
+    fn watch_proxy_resets_and_gives_up() {
+        type State = (Vec<(u16, Vec<String>)>, usize, Option<sysproxy::Now>);
+        let Some(mut t) = t() else { return };
+        let state: Arc<Mutex<State>> = Default::default();
+        let (a, b) = (state.clone(), state.clone());
+        t.eng = Engine::with(
+            t.store.clone(),
+            Ok(t.bin.clone()),
+            Err("测试里不用 sing-box".into()),
+            ProxyCtl {
+                set: Box::new(move |port, on, bypass| {
+                    if on {
+                        a.lock().unwrap().0.push((port, bypass.to_vec()));
+                    }
+                    Ok(())
+                }),
+                now: Box::new(move |_, _| {
+                    let mut s = b.lock().unwrap();
+                    s.1 += 1;
+                    s.2.take()
+                }),
+            },
+            ServiceCfg::noop(t.store.dir().join("no-service.sock")),
+        );
+        // 读到这个现状时，设了几次、读了几次
+        let watch = |primary: &str, ours: bool| {
+            let primary = primary.into();
+            let (sets, reads) = {
+                let mut s = state.lock().unwrap();
+                s.2 = Some(sysproxy::Now { primary, ours });
+                (s.0.len(), s.1)
+            };
+            t.eng.watch_proxy();
+            let s = state.lock().unwrap();
+            (s.0.len() - sets, s.1 - reads)
+        };
+        let error = || t.eng.status().proxy_error.unwrap_or_default();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert_eq!(watch("a", false), (0, 0), "系统代理关着时不读");
+
+        t.eng.set_system_proxy(true).unwrap();
+        assert_eq!(watch("a", false), (0, 1), "没开防篡改，网络没换");
+        assert_eq!(watch("b", false), (1, 1), "换了网络");
+        state.lock().unwrap().2 = None;
+        t.eng.watch_proxy(); // 没网：什么都不做
+
+        t.eng.set_proxy_guard(true).unwrap();
+        for _ in 0..3 {
+            assert_eq!(watch("b", false), (1, 1));
+        }
+        assert_eq!(error(), "");
+        assert_eq!(watch("b", false), (0, 1));
+        assert!(error().contains("反复"), "{}", error());
+        assert_eq!(watch("b", false), (0, 0), "停手后不再读");
+
+        // 用户再拨一次开关：重新计数
+        t.eng.set_system_proxy(false).unwrap();
+        assert_eq!(error(), "");
+        t.eng.set_system_proxy(true).unwrap();
+        assert_eq!(watch("b", false), (1, 1));
+
+        // 开着时改名单立即生效，坏的不落盘
+        let list = vec!["*.corp.example".to_string()];
+        t.eng.set_proxy_bypass(list.clone()).unwrap();
+        let port = t.store.load_settings().mixed_port;
+        let last = state.lock().unwrap().0.last().cloned();
+        assert_eq!(last, Some((port, list.clone())));
+        assert!(t.eng.set_proxy_bypass(vec!["a;b".into()]).is_err());
+        assert_eq!(t.store.load_settings().proxy_bypass, list);
     }
 
     #[test]
@@ -4910,7 +5089,7 @@ mod tests {
             t.store.clone(),
             Ok(t.bin.clone()),
             sb,
-            Box::new(move |_, on| {
+            ProxyCtl::fake(move |_, on| {
                 if !on {
                     let mut s = st.load_settings();
                     s.mode = "global".into();
@@ -5102,7 +5281,7 @@ mod tests {
             t.store.clone(),
             Err("找不到 mihomo".into()),
             Err("找不到 sing-box".into()),
-            Box::new(|_, _| Ok(())),
+            ProxyCtl::fake(|_, _| Ok(())),
             ServiceCfg::noop(socket),
         );
         assert!(t.eng.start().is_err());
