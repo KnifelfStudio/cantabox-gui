@@ -181,17 +181,21 @@ pub fn export(store: &Store) -> Result<Vec<u8>, String> {
 
 /// 文件是外来内容：整份校验过了才交给 `write`
 pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
-    let bad = |what: &str| {
+    check(bytes).map_err(|what| {
         trf!(
             "备份文件有问题：{what}",
             "The backup file is invalid: {what}"
         )
-    };
+    })
+}
+
+/// 出错时只说哪里不对。自己导出的也用它查一遍
+pub fn check(bytes: &[u8]) -> Result<Backup, String> {
     if bytes.len() as u64 > LIMIT {
-        return Err(bad(tr!("超过 64 MiB", "larger than 64 MiB")));
+        return Err(tr!("超过 64 MiB", "larger than 64 MiB").into());
     }
     let v: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| bad(tr!("不是 CantaBox 备份", "not a CantaBox backup")))?;
+        .map_err(|_| tr!("不是 CantaBox 备份", "not a CantaBox backup"))?;
     match v["cantabox_backup"].as_u64() {
         Some(n) if (1..=u64::from(FORMAT)).contains(&n) => {}
         Some(n) => {
@@ -200,11 +204,11 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
                 "Unknown backup version {n}; upgrade the app"
             ));
         }
-        None => return Err(bad(tr!("不是 CantaBox 备份", "not a CantaBox backup"))),
+        None => return Err(tr!("不是 CantaBox 备份", "not a CantaBox backup").into()),
     }
     // 报错里不带 serde 的原文：它可能引用订阅地址或节点口令
     let mut b: Backup =
-        serde_json::from_value(v).map_err(|_| bad(tr!("内容不全", "incomplete content")))?;
+        serde_json::from_value(v).map_err(|_| tr!("内容不全", "incomplete content"))?;
     let mut ids = BTreeSet::new();
     for s in &b.subs {
         let id = &s.meta.id;
@@ -214,10 +218,10 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
         if !ok || !ids.insert(id.clone()) {
-            return Err(bad(tr!("订阅编号", "subscription id")));
+            return Err(tr!("订阅编号", "subscription id").into());
         }
         if !["mihomo", "singbox", "cantabox"].contains(&s.meta.kind.as_str()) {
-            return Err(bad(tr!("订阅类型", "subscription type")));
+            return Err(tr!("订阅类型", "subscription type").into());
         }
     }
     let overlays = b.subs.iter().map(|s| (&s.overlay, s.meta.name.as_str()));
@@ -227,7 +231,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
                 "" => trf!("全局覆写：{e}", "global override: {e}"),
                 _ => trf!("“{name}”的覆写：{e}", "override of “{name}”: {e}"),
             };
-            return Err(bad(&what));
+            return Err(what);
         }
     }
     let s = &mut b.settings;
@@ -248,7 +252,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         || check_sites(&s.test_sites).is_err()
         || check_bypass(&s.proxy_bypass).is_err()
     {
-        return Err(bad(tr!("设置", "settings")));
+        return Err(tr!("设置", "settings").into());
     }
     if s.active.as_ref().is_some_and(|a| !ids.contains(a)) {
         s.active = None;

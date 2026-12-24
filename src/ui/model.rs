@@ -505,7 +505,7 @@ pub fn geo_note(at: Option<u64>, now: u64, service: ServiceState) -> String {
     let have = match at {
         Some(at) => {
             let ago = ago(at, now);
-            trf!("本机这份是{ago}的", "local copy from {ago}")
+            trf!("本机这份是{ago}更新的", "local copy updated {ago}")
         }
         None => tr!("本机还没有", "no local copy yet").into(),
     };

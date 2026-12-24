@@ -567,9 +567,6 @@ msgstr "Everything is downloaded from official GitHub releases and checked again
 msgid "地理数据"
 msgstr "Geo data"
 
-msgid "更新地理数据"
-msgstr "Update geo data"
-
 msgid "下载并安装"
 msgstr "Download and install"
 

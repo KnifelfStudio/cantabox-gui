@@ -882,7 +882,7 @@ export component SettingsPage inherits VerticalLayout {
                             AppButton {
                                 height: 32px;
                                 text: Bridge.geo-busy ? @tr("更新中…") : @tr("更新");
-                                label: @tr("更新地理数据");
+                                label: @tr("地理数据") + " " + self.text;
                                 changed focused => { if (self.focused) { geo.show-self(); } }
                                 clicked => { Bridge.update-geo(); }
                             }

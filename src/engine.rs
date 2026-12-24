@@ -1082,16 +1082,24 @@ impl Engine {
 
     /// 导出到 `path`（5c 设计 §2）
     pub fn backup(&self, path: &Path) -> Result<(), String> {
-        let bytes = self.export()?;
-        // 覆写是手写的，可能正坏着：恢复时整份都会被拒绝，那时才发现就晚了
-        backup::parse(&bytes)?;
+        let (bytes, _) = self.export()?;
         write_private(path, &bytes)
             .map_err(|e| trf!("写备份失败：{e}", "Cannot write the backup: {e}"))
     }
 
-    fn export(&self) -> Result<Vec<u8>, String> {
-        let _g = self.g(); // 设置与订阅的改动在这把锁里
-        backup::export(&self.store)
+    fn export(&self) -> Result<(Vec<u8>, Backup), String> {
+        let bytes = {
+            let _g = self.g(); // 设置与订阅的改动在这把锁里
+            backup::export(&self.store)?
+        };
+        // 覆写是手写的，可能正坏着：恢复时整份都会被拒绝，那时才发现就晚了
+        let b = backup::check(&bytes).map_err(|e| {
+            trf!(
+                "没有备份，现在的内容存下来也恢复不了：{e}",
+                "Not backed up, the current data could not be restored: {e}"
+            )
+        })?;
+        Ok((bytes, b))
     }
 
     fn chores(&self) -> MutexGuard<'_, ChoreState> {
@@ -1158,8 +1166,8 @@ impl Engine {
     }
 
     fn back_up(&self) -> Result<(), String> {
-        let bytes = self.export()?;
-        let print = backup::parse(&bytes)?.fingerprint();
+        let (bytes, b) = self.export()?;
+        let print = b.fingerprint();
         let at = now();
         let fail = |e| trf!("写备份失败：{e}", "Cannot write the backup: {e}");
         let last = self.chores().saved.clone();
@@ -1239,8 +1247,7 @@ impl Engine {
     /// 现在就传一份。不占本地那 10 份
     pub fn upload_backup(&self) -> Result<(), String> {
         let dav = self.saved_dav()?;
-        let bytes = self.export()?;
-        backup::parse(&bytes)?; // 理由同 `backup`
+        let (bytes, _) = self.export()?;
         dav.put(&backup::file_name(now()), &bytes)?;
         // 比等着传的那份新，那份不用传了
         let mut c = self.chores();
@@ -7204,7 +7211,7 @@ sleep 1"#;
         }
         eng.set_theme("light").unwrap();
         let settings = std::fs::read_to_string(eng.store.dir().join("settings.json")).unwrap();
-        let exported = String::from_utf8(eng.export().unwrap()).unwrap();
+        let exported = String::from_utf8(eng.export().unwrap().0).unwrap();
         let status = serde_json::to_string(&eng.status()).unwrap();
         for text in [&settings, &exported] {
             assert!(!text.contains("dav.example"), "{text}");
@@ -7468,6 +7475,8 @@ sleep 1"#;
         eng.backup_due();
         assert!(eng.backups().is_empty());
         let e = eng.status().backup_error.expect("要看得见");
+        // 这时还没有什么备份文件，说它有问题会让人去找文件
+        assert!(e.contains("没有备份") && !e.contains("备份文件"), "{e}");
         assert!(e.contains("nonsense"), "{e}");
 
         eng.store.write_override(None, Some("dns: {}")).unwrap();
