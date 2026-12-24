@@ -24,6 +24,8 @@ jobs:
           # 用 Intel 机器跑；arm64 在开发机上一直有跑。Intel 镜像 2027-08 下线，到时换回
           - { os: macos-15-intel, platform: macos-x64, exe: '' }
     runs-on: ${{ matrix.os }}
+    # 缺省 6 小时：卡住时别等那么久
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -49,8 +51,10 @@ jobs:
           echo "CANTABOX_SINGBOX=$GITHUB_WORKSPACE/target/kernels/sing-box${{ matrix.exe }}" >>"$GITHUB_ENV"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      # 缺内核或工具时相关测试直接返回、算通过（不指内核时照样全绿）；CI 上不许这样
+      # 缺内核或工具时相关测试直接返回、算通过（不指内核时照样全绿）；CI 上不许这样。
+      # 输出写文件、不接管道：Windows 子进程继承父进程的输出句柄，失败的测试留下的内核会让管道一直不关
       - name: cargo test
         run: |
-          cargo test --locked -- --show-output | tee target/test.log
+          cargo test --locked -- --show-output >target/test.log 2>&1 || { cat target/test.log; exit 1; }
+          cat target/test.log
           if grep -n '跳过' target/test.log; then echo "有测试跳过了，见上" >&2; exit 1; fi
