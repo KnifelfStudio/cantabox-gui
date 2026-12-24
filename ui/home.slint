@@ -228,6 +228,26 @@ export component HomePage inherits VerticalLayout {
         }
     }
 
+    if !root.empty: Card {
+        vertical-stretch: 0;
+        HorizontalLayout {
+            padding: 10px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 16px;
+            Label { text: @tr("出口 IP"); font-weight: 700; vertical-alignment: center; }
+            if Bridge.exit-ip != "": Label { text: Bridge.exit-ip; vertical-alignment: center; }
+            Muted { text: Bridge.exit-note; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            if Bridge.exit-stale: Text { text: @tr("可能已变"); color: Theme.warn; vertical-alignment: center; }
+            AppButton {
+                text: @tr("查询");
+                label: @tr("查询出口 IP");
+                enabled: Bridge.running && !Bridge.exit-busy;
+                clicked => { Bridge.look-up-exit(); }
+            }
+        }
+    }
+
     if !root.empty: TrafficCard {
         vertical-stretch: 1;
         min-height: 130px;

@@ -116,6 +116,18 @@ msgstr "Upload"
 msgid "最近 60 秒的速度曲线：下载 {} {}，上传 {} {}"
 msgstr "Speed over the last 60 seconds: download {} {}, upload {} {}"
 
+msgid "出口 IP"
+msgstr "Exit IP"
+
+msgid "可能已变"
+msgstr "May have changed"
+
+msgid "查询"
+msgstr "Look up"
+
+msgid "查询出口 IP"
+msgstr "Look up the exit IP"
+
 msgid "60 秒前"
 msgstr "60 s ago"
 

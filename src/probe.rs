@@ -1,6 +1,7 @@
 //! 测试页的请求（5d 设计 §2–§4）：窗口进程直接经本地混合端口发，和平时的应用走同一套规则。
 //! 域名原样交给代理解析（ureq 走 HTTP 代理时的缺省），域名规则才能命中。
 
+use crate::deeplink::clean;
 use std::time::{Duration, Instant};
 
 /// 有些网站按 UA 给不同页面，用桌面 Chrome 的（和 Clash Verge Rev 一样）
@@ -326,12 +327,55 @@ fn gemini(get: &Get) -> Option<Verdict> {
     verdict(state, Some(code.into()))
 }
 
-/// 解锁检测真正的 `fetch`：经混合端口、跟重定向、每个请求 15 秒
-pub fn fetcher(port: u16) -> impl Fn(&Request) -> Option<Page> {
+// —— 出口 IP（7d 设计 §4）——
+
+/// 网站给的一段文字最多留几个字
+const FIELD: usize = 60;
+
+/// 字段来自外面的网站，都清过；查不到的留空
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Exit {
+    pub ip: String,
+    pub country: String,
+    pub city: String,
+    pub isp: String,
+}
+
+/// 问两家，头一家不行再问第二家。IP 要真能当 IP 解析才算数
+pub fn exit_ip(fetch: &dyn Fn(&Request) -> Option<Page>) -> Option<Exit> {
+    let ask = |url| {
+        let page = fetch(&Request {
+            url,
+            auth: None,
+            body: None,
+        })?;
+        let v: serde_json::Value = serde_json::from_str(&page.body).ok()?;
+        if page.status != 200 || v["success"] == false {
+            return None;
+        }
+        let ip: std::net::IpAddr = v["ip"].as_str()?.parse().ok()?;
+        let text = |v: &serde_json::Value| clean(v.as_str().unwrap_or(""), FIELD);
+        Some(Exit {
+            ip: ip.to_string(),
+            country: text(&v["country"]),
+            city: text(&v["city"]),
+            isp: text(v["connection"].get("isp").unwrap_or(&v["isp"])),
+        })
+    };
+    ["https://api.ip.sb/geoip", "https://ipwho.is/"]
+        .into_iter()
+        .find_map(ask)
+}
+
+/// 解锁检测要读整页网页
+pub const PAGE_LIMIT: u64 = 10 << 20;
+
+/// 真正的 `fetch`：经混合端口、跟重定向。`timeout` 是每个请求的，应答超过 `limit` 字节算没拿到
+pub fn fetcher(port: u16, timeout: Duration, limit: u64) -> impl Fn(&Request) -> Option<Page> {
     use ureq::ResponseExt;
     move |req| {
         // 同一项检测里的几个请求也各用各的连接，和量延迟一样简单
-        let agent = agent(port, Duration::from_secs(15), 10)?;
+        let agent = agent(port, timeout, 10)?;
         let response = match &req.body {
             None => {
                 let mut b = agent.get(req.url).header("accept-language", "en");
@@ -352,10 +396,11 @@ pub fn fetcher(port: u16) -> impl Fn(&Request) -> Option<Page> {
             }
         };
         let mut response = response.ok()?;
+        let body = response.body_mut().with_config().limit(limit);
         Some(Page {
+            body: body.read_to_string().ok()?,
             status: response.status().as_u16(),
             url: response.get_uri().to_string(),
-            body: response.body_mut().read_to_string().ok()?,
         })
     }
 }
@@ -709,6 +754,117 @@ mod tests {
         );
     }
 
+    /// 应答来自外面的网站：认不出就换下一家，都不行算失败；留下来的文字要清过
+    #[test]
+    fn exit_ip_cases() {
+        let long = format!(
+            "{{\"ip\":\"203.0.113.7\",\"isp\":\"{}\"}}",
+            "长".repeat(500)
+        );
+        let short = "长".repeat(FIELD);
+        // (api.ip.sb 的应答, ipwho.is 的应答, 应为 [IP, 国家, 城市, 运营商])；None 是没连上
+        type Reply<'a> = Option<(u16, &'a str)>;
+        let sb = r#"{"ip":"203.0.113.7","country":"Canada","city":"Toronto","isp":"Some ISP"}"#;
+        let who = r#"{"ip":"2001:DB8::0:1","success":true,"country":"日本","city":"东京","connection":{"isp":"某电信","asn":1}}"#;
+        let from_who = Some(["2001:db8::1", "日本", "东京", "某电信"]);
+        let cases: &[(Reply, Reply, Option<[&str; 4]>)] = &[
+            (
+                Some((200, sb)),
+                None,
+                Some(["203.0.113.7", "Canada", "Toronto", "Some ISP"]),
+            ),
+            (None, Some((200, who)), from_who),
+            (Some((403, sb)), Some((200, who)), from_who),
+            (Some((200, "<html>")), Some((200, who)), from_who),
+            (
+                Some((200, r#"{"ip":"<b>203.0.113.7</b>"}"#)),
+                Some((200, who)),
+                from_who,
+            ),
+            (Some((200, r#"{"ip":203}"#)), Some((200, who)), from_who),
+            (Some((200, "[]")), Some((200, who)), from_who),
+            // 查得到 IP、查不到在哪
+            (
+                Some((200, r#"{"ip":"203.0.113.7","country":null,"city":5}"#)),
+                None,
+                Some(["203.0.113.7", "", "", ""]),
+            ),
+            (
+                Some((
+                    200,
+                    "{\"ip\":\"203.0.113.7\",\"country\":\"加\\n\\u202e拿大\\u0000\"}",
+                )),
+                None,
+                Some(["203.0.113.7", "加拿大", "", ""]),
+            ),
+            (
+                Some((200, &long)),
+                None,
+                Some(["203.0.113.7", "", "", &short]),
+            ),
+            // 它说没成就是没成
+            (
+                None,
+                Some((
+                    200,
+                    r#"{"ip":"203.0.113.7","success":false,"message":"limit"}"#,
+                )),
+                None,
+            ),
+            (None, None, None),
+        ];
+        for (first, second, want) in cases {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let got = exit_ip(&|req| {
+                asked.borrow_mut().push(req.url.to_string());
+                let reply = if req.url == "https://api.ip.sb/geoip" {
+                    first
+                } else {
+                    second
+                };
+                reply.map(|(status, body)| Page {
+                    status,
+                    url: req.url.into(),
+                    body: body.into(),
+                })
+            });
+            let got = got.map(|e| [e.ip, e.country, e.city, e.isp]);
+            assert_eq!(
+                got,
+                want.map(|w| w.map(String::from)),
+                "{first:?} {second:?}"
+            );
+            let asked = asked.into_inner();
+            assert!(
+                asked.len() == 1 || asked[1] == "https://ipwho.is/",
+                "{asked:?}"
+            );
+        }
+    }
+
+    /// 应答要多大网站说了算：超过上限就不要了
+    #[test]
+    fn fetcher_limits_the_answer() {
+        let body = |n: usize| answer("200 OK", "", &"a".repeat(n));
+        let (port, _seen) = proxy(move |req| {
+            body(if req.contains("GET /big ") {
+                1001
+            } else {
+                1000
+            })
+        });
+        let fetch = fetcher(port, Duration::from_secs(5), 1000);
+        let get = |url| {
+            fetch(&Request {
+                url,
+                auth: None,
+                body: None,
+            })
+        };
+        assert_eq!(get("http://a.invalid/ok").unwrap().body.len(), 1000);
+        assert!(get("http://a.invalid/big").is_none());
+    }
+
     #[test]
     fn fetcher_sends_through_the_proxy() {
         let wait = Duration::from_millis(500);
@@ -721,7 +877,7 @@ mod tests {
                 answer("200 OK", "", "ok")
             }
         });
-        let fetch = fetcher(port);
+        let fetch = fetcher(port, wait * 10, PAGE_LIMIT);
         let get = |url| Request {
             url,
             auth: None,
@@ -755,6 +911,6 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        assert!(fetcher(closed)(&get("http://a.invalid/")).is_none());
+        assert!(fetcher(closed, wait, 1)(&get("http://a.invalid/")).is_none());
     }
 }

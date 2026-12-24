@@ -1,5 +1,6 @@
 mod addrule;
 mod conns;
+mod exitip;
 pub(crate) mod live;
 mod logs;
 // 托盘节点菜单复用 `proxy_groups`
@@ -412,6 +413,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         s.mode = effective_mode(&st).into();
         s.service = Some(st.service);
         s.test_url = st.test_url.clone();
+        exitip::status(w, &st, &s.mode, &v.proxies);
         s.proxies = v.proxies;
         settle(&mut s.delays, &s.proxies, v.read_at);
         sets::show(sets::NODES, v.sets);
@@ -728,6 +730,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     settings::wire(&w, &link);
     subs::wire(&w, &link);
     testpage::wire(&w, &link);
+    exitip::wire(&w);
     reload(&wk, &link, None);
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();

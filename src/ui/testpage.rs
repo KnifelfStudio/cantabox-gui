@@ -13,6 +13,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// 每个请求
+const UNLOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Default, PartialEq, Debug)]
 enum Cell<T> {
@@ -211,7 +213,12 @@ fn check_unlocks(w: &slint::Weak<crate::MainWindow>, only: i32) {
     for (row, service) in jobs {
         spawn(
             w,
-            move || probe::check(service, &probe::fetcher(port)),
+            move || {
+                probe::check(
+                    service,
+                    &probe::fetcher(port, UNLOCK_TIMEOUT, probe::PAGE_LIMIT),
+                )
+            },
             move |p, verdict| p.finish_unlock(generation, row, verdict),
         );
     }

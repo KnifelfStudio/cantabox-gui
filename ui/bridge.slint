@@ -125,6 +125,12 @@ export global Bridge {
     /// 速度数值和单位、纵轴刻度、曲线的 SVG 路径（视框 600×150），都由 Rust 算好
     /// 首页标题旁：内核内存与连接数，内核没跑时为空
     in property <string> core-info;
+    /// 首页的出口 IP：没查到时 `exit-ip` 为空，`exit-note` 是地点与运营商，或现在的情况
+    in property <string> exit-ip;
+    in property <string> exit-note;
+    in property <bool> exit-busy;
+    in property <bool> exit-stale;
+    callback look-up-exit();
     in property <string> down-value: "0";
     in property <string> down-unit: "B/s";
     in property <string> up-value: "0";
