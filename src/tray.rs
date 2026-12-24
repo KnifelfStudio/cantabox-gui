@@ -46,23 +46,30 @@ fn brief(e: &str) -> String {
 
 /// 菜单第一行的状态文字。`failed` 是刚才那次菜单动作为什么没成
 pub fn status_text(s: &Status, active_name: Option<&str>, failed: Option<&str>) -> String {
-    let error = failed.or(s.error.as_deref());
-    if s.running {
-        let base = trf!("运行中 · {}", "Running · {}", active_name.unwrap_or(""));
-        // 内核在跑但上一次应用失败（如后台重启中转失败），或系统代理设不回去：不能只显示“运行中”
-        return match error.or(s.proxy_error.as_deref()) {
-            Some(e) => trf!("{base} · 有错误：{}", "{base} · error: {}", brief(e)),
-            None => base,
-        };
+    let base = if s.running {
+        trf!("运行中 · {}", "Running · {}", active_name.unwrap_or(""))
+    } else {
+        tr!("未运行", "Not running").into()
+    };
+    if let Some(e) = failed {
+        let e = brief(e);
+        return trf!(
+            "{base} · 上次操作失败：{e}",
+            "{base} · last action failed: {e}"
+        );
     }
-    match (error, &s.active) {
-        (Some(e), _) => trf!("未运行：{}", "Not running: {}", brief(e)),
-        (None, None) => tr!(
+    match (s.running, &s.error, &s.proxy_error) {
+        // 内核在跑但上一次应用失败（如后台重启中转失败），或系统代理设不回去：不能只显示“运行中”
+        (true, Some(e), _) | (true, None, Some(e)) => {
+            trf!("{base} · 有错误：{}", "{base} · error: {}", brief(e))
+        }
+        (false, Some(e), _) => trf!("未运行：{}", "Not running: {}", brief(e)),
+        (false, None, _) if s.active.is_none() => tr!(
             "未运行 · 请先在窗口里添加订阅",
             "Not running · add a subscription in the window"
         )
         .into(),
-        (None, Some(_)) => tr!("未运行", "Not running").into(),
+        _ => base,
     }
 }
 
@@ -652,11 +659,11 @@ mod tests {
                 Some("机场"),
                 Some("找不到 xclip")
             ),
-            "运行中 · 机场 · 有错误：找不到 xclip"
+            "运行中 · 机场 · 上次操作失败：找不到 xclip"
         );
         assert_eq!(
             status_text(&st(false, None, Some("a")), None, Some("内核未运行")),
-            "未运行：内核未运行"
+            "未运行 · 上次操作失败：内核未运行"
         );
         assert_eq!(
             status_text(&st(false, None, None), None, None),
