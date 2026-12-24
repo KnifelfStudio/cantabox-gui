@@ -205,9 +205,10 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
 
 /// 取一个 TCP、UDP 都空闲的本机端口。mihomo 的混合端口两个都要占，UDP 被别的程序占着时整个不监听
 /// （macOS 实测约 1/450 的 TCP 空闲端口 UDP 被占）
-/// ponytail: 先绑 0 端口再释放，到真正监听之间可能被别的程序（或本次 apply 里另一个 free_port）占走；
+/// ponytail: 先绑 0 端口再释放，到真正监听之间可能一时绑不上：别的线程这时正好在起子进程，
+/// 子进程换成新程序之前拿着我们开着的全部套接字（macOS 实测 1 到 59 毫秒，刚复制出来的程序最久）。
 /// 后果只是这次 apply 报错、60 秒后重试。要根治就让内核自己选端口并回读，或失败时换端口重试一次。
-pub fn free_port() -> u16 {
+fn os_port() -> u16 {
     // 次数给足：Windows 的 UDP 保留端口成段出现，连着几百个都不能用
     (0..1000)
         .find_map(|_| {
@@ -217,6 +218,36 @@ pub fn free_port() -> u16 {
             Some(port)
         })
         .unwrap_or(19090)
+}
+
+#[cfg(not(test))]
+pub fn free_port() -> u16 {
+    os_port()
+}
+
+/// 测试里几十个线程同时在起子进程，`os_port` 说的那种“一时绑不上”隔几遍就碰上一次。
+/// 所以按顺序发系统临时端口段（Linux 从 32768、macOS 和 Windows 从 49152 起）之外的号，
+/// 一个号只发一次，也不在它上面开套接字：没开过就漏不出去
+#[cfg(test)]
+pub fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        // 从哪开始看进程号，免得同时跑的两份测试用同一段
+        let n = std::process::id()
+            .wrapping_mul(1000)
+            .wrapping_add(NEXT.fetch_add(1, Relaxed));
+        let port = 20000 + (n % 12000) as u16;
+        let free = if cfg!(windows) {
+            // 有成段的保留端口，得绑了才知道；Windows 上套接字本来就不传给子进程
+            port_taken(port, true, false).is_none()
+        } else {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+        };
+        if free {
+            return port;
+        }
+    }
 }
 
 /// 端口哪一样用不了：`Some("TCP")`、`Some("UDP")`，都空着给 None。
@@ -1003,8 +1034,8 @@ pub(crate) fn wait_port(port: u16) -> bool {
     }
 }
 
-/// 测试用。并行的测试在起子进程时，别的线程刚关掉的套接字在 fork 到 exec 之间还活着，`free_port` 刚给的端口
-/// 可能一时绑不上；等到 TCP、UDP 都能绑。真被别的程序占着的端口等多久都绑不上，返回 false
+/// 测试用。并行的测试在起子进程时，别的线程刚关掉的套接字在 fork 到 exec 之间还活着，刚探测过的端口
+/// 可能一时绑不上（见 `os_port`）；等到 TCP、UDP 都能绑。真被别的程序占着的端口等多久都绑不上，返回 false
 #[cfg(test)]
 pub(crate) fn wait_bindable(port: u16) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -1903,13 +1934,13 @@ mod tests {
     }
 
     #[test]
-    fn free_port_is_free_for_udp_too() {
+    fn os_port_is_free_for_udp_too() {
         // 先占一批 UDP 端口把撞上的机会抬高：只查 TCP 的话五千次里约二十次撞上
         let _busy: Vec<_> = (0..64)
             .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
             .collect();
         // 一时绑不上的等一下就好（见 `wait_bindable`）；仍不要求一个都没有：并行的测试可能正好把它占住了
-        let bad = (0..5000).filter(|_| !wait_bindable(free_port())).count();
+        let bad = (0..5000).filter(|_| !wait_bindable(os_port())).count();
         assert!(bad < 5, "{bad}");
     }
 
