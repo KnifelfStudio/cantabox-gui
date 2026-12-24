@@ -1,6 +1,6 @@
 # 审计修复报告
 
-日期：2026-12-24　开发机：macOS 27.3（M4）　分支：`fix/audit`　**Windows 部分只通过了编译检查，没有运行过。**
+日期：2026-12-24　开发机：macOS 27.3（M4）　分支：`fix/audit`　**Windows、Linux 的测试在 CI 上跑过，没有在真机上用过。**
 
 计划见 `docs/superpowers/plans/2026-12-24-audit-fixes.md`。
 
@@ -40,14 +40,15 @@
 | 项 | 结果 |
 |---|---|
 | `cargo test` | 358 通过、2 忽略（动手前 345 通过、1 忽略），连跑 4 遍一致；`clippy`、`fmt`、`CROSS_CMD=clippy scripts/check-cross.sh` 干净 |
-| 新测试 | 都先看着失败再实现。例外：Windows 的两个只在 Windows 上能跑；进程名那条在 macOS 上改前改后都通过 |
+| CI（提交 `041ad9c`） | macOS（Intel）358 通过、2 忽略；Windows 290 通过；Linux 354 通过、1 忽略；没有跳过的测试。Windows 上用真实内核跑过端口被占、孤儿内核、provider 覆盖，会话结束消息和写注册表的两个测试也在内 |
+| 新测试 | 都先看着失败再实现。例外：Windows 的两个只在 Windows 上能跑，没看过它们失败；进程名那条在 macOS 上改前改后都通过 |
 | 真实托盘（release 版，隔离 HOME、假 `networksetup`） | 系统退出请求（`NSRunningApplication.terminate`，注销走的就是它）与 SIGTERM：0.2 秒内关代理、停内核、清 `run.json` |
 | 端口被占、provider 覆盖 | 用真实内核的端到端测试，已进单测 |
 
 ## 未验证
 
 - **真的注销、关机**：macOS 只模拟了系统发的退出请求，没有真的注销过；Linux 没跑过。
-- **Windows**：会话结束的窗口消息、直接写注册表、`sing-box.exe` 规则都没运行过。前两项的单测要在 Windows CI 上跑。
+- **Windows 真机**：CI 上是测试自己发会话结束消息、写自己的测试键；真的注销一次、真的开关系统代理、TUN 下 `sing-box.exe` 规则起没起作用都没试过。
 - **关机时能不能写完**：Windows 只给几秒，引擎若正在启动内核，会先等它，可能来不及；没关成的下次启动再关。
 - **按端口劫持 DNS**：内核行为单独测过，没在 TUN 下用真实 sing-box 订阅验过。
 
