@@ -7,6 +7,7 @@ use crate::ipc::{After, Link, Req};
 use crate::meter;
 use crate::service::ServiceState;
 use crate::store::{Store, SubMeta};
+use crate::sysproxy::{Syntax, proxy_env};
 use crate::ui::model::{Group, headline};
 use crate::ui::traffic;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -371,6 +372,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     let e = engine.clone();
     crate::platform::on_exit(move || e.shutdown());
     let tray = crate::TrayApp::new()?;
+    tray.set_windows(cfg!(windows));
     crate::i18n::select_ui();
     let weak = tray.as_weak();
     // macOS 上链接不是命令行参数，是系统发来的事件
@@ -511,6 +513,18 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     let a = action.clone();
     tray.on_uninstall_service(move || {
         a(Box::new(|e| e.uninstall_service()));
+    });
+    let a = action.clone();
+    tray.on_copy_env(move |shell| {
+        let syntax = match shell.as_str() {
+            "powershell" => Syntax::PowerShell,
+            "cmd" => Syntax::Cmd,
+            _ => Syntax::Unix,
+        };
+        // 端口点的时候才取：可能刚改过
+        a(Box::new(move |e| {
+            crate::platform::copy_text(&proxy_env(syntax, e.status().mixed_port))
+        }));
     });
     let a = action.clone();
     tray.on_close_all(move || a(Box::new(|e| e.close_all())));

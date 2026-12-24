@@ -473,6 +473,15 @@ msgstr "Mode"
 msgid "断开全部连接"
 msgstr "Close all connections"
 
+msgid "复制代理环境变量"
+msgstr "Copy proxy environment variables"
+
+msgid "复制代理环境变量（PowerShell）"
+msgstr "Copy proxy environment variables (PowerShell)"
+
+msgid "复制代理环境变量（CMD）"
+msgstr "Copy proxy environment variables (CMD)"
+
 msgid "更新当前订阅"
 msgstr "Update current subscription"
 

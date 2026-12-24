@@ -7,6 +7,32 @@ use std::time::{Duration, Instant};
 
 const HOST: &str = "127.0.0.1";
 
+/// 环境变量按哪种命令行的写法给
+#[derive(Clone, Copy)]
+pub enum Syntax {
+    Unix,
+    PowerShell,
+    Cmd,
+}
+
+/// 粘进终端就能用的一行。`all_proxy` 也写 `http://`：混合端口两种都收，而写成 `socks5://` 的话
+/// 没装 SOCKS 支持的程序（如 Python 的 httpx）连别的请求也一起报错
+pub fn proxy_env(syntax: Syntax, port: u16) -> String {
+    let set = ["http_proxy", "https_proxy", "all_proxy"].map(|name| {
+        let url = format!("http://{HOST}:{port}");
+        match syntax {
+            Syntax::Unix => format!("{name}={url}"),
+            Syntax::PowerShell => format!("$env:{name}=\"{url}\""),
+            Syntax::Cmd => format!("set \"{name}={url}\""),
+        }
+    });
+    match syntax {
+        Syntax::Unix => format!("export {}", set.join(" ")),
+        Syntax::PowerShell => set.join("; "),
+        Syntax::Cmd => set.join(" & "),
+    }
+}
+
 /// 生效的系统代理
 #[derive(Debug, PartialEq)]
 pub struct Now {
@@ -411,6 +437,30 @@ fn kde_set(cmd: KdeCmd, port: u16, on: bool, bypass: &[String]) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_env_cases() {
+        for (syntax, port, want) in [
+            (
+                Syntax::Unix,
+                7890,
+                "export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 all_proxy=http://127.0.0.1:7890",
+            ),
+            (
+                Syntax::PowerShell,
+                17890,
+                "$env:http_proxy=\"http://127.0.0.1:17890\"; $env:https_proxy=\"http://127.0.0.1:17890\"; $env:all_proxy=\"http://127.0.0.1:17890\"",
+            ),
+            // 不加引号的话，`&` 前面的空格会算进值里
+            (
+                Syntax::Cmd,
+                1,
+                "set \"http_proxy=http://127.0.0.1:1\" & set \"https_proxy=http://127.0.0.1:1\" & set \"all_proxy=http://127.0.0.1:1\"",
+            ),
+        ] {
+            assert_eq!(proxy_env(syntax, port), want);
+        }
+    }
 
     #[test]
     fn macos_services_skips_header_and_disabled() {

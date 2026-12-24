@@ -23,6 +23,9 @@ export component TrayApp inherits SystemTrayIcon {
     callback select-sub(string);
     in property <bool> running;
     callback close-all();
+    in property <bool> windows;
+    /// 哪种命令行的写法：unix、powershell、cmd
+    callback copy-env(string);
     callback open-window();
     callback quit();
     callback toggle-sysproxy();
@@ -61,6 +64,9 @@ export component TrayApp inherits SystemTrayIcon {
             }
         }
         MenuItem { title: @tr("断开全部连接"); enabled: root.running; activated => { root.close-all(); } }
+        if !root.windows: MenuItem { title: @tr("复制代理环境变量"); activated => { root.copy-env("unix"); } }
+        if root.windows: MenuItem { title: @tr("复制代理环境变量（PowerShell）"); activated => { root.copy-env("powershell"); } }
+        if root.windows: MenuItem { title: @tr("复制代理环境变量（CMD）"); activated => { root.copy-env("cmd"); } }
         MenuItem { title: @tr("更新当前订阅"); activated => { root.update-active(); } }
         MenuItem { title: @tr("卸载 TUN 服务"); enabled: root.service-installed; activated => { root.uninstall-service(); } }
         MenuItem { title: @tr("退出"); activated => { root.quit(); } }

@@ -237,6 +237,60 @@ pub fn open_url(url: &str) -> Result<(), String> {
     launch(&program, args, url.as_ref())
 }
 
+/// 从标准输入收文字、放进剪贴板的程序，依次试。Linux 上装了哪个、是 Wayland 还是 X11 都不一定
+fn clipboard(os: &str) -> Vec<(PathBuf, Vec<String>)> {
+    let programs: &[(&str, &[&str])] = match os {
+        "macos" => &[("/usr/bin/pbcopy", &[])],
+        "windows" => return vec![(crate::windows::system32("clip.exe"), vec![])],
+        _ => &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ],
+    };
+    let owned = |args: &[&str]| args.iter().map(|a| a.to_string()).collect();
+    programs.iter().map(|(p, a)| (p.into(), owned(a))).collect()
+}
+
+/// 放进剪贴板
+pub fn copy_text(text: &str) -> Result<(), String> {
+    copy_with(&clipboard(std::env::consts::OS), text)
+}
+
+fn copy_with(programs: &[(PathBuf, Vec<String>)], text: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    for (program, args) in programs {
+        // Linux 的那几个会留一个进程在后台一直占着剪贴板：输出不接到空设备的话，它会一直拿着托盘的标准输出
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(mut child) = crate::kernel::quiet(&mut cmd).spawn() else {
+            continue;
+        };
+        // 写完要关掉它才知道收完了；临时值在这一句末尾就丢掉
+        let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.as_bytes());
+        // 连不上显示服务器的会马上报错退出；一秒还没退出就是留在前台占着剪贴板，也算成了
+        let ended = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            child.try_wait().ok().flatten()
+        });
+        if ended.is_none() {
+            std::thread::spawn(move || child.wait());
+        }
+        if sent.is_ok() && ended.is_none_or(|s| s.success()) {
+            return Ok(());
+        }
+    }
+    let tried: Vec<_> = programs.iter().map(|(p, _)| p.to_string_lossy()).collect();
+    Err(trf!(
+        "写剪贴板失败，试过 {}",
+        "Cannot write to the clipboard; tried {}",
+        tried.join(" ")
+    ))
+}
+
 /// 本地时间 `时:分:秒`，日志页用。标准库只给 UTC，时区问系统
 pub fn now_hms() -> String {
     #[cfg(unix)]
@@ -479,6 +533,52 @@ pub fn lan_addrs() -> Vec<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不碰真剪贴板：用脚本扮演那几个程序。`xclip` 之类会留在后台占着剪贴板，不能等它，
+    /// 也不能让它拿着我们的标准输出（谁在等那条管道读完，谁就一直卡着）
+    #[cfg(unix)]
+    #[test]
+    fn copy_tries_each_program() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("got");
+        let save = format!(
+            "cat > '{0}'; [ /dev/stdout -ef /dev/null ] && [ /dev/stderr -ef /dev/null ] || echo 泄漏 > '{0}'",
+            out.display()
+        );
+        let stay = format!("{save}; sleep 30 &");
+        let hang = format!("{save}; exec sleep 30");
+        let sh = |script: &str| {
+            (
+                PathBuf::from("/bin/sh"),
+                vec!["-c".into(), script.to_string()],
+            )
+        };
+        let none = (PathBuf::from("/没有这个程序"), vec![]);
+        for (name, programs, ok) in [
+            ("头一个就行", vec![sh(&save)], true),
+            ("头一个没装", vec![none.clone(), sh(&save)], true),
+            (
+                "头一个连不上显示服务器",
+                vec![sh("exit 1"), sh(&save)],
+                true,
+            ),
+            ("留在后台", vec![sh(&stay)], true),
+            ("一直不退出", vec![sh(&hang)], true),
+            ("都不行", vec![none, sh("exit 1")], false),
+        ] {
+            let _ = std::fs::remove_file(&out);
+            let start = std::time::Instant::now();
+            assert_eq!(copy_with(&programs, "代理 a\nb").is_ok(), ok, "{name}");
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "{name}：等了 {:?}",
+                start.elapsed()
+            );
+            let got = std::fs::read_to_string(&out).ok();
+            assert_eq!(got.as_deref(), ok.then_some("代理 a\nb"), "{name}");
+        }
+        assert!(copy_with(&[], "x").is_err());
+    }
 
     #[test]
     fn dev_instance_never_claims_links() {
