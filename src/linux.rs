@@ -33,9 +33,9 @@ WantedBy=multi-user.target
     )
 }
 
-/// XDG 开机启动项（5b 设计 §1）。桌面项规范：Exec 的参数先按引号规则转义（`" \` $ \\` 前加反斜杠，`%` 写两个），
+/// 桌面项规范：Exec 的参数先按引号规则转义（`" \` $ \\` 前加反斜杠，`%` 写两个），
 /// 整个值再按字符串规则解读一遍，所以反斜杠要再翻一倍
-pub fn desktop_entry(exe: &str) -> String {
+fn exec_quote(exe: &str) -> String {
     let mut quoted = String::new();
     for c in exe.chars() {
         match c {
@@ -47,8 +47,87 @@ pub fn desktop_entry(exe: &str) -> String {
             c => quoted.push(c),
         }
     }
-    let quoted = quoted.replace('\\', r"\\");
-    format!("[Desktop Entry]\nType=Application\nName=CantaBox\nExec=\"{quoted}\"\nTerminal=false\n")
+    format!("\"{}\"", quoted.replace('\\', r"\\"))
+}
+
+/// XDG 开机启动项（5b 设计 §1）
+pub fn desktop_entry(exe: &str) -> String {
+    let exec = exec_quote(exe);
+    format!("[Desktop Entry]\nType=Application\nName=CantaBox\nExec={exec}\nTerminal=false\n")
+}
+
+/// 装在 `/usr` 里（deb）的有自己的 `.desktop`，直接用；AppImage 没有，要写一个指着它的
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub fn link_entry(exe: &str) -> Option<String> {
+    if exe.starts_with("/usr/") {
+        return None;
+    }
+    let exec = exec_quote(exe);
+    Some(format!(
+        "[Desktop Entry]\nType=Application\nName=CantaBox\nExec={exec} %u\nMimeType={LINK_TYPE};\nNoDisplay=true\nTerminal=false\n"
+    ))
+}
+
+const LINK_TYPE: &str = "x-scheme-handler/clash";
+
+/// 要自己写的 `.desktop`：（写到哪, 写什么）
+#[cfg(all(unix, not(target_os = "macos")))]
+type OwnEntry = (std::path::PathBuf, String);
+
+/// 要设成默认的 `.desktop` 叫什么；deb 自带，AppImage 要自己写一个
+#[cfg(all(unix, not(target_os = "macos")))]
+fn link_app(exe: &str) -> Result<(&'static str, Option<OwnEntry>), String> {
+    let Some(text) = link_entry(exe) else {
+        return Ok(("cantabox-gui.desktop", None));
+    };
+    const NAME: &str = "cantabox-gui-url.desktop";
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+        .ok_or_else(|| tr!("读不到 HOME", "HOME is not set").to_string())?;
+    Ok((NAME, Some((data.join("applications").join(NAME), text))))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn links_ours(exe: &str) -> bool {
+    let Ok((name, file)) = link_app(exe) else {
+        return false;
+    };
+    // AppImage 挪了位置，写过的那个就指着旧的
+    if file.is_some_and(|(path, text)| !crate::platform::entry_matches(&path, &text)) {
+        return false;
+    }
+    let out = std::process::Command::new("xdg-mime")
+        .args(["query", "default", LINK_TYPE])
+        .output();
+    out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == name)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn claim_links(exe: &str) -> Result<(), String> {
+    let fail = |e: String| trf!("设为默认失败：{e}", "Cannot make it the default: {e}");
+    let (name, file) = link_app(exe)?;
+    if let Some((path, text)) = file {
+        crate::platform::set_entry(&path, Some(&text)).map_err(|e| fail(e.to_string()))?;
+        // 有的桌面靠这份缓存认；没有这个命令也不要紧
+        if let Some(dir) = path.parent() {
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(dir)
+                .output();
+        }
+    }
+    let out = std::process::Command::new("xdg-mime")
+        .args(["default", name, LINK_TYPE])
+        .output()
+        .map_err(|e| fail(format!("xdg-mime: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(fail(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
 }
 
 /// 把用户 mihomo 家目录里的地理数据与 provider 缓存复制进服务的家目录（参数都已过 `sh_quote`）。
@@ -418,6 +497,27 @@ mod tests {
         );
         assert_eq!(pkexec_error(Some(2), ""), "pkexec 失败（退出码 2）");
         assert_eq!(pkexec_error(None, ""), "pkexec 被信号终止");
+    }
+
+    #[test]
+    fn link_entry_cases() {
+        assert_eq!(link_entry("/usr/lib/cantabox-gui/cantabox-gui"), None);
+        let text = link_entry("/home/张 三/50% \"$x\"/CantaBox.AppImage").unwrap();
+        for line in [
+            // 转义同开机启动项
+            r#"Exec="/home/张 三/50%% \\"\\$x\\"/CantaBox.AppImage" %u"#,
+            "MimeType=x-scheme-handler/clash;",
+            // 应用菜单里不多出一个
+            "NoDisplay=true",
+        ] {
+            assert!(text.lines().any(|l| l == line), "缺 {line}: {text}");
+        }
+        assert!(!desktop_entry("/x").contains("%u"), "开机启动项不带参数");
+
+        let packaged = include_str!("../packaging/linux/cantabox-gui.desktop");
+        for line in ["Exec=cantabox-gui %u", "MimeType=x-scheme-handler/clash;"] {
+            assert!(packaged.lines().any(|l| l == line), "缺: {line}");
+        }
     }
 
     /// 卸载 deb 时跑的是静态脚本，不能和设置页的卸载各说各话

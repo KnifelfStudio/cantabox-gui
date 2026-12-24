@@ -133,6 +133,53 @@ pub fn on_open_url(f: impl Fn(String) + 'static) {
 #[cfg(not(target_os = "macos"))]
 pub fn on_open_url(_f: impl Fn(String) + 'static) {}
 
+/// 可执行文件所在的 `.app`；不在安装包里（直接 `cargo run`）是 None
+fn bundle_of(exe: &std::path::Path) -> Option<&std::path::Path> {
+    let app = exe.parent()?.parent()?.parent()?;
+    let inside = exe.strip_prefix(app).ok()?.parent()?;
+    (inside == std::path::Path::new("Contents/MacOS") && app.extension()? == "app").then_some(app)
+}
+
+#[cfg(target_os = "macos")]
+pub fn links_ours(exe: &str) -> bool {
+    use objc2_foundation::{NSString, NSURL};
+    let Some(app) = bundle_of(exe.as_ref()) else {
+        return false;
+    };
+    let now = NSURL::URLWithString(&NSString::from_str("clash://x"))
+        .and_then(|u| objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&u))
+        .and_then(|app| app.path());
+    now.is_some_and(|p| std::path::Path::new(&p.to_string()) == app)
+}
+
+#[cfg(target_os = "macos")]
+pub fn claim_links(exe: &str) -> Result<(), String> {
+    use objc2_foundation::{NSString, NSURL};
+    let app = bundle_of(exe.as_ref()).and_then(std::path::Path::to_str);
+    let app = app.ok_or(tr!(
+        "只有安装好的 CantaBox 才能设为默认",
+        "Only an installed CantaBox can be made the default"
+    ))?;
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(
+            &NSURL::fileURLWithPath(&NSString::from_str(app)),
+            &NSString::from_str("clash"),
+            None,
+        );
+    // 系统是异步改的。不接完成回调：它给的错误也只有一句“没成”，看结果更实在
+    let done = (0..30).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        links_ours(exe)
+    });
+    done.then_some(()).ok_or(
+        tr!(
+            "系统还没有换过来。要是弹了确认框，请在里面同意",
+            "The system has not switched yet. If it asked you to confirm, please accept"
+        )
+        .into(),
+    )
+}
+
 /// 标题栏跟着界面主题走：原生标题栏默认跟系统，会和界面撞色。须在事件循环启动后调用。
 // ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证
 #[cfg(target_os = "macos")]
@@ -400,6 +447,35 @@ pub fn registered() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_of_cases() {
+        use std::path::Path;
+        for (exe, app) in [
+            (
+                "/Applications/CantaBox.app/Contents/MacOS/cantabox-gui",
+                Some("/Applications/CantaBox.app"),
+            ),
+            ("/x/target/release/cantabox-gui", None),
+            ("/x/Contents/MacOS/cantabox-gui", None),
+            ("/x.app/cantabox-gui", None),
+        ] {
+            assert_eq!(bundle_of(Path::new(exe)), app.map(Path::new), "{exe}");
+        }
+    }
+
+    /// 只声明能打开，不抢别的客户端已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面
+    #[test]
+    fn info_plist_declares_links_without_taking_over() {
+        let plist = include_str!("../packaging/Info.plist");
+        let compact: String = plist.split_whitespace().collect();
+        for part in [
+            "<key>CFBundleURLSchemes</key><array><string>clash</string></array>",
+            "<key>LSHandlerRank</key><string>Alternate</string>",
+        ] {
+            assert!(compact.contains(part), "缺: {part}");
+        }
+    }
 
     #[test]
     fn launch_agent_fields() {

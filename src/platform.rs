@@ -98,7 +98,7 @@ fn autostart_entry() -> Result<(PathBuf, String), String> {
 
 /// `content` 为 None = 删掉启动项（本来就没有也算成功）
 #[cfg_attr(windows, allow(dead_code))]
-fn set_entry(path: &Path, content: Option<&str>) -> std::io::Result<()> {
+pub(crate) fn set_entry(path: &Path, content: Option<&str>) -> std::io::Result<()> {
     let Some(content) = content else {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -115,7 +115,7 @@ fn set_entry(path: &Path, content: Option<&str>) -> std::io::Result<()> {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn entry_matches(path: &Path, content: &str) -> bool {
+pub(crate) fn entry_matches(path: &Path, content: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|s| s == content)
 }
 
@@ -151,6 +151,37 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     });
     #[cfg(windows)]
     return own_exe().and_then(|exe| imp::set_autostart(&exe, on));
+}
+
+// ---- `clash://` 链接交给谁打开（第七阶段设计 §3.3）：安装包只声明能处理，用户点了按钮才设为默认 ----
+
+/// 现在是不是交给我们。Linux 上要起外部命令，别在 UI 线程上调
+pub fn links_ours() -> bool {
+    own_exe().is_ok_and(|exe| imp::links_ours(&exe))
+}
+
+/// 设为默认。改的是整个用户账户共用的东西，开发实例里不许真改
+pub fn claim_links() -> Result<(), String> {
+    claim_links_in(dev_instance())
+}
+
+fn claim_links_in(dev: bool) -> Result<(), String> {
+    if dev {
+        return Err(tr!(
+            "开发实例，没有改默认程序",
+            "Development instance; the default app was not changed"
+        )
+        .into());
+    }
+    let exe = own_exe()?;
+    if translocated(&exe) {
+        return Err(tr!(
+            "请先把 CantaBox 拖到“应用程序”",
+            "Move CantaBox to Applications first"
+        )
+        .into());
+    }
+    imp::claim_links(&exe)
 }
 
 /// 打开脚本用的程序与参数。Windows 不能走默认关联：`.js` 默认交给脚本宿主**执行**
@@ -447,6 +478,12 @@ mod tests {
     use super::*;
 
     /// 只显示别的设备真的连得到的地址：TUN、容器和虚拟机的网段它们到不了
+    #[test]
+    fn dev_instance_never_claims_links() {
+        let e = claim_links_in(true).unwrap_err();
+        assert!(e.contains("开发实例"), "{e}");
+    }
+
     #[test]
     fn lan_addrs_skip_tunnels_and_bridges() {
         for (name, ip, want) in [

@@ -13,6 +13,9 @@ pub const SERVICE_NAME: &str = "CantaBoxTun";
 
 /// 开机启动的注册表项（`HKCU` 下），值名 `CantaBox`
 #[cfg(any(windows, test))]
+/// 当前用户的 `clash://` 打开方式
+#[cfg_attr(not(windows), allow(dead_code))]
+const LINK_KEY: &str = r"Software\Classes\clash";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Run 项的值是一条命令行，路径要带引号（Windows 路径里不会有 `"`）
@@ -28,6 +31,40 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(windows)]
 pub fn autostart_enabled(exe: &str) -> bool {
     reg_get_sz(RUN_KEY, "CantaBox").is_some_and(|v| v == run_value(exe))
+}
+
+/// 打开 `clash://` 链接的命令行，`%1` 是链接
+#[cfg_attr(not(windows), allow(dead_code))]
+fn link_command(exe: &str) -> String {
+    format!("\"{exe}\" \"%1\"")
+}
+
+// ponytail: 用户在系统设置里给 `clash` 选过程序的话（UserChoice，带校验值、别的程序写不了），以那个为准，
+// 这里仍会说“已经是我们”。真有人碰到再去读它
+#[cfg(windows)]
+pub fn links_ours(exe: &str) -> bool {
+    reg_get_sz(&format!(r"{LINK_KEY}\shell\open\command"), "")
+        .is_some_and(|v| v == link_command(exe))
+}
+
+#[cfg(windows)]
+pub fn claim_links(exe: &str) -> Result<(), String> {
+    let command = link_command(exe);
+    for (key, name, value) in [
+        (LINK_KEY.to_string(), "", "URL:clash"),
+        // 有这个值系统才当它是网址协议
+        (LINK_KEY.to_string(), "URL Protocol", ""),
+        (format!(r"{LINK_KEY}\shell\open\command"), "", &*command),
+    ] {
+        let code = reg_set(&key, name, Reg::Sz(value));
+        if code != 0 {
+            return Err(trf!(
+                "设为默认失败：错误 {code}",
+                "Cannot make it the default: error {code}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 读 `HKCU\<key>` 下的一个字符串，读不到是 None。
@@ -795,6 +832,27 @@ mod tests {
         }
         // 服务目录的名字来自安装脚本
         assert!(uninstall_script().contains("Join-Path $env:ProgramFiles 'CantaBox'"));
+    }
+
+    /// 安装程序不抢 `clash://`；卸载时只有还指着我们才删，别的客户端后来设的不能动
+    #[test]
+    fn installer_leaves_links_of_others_alone() {
+        let nsi = include_str!("../packaging/windows/installer.nsi");
+        let (install, uninstall) = nsi.split_once("Section \"Uninstall\"").unwrap();
+        assert!(!install.contains(LINK_KEY), "安装程序不写");
+        let lines: Vec<&str> = uninstall.lines().map(str::trim).collect();
+        let command = link_command(r"$INSTDIR\cantabox-gui.exe");
+        let want = [
+            format!("ReadRegStr $0 HKCU \"{LINK_KEY}\\shell\\open\\command\" \"\""),
+            format!("${{If}} $0 == '{command}'"),
+            format!("DeleteRegKey HKCU \"{LINK_KEY}\""),
+            "${EndIf}".into(),
+        ];
+        assert!(lines.windows(4).any(|w| w == want), "缺: {want:#?}");
+        assert_eq!(
+            link_command(r"C:\a b\cantabox-gui.exe"),
+            r#""C:\a b\cantabox-gui.exe" "%1""#
+        );
     }
 
     /// Run 项的值是一条命令行：带空格的路径不加引号会被截断
