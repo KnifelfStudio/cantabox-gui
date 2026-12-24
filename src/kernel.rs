@@ -1829,9 +1829,11 @@ mod tests {
         assert!(api.logs("info").is_err());
     }
 
-    /// 收到什么就原样发回，记下都收到过什么
+    /// 收到什么就原样发回，记下都收到过什么。只能听 `::1`：内核往外发 UDP 用的是同时管两族的通配套接字，
+    /// 系统随机给它的端口号不避开 IPv4 上已经有人占着的（macOS 实测）。应答方在 127.0.0.1 的话，
+    /// 回包会被别的测试占着的同一个号收走，等多久都等不到
     fn udp_echo() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let s = std::net::UdpSocket::bind("[::1]:0").unwrap();
         let port = s.local_addr().unwrap().port();
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = got.clone();
@@ -1846,14 +1848,14 @@ mod tests {
         (port, got)
     }
 
-    /// 从 `host` 直接往 SOCKS 端口发一个 UDP 包（不经 UDP ASSOCIATE），要它转给 127.0.0.1:`to`。返回 `wait` 之内
-    /// 有没有回包：该有回包的给久一点，机器忙的时候半秒不够
+    /// 从 `host` 直接往 SOCKS 端口发一个 UDP 包（不经 UDP ASSOCIATE），要它转给 `[::1]:to`。返回 `wait` 之内有没有回包
     fn socks_udp(host: &str, port: u16, to: u16, text: &str, wait: Duration) -> bool {
         let Ok(s) = std::net::UdpSocket::bind((host, 0)) else {
             return false; // 这台机器没有这个地址
         };
         s.set_read_timeout(Some(wait)).unwrap();
-        let mut m = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        let mut m = vec![0, 0, 0, 4];
+        m.extend(std::net::Ipv6Addr::LOCALHOST.octets());
         m.extend(to.to_be_bytes());
         m.extend(text.as_bytes());
         let _ = s.send_to(&m, (host, port));
@@ -1923,7 +1925,7 @@ mod tests {
                 );
                 for ip in &inside {
                     assert!(answers(ip, port, SOCKS), "{mode} {ip} TCP");
-                    let long = Duration::from_secs(20);
+                    let long = Duration::from_secs(5);
                     assert!(socks_udp(ip, port, to, "inside", long), "{mode} {ip} UDP");
                 }
             }
