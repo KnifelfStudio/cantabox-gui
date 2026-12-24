@@ -10,6 +10,7 @@ mod backup;
 mod config;
 mod deeplink;
 mod engine;
+mod follow;
 mod guard;
 mod harden;
 mod hotkey;

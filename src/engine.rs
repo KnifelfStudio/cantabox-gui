@@ -2358,18 +2358,17 @@ impl Engine {
         Ok(())
     }
 
+    /// 正在跑的主内核的控制接口。每次重启端口和密钥都会变，别存着
+    pub fn api(&self) -> Option<Api> {
+        let mut g = self.g();
+        let running = Self::running(&mut g);
+        g.kernel.as_ref().filter(|_| running).map(|k| k.api.clone())
+    }
+
     /// 能手动选节点的组，托盘菜单用（5b 设计 §3）。内核没跑返回空
     pub fn groups(&self) -> Vec<Group> {
-        let api = {
-            let mut g = self.g();
-            let running = Self::running(&mut g);
-            g.kernel.as_ref().filter(|_| running).map(|k| Api {
-                port: k.api.port,
-                secret: k.api.secret.clone(),
-            })
-        };
         // 请求在锁外发
-        let Some(proxies) = api.and_then(|a| a.proxies().ok()) else {
+        let Some(proxies) = self.api().and_then(|a| a.proxies().ok()) else {
             return vec![];
         };
         proxy_groups(&proxies)
@@ -4424,6 +4423,28 @@ mod tests {
         assert_eq!(now("AUTO"), None);
         t.eng.select("PROXY", "b").unwrap();
         assert_eq!(now("PROXY").as_deref(), Some("b"));
+    }
+
+    /// 网速靠它接上新起来的内核：端口和密钥每次都变
+    #[test]
+    fn api_follows_the_kernel() {
+        let Some(t) = t() else { return };
+        assert!(t.eng.api().is_none(), "没起");
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let first = t.eng.api().unwrap();
+        assert!(first.alive());
+        t.eng.set_port(PortKind::Mixed, free_port()).unwrap();
+        let second = t.eng.api().unwrap();
+        assert!(second.alive() && !first.alive());
+        kill9(mihomo_pid(&t.eng));
+        assert!(
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                t.eng.api().is_none()
+            }),
+            "内核没了还给旧接口"
+        );
     }
 
     #[test]
