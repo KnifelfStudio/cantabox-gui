@@ -62,9 +62,18 @@ fn snell_version(n: &Mapping) -> Option<u64> {
     }
 }
 
+/// 一个要中转的节点；出站都不含 tag
+struct Hit {
+    /// 汇总里用的名称
+    label: &'static str,
+    out: J,
+    /// UDP 优先走的出站，不通时退回 `out`；None 表示 UDP 也走 `out`
+    udp_first: Option<J>,
+}
+
 /// 兼容模式的那张表（设计 §6）：加协议就加一行。
-/// 返回（汇总用名称, sing-box 出站，不含 tag）；None 表示留给 mihomo，自检失败按原文报错，不自动转交。
-fn convert(n: &Mapping) -> Result<Option<(&'static str, J)>, String> {
+/// None 表示留给 mihomo，自检失败按原文报错，不自动转交。
+fn convert(n: &Mapping) -> Result<Option<Hit>, String> {
     match n.get("type").and_then(Value::as_str) {
         Some("naive") => {
             let server = text(n, "server")?;
@@ -77,16 +86,26 @@ fn convert(n: &Mapping) -> Result<Option<(&'static str, J)>, String> {
                 "password": text(n, "password")?,
                 "tls": {"enabled": true, "server_name": sni},
             });
-            if n.get("quic").and_then(Value::as_bool) == Some(true) {
-                o["quic"] = true.into();
-            }
-            if let Ok(c) = text(n, "congestion-controller") {
-                o["quic_congestion_control"] = c.into();
-            }
-            if n.get("udp-over-tcp").and_then(Value::as_bool) == Some(true) {
+            // 缺省开：naive 自己不转发 UDP，面板也不写这个字段。服务端不认 UoT 时 UDP 不通，但不会直连
+            if n.get("udp-over-tcp").and_then(Value::as_bool) != Some(false) {
                 o["udp_over_tcp"] = json!({"enabled": true});
             }
-            Ok(Some(("naive", o)))
+            let mut quic = o.clone();
+            quic["quic"] = true.into();
+            if let Ok(c) = text(n, "congestion-controller") {
+                quic["quic_congestion_control"] = c.into();
+            }
+            // 没写 quic 时只有 UDP 优先走 QUIC：TCP 留在 HTTP/2 上，不受 UDP 被封、限速的影响
+            let (out, udp_first) = match n.get("quic").and_then(Value::as_bool) {
+                Some(true) => (quic, None),
+                None if o.get("udp_over_tcp").is_some() => (o, Some(quic)),
+                _ => (o, None),
+            };
+            Ok(Some(Hit {
+                label: "naive",
+                out,
+                udp_first,
+            }))
         }
         // mihomo 报 `userkey is only supported on version 6`，所以 v4/v5 带 userkey 的交给 sing-box，出站统一写 4
         Some("snell") if n.contains_key("userkey") && matches!(snell_version(n), Some(4 | 5)) => {
@@ -106,10 +125,29 @@ fn convert(n: &Mapping) -> Result<Option<(&'static str, J)>, String> {
                     o["obfs_host"] = h.into();
                 }
             }
-            Ok(Some(("snell", o)))
+            Ok(Some(Hit {
+                label: "snell",
+                out: o,
+                udp_first: None,
+            }))
         }
         _ => Ok(None),
     }
+}
+
+/// 用第一个，不通时换下一个。没有测速结果时 urltest 用第一个，之后只有别的快出 50 毫秒（缺省容差）才换。
+/// 间隔缺省 3 分钟，UDP 中途被封要断好几分钟，30 秒时实测断 31～61 秒；没 UDP 流量 1 分钟就停测。
+/// ponytail: urltest 按延迟选、不认优先级：退回后要等 HTTP/2 比 QUIC 慢 50 毫秒以上才换回来
+/// （实测 28～30 秒），两者一样快的线路会一直停在 HTTP/2。真要认优先级得换成 selector、由托盘测速切换
+fn prefer_first(tag: &str, members: [&str; 2]) -> J {
+    json!({
+        "type": "urltest",
+        "tag": tag,
+        "outbounds": members,
+        "url": "http://www.gstatic.com/generate_204",
+        "interval": "30s",
+        "idle_timeout": "1m",
+    })
 }
 
 /// 第一个 IP 形式的服务器（DoH/DoT 地址不算），都没有用 223.5.5.5（§6 第 3 点）
@@ -132,10 +170,10 @@ pub fn split(root: &mut Mapping, p: &RelayParams) -> Result<Option<Relay>, Strin
     let Some(proxies) = root.get_mut("proxies").and_then(Value::as_sequence_mut) else {
         return Ok(None);
     };
-    let mut hits: Vec<(usize, &'static str, J)> = Vec::new();
+    let mut hits: Vec<(usize, Hit)> = Vec::new();
     for (i, n) in proxies.iter().enumerate() {
         let Some(m) = n.as_mapping() else { continue };
-        if let Some((label, out)) = convert(m)? {
+        if let Some(hit) = convert(m)? {
             if m.contains_key("dialer-proxy") {
                 return Err(trf!(
                     "节点 {} 写了 dialer-proxy，兼容模式的中转节点不支持",
@@ -143,7 +181,7 @@ pub fn split(root: &mut Mapping, p: &RelayParams) -> Result<Option<Relay>, Strin
                     name_of(m)
                 ));
             }
-            hits.push((i, label, out));
+            hits.push((i, hit));
         }
     }
     if hits.is_empty() {
@@ -151,7 +189,7 @@ pub fn split(root: &mut Mapping, p: &RelayParams) -> Result<Option<Relay>, Strin
     }
     let (mut users, mut outbounds, mut rules) = (vec![], vec![], vec![]);
     let mut counts: Vec<(&str, usize)> = vec![];
-    for (k, (i, label, mut out)) in hits.into_iter().enumerate() {
+    for (k, (i, mut hit)) in hits.into_iter().enumerate() {
         let user = format!("n{k}");
         let name = proxies[i]["name"].clone();
         let mut s = Mapping::new();
@@ -167,13 +205,20 @@ pub fn split(root: &mut Mapping, p: &RelayParams) -> Result<Option<Relay>, Strin
             s.insert(key.into(), val);
         }
         proxies[i] = Value::Mapping(s);
-        out["tag"] = user.clone().into();
-        outbounds.push(out);
+        hit.out["tag"] = user.clone().into();
+        outbounds.push(hit.out);
+        if let Some(mut quic) = hit.udp_first {
+            let (first, group) = (format!("{user}-quic"), format!("{user}-udp"));
+            quic["tag"] = first.clone().into();
+            outbounds.push(quic);
+            outbounds.push(prefer_first(&group, [&first, &user]));
+            rules.push(json!({"auth_user": [user], "network": "udp", "action": "route", "outbound": group}));
+        }
         users.push(json!({"username": user, "password": p.password}));
         rules.push(json!({"auth_user": [user], "action": "route", "outbound": user}));
-        match counts.iter_mut().find(|c| c.0 == label) {
+        match counts.iter_mut().find(|c| c.0 == hit.label) {
             Some(c) => c.1 += 1,
-            None => counts.push((label, 1)),
+            None => counts.push((hit.label, 1)),
         }
     }
     rules.push(json!({"action": "reject"}));
@@ -267,20 +312,58 @@ mod tests {
     #[test]
     fn naive_fields() {
         assert_eq!(
-            conv("{name: 香港 naive, type: naive, server: hk.example.com, port: 443, username: alice, password: secret}").unwrap(),
-            json!({"type":"naive","tag":"n0","server":"hk.example.com","server_port":443,"username":"alice","password":"secret","tls":{"enabled":true,"server_name":"hk.example.com"}})
+            conv("{name: 香港 naive, type: naive, server: hk.example.com, port: 443, username: alice, password: secret, quic: false}").unwrap(),
+            json!({"type":"naive","tag":"n0","server":"hk.example.com","server_port":443,"username":"alice","password":"secret","tls":{"enabled":true,"server_name":"hk.example.com"},"udp_over_tcp":{"enabled":true}})
         );
         let o = conv("{name: x, type: naive, server: hk.example.com, port: 443, username: u, password: p, sni: s.example.com, quic: true, congestion-controller: bbr, udp-over-tcp: true}").unwrap();
         assert_eq!(o["tls"]["server_name"], "s.example.com");
         assert_eq!(o["quic"], true);
         assert_eq!(o["quic_congestion_control"], "bbr");
         assert_eq!(o["udp_over_tcp"], json!({"enabled": true}));
-        let plain = conv("{name: x, type: naive, server: a, port: 1, username: u, password: p, udp-over-tcp: false}").unwrap();
+        let plain = conv("{name: x, type: naive, server: a, port: 1, username: u, password: p, quic: false, udp-over-tcp: false}").unwrap();
         assert!(
             plain.get("udp_over_tcp").is_none(),
-            "不开 UoT 时不写，UDP 才会被拒而不是直连"
+            "写了 false 就不开，UDP 由 sing-box 拒绝"
         );
         assert!(plain.get("quic").is_none());
+    }
+
+    /// 没写 quic：TCP 走 HTTP/2；UDP 先走 QUIC，不通退回 HTTP/2。写了 true/false 就全用那一种（上面的 naive_fields）
+    #[test]
+    fn naive_without_quic_field_sends_only_udp_over_quic() {
+        let relayed = |extra: &str| {
+            let mut r = root(&format!(
+                "proxies:\n  - {{name: x, type: naive, server: a, port: 1, username: u, password: p, congestion-controller: bbr{extra}}}\n"
+            ));
+            let relay = split(&mut r, &rp()).unwrap().unwrap();
+            assert_eq!(relay.summary, "naive ×1", "一个节点只算一个");
+            serde_json::from_str::<J>(&relay.singbox_json).unwrap()
+        };
+        let v = relayed("");
+        let base = json!({"type":"naive","server":"a","server_port":1,"username":"u","password":"p","tls":{"enabled":true,"server_name":"a"},"udp_over_tcp":{"enabled":true}});
+        let (mut quic, mut h2) = (base.clone(), base);
+        h2["tag"] = "n0".into();
+        quic["tag"] = "n0-quic".into();
+        quic["quic"] = true.into();
+        quic["quic_congestion_control"] = "bbr".into();
+        let outs = v["outbounds"].as_array().unwrap();
+        assert_eq!(outs[..2], [h2, quic]);
+        assert_eq!(outs[2]["type"], "urltest");
+        assert_eq!(outs[2]["tag"], "n0-udp");
+        // 第一个是测速结果出来之前用的，必须是 QUIC
+        assert_eq!(outs[2]["outbounds"], json!(["n0-quic", "n0"]));
+        assert_eq!(
+            v["route"]["rules"],
+            json!([
+                {"auth_user":["n0"],"network":"udp","action":"route","outbound":"n0-udp"},
+                {"auth_user":["n0"],"action":"route","outbound":"n0"},
+                {"action":"reject"}
+            ])
+        );
+        // 关了 UDP 就用不上 QUIC，不多起一个出站
+        let off = relayed(", udp-over-tcp: false");
+        assert_eq!(off["outbounds"].as_array().unwrap().len(), 1);
+        assert_eq!(off["route"]["rules"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -354,7 +437,7 @@ mod tests {
     #[test]
     fn singbox_shape() {
         let mut r = root(
-            "proxies:\n  - {name: a, type: naive, server: s1, port: 1, username: u, password: p}\n  - {name: b, type: snell, server: s2, port: 2, psk: p, userkey: k, version: 4}\n",
+            "proxies:\n  - {name: a, type: naive, server: s1, port: 1, username: u, password: p, quic: false}\n  - {name: b, type: snell, server: s2, port: 2, psk: p, userkey: k, version: 4}\n",
         );
         let relay = split(&mut r, &rp()).unwrap().unwrap();
         let v: J = serde_json::from_str(&relay.singbox_json).unwrap();

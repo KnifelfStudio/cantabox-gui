@@ -107,9 +107,9 @@ proxies:
     username: alice
     password: secret
     sni: hk.example.com      # 可选，缺省同 server
-    quic: false              # 可选，用 QUIC（HTTP/3）代替 HTTP/2 连服务器
-    congestion-controller: cubic  # 可选，仅 quic 时有效：bbr、bbr2、cubic、reno
-    udp-over-tcp: false      # 可选，转发应用的 UDP；服务端要是 sing-box
+    quic: false              # 可选：不写 = TCP 走 HTTP/2、UDP 优先走 QUIC；true = 全走 QUIC（HTTP/3）；false = 全走 HTTP/2
+    congestion-controller: cubic  # 可选，只对 QUIC 有效：bbr、bbr2、cubic、reno
+    udp-over-tcp: true       # 可选，缺省 true，转发应用的 UDP；服务端要是 sing-box
 
   - name: 日本 snell
     type: snell              # mihomo 已有的类型，字段沿用它的
@@ -121,7 +121,8 @@ proxies:
 ```
 
 - `quic` 与 `udp-over-tcp` 互不相关：前者决定怎么连服务器，后者决定能不能转发应用的 UDP。sing-box 的 naive 入站两样都支持；CantaBox 的 naive 入站带 TLS，已经在同一端口开了 QUIC，但防火墙要放行该端口的 UDP。
-- `quic` 缺省关闭：它是替换 HTTP/2 而不是优先尝试，UDP 被封锁或限速的网络里会直接连不上。
+- naive 用 UDP over TCP 支持 UDP **[定]**，所以 `udp-over-tcp` 缺省开启（2026-12-24 改，原先缺省关）：naive 协议本身不转发 UDP，面板的订阅又不写这个字段，缺省关等于所有 naive 节点都没有 UDP。**实测**（macOS，不开 TUN，真实 sing-box 服务端）：订阅不写这个字段时 HTTP/2 与 QUIC 两种连法的 UDP 都通，写 `false` 时被拒。服务端不是 sing-box 时 UDP 仍然不通，应用要等到超时而不是立即被拒（按协议推断，没测过）；这种节点写 `udp-over-tcp: false`。
+- `quic` 不写时，应用的 UDP 优先走 QUIC，不通再降级为 HTTP/2 上的 UDP over TCP **[定]**；TCP 固定走 HTTP/2，不受 UDP 被封、限速的影响（2026-12-24 改，原先缺省全走 HTTP/2）。sing-box 的 naive 没有原生的 UDP over QUIC（看过 1.14.10 源码，两端都只有 UoT 封装），所以“走 QUIC”是 UoT 封装跑在 QUIC 连接里：避开了 TCP，但同一个 UDP 会话内仍按顺序、丢包会重传。写 `true` 时全走 QUIC 且不会退回，UDP 被封锁的网络里会直接连不上。
 - 证书一律校验，不提供跳过选项，与 CantaBox 现有做法一致。
 - `cantabox` 大于客户端认识的版本时，提示升级客户端，不猜着解析。这个键在交给 mihomo 之前去掉。
 - 新增类型只能写在 `proxies` 里。`proxy-providers` 由 mihomo 自己下载，客户端看不到里面的节点，v1 不支持在其中使用。新增类型也不支持 `dialer-proxy`，写了就报错，不悄悄忽略。
@@ -133,8 +134,8 @@ proxies:
 |---|---|
 | `server`、`port`、`username`、`password`、`psk`、`userkey` | 同名，`port` → `server_port` |
 | naive `sni` | `tls.server_name`（`tls.enabled` 固定为 true） |
-| naive `quic`、`congestion-controller` | `quic`、`quic_congestion_control` |
-| naive `udp-over-tcp` | `udp_over_tcp` |
+| naive `quic`、`congestion-controller` | `quic`、`quic_congestion_control`；没写 `quic` 时另加一个 QUIC 出站和 `urltest` 组，只给 UDP 用（§6） |
+| naive `udp-over-tcp` | `udp_over_tcp`（没写按 true，写 `false` 才不加） |
 | snell `version` 4 或 5 | `version: 4` |
 | snell `obfs-opts.mode`、`obfs-opts.host` | `obfs_mode`、`obfs_host` |
 
@@ -160,13 +161,14 @@ proxies:
 
 - 每个中转节点在 mihomo 配置里换成同名的 socks5 节点，策略组和规则不用改。
 - sing-box 只开一个本地端口，每个节点一个用户名，用 `auth_user` 规则对应到出站，没命中的一律拒绝。端口与密码每次启动随机生成，本机其他程序用不了。
+- naive 没写 `quic` 时，同一个用户名有两条路由规则：UDP 到 `urltest` 组（成员依次为 QUIC、HTTP/2 出站），其余到 HTTP/2 出站；`udp-over-tcp: false` 时没有 UDP，也就不加。**实测**（2026-12-24，macOS，sing-box 1.14.10，真实服务器，本地转发器丢弃 UDP 模拟封锁）：启动时就被封，6 秒后 UDP 降级成功；中途被封，31～61 秒后降级，期间 UDP 不通、TCP 一直正常；恢复后 28～30 秒换回 QUIC。`urltest` 按延迟选（容差 50 毫秒），不是严格的优先级：QUIC 比 HTTP/2 慢 50 毫秒以上时会用 HTTP/2；降级之后要等 HTTP/2 慢出 50 毫秒才换回来，两者一样快的线路会停在 HTTP/2。代价：10 个节点时 sing-box 内存从 20 MB 到 36 MB；有 UDP 流量的节点每 30 秒测一次速，没有流量 1 分钟后停。
 - 界面上只显示"兼容模式"标记和原因。连接页只列 mihomo 的连接，避免重复；日志页合并两边并标明来源。
 - sing-box 退出时按退避重启；期间中转节点不可用，自动测速组会选别的节点。
 
 **必须验证的三点 [验]**
 
-1. **回环**：mihomo 开着 TUN 时，sing-box 发往服务器的流量不能又被 TUN 抓回来。主要手段是 sing-box 的 `auto_detect_interface`（出站绑定物理网卡）。另在 mihomo 规则最前面加 `PROCESS-NAME,sing-box,DIRECT` 兜底，但全局模式不看规则，不能只靠它。**已验证**（2026-12-22，macOS）：规则模式与全局模式下，只靠 `auto_detect_interface` 就没有回环。
-2. **UDP**：naive 默认不转发 UDP。**实测**（2026-12-22，macOS）：mihomo 规则模式下，`udp: false` 的节点会被 UDP 流量跳过、落到 DIRECT，真实 IP 泄漏，所以不能用 `udp: false`。改为中转节点一律写 `udp: true`，让 UDP 一律交给 sing-box：没开 `udp-over-tcp` 的 naive 出站会拒绝它（失败而非直连），开了的可以转发（已验证能通且不直连）。新设计在规则与全局两种模式下均已验证：UDP 失败而不直连，开了 `udp-over-tcp` 的能通。
+1. **回环**：mihomo 开着 TUN 时，sing-box 发往服务器的流量不能又被 TUN 抓回来。主要手段是 sing-box 的 `auto_detect_interface`（出站绑定物理网卡）。另在 mihomo 规则最前面加 `PROCESS-NAME,sing-box,DIRECT` 兜底，但全局模式不看规则，不能只靠它。**已验证**（2026-12-22，macOS）：规则模式与全局模式下，只靠 `auto_detect_interface` 就没有回环（测的是 HTTP/2）。QUIC 走 UDP 套接字，另外看过（2026-12-24，macOS，TUN 开着）：同样绑在物理网卡上，去掉 `auto_detect_interface` 才会进 TUN；没有在 TUN 下跑完整的应用流程。
+2. **UDP**：naive 协议本身不转发 UDP，靠 `udp-over-tcp`（缺省开，§5）。**实测**（2026-12-22，macOS）：mihomo 规则模式下，`udp: false` 的节点会被 UDP 流量跳过、落到 DIRECT，真实 IP 泄漏，所以不能用 `udp: false`。改为中转节点一律写 `udp: true`，让 UDP 一律交给 sing-box：关掉 `udp-over-tcp` 的 naive 出站会拒绝它（失败而非直连），开了的可以转发（已验证能通且不直连）。新设计在规则与全局两种模式下均已验证：UDP 失败而不直连，开了 `udp-over-tcp` 的能通。
 3. **域名解析**：开 TUN 且用 fake-ip 时（CantaBox 的 Clash 订阅就是），sing-box 如果用系统 DNS 解析服务器域名，会拿到 mihomo 的假地址，再绑到物理网卡就连不上。所以中转配置要显式指定 DNS 服务器（取配置里 `proxy-server-nameserver`、`default-nameserver` 中第一个 IP 形式的，都没有就用 `223.5.5.5`），并设为 `route.default_domain_resolver`，查询同样走物理网卡。**实测**（2026-12-22，macOS）：naive 出站在没有显式 DNS 时也连得上（它内置的网络栈自己解析），所以这条对 naive 没有复现；对由 sing-box 解析域名的出站（如 snell）未测，保留显式 DNS。
 
 **内核看护**：定时器发现时间跳变（说明系统刚唤醒）或进程退出时，检查控制接口是否响应，不响应就重启内核。

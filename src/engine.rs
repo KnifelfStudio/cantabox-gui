@@ -300,11 +300,14 @@ fn sync_mode(good: &Path, mode: &str) -> Option<()> {
     Some(())
 }
 
-/// 回退后还原“兼容模式”文案：sing-box 出站类型就是 relay 汇总里用的名字
+/// 回退后还原“兼容模式”文案：sing-box 出站类型就是 relay 汇总里用的名字。
+/// 按入站用户数，不按出站数：一个用户是一个节点，而一个节点可能还有 UDP 用的出站和 urltest 组
 fn relay_summary(path: &Path) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let outs = v["outbounds"].as_array()?;
     let mut counts: Vec<(String, usize)> = vec![];
-    for o in v["outbounds"].as_array()? {
+    for u in v["inbounds"][0]["users"].as_array()? {
+        let o = outs.iter().find(|o| o["tag"] == u["username"])?;
         let t = o["type"].as_str()?.to_string();
         match counts.iter_mut().find(|c| c.0 == t) {
             Some(c) => c.1 += 1,
