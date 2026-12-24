@@ -438,11 +438,31 @@ pub(crate) fn clean_tun(t: &Mapping) -> Mapping {
     out
 }
 
+/// 会联网下载的 provider 不许自己定存哪：内核把下载内容写到 `path`，指向我们的 `candidate.yaml`、`good.yaml`
+/// 就能换掉已清洗、已自检的配置（实测能让订阅开出 0.0.0.0 监听）。去掉后内核按网址哈希自己存。
+/// 只有 `type: file`（只读不写）才留；键名不区分大小写，每个写法都看，不能让一个掩护另一个
+pub(crate) fn drop_provider_paths(m: &mut Mapping) {
+    let is = |k: &Value, want: &str| k.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+    for k in ["proxy-providers", "rule-providers"] {
+        let Some(all) = m.get_mut(k).and_then(Value::as_mapping_mut) else {
+            continue;
+        };
+        for p in all.values_mut().filter_map(Value::as_mapping_mut) {
+            if p.iter()
+                .any(|(k, v)| is(k, "type") && v.as_str() != Some("file"))
+            {
+                p.retain(|k, _| !is(k, "path"));
+            }
+        }
+    }
+}
+
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
 fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) {
     for k in STRIPPED {
         m.remove(*k);
     }
+    drop_provider_paths(m);
     let mut set = |k: &str, val: Value| {
         m.insert(k.into(), val);
     };
@@ -496,6 +516,34 @@ mod tests {
         RunParams {
             controller_port: 12345,
             secret: "sek".into(),
+        }
+    }
+
+    #[test]
+    fn only_file_providers_keep_their_path() {
+        for (p, kept) in [
+            ("{type: http, url: u, path: ./good.yaml}", false),
+            ("{type: http, url: u, Path: ./a, PATH: ./b}", false),
+            ("{Type: http, url: u, path: ./a}", false),
+            ("{type: http, Type: file, path: ./a}", false),
+            ("{type: file, path: ./a}", true),
+        ] {
+            for k in ["proxy-providers", "rule-providers"] {
+                let sub = format!("proxies: []\n{k}:\n  p: {p}\n");
+                let out = build(&sub, &Settings::default(), &params()).unwrap();
+                let v: Value = serde_yaml_ng::from_str(&out).unwrap();
+                let has = v[k]["p"].as_mapping().unwrap().keys().any(|k| {
+                    let k = k.as_str().unwrap();
+                    k.eq_ignore_ascii_case("path")
+                });
+                assert_eq!(has, kept, "{k} {p}");
+                assert!(v[k]["p"].as_mapping().unwrap().len() >= 2, "别的键要留着");
+            }
+        }
+        // 形状不对的留给内核自检报错，这里不能崩
+        for odd in ["null", "5", "[1]", "{a: 1, b: null, c: [x]}"] {
+            let sub = format!("proxies: []\nproxy-providers: {odd}\n");
+            build(&sub, &Settings::default(), &params()).unwrap();
         }
     }
 

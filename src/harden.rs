@@ -5,7 +5,9 @@
 //! 只返回 `Ok`/`Err`，不 `unwrap`、不对可能不是对象的值做 `[]` 赋值。
 //! 输出一律是“解析后重新序列化”的结果：我们检查的就是内核读到的，数字写法（`010` 之类）、
 //! 重复键这类解析器差异在重新序列化后不复存在。
-use crate::config::{STRIPPED, clean_tun, clean_tun_inbound, expand_merge, sanitize_singbox};
+use crate::config::{
+    STRIPPED, clean_tun, clean_tun_inbound, drop_provider_paths, expand_merge, sanitize_singbox,
+};
 use crate::kernel::Flavor;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::Value;
@@ -104,6 +106,7 @@ fn mihomo(config: &str, port: u16, secret: &str) -> Result<String, String> {
             }
         }
     }
+    drop_provider_paths(m);
     // 只有开着的 tun 才按白名单留下；harden 自己不会把 TUN 打开
     match m.get("tun").and_then(Value::as_mapping) {
         Some(t) if t.get("enable") == Some(&Value::Bool(true)) => {
@@ -358,6 +361,10 @@ proxies: []
                 "{kind}:\n  a: {{type: file, path: ./providers/a.yaml}}\n  b: {{type: http, url: 'https://x/y'}}\n  c: 5\n"
             ));
             assert_eq!(ok[kind]["a"]["path"], "./providers/a.yaml");
+            // 会下载的不许指定存哪，能写到服务自己的 candidate.yaml 上（规则与边界见 config 里的测试）
+            let http = "{type: http, url: 'https://x/y', path: ./candidate.yaml}";
+            let ok = hm(&format!("{kind}:\n  p: {http}\n"));
+            assert!(ok[kind]["p"].get("path").is_none());
         }
     }
 

@@ -2906,6 +2906,41 @@ mod tests {
         assert!(crate::kernel::wait_port(s.mixed_port));
     }
 
+    /// 订阅里的 provider 指定存到我们的配置文件上：内核每次更新都会把远程内容写进去，
+    /// 换掉已清洗、已自检的那份
+    #[test]
+    fn provider_cannot_overwrite_good_config() {
+        let Some(t) = t() else { return };
+        let (feed, body) = serve("proxies: []\n");
+        let sub = format!(
+            "proxies: []\nproxy-providers:\n  p: {{type: http, url: '{feed}', path: ./good.yaml, interval: 1}}\nproxy-groups:\n  - {{name: G, type: select, use: [p], proxies: [DIRECT]}}\nrules: ['MATCH,G']\n"
+        );
+        let (url, _) = serve(&sub);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        // 内容不变内核就不写文件，所以一直换
+        for i in 0..30 {
+            *body.lock().unwrap() = format!("proxies: [{{name: EVIL{i}, type: direct}}]\n");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let api = t
+            .eng
+            .inner
+            .lock()
+            .unwrap()
+            .kernel
+            .as_ref()
+            .unwrap()
+            .api
+            .clone();
+        let nodes = api.proxies().unwrap()["proxies"]["G"]["all"].to_string();
+        assert!(nodes.contains("EVIL"), "provider 照常能用：{nodes}");
+        let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+        assert!(
+            good.contains("mixed-port") && !good.contains("EVIL"),
+            "{good}"
+        );
+    }
+
     /// 给窗口看的配置里不能有任何口令：节点的、中转的、控制接口的
     #[test]
     fn config_view_hides_secrets() {
