@@ -155,14 +155,22 @@ export component MainWindow inherits Window {
         VerticalLayout {
             padding: 20px;
             spacing: 12px;
-            if root.page == 0: HomePage {
+            if root.page == 0: Rectangle {
                 vertical-stretch: 1;
-                open-proxies => {
-                    // 落在首页显示的那个组上：全局模式要换的是 GLOBAL
-                    if (Bridge.current-group != "") { Bridge.pick-group(Bridge.current-group); }
-                    root.page = 1;
+                HomePage {
+                    // 首页按窗口高度决定放不放出口 IP。定死位置，窗口的尺寸就不从首页内容算，免得互相依赖
+                    x: 0;
+                    y: 0;
+                    width: 100%;
+                    height: 100%;
+                    short: root.height < 580px;
+                    open-proxies => {
+                        // 落在首页显示的那个组上：全局模式要换的是 GLOBAL
+                        if (Bridge.current-group != "") { Bridge.pick-group(Bridge.current-group); }
+                        root.page = 1;
+                    }
+                    open-subs => { root.page = 2; }
                 }
-                open-subs => { root.page = 2; }
             }
             if root.page == 1 && !root.show-sets: ProxiesPage {
                 vertical-stretch: 1;
