@@ -956,11 +956,30 @@ mod tests {
         check(Flavor::Mihomo, &b, &e.home, &cfg).unwrap();
     }
 
+    /// 断言失败也停掉内核：留下的会一直占着端口，Windows 的 CI 上还会拖住输出管道、让整步卡死
+    struct Stopped(Kernel);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+    impl std::ops::Deref for Stopped {
+        type Target = Kernel;
+        fn deref(&self) -> &Kernel {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for Stopped {
+        fn deref_mut(&mut self) -> &mut Kernel {
+            &mut self.0
+        }
+    }
+
     #[test]
     fn spawn_reload_stop() {
         let Some(b) = bin() else { return };
         let e = env();
-        let mut k = Kernel::spawn(
+        let k = Kernel::spawn(
             Flavor::Mihomo,
             &b,
             &e.home,
@@ -968,8 +987,8 @@ mod tests {
             &e.params,
             &e.home.join("k.log"),
             |_| {},
-        )
-        .unwrap();
+        );
+        let mut k = Stopped(k.unwrap());
         assert!(k.api.alive());
         assert!(!k.exited());
         let cfg2 = e.home.join("c2.yaml");
@@ -1046,7 +1065,7 @@ mod tests {
         );
         std::fs::write(&cfg, good).unwrap();
         check(Flavor::SingBox, &b, home, &cfg).unwrap();
-        let mut k = Kernel::spawn(
+        let k = Kernel::spawn(
             Flavor::SingBox,
             &b,
             home,
@@ -1054,8 +1073,8 @@ mod tests {
             &params,
             &home.join("sb.log"),
             |_| {},
-        )
-        .unwrap();
+        );
+        let mut k = Stopped(k.unwrap());
         assert!(k.api.alive());
         k.stop();
         assert!(!k.api.alive());
@@ -1290,7 +1309,7 @@ mod tests {
     }
 
     /// 起一个真内核：组 `G` 里是直连和一个连不上的 socks5，规则兜底走 `G`
-    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Kernel, u16) {
+    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Stopped, u16) {
         let d = tempfile::tempdir().unwrap();
         let params = RunParams {
             controller_port: free_port(),
@@ -1330,7 +1349,7 @@ mod tests {
         let cfg = d.path().join("c.conf");
         std::fs::write(&cfg, text).unwrap();
         let log = d.path().join("k.log");
-        let k = Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap();
+        let k = Stopped(Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap());
         assert!(
             wait_port(settings.mixed_port),
             "{flavor:?} 混合端口没开：{}",
