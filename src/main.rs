@@ -8,6 +8,7 @@ slint::include_modules!();
 mod i18n;
 mod backup;
 mod config;
+mod deeplink;
 mod engine;
 mod guard;
 mod harden;

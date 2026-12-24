@@ -205,15 +205,15 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
+    let hex = |b: Option<&u8>| char::from(*b?).to_digit(16);
     let b = s.as_bytes();
     let (mut out, mut i) = (Vec::new(), 0);
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let (Some(hi), Some(lo)) = (hex(b.get(i + 1)), hex(b.get(i + 2)))
         {
-            out.push(v);
+            out.push((hi * 16 + lo) as u8);
             i += 3;
         } else {
             out.push(b[i]);
@@ -414,6 +414,24 @@ mod tests {
         );
         assert_eq!(parse_title(None, Some("plain")).as_deref(), Some("plain"));
         assert_eq!(parse_title(None, None), None);
+    }
+
+    /// 要解的东西来自网页和面板，写坏了也不能崩
+    #[test]
+    fn percent_decode_cases() {
+        for (s, want) in [
+            ("a%20b", "a b"),
+            ("%E4%B8%AD", "中"),
+            ("%41", "A"),
+            ("x%4", "x%4"),
+            ("x%", "x%"),
+            ("%zz%2", "%zz%2"),
+            ("%中文", "%中文"),
+            ("%+1", "%+1"),
+            ("%ff", "\u{fffd}"),
+        ] {
+            assert_eq!(percent_decode(s), want, "{s}");
+        }
     }
 
     #[test]
