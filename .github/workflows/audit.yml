@@ -1,0 +1,28 @@
+name: audit
+
+# 依赖漏洞扫描。和 ci.yml 分开：新公布的漏洞和这次推送无关，不该让所有推送变红；
+# 而且没有推送的日子也要查，所以另外每周跑一次。“无人维护”只是提示，不算失败
+on:
+  push:
+    branches: ['**']
+    paths: ['Cargo.lock', '.github/workflows/audit.yml']
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.100.1'
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo install --locked cargo-audit --version 0.23.0
+      - run: cargo audit
