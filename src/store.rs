@@ -55,6 +55,66 @@ pub struct Settings {
     pub node_sort: String,
     /// 每隔几分钟给当前节点测一次速，0 = 关，取值见 `AUTO_TESTS`
     pub auto_test_min: u32,
+    /// 局域网里的设备也能连三个入口端口（7b 设计 §2.2），没有密码
+    pub allow_lan: bool,
+    /// 单独的 HTTP、SOCKS 端口，0 = 关（7b 设计 §2.3）
+    pub http_port: u16,
+    pub socks_port: u16,
+    /// 系统代理被别的程序改掉就重设（7b 设计 §2.1）
+    pub proxy_guard: bool,
+    /// 不走系统代理的地址，接在缺省名单后面
+    pub proxy_bypass: Vec<String>,
+}
+
+impl Settings {
+    /// 三个入口端口：混合、HTTP、SOCKS
+    pub fn ports(&self) -> [u16; 3] {
+        [self.mixed_port, self.http_port, self.socks_port]
+    }
+}
+
+/// 三个入口端口（按 `Settings::ports` 的顺序）的规则，改端口和恢复备份都走它。混合端口不能关：系统代理指着它
+pub fn check_ports(ports: [u16; 3]) -> Result<(), String> {
+    if ports[0] == 0 || ports.iter().any(|p| (1..1024).contains(p)) {
+        return Err(tr!(
+            "端口要在 1024–65535 之间",
+            "The port must be between 1024 and 65535"
+        )
+        .into());
+    }
+    let same = |a: usize, b: usize| ports[a] != 0 && ports[a] == ports[b];
+    if same(0, 1) || same(0, 2) || same(1, 2) {
+        return Err(tr!(
+            "混合、HTTP、SOCKS 三个端口不能相同",
+            "The mixed, HTTP and SOCKS ports must all differ"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub const MAX_BYPASS: usize = 100;
+
+/// 绕过名单会拼进三个平台各自的格式里，备份里的又是外来内容：只认域名、地址、网段用得着的字符。
+/// 至少要有一个字母或数字：单写 `*` 等于全都不走代理
+pub fn check_bypass(list: &[String]) -> Result<(), String> {
+    if list.len() > MAX_BYPASS {
+        return Err(trf!(
+            "绕过名单最多 {MAX_BYPASS} 条",
+            "At most {MAX_BYPASS} bypass entries"
+        ));
+    }
+    let ok = |c: char| c.is_alphanumeric() || "*.-_:/[]".contains(c);
+    let bad = list
+        .iter()
+        .find(|t| t.len() > 253 || !t.chars().all(ok) || !t.chars().any(char::is_alphanumeric));
+    match bad {
+        Some(t) => Err(trf!(
+            "绕过名单里的“{t}”不是域名、IP 地址或网段",
+            "“{t}” in the bypass list is not a domain, an IP address or a subnet"
+        )),
+        None => Ok(()),
+    }
 }
 
 pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
@@ -78,6 +138,11 @@ impl Default for Settings {
             close_on_switch: true,
             node_sort: "default".into(),
             auto_test_min: 0,
+            allow_lan: false,
+            http_port: 0,
+            socks_port: 0,
+            proxy_guard: false,
+            proxy_bypass: Vec::new(),
         }
     }
 }
@@ -443,6 +508,8 @@ mod tests {
         assert_eq!((old.mixed_port, old.tun), (7001, false));
         assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
         assert!(old.close_on_switch, "缺省是开的，不能跟着 bool 的缺省值");
+        assert!(!old.allow_lan && !old.proxy_guard && old.proxy_bypass.is_empty());
+        assert_eq!(old.ports(), [7001, 0, 0]);
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);
     }
@@ -502,6 +569,64 @@ mod tests {
         ] {
             assert!(check_sites(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn port_rules() {
+        for (ports, ok) in [
+            ([7890, 0, 0], true),
+            ([1024, 1025, 65535], true),
+            // 混合端口不能关：系统代理指着它
+            ([0, 7891, 7892], false),
+            ([1023, 0, 0], false),
+            ([7890, 80, 0], false),
+            ([7890, 0, 1023], false),
+            ([7890, 7890, 0], false),
+            ([7890, 0, 7890], false),
+            ([7890, 7891, 7891], false),
+        ] {
+            assert_eq!(check_ports(ports).is_ok(), ok, "{ports:?}");
+        }
+    }
+
+    /// 名单会拼进三个平台各自的格式里（分号、逗号、带引号的列表）
+    #[test]
+    fn bypass_rules() {
+        let long = "a".repeat(253);
+        for ok in [
+            "example.com",
+            "*.corp.example",
+            ".corp.example",
+            "10.8.0.0/16",
+            "[fd00::1]",
+            "host_1:8080",
+            "例子.中国",
+            long.as_str(),
+        ] {
+            assert!(check_bypass(&[ok.into()]).is_ok(), "{ok}");
+        }
+        let too_long = "a".repeat(254);
+        for bad in [
+            "",
+            "a;b",
+            "a,b",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "a b",
+            "a\nb",
+            "a\u{7}b",
+            // Windows 上的意思是“访问本机也走代理”，会顶掉缺省的名单
+            "<-loopback>",
+            // 等于全都不走代理，开了也白开
+            "*",
+            "*.*",
+            &too_long,
+        ] {
+            assert!(check_bypass(&[bad.into()]).is_err(), "{bad:?}");
+        }
+        assert!(check_bypass(&vec!["a".into(); MAX_BYPASS]).is_ok());
+        assert!(check_bypass(&vec!["a".into(); MAX_BYPASS + 1]).is_err());
     }
 
     #[test]

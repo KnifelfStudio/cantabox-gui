@@ -1,7 +1,8 @@
 //! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
 use crate::hotkey;
 use crate::store::{
-    AUTO_TESTS, NODE_SORTS, Settings, Store, SubMeta, check_sites, valid_test_url, write_private,
+    AUTO_TESTS, NODE_SORTS, Settings, Store, SubMeta, check_bypass, check_ports, check_sites,
+    valid_test_url, write_private,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -101,7 +102,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         hotkey::ACTIONS.contains(&action.as_str())
             && hotkey::parse(keys).is_ok_and(|k| combos.insert(k.id()))
     });
-    if s.mixed_port < 1024
+    if check_ports(s.ports()).is_err()
         || !["rule", "global", "direct"].contains(&s.mode.as_str())
         || !["dark", "light"].contains(&s.theme.as_str())
         || !["zh", "en"].contains(&s.lang.as_str())
@@ -110,6 +111,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         || !valid_test_url(&s.test_url)
         || !hotkeys_ok
         || check_sites(&s.test_sites).is_err()
+        || check_bypass(&s.proxy_bypass).is_err()
     {
         return Err(bad(tr!("设置", "settings")));
     }
@@ -119,7 +121,8 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
     Ok(b)
 }
 
-/// 整个覆盖数据目录里的订阅、设置、脚本。系统代理与 TUN 改的是整台机器，保持本机现状
+/// 整个覆盖数据目录里的订阅、设置、脚本。系统代理与 TUN 改的是整台机器，局域网访问没有密码：
+/// 保持本机现状，别人给的备份不能替用户打开
 pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
     for s in &b.subs {
         store.save_sub(&s.meta, Some(&s.body)).map_err(write_err)?;
@@ -143,6 +146,7 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
         .save_settings(&Settings {
             tun: local.tun,
             system_proxy: local.system_proxy,
+            allow_lan: local.allow_lan,
             ..b.settings.clone()
         })
         .map_err(write_err)
@@ -178,6 +182,9 @@ mod tests {
             system_proxy: true,
             script: true,
             hotkeys: [("window".into(), "control+alt+KeyP".into())].into(),
+            allow_lan: true,
+            http_port: 7002,
+            proxy_bypass: vec!["*.corp.example".into()],
             ..Default::default()
         })
         .unwrap();
@@ -208,8 +215,10 @@ mod tests {
         );
         assert_eq!(s.active.as_deref(), Some("a1"));
         assert_eq!(s.hotkeys["window"], "control+alt+KeyP");
-        // 这两个改的是整台机器，保持本机现状
-        assert!(!s.tun && !s.system_proxy);
+        assert_eq!(s.ports(), [7001, 7002, 0]);
+        assert_eq!(s.proxy_bypass, ["*.corp.example"]);
+        // 改的是整台机器的保持本机现状；别人给的备份也不能替用户打开局域网访问
+        assert!(!s.tun && !s.system_proxy && !s.allow_lan);
 
         // 备份里没有脚本：本机的删掉
         std::fs::remove_file(from.script_path()).unwrap();
@@ -238,6 +247,9 @@ mod tests {
             ("重复 id", with("/subs/0/meta/id", json!("b2"))),
             ("类型", with("/subs/0/meta/kind", json!("clash"))),
             ("端口", with("/settings/mixed_port", json!(80))),
+            ("HTTP 端口", with("/settings/http_port", json!(80))),
+            ("端口相同", with("/settings/socks_port", json!(7002))),
+            ("绕过名单", with("/settings/proxy_bypass", json!(["a;b"]))),
             ("模式", with("/settings/mode", json!("x"))),
             ("主题", with("/settings/theme", json!("blue"))),
             ("语言", with("/settings/lang", json!("fr"))),
