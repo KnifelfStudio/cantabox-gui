@@ -99,6 +99,8 @@ pub enum Req {
     UpdateKernel(String),
     /// 更新地理数据。装了 TUN 服务的会弹系统授权框
     UpdateGeo,
+    /// 下载并换上新版。成了托盘就退出，由收尾进程打开新版
+    Upgrade,
     /// 备份导出到这个路径
     Backup(PathBuf),
     /// 用这个备份整个覆盖本机数据
@@ -149,6 +151,8 @@ pub enum After {
     ShowWindow,
     /// 热键改了（设热键、恢复备份）：重新注册，菜单也刷新
     Hotkeys,
+    /// 升级备好了：退出，让新版起来
+    Quit,
 }
 
 fn after(req: &Req) -> After {
@@ -162,6 +166,7 @@ fn after(req: &Req) -> After {
         | Req::Backups
         | Req::RemoteBackups => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
+        Req::Upgrade => After::Quit,
         Req::SetHotkey { .. } | Req::Restore(_) | Req::RestoreBackup(_) | Req::RestoreRemote(_) => {
             After::Hotkeys
         }
@@ -263,6 +268,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
         Req::SetAutoCheck(on) => unit(e.set_auto_check(on)),
         Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
+        Req::Upgrade => unit(e.upgrade()),
         Req::UpdateGeo => e.update_geo().map_or_else(Resp::Err, Resp::Changed),
         Req::Backup(path) => unit(e.backup(&path)),
         Req::Restore(path) => restored(e, e.restore(&path)),
@@ -299,10 +305,21 @@ fn serve_conn(
     }
     let then = after(&env.req);
     let resp = handle(engine, env.req);
-    on_after(then);
+    let then = match (then, &resp) {
+        (After::Quit, Resp::Err(_)) => After::Changed,
+        (then, _) => then,
+    };
+    // 退出要放在应答之后，不然窗口还没读到就断了；写不出去也得退，收尾进程在等
+    if then != After::Quit {
+        on_after(then);
+    }
     let mut out = serde_json::to_vec(&resp)?;
     out.push(b'\n');
-    (&conn).write_all(&out)
+    let sent = (&conn).write_all(&out);
+    if then == After::Quit {
+        on_after(then);
+    }
+    sent
 }
 
 /// 每个连接开一个线程处理，托盘与 TUN 服务共用。接受持续失败（如描述符耗尽）时歇一下，别空转占满 CPU；
@@ -432,6 +449,7 @@ mod tests {
         assert_eq!(after(&Req::CheckUpdates), After::Nothing);
         assert_eq!(after(&Req::UpdateKernel("mihomo".into())), After::Changed);
         assert_eq!(after(&Req::Backup("x".into())), After::Nothing);
+        assert_eq!(after(&Req::Upgrade), After::Quit);
         // 恢复会换掉热键
         assert_eq!(after(&Req::Restore("x".into())), After::Hotkeys);
     }
@@ -453,6 +471,8 @@ mod tests {
             (Req::RestoreRemote("../x".into()), After::Hotkeys),
             (Req::RemoteBackups, After::Nothing),
             (Req::UploadBackup, After::Changed),
+            // 没升级成就不能退出
+            (Req::Upgrade, After::Changed),
             (Req::ShowWindow, After::ShowWindow),
             (Req::OpenLink(Secret("clash://x".into())), After::ShowWindow),
             (

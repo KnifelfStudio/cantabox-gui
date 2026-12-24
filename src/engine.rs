@@ -22,6 +22,7 @@ use crate::subscription;
 use crate::sysproxy;
 use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
 use crate::update::{self, AppCheck, Source};
+use crate::upgrade;
 use crate::webdav::{self, Dav};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -244,6 +245,11 @@ pub struct Status {
     /// 定时备份没传成的原因，传成了才清掉
     pub webdav_error: Option<String>,
     pub auto_check: bool,
+    /// 应用能不能自己升级；不能就只给下载页
+    pub can_upgrade: bool,
+    pub upgrading: bool,
+    /// 上次升级没成的原因
+    pub upgrade_error: Option<String>,
     /// 自动检查查到的、比现在用的新的版本（名字, 版本）
     pub updates: Vec<(String, String)>,
     /// 地理数据是什么时候的，Unix 秒
@@ -394,6 +400,9 @@ struct ChoreState {
     webdav_error: Option<String>,
     retry_upload_at: Option<Instant>,
     retry_check_at: Option<Instant>,
+    /// 正在升级应用。备好之后也不改回来：托盘马上就退出
+    upgrading: bool,
+    upgrade_error: Option<String>,
 }
 
 /// 查更新的结果里应用自己叫什么
@@ -410,6 +419,8 @@ pub struct Engine {
     releases: OnceLock<Releases>,
     /// 本机现在的局域网地址。没设就是没有：测试漏了设，也不会真的对外监听
     lan: OnceLock<LanAddrs>,
+    /// 应用是怎么装的，None = 不能自己升级。没设也是不能：测试漏了设，也不会真的去换
+    kind: OnceLock<Option<upgrade::Kind>>,
     /// 测试里假的 WebDAV 在哪；正式代码只收 https，造不出明文的
     #[cfg(test)]
     dav_base: OnceLock<ureq::http::Uri>,
@@ -583,6 +594,7 @@ impl Engine {
         let (proxy, svc) = host(&store, dev, ProxyCtl::system());
         let e = Self::with(store, bin, singbox, proxy, svc);
         let _ = e.lan.set(Box::new(crate::platform::lan_addrs));
+        let _ = e.kind.set(upgrade::Kind::current());
         e
     }
 
@@ -621,6 +633,7 @@ impl Engine {
         };
         Arc::new(Engine {
             releases: OnceLock::new(),
+            kind: OnceLock::new(),
             lan: OnceLock::new(),
             #[cfg(test)]
             dav_base: OnceLock::new(),
@@ -715,6 +728,53 @@ impl Engine {
     pub fn check_app_update(&self) -> Result<AppCheck, String> {
         let r = self.releases.get_or_init(Releases::github);
         update::latest_app(&r.source, env!("CARGO_PKG_VERSION"), self.proxy_port())
+    }
+
+    /// 下载新版、换上、起收尾进程（7e 设计 §5.5）。返回 Ok 之后托盘要马上退出。
+    /// 全程不拿引擎锁：下载可能要几分钟，授权框可能一直开着
+    pub fn upgrade(&self) -> Result<(), String> {
+        let busy = || {
+            tr!(
+                "正在更新内核或应用",
+                "A core or app update is already running"
+            )
+        };
+        let _u = self.updating.try_lock().map_err(|_| busy())?;
+        if std::mem::replace(&mut self.chores().upgrading, true) {
+            return Err(busy().into());
+        }
+        let r = self.fetch_and_swap();
+        if r.is_err() {
+            upgrade::discard(self.store.dir());
+        }
+        let mut c = self.chores();
+        c.upgrading = r.is_ok();
+        c.upgrade_error = r.as_ref().err().cloned();
+        r
+    }
+
+    fn fetch_and_swap(&self) -> Result<(), String> {
+        let Some(Some(kind)) = self.kind.get() else {
+            return Err(tr!(
+                "这样装的不能自己升级，请从下载页安装",
+                "This installation cannot update itself; please install from the download page"
+            )
+            .into());
+        };
+        let src = &self.releases.get_or_init(Releases::github).source;
+        let asset = |v: &str| kind.asset(std::env::consts::ARCH, v);
+        let proxy = self.proxy_port();
+        let rel = update::app_release(src, env!("CARGO_PKG_VERSION"), asset, proxy)?;
+        let file = upgrade::fetch(kind, &rel, self.store.dir(), proxy)?;
+        // 与开关 TUN、更新服务不能交叠：都可能弹授权框
+        let _t = self.toggle_guard()?;
+        upgrade::install(kind, &file, &rel, self.store.dir())
+            .and_then(|job| upgrade::hand_over(&job))
+    }
+
+    /// 上次升级没成、退回来了：显示在设置页
+    pub fn note_failed_upgrade(&self, why: String) {
+        self.chores().upgrade_error = Some(why);
     }
 
     pub fn set_auto_check(&self, on: bool) -> Result<(), String> {
@@ -2826,9 +2886,14 @@ impl Engine {
         let mut g = self.g();
         let running = Self::running(&mut g);
         // 只取一次：写在下面的结构体里，两把同样的锁会自己等自己
-        let (backup_error, webdav_error) = {
+        let (backup_error, webdav_error, upgrading, upgrade_error) = {
             let c = self.chores();
-            (c.backup_error.clone(), c.webdav_error.clone())
+            (
+                c.backup_error.clone(),
+                c.webdav_error.clone(),
+                c.upgrading,
+                c.upgrade_error.clone(),
+            )
         };
         let s = self.store.load_settings();
         Status {
@@ -2886,6 +2951,9 @@ impl Engine {
             }),
             webdav_error,
             auto_check: s.auto_check,
+            can_upgrade: self.kind.get().is_some_and(Option::is_some),
+            upgrading,
+            upgrade_error,
             updates,
             geo_at: geo::updated_at(&self.store.mihomo_dir()),
             node_sort: s.node_sort,
@@ -6822,6 +6890,7 @@ mod tests {
     }
 
     /// 服务里有自己的一份，要重装服务才换得到。取消授权时两边都得是旧的，不然开不开 TUN 分流不一样
+    #[cfg(unix)]
     #[test]
     fn geo_update_covers_the_tun_service() {
         use crate::geo::testing::{files, publish};
@@ -6868,6 +6937,131 @@ mod tests {
         assert!(!ts.eng.update_geo().unwrap());
         assert_eq!(asked.load(Ordering::SeqCst), 1, "没有新的就不要密码");
         ts.eng.shutdown();
+    }
+
+    // ---- 应用内升级（7e 设计 §5.5）----
+
+    /// 装着的“AppImage”是个脚本：既当旧版应用，又当它自己的收尾进程
+    #[cfg(unix)]
+    struct Up {
+        d: tempfile::TempDir,
+        eng: Arc<Engine>,
+        server: Server,
+        target: PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn up(helper: &str, digest_of: &[u8], kind: bool) -> Up {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, eng) = bare(no_service());
+        let target = d.path().join("My App.AppImage");
+        std::fs::write(&target, format!("#!/bin/sh\n{helper}\n")).unwrap();
+        std::fs::set_permissions(&target, PermissionsExt::from_mode(0o755)).unwrap();
+        let kind = kind.then(|| upgrade::Kind::AppImage(target.clone()));
+        let name = upgrade::Kind::AppImage(target.clone())
+            .asset(std::env::consts::ARCH, "99.0.0")
+            .unwrap();
+        eng.kind.set(kind).unwrap();
+        let digest = format!("sha256:{}", update::sha256(digest_of));
+        let json = serde_json::json!({"tag_name": "v99.0.0",
+            "assets": [{"name": name, "digest": digest}]});
+        let server = webdav::testing::serve(move |r| {
+            let body = if r.path.ends_with("/releases/latest") {
+                json.to_string().into_bytes()
+            } else if r.path.ends_with(&name) {
+                b"new".to_vec()
+            } else {
+                return 404.into();
+            };
+            webdav::testing::Answer(200, vec![], body)
+        });
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let source = Source {
+            api: base.clone(),
+            web: base,
+        };
+        let pinned = [true; 2];
+        assert!(eng.releases.set(Releases { source, pinned }).is_ok());
+        Up {
+            d,
+            eng,
+            server,
+            target,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_hands_over_to_the_old_app() {
+        // `$0` 是 `<目录>/.CantaBox-upgrade/old`
+        let helper = r#"[ "$1" = finish-upgrade ] || exit 1
+cd "$(dirname "$0")/.."
+cat > job.json
+echo "$$ $(ps -o pgid= -p $$)" > group
+echo ready
+sleep 1"#;
+        let u = up(helper, b"new", true);
+        assert!(u.eng.status().can_upgrade);
+        u.eng.upgrade().unwrap();
+        assert_eq!(std::fs::read_to_string(&u.target).unwrap(), "new");
+        let job = std::fs::read_to_string(u.d.path().join("job.json")).unwrap();
+        assert!(job.contains(r#""version":"99.0.0""#), "{job}");
+        // 自己一个进程组，托盘那组被整个收掉时它还在
+        let group = std::fs::read_to_string(u.d.path().join("group")).unwrap();
+        let ids: Vec<&str> = group.split_whitespace().collect();
+        assert_eq!(ids[0], ids[1]);
+        // 托盘退出之前再点一次：不能把刚换好的又换一遍
+        assert_eq!(u.server.take().len(), 2);
+        assert!(u.eng.status().upgrading);
+        assert!(u.eng.upgrade().is_err());
+        assert!(u.server.take().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_upgrade_leaves_the_app_alone() {
+        for (what, helper, digest, kind, asked) in [
+            ("收尾进程说不行", "echo error nope", &b"new"[..], true, 2),
+            ("收尾进程起来就没了", "exit 0", b"new", true, 2),
+            ("下载的对不上摘要", "echo ready", b"other", true, 2),
+            // 开发实例、自己编的：一个请求都不发
+            ("不能自己升级", "echo ready", b"new", false, 0),
+        ] {
+            let u = up(helper, digest, kind);
+            let e = u.eng.upgrade().unwrap_err();
+            assert!(!e.is_empty(), "{what}");
+            let now = std::fs::read_to_string(&u.target).unwrap();
+            assert!(now.contains(helper), "{what}");
+            let s = u.eng.status();
+            assert_eq!((s.upgrading, s.can_upgrade), (false, kind), "{what}");
+            assert_eq!(s.upgrade_error, Some(e), "{what}");
+            assert_eq!(u.server.take().len(), asked, "{what}");
+            for left in [".CantaBox-upgrade", "upgrade"] {
+                assert!(!u.d.path().join(left).exists(), "{what}: {left}");
+            }
+        }
+    }
+
+    /// 升级是“退出、换、再打开”：系统代理和 TUN 都要按原来的设置自己回来，旧内核一个不留
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_restores_tun_and_proxy() {
+        let Some(t) = t_svc() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.set_tun(true).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        let old = mihomo_pid(&t.eng);
+        t.eng.shutdown();
+        assert!(!pid_alive(old) && !svc_status(&t.socket).0);
+        assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(false));
+        let new = Down(svc_engine(&t, &t.socket));
+        new.start().unwrap();
+        assert!(main_in_service(&new));
+        assert!(svc_status(&t.socket).0 && port_open(&t));
+        assert_eq!(t.calls.lock().unwrap().last().map(|c| c.1), Some(true));
+        let s = new.status();
+        assert!(s.tun && s.system_proxy && s.running && s.error.is_none());
     }
 
     // ---- 自动检查更新（7e 设计 §5.4）----

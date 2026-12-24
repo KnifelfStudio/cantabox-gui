@@ -230,7 +230,7 @@ tun: {}
    - deb：先把现在这套程序复制到 `<数据目录>/upgrade/old/`；`pkexec` 里把 deb 复制到只有 root 能写的新目录、**再核对一次摘要**和包名版本，才 `apt-get install`。
    - Windows：同样先复制现在这套；提权的 PowerShell 把安装程序复制到 `%ProgramFiles%` 下的新目录、再核对一次摘要、等托盘退出、静默安装。授权框在退出之前弹，取消了什么都没变。
 3. 起辅助进程 `cantabox-gui finish-upgrade`（用的是旧版那份程序；任务从标准输入给，不落盘），等它说“好了”，托盘才正常退出（停内核、关系统代理）。
-4. 辅助进程等 `tray.lock` 放开（Windows 上还等安装完），打开新版，等它在 `<数据目录>/upgrade/alive` 里写下自己的版本并且 `Engine::start` 走完。90 秒没等到：结束它，换回旧的再打开；deb 和 Windows 没有第二次授权就换不回去，改为从 `upgrade/old/` 打开旧版副本。原因写进 `upgrade/failed`，旧版启动后显示在托盘和设置页。
+4. 辅助进程等 `tray.lock` 放开（Windows 上还等安装完），打开新版，等它在 `<数据目录>/upgrade/alive` 里写下自己的版本并且 `Engine::start` 走完。120 秒没等到：结束它，换回旧的再打开；deb 和 Windows 没有第二次授权就换不回去，改为从 `upgrade/old/` 打开旧版副本。原因写进 `upgrade/failed`，旧版启动后显示在托盘和设置页。
 5. 新版写完 `alive` 10 秒后清掉旧的。
 
 每一步出事时的情形：

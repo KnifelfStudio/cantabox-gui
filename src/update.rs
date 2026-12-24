@@ -807,7 +807,15 @@ mod tests {
             ("不是发布信息", "junk".into(), false),
         ] {
             let path = format!("/repos/{APP_REPO}/releases/latest");
-            let src = testing::serve([(path, body.into_bytes())].into());
+            let server = crate::webdav::testing::serve(move |r| match r.path == path {
+                true => crate::webdav::testing::Answer(200, vec![], body.clone().into_bytes()),
+                false => 404.into(),
+            });
+            let base = format!("http://127.0.0.1:{}", server.port);
+            let src = Source {
+                api: base.clone(),
+                web: base,
+            };
             let got = app_release(&src, "0.1.0", |v| Some(format!("app-{v}.dmg")), None);
             let want = Release {
                 version: "0.2.0".into(),

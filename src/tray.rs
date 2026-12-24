@@ -453,7 +453,13 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     {
         eprintln!("cantabox-gui: 复制地理数据失败: {e}");
     }
+    let upgraded = crate::upgrade::startup(&dir);
     let engine = Engine::new(store.clone());
+    let came_back = upgraded != Default::default();
+    if let Some(why) = &upgraded.failed {
+        engine.note_failed_upgrade(why.clone());
+        FAILED.set(&Err(why.clone()), Instant::now());
+    }
     if let Some(link) = &link {
         engine.open_link(link);
     }
@@ -496,6 +502,9 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             After::ShowWindow => {
                 let _ = w.upgrade_in_event_loop(|t| t.invoke_open_window());
             }
+            After::Quit => {
+                let _ = w.upgrade_in_event_loop(|t| t.invoke_quit());
+            }
             After::Hotkeys => {
                 let (engine, (done, wait)) = (e.clone(), std::sync::mpsc::channel());
                 let posted = slint::invoke_from_event_loop(move || {
@@ -514,10 +523,14 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     // 启动用本地上一份订阅，不等网络；之后每 10 秒看护内核、按间隔更新订阅。
     // 中间每 2 秒看一次覆写和全局脚本有没有改过：要在同一个线程里，免得抢在 `start` 接管旧内核之前去应用
     {
-        let (e, w) = (engine.clone(), weak.clone());
+        let (e, w, data) = (engine.clone(), weak.clone(), dir.clone());
         std::thread::spawn(move || {
             if let Err(err) = e.start() {
                 eprintln!("cantabox-gui: 启动内核失败: {err}");
+            }
+            // 走到这里就算新版起来了。内核没起来不算：多半是订阅的事，换回旧版也一样
+            if upgraded.upgraded {
+                std::thread::spawn(move || crate::upgrade::settle(&data));
             }
             // 要联网、可能很久的事单独一个线程，别耽误下面看护内核
             let e2 = e.clone();
@@ -576,8 +589,8 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             eprintln!("cantabox-gui: 打开窗口失败: {e}");
         }
     });
-    // 静默启动关着：顺带开窗（5b 设计 §2）。有链接等着确认就一定要开
-    if link.is_some() || !store.load_settings().silent_start {
+    // 静默启动关着：顺带开窗（5b 设计 §2）。有链接等着确认、刚升级完（点升级时窗口是开着的）就一定要开
+    if link.is_some() || came_back || !store.load_settings().silent_start {
         tray.invoke_open_window();
     }
     // 动作在线程里做，做完刷新菜单
@@ -780,6 +793,9 @@ mod tests {
             webdav: None,
             webdav_error: None,
             auto_check: false,
+            can_upgrade: false,
+            upgrading: false,
+            upgrade_error: None,
             updates: Vec::new(),
             geo_at: None,
             node_sort: "default".into(),

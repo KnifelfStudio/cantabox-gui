@@ -973,7 +973,7 @@ impl Kernel {
 }
 
 /// 请进程退出：Unix 发 SIGTERM，Windows 只有 `taskkill /F`
-fn terminate(pid: u32) {
+pub(crate) fn terminate(pid: u32) {
     #[cfg(test)]
     tests::SIGNALLED.with(|s| s.borrow_mut().push(pid));
     #[cfg(windows)]

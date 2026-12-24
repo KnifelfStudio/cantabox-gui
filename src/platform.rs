@@ -51,7 +51,7 @@ pub struct InstallArgs {
 // ---- 开机启动（5b 设计 §1）：当前用户级，不需要管理员 ----
 
 /// 启动项指向的就是当前这个可执行文件
-fn own_exe() -> Result<String, String> {
+pub(crate) fn own_exe() -> Result<String, String> {
     let exe = std::env::current_exe()
         .map_err(|e| trf!("找不到自己的路径：{e}", "Cannot find my own path: {e}"))?;
     let (appdir, appimage) = (std::env::var_os("APPDIR"), std::env::var_os("APPIMAGE"));

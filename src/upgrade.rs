@@ -3,10 +3,14 @@
 //! 下载放在只有本人能写的目录里；要提权安装的，提权之后先复制到只有管理员能写的地方再核对一次摘要。
 use crate::deeplink::clean;
 use crate::kernel::quiet;
+use crate::store::{Store, write_private};
 use crate::update::{self, Release, io_err};
-use crate::{linux, macos, platform};
+use crate::{linux, macos, platform, windows};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// 应用是怎么装的，决定下哪个文件、怎么换
 #[derive(Clone, Debug, PartialEq)]
@@ -143,7 +147,7 @@ pub struct Installed {
     pub undo: Undo,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Undo {
     /// 两个目录对换
     Swap(PathBuf, PathBuf),
@@ -323,6 +327,395 @@ fn install_appimage(file: &Path, target: &Path, rel: &Release) -> Result<Install
         let _ = std::fs::remove_dir_all(&side);
     }
     r
+}
+
+/// 交给收尾进程的事，从它的标准输入给，不落盘
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Job {
+    /// 换成了哪一版
+    version: String,
+    /// 数据目录
+    data: PathBuf,
+    open: PathBuf,
+    old: PathBuf,
+    undo: Undo,
+    /// 托盘退出之后还要装的（Windows）：命令行，授权后输出一行 `ready`
+    installer: Option<Vec<String>>,
+}
+
+/// 数据目录里放这一次升级的东西：下载的文件、旧版副本，和两个版本之间传话的几个小文件
+/// （`version` 要换成哪一版，`alive` 新版起来了，`failed` 没成的原因）
+const WORK: &str = "upgrade";
+
+/// 下载。出错时应用没动过
+pub fn fetch(
+    kind: &Kind,
+    rel: &Release,
+    data: &Path,
+    proxy: Option<u16>,
+) -> Result<PathBuf, String> {
+    let work = data.join(WORK);
+    fresh(&work)?;
+    let name = kind.asset(std::env::consts::ARCH, &rel.version);
+    let file = work.join(name.unwrap_or_default());
+    update::download(rel, &file, proxy)?;
+    Ok(file)
+}
+
+/// 换上新的；Windows 的要等托盘退出，只是备好。出错时应用没动过
+pub fn install(kind: &Kind, file: &Path, rel: &Release, data: &Path) -> Result<Job, String> {
+    let work = data.join(WORK);
+    // 要在换之前写好：换完就断了电的话，新版靠它知道要清理
+    std::fs::write(work.join("version"), &rel.version).map_err(io_err)?;
+    let mut installer = None;
+    let done = match kind {
+        Kind::App(app) => install_app(file, app, &rel.version, &work)?,
+        Kind::AppImage(target) => install_appimage(file, target, rel)?,
+        Kind::Deb => {
+            let dir = Path::new(linux::PACKAGE_DIR);
+            let old = keep_old(dir, &work)?;
+            linux::upgrade(file, &rel.sha256, &rel.version)?;
+            Installed {
+                open: dir.join("cantabox-gui"),
+                old,
+                undo: Undo::Nothing,
+            }
+        }
+        Kind::Setup(dir) => {
+            let old = keep_old(dir, &work)?;
+            let setup = file.to_string_lossy();
+            let script = windows::upgrade_script(&setup, &rel.sha256, std::process::id());
+            installer = Some(windows::powershell(&windows::ready_launcher(&script)));
+            Installed {
+                open: dir.join("cantabox-gui.exe"),
+                old,
+                undo: Undo::Nothing,
+            }
+        }
+    };
+    Ok(Job {
+        version: rel.version.clone(),
+        data: data.into(),
+        open: done.open,
+        old: done.old,
+        undo: done.undo,
+        installer,
+    })
+}
+
+/// 把装着的整套复制一份，新版起不来时用它。返回里面的程序
+fn keep_old(dir: &Path, work: &Path) -> Result<PathBuf, String> {
+    let old = work.join("old");
+    copy_tree(dir, &old).map_err(io_err)?;
+    let exe = format!("cantabox-gui{}", std::env::consts::EXE_SUFFIX);
+    Ok(old.join(exe))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let to = to.join(e.file_name());
+        // 没有卸载程序就不会被当成装好的那份，不会从副本里再升级（见 `kind_of`）
+        if e.file_name() == "uninstall.exe" {
+            continue;
+        }
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &to)?;
+        } else {
+            std::fs::copy(e.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 没升级成，删掉下载的
+pub fn discard(data: &Path) {
+    let _ = std::fs::remove_dir_all(data.join(WORK));
+}
+
+/// 起收尾进程，等它说“好了”。之后托盘就该退出了；没等到就换回去
+pub fn hand_over(job: &Job) -> Result<(), String> {
+    let r = start_helper(job);
+    if r.is_err() && job.undo.run().is_ok() && job.undo != Undo::Nothing {
+        let _ = std::fs::remove_dir_all(side_of(match &job.undo {
+            Undo::Swap(app, _) => app,
+            _ => &job.open,
+        }));
+    }
+    r
+}
+
+fn start_helper(job: &Job) -> Result<(), String> {
+    let failed = |e: std::io::Error| {
+        trf!(
+            "收尾进程起不来：{e}",
+            "Cannot start the process that finishes the update: {e}"
+        )
+    };
+    // 用旧版程序：它要活到新版起来之后，新版可能连启动都做不到
+    let mut cmd = Command::new(&job.old);
+    cmd.arg("finish-upgrade")
+        // Windows 上当前目录会被占住
+        .current_dir(&job.data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // 自己一个进程组：从终端、登录项起的托盘退出时，常常整组一起被收掉
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = quiet(&mut cmd).spawn().map_err(failed)?;
+    let task = serde_json::to_vec(job).map_err(|e| e.to_string())?;
+    // 写不进去就是它已经退了，下面读到的是空的
+    let _ = child.stdin.take().unwrap().write_all(&task);
+    let line = first_line(child.stdout.take().unwrap());
+    if line == "ready" {
+        return Ok(());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(match line.strip_prefix("error ") {
+        Some(e) => clean(e, 200),
+        None => failed(std::io::ErrorKind::UnexpectedEof.into()),
+    })
+}
+
+fn first_line(from: impl Read) -> String {
+    let mut line = Vec::new();
+    let _ = BufReader::new(from.take(4096)).read_until(b'\n', &mut line);
+    String::from_utf8_lossy(&line).trim().into()
+}
+
+/// `cantabox-gui finish-upgrade`：任务从标准输入来
+pub fn run_helper() -> Result<(), String> {
+    let job: Job = serde_json::from_reader(std::io::stdin()).map_err(|e| e.to_string())?;
+    if let Ok(store) = Store::new(job.data.clone()) {
+        crate::i18n::set(&store.load_settings().lang);
+    }
+    // 说完“好了”托盘就退出，管道那头没人了：写不进去不管，也不能用会 panic 的 `println!`
+    let say = |s: &str| {
+        let _ = writeln!(std::io::stdout(), "{s}");
+    };
+    let waits = Waits {
+        // 停内核、关系统代理，还可能要等正在做的事放开引擎
+        quit: Duration::from_secs(120),
+        // 兼容模式下两个内核都起不来、再换回上一份配置，最坏约 90 秒
+        alive: Duration::from_secs(120),
+    };
+    finish(&job, &waits, || say("ready")).inspect_err(|e| say(&format!("error {e}")))
+}
+
+/// 收尾进程各步最多等多久
+struct Waits {
+    quit: Duration,
+    alive: Duration,
+}
+
+/// 等托盘退出，打开新版，等它起来；没起来就换回旧的。`ready` 之前出错时托盘还在，什么都没变
+fn finish(job: &Job, w: &Waits, ready: impl FnOnce()) -> Result<(), String> {
+    let installer = job.installer.as_deref().map(authorize).transpose()?;
+    ready();
+    let r = wait_quit(&job.data, w.quit).and_then(|()| {
+        if let Some(mut child) = installer {
+            installed(&mut child)?;
+        }
+        open_new(job, w.alive)
+    });
+    r.map_err(|why| go_back(job, &why))
+}
+
+fn unlocked(data: &Path) -> bool {
+    matches!(crate::tray::acquire_lock(data), Ok(Some(_)))
+}
+
+fn wait_quit(data: &Path, limit: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    while !unlocked(data) {
+        if Instant::now() >= deadline {
+            return Err(tr!("原来的没有退出", "The running app did not quit").into());
+        }
+        std::thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+const POLL: Duration = Duration::from_millis(100);
+
+/// 弹授权框（Windows）。返回的进程在授权之后接着等托盘退出、安装
+fn authorize(cmd: &[String]) -> Result<Child, String> {
+    let (program, args) = cmd.split_first().ok_or("installer")?;
+    let mut c = Command::new(program);
+    c.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = quiet(&mut c)
+        .spawn()
+        .map_err(|e| trf!("运行 {program} 失败：{e}", "Cannot run {program}: {e}"))?;
+    if first_line(child.stdout.take().unwrap()) == "ready" {
+        return Ok(child);
+    }
+    installed(&mut child)?;
+    Err(tr!("安装程序没有应答", "The installer did not answer").into())
+}
+
+/// 不设时限：装到一半去开旧版副本只会更乱
+fn installed(child: &mut Child) -> Result<(), String> {
+    let status = child.wait().map_err(io_err)?;
+    if status.success() {
+        return Ok(());
+    }
+    let (steps, what) = (windows::upgrade_steps(), tr!("升级", "Update"));
+    Err(windows::exit_error(
+        status.code().unwrap_or(-1),
+        &steps,
+        what,
+    ))
+}
+
+/// 直接起，不经 `open`：要知道是哪个进程，起不来时好结束它
+fn launch(exe: &Path) -> Result<Child, String> {
+    let mut cmd = Command::new(exe);
+    // 收尾进程自己的输出是通向旧托盘的管道，那头已经没了，继承过去一写就出错
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd.spawn()
+        .map_err(|e| trf!("新版打不开：{e}", "The new version cannot be opened: {e}"))
+}
+
+fn open_new(job: &Job, limit: Duration) -> Result<(), String> {
+    let alive = job.data.join(WORK).join("alive");
+    let mut child = launch(&job.open)?;
+    let deadline = Instant::now() + limit;
+    let why = loop {
+        if std::fs::read_to_string(&alive).is_ok_and(|v| v == job.version) {
+            return Ok(());
+        }
+        // 退出了但锁有人拿着，是用户自己先打开了一个：接着等那个
+        if !matches!(child.try_wait(), Ok(None)) && unlocked(&job.data) {
+            break tr!(
+                "新版一打开就退出了",
+                "The new version quit as soon as it opened"
+            );
+        }
+        if Instant::now() >= deadline {
+            break tr!(
+                "新版一直没有启动好",
+                "The new version did not finish starting"
+            );
+        }
+        std::thread::sleep(POLL);
+    };
+    // 先请它自己退：要停内核、关系统代理
+    crate::kernel::terminate(child.id());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(POLL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(why.into())
+}
+
+/// 换回旧的并打开。返回写给用户看的原因
+fn go_back(job: &Job, why: &str) -> String {
+    let v = &job.version;
+    let back = job.undo != Undo::Nothing && job.undo.run().is_ok();
+    let e = if back {
+        trf!(
+            "没能升级到 {v}，已换回原来的版本：{why}",
+            "Could not update to {v}; the previous version was restored: {why}"
+        )
+    } else {
+        trf!(
+            "没能升级到 {v}：{why}。现在用的是原来版本的副本，请从下载页重新安装",
+            "Could not update to {v}: {why}. This is a copy of the previous version; please reinstall from the download page"
+        )
+    };
+    let work = job.data.join(WORK);
+    let _ = std::fs::create_dir_all(&work);
+    let _ = write_private(&work.join("failed"), e.as_bytes());
+    // 锁有人拿着就是还有一个在跑，不用再开
+    if unlocked(&job.data) {
+        let _ = launch(if back { &job.open } else { &job.old });
+    }
+    e
+}
+
+/// 启动时发现的
+#[derive(Debug, PartialEq, Default)]
+pub struct Startup {
+    /// 刚升级到这一版：起来之后要调 `settle`
+    pub upgraded: bool,
+    /// 升级没成、退回来了，为什么
+    pub failed: Option<String>,
+}
+
+/// 应用旁边那个目录。开发实例和装着的那个共用一台机器，不去碰
+fn side() -> Option<PathBuf> {
+    if platform::dev_instance() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    match appimage(&exe) {
+        Some(file) => Some(side_of(&file)),
+        None => macos::bundle_of(&exe).map(side_of),
+    }
+}
+
+/// 托盘拿到锁之后调
+pub fn startup(data: &Path) -> Startup {
+    let exe = platform::own_exe().unwrap_or_default();
+    startup_in(
+        data,
+        side().as_deref(),
+        Path::new(&exe),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn startup_in(data: &Path, side: Option<&Path>, exe: &Path, version: &str) -> Startup {
+    let work = data.join(WORK);
+    let failed = work.join("failed");
+    let why = std::fs::read_to_string(&failed).ok();
+    let _ = std::fs::remove_file(&failed); // 只说一次
+    if std::fs::read_to_string(work.join("version")).is_ok_and(|v| v == version) {
+        return Startup {
+            upgraded: true,
+            failed: None,
+        };
+    }
+    let real = |p: &Path| p.canonicalize().unwrap_or(p.into());
+    for dir in [Some(work.as_path()), side].into_iter().flatten() {
+        // 换不回去时跑的就是里面的副本，不能把自己删了
+        if !real(exe).starts_with(real(dir)) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    Startup {
+        upgraded: false,
+        failed: why.map(|e| clean(&e, 400)),
+    }
+}
+
+/// 新版起来了：告诉收尾进程，等它退出后清掉旧的。要等 10 秒，放线程里调
+pub fn settle(data: &Path) {
+    let version = env!("CARGO_PKG_VERSION");
+    settle_in(data, side().as_deref(), version, Duration::from_secs(10));
+}
+
+fn settle_in(data: &Path, side: Option<&Path>, version: &str, wait: Duration) {
+    let work = data.join(WORK);
+    let _ = write_private(&work.join("alive"), version.as_bytes());
+    std::thread::sleep(wait);
+    // 先删它：下面没删干净的话，下次启动会接着删，而不是又当成刚升级完
+    let _ = std::fs::remove_file(work.join("version"));
+    for dir in [Some(work.as_path()), side].into_iter().flatten() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
@@ -690,5 +1083,269 @@ mod tests {
         assert_eq!(done.open, target);
         done.undo.run().unwrap();
         assert_eq!(read(&target), "old");
+    }
+
+    /// 假的应用是 shell 脚本，真的起进程、真的抢锁
+    #[cfg(unix)]
+    mod helper {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        pub fn script(at: &Path, body: &str) {
+            std::fs::write(at, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(at, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+
+        struct Fix {
+            _d: tempfile::TempDir,
+            dir: PathBuf,
+            job: Job,
+        }
+
+        /// `new` 是新版做什么；旧版只记一笔
+        fn fix(new: &str) -> Fix {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().canonicalize().unwrap();
+            std::fs::create_dir(dir.join("upgrade")).unwrap();
+            let (open, old) = (dir.join("app"), dir.join("old copy"));
+            script(&open, new);
+            script(&old, &format!("echo old >> {}/log", dir.display()));
+            let job = Job {
+                version: "2.0.0".into(),
+                data: dir.clone(),
+                open: open.clone(),
+                old: old.clone(),
+                undo: Undo::Rename(old, open),
+                installer: None,
+            };
+            Fix { _d: d, dir, job }
+        }
+
+        const QUICK: Waits = Waits {
+            quit: Duration::from_secs(5),
+            alive: Duration::from_secs(3),
+        };
+
+        impl Fix {
+            fn log(&self) -> String {
+                std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+            }
+
+            fn failed(&self) -> Option<String> {
+                std::fs::read_to_string(self.dir.join("upgrade/failed")).ok()
+            }
+
+            /// 起出来的进程晚一点才写
+            fn wait_log(&self, want: &str) {
+                let t = Instant::now();
+                while self.log() != want && t.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(self.log(), want);
+            }
+        }
+
+        fn answers(version: &str) -> String {
+            format!(
+                r#"cd "$(dirname "$0")"; echo new >> log; printf {version} > upgrade/alive; sleep 30"#
+            )
+        }
+
+        #[test]
+        fn finish_waits_for_the_lock_then_opens_the_new_app() {
+            let f = fix(&answers("2.0.0"));
+            let lock = crate::tray::acquire_lock(&f.dir).unwrap().unwrap();
+            let job = f.job.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let h = std::thread::spawn(move || finish(&job, &QUICK, || tx.send(()).unwrap()));
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("先说好了，托盘才退出");
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(f.log(), "", "旧的还没退出就不能开新的");
+            drop(lock);
+            h.join().unwrap().unwrap();
+            assert_eq!((f.log().as_str(), f.failed()), ("new\n", None));
+            // 锁已经放开，新版拿得到
+            assert!(crate::tray::acquire_lock(&f.dir).unwrap().is_some());
+            let _ = Command::new("pkill")
+                .arg("-f")
+                .arg(f.dir.join("app"))
+                .status();
+        }
+
+        #[test]
+        fn new_app_that_never_answers_is_rolled_back() {
+            let hangs = r#"cd "$(dirname "$0")"; echo $$ > pid; sleep 60"#;
+            for (what, body) in [
+                ("一起来就退出", "exit 1"),
+                ("跑不起来", "\u{0}"),
+                ("不应答", hangs),
+                ("应答的是别的版本", &answers("1.5.0")),
+            ] {
+                let f = fix(body);
+                if what == "跑不起来" {
+                    std::fs::set_permissions(&f.job.open, PermissionsExt::from_mode(0o644))
+                        .unwrap();
+                }
+                let e = finish(&f.job, &QUICK, || {}).unwrap_err();
+                assert!(!e.is_empty(), "{what}");
+                let log = if what == "应答的是别的版本" {
+                    "new\nold\n"
+                } else {
+                    "old\n"
+                };
+                f.wait_log(log);
+                assert!(f.failed().is_some_and(|w| w == e), "{what}");
+                if let Ok(pid) = std::fs::read_to_string(f.dir.join("pid")) {
+                    let pid = pid.trim().parse().unwrap();
+                    assert!(!crate::kernel::pid_alive(pid), "起不来的那个要结束掉");
+                }
+            }
+        }
+
+        /// 旧的一直不退出：不能硬开新的，两个托盘会打架
+        #[test]
+        fn tray_that_does_not_quit_keeps_the_old_app() {
+            let f = fix(&answers("2.0.0"));
+            let _lock = crate::tray::acquire_lock(&f.dir).unwrap().unwrap();
+            let quick = Waits {
+                quit: Duration::from_millis(300),
+                ..QUICK
+            };
+            assert!(finish(&f.job, &quick, || {}).is_err());
+            assert!(f.failed().is_some());
+            // 换回去了，但不去开：它还在跑
+            assert!(
+                std::fs::read_to_string(&f.job.open)
+                    .unwrap()
+                    .contains("echo old")
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(f.log(), "");
+        }
+
+        /// Windows 那一路：先要授权，退出之后才装。装不上就开旧版的副本
+        #[test]
+        fn installer_runs_after_the_tray_quits() {
+            let sh = |body: &str| Some(vec!["/bin/sh".into(), "-c".into(), body.into()]);
+            for (what, body, ready, want) in [
+                ("装好了", "echo ready; exit 0", true, Ok(())),
+                ("没有授权", "exit 2", false, Err("提权")),
+                ("装不上", "echo ready; exit 104", true, Err("运行安装程序")),
+            ] {
+                let mut f = fix(&answers("2.0.0"));
+                f.job.undo = Undo::Nothing;
+                f.job.installer = sh(body);
+                let mut said = false;
+                let got = finish(&f.job, &QUICK, || said = true);
+                assert_eq!(said, ready, "{what}");
+                match want {
+                    Ok(()) => assert_eq!(got, Ok(()), "{what}"),
+                    Err(w) => assert!(got.unwrap_err().contains(w), "{what}"),
+                }
+                match what {
+                    "装好了" => f.wait_log("new\n"),
+                    // 托盘还没退出，什么都不用做
+                    "没有授权" => assert_eq!((f.log(), f.failed()), (String::new(), None)),
+                    _ => f.wait_log("old\n"),
+                }
+                let _ = Command::new("pkill")
+                    .arg("-f")
+                    .arg(f.dir.join("app"))
+                    .status();
+            }
+        }
+    }
+
+    #[test]
+    fn startup_cases() {
+        let d = tempfile::tempdir().unwrap();
+        let (data, side) = (d.path().join("data"), d.path().join(SIDE));
+        let up = data.join("upgrade");
+        let exe = d.path().join("CantaBox.app/x");
+        let run = |exe: &Path, version: &str| startup_in(&data, Some(&side), exe, version);
+        let reset = |target: &str| {
+            for dir in [&up, &side] {
+                std::fs::create_dir_all(dir.join("old")).unwrap();
+            }
+            std::fs::write(up.join("version"), target).unwrap();
+        };
+        assert_eq!(run(&exe, "1.0.0"), Startup::default(), "从来没升级过");
+
+        // 新版：先不清，等 `alive` 之后；收尾进程可能还在用旧版那份
+        reset("2.0.0");
+        let upgraded = Startup {
+            upgraded: true,
+            failed: None,
+        };
+        assert_eq!(run(&exe, "2.0.0"), upgraded);
+        assert!(side.exists() && !up.join("alive").exists());
+
+        // 下到一半断了电，还是旧版：清掉，不报错
+        assert_eq!(run(&exe, "1.0.0"), Startup::default());
+        assert!(!up.exists() && !side.exists());
+
+        // 退回来的旧版：说一次为什么
+        reset("2.0.0");
+        std::fs::write(up.join("failed"), "起不来").unwrap();
+        let failed = Startup {
+            upgraded: false,
+            failed: Some("起不来".into()),
+        };
+        assert_eq!(run(&exe, "1.0.0"), failed);
+        assert!(!up.exists() && !side.exists());
+
+        // 退不回去时跑的是副本：不能把自己删了，原因也只说一次
+        for home in [&up, &side] {
+            reset("2.0.0");
+            std::fs::write(up.join("failed"), "起不来").unwrap();
+            let copy = home.join("old/cantabox-gui");
+            std::fs::write(&copy, "").unwrap();
+            assert_eq!(run(&copy, "1.0.0"), failed);
+            assert!(home.join("old").exists());
+            assert_eq!(run(&copy, "1.0.0"), Startup::default());
+        }
+    }
+
+    #[test]
+    fn settling_tells_the_helper_then_cleans_up() {
+        let d = tempfile::tempdir().unwrap();
+        let (data, side) = (d.path().join("data"), d.path().join(SIDE));
+        let up = data.join(WORK);
+        for dir in [&up, &side] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(up.join("version"), "2.0.0").unwrap();
+        let t = {
+            let (data, side) = (data.clone(), side.clone());
+            let wait = Duration::from_millis(500);
+            std::thread::spawn(move || settle_in(&data, Some(&side), "2.0.0", wait))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read_to_string(up.join("alive")).unwrap(), "2.0.0");
+        assert!(side.exists(), "收尾进程可能还要用旧的");
+        t.join().unwrap();
+        assert!(!up.exists() && !side.exists());
+    }
+
+    /// 从副本里跑时不能再升级，所以不带卸载程序（`kind_of` 靠它认）；内核和地理数据都要带上
+    #[test]
+    fn old_copy_is_complete_but_not_an_installation() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, work) = (d.path().join("in"), d.path().join("work"));
+        std::fs::create_dir_all(dir.join("geo")).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let exe = format!("cantabox-gui{}", std::env::consts::EXE_SUFFIX);
+        for f in [exe.as_str(), "mihomo", "geo/geoip.dat", "uninstall.exe"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let old = keep_old(&dir, &work).unwrap();
+        let old_dir = old.parent().unwrap();
+        for f in [exe.as_str(), "mihomo", "geo/geoip.dat"] {
+            assert_eq!(std::fs::read_to_string(old_dir.join(f)).unwrap(), f);
+        }
+        assert!(!old_dir.join("uninstall.exe").exists());
+        assert!(keep_old(&d.path().join("no"), &work).is_err());
     }
 }

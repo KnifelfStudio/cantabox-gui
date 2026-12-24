@@ -50,6 +50,8 @@ enum Mode {
     /// 可以带一个 `clash://` 链接：浏览器就是这样起它的（Windows、Linux）
     Tray(Option<String>),
     Ui,
+    /// 应用内升级的收尾进程，由托盘起，任务从标准输入来（7e 设计 §5.5）
+    FinishUpgrade,
     /// root/SYSTEM 常驻的 TUN 服务，只由系统的服务管理器（launchd、systemd、SCM）按安装时写的配置拉起。
     /// `owner`：Unix 上是 uid（`--owner-uid`），Windows 上是 SID（`--owner-sid`）
     Service {
@@ -61,6 +63,7 @@ fn parse_mode(args: &[String]) -> Result<Mode, String> {
     match args {
         [] => Ok(Mode::Tray(None)),
         [a] if a == "ui" => Ok(Mode::Ui),
+        [a] if a == "finish-upgrade" => Ok(Mode::FinishUpgrade),
         [a] if deeplink::is_link(a) => Ok(Mode::Tray(Some(a.clone()))),
         [a, flag, uid] if a == "service" && flag == "--owner-uid" => {
             if platform::is_uid(uid) {
@@ -99,6 +102,7 @@ fn main() {
     let r = match parse_mode(&args) {
         Ok(Mode::Tray(link)) => tray::run(link).map_err(|e| e.to_string()),
         Ok(Mode::Ui) => ui::run().map_err(|e| e.to_string()),
+        Ok(Mode::FinishUpgrade) => upgrade::run_helper(),
         Ok(Mode::Service { owner }) => platform::run_service(owner),
         Err(e) => Err(e),
     };
@@ -134,8 +138,13 @@ mod tests {
             super::parse_mode(&s(&["service", "--owner-sid", "S-1-5-21-1-2-3-1000"])),
             Ok(super::Mode::Service { owner }) if owner == "S-1-5-21-1-2-3-1000"
         ));
+        assert!(matches!(
+            super::parse_mode(&s(&["finish-upgrade"])),
+            Ok(super::Mode::FinishUpgrade)
+        ));
         for bad in [
-            &["service", "--owner-uid"][..],
+            &["finish-upgrade", "x"][..],
+            &["service", "--owner-uid"],
             &["service", "--owner-uid", "abc"],
             &["service", "--owner-uid", "-1"],
             &["service", "--owner-uid", "S-1-5-18"],
