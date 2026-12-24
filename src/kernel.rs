@@ -2,7 +2,7 @@
 use crate::config::RunParams;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{ProcRef, Store};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -260,6 +260,19 @@ fn wait_entry_free(f: Flavor, config: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 等上一次重载下载完节点集、规则集：mihomo 一次下载最多等 20 秒
+const RELOAD_WAIT: Duration = Duration::from_secs(25);
+/// mihomo 自带的节点。以后多出别的只是认不出、多等一会
+const BUILTIN: [&str; 7] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "COMPATIBLE",
+    "PASS",
+    "PASS-RULE",
+    "GLOBAL",
+];
+
 /// Clash API 客户端。只连 127.0.0.1，不走任何代理（含环境变量里的）。
 #[derive(Clone)]
 pub struct Api {
@@ -351,13 +364,60 @@ impl Api {
     }
 
     /// `PUT /configs?force=true`。失败时旧配置继续生效。
+    ///
+    /// 应答要等节点集、规则集第一次下载完（实测：连不上的 3 秒多，不应答的 20 秒），配置却一开始就换上了；
+    /// 上一次还没下载完时这一次要排队。所以等不到应答不算失败，改看内核里是不是这一份
     pub fn reload(&self, path: &Path) -> Result<(), String> {
         // 不能 canonicalize：mihomo 按 -d 原样的路径比对“是否在家目录下”，macOS 的 /var 会被解析成 /private/var 而被拒
         let abs = std::path::absolute(path)
             .map_err(|e| trf!("配置路径无效：{e}", "Invalid config path: {e}"))?;
         let body = serde_json::json!({ "path": abs.to_string_lossy() }).to_string();
-        self.send(self.agent().put(&self.url("/configs?force=true")), &body)
-            .map_err(|e| trf!("重载失败：{e}", "Reload failed: {e}"))
+        let failed = |e: String| trf!("重载失败：{e}", "Reload failed: {e}");
+        let req = self.agent().put(&self.url("/configs?force=true"));
+        let req = req.header("Authorization", self.auth());
+        match req.header("Content-Type", "application/json").send(&body) {
+            Ok(_) => return Ok(()),
+            Err(ureq::Error::Timeout(_)) => {}
+            Err(e) => return Err(failed(e.to_string())),
+        }
+        let want = std::fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
+        let deadline = Instant::now() + RELOAD_WAIT;
+        while !self.holds(&want) {
+            if Instant::now() >= deadline {
+                return Err(failed(tr!("内核没有应答", "the core did not reply").into()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
+    /// 内核里现在是不是这份配置：节点和策略组的名字全对得上。
+    /// ponytail: 名字一样、只是规则不同的两份分不出来。那时后一份也已经在内核里排着队，早几秒说成了不碍事
+    fn holds(&self, config: &str) -> bool {
+        let Ok(config) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(config) else {
+            return false;
+        };
+        let Ok(now) = self.proxies() else {
+            return false;
+        };
+        let mut now: HashSet<&str> = match now["proxies"].as_object() {
+            Some(all) => all.keys().map(String::as_str).collect(),
+            None => return false,
+        };
+        let names: Vec<String> = ["proxies", "proxy-groups"]
+            .iter()
+            .filter_map(|key| config[*key].as_sequence())
+            .flatten()
+            .filter_map(|p| match &p["name"] {
+                serde_yaml_ng::Value::String(s) => Some(s.clone()),
+                serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect();
+        names
+            .iter()
+            .all(|n| now.remove(n.as_str()) || BUILTIN.contains(&n.as_str()))
+            && now.iter().all(|n| BUILTIN.contains(n))
     }
 
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
@@ -1110,6 +1170,50 @@ mod tests {
         fn deref_mut(&mut self) -> &mut Kernel {
             &mut self.0
         }
+    }
+
+    /// 节点集、规则集第一次下载完之前重载不应答（连不上的 3 秒多，不应答的 20 秒），配置却一开始就换上了：
+    /// 当成失败的话，界面说还是旧订阅，内核跑着新的。前一次还没完时后一次要排队，更不能说成了
+    #[test]
+    fn reload_with_unreachable_providers_succeeds() {
+        let Some(b) = bin() else { return };
+        let e = env();
+        let log = e.home.join("k.log");
+        let k = Kernel::spawn(Flavor::Mihomo, &b, &e.home, &e.cfg, &e.params, &log, |_| {});
+        let k = Stopped(k.unwrap());
+        let nowhere = free_port();
+        let cfg = |group: &str, provider: bool| {
+            let mut sub = format!(
+                "proxies: [{{name: a, type: direct}}]\n\
+                 proxy-groups: [{{name: {group}, type: select, proxies: [a]}}]\nrules: ['MATCH,{group}']\n"
+            );
+            if provider {
+                sub += &format!(
+                    "rule-providers: {{r{group}: {{type: http, behavior: domain, interval: 86400, url: 'http://127.0.0.1:{nowhere}/'}}}}\n"
+                );
+            }
+            let path = e.home.join(format!("{group}.yaml"));
+            std::fs::write(&path, build(&sub, &e.settings, &e.params).unwrap()).unwrap();
+            path
+        };
+        let has = |group: &str| k.api.proxies().unwrap()["proxies"][group].is_object();
+        k.api.reload(&cfg("G1", true)).unwrap();
+        assert!(has("G1"));
+
+        let (api, slow) = (k.api.clone(), cfg("G2", true));
+        let first = std::thread::spawn(move || {
+            let body = serde_json::json!({ "path": slow.to_string_lossy() }).to_string();
+            let put = api.agent_with(None).put(&api.url("/configs?force=true"));
+            api.send(put, &body)
+        });
+        assert!((0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            has("G2")
+        }));
+        k.api.reload(&cfg("G3", false)).unwrap();
+        assert!(has("G3") && !has("G2"));
+        first.join().unwrap().unwrap();
+        assert!(has("G3") && !has("G2"));
     }
 
     #[test]
