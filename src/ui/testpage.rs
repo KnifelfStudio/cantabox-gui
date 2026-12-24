@@ -35,7 +35,7 @@ struct Page {
     /// 按网址记：删掉再加个同名的，不能显示上一个网址的结果
     latency: HashMap<String, Cell<Latency>>,
     /// 顺序同 `Service::ALL`
-    unlocks: [Cell<Verdict>; 6],
+    unlocks: [Cell<Verdict>; Service::ALL.len()],
     site_rows: Rc<VecModel<crate::SiteRow>>,
     unlock_rows: Rc<VecModel<crate::UnlockRow>>,
 }
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(p.start_latency(""), ["http://b"]);
         assert!(p.start_latency("").is_empty());
         assert_eq!(p.start_unlocks(1), [(1, Service::DisneyPlus)]);
-        assert_eq!(p.start_unlocks(-1).len(), 5);
+        assert_eq!(p.start_unlocks(-1).len(), 11);
         let old = p.generation;
         p.finish_latency(old, "http://a", Latency::Ms(1));
         assert_eq!(p.latency["http://a"], Cell::Done(Latency::Ms(1)));
