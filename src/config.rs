@@ -130,19 +130,42 @@ fn parse(sub_yaml: &str) -> Result<Value, String> {
     Ok(v)
 }
 
-/// 全局脚本作用于解析后的订阅（5a 设计 §1）。返回值再交给 `build` / `build_cantabox`，
-/// 端口、密钥、TUN 由它们在脚本之后写入。
-pub fn run_script(
+/// 用户自己的改动出错在哪一份上
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Part {
+    Sub,
+    /// 全局覆写
+    Global,
+    /// 订阅自己的覆写
+    Own,
+    Script,
+}
+
+/// 用户自己的改动，按顺序作用于解析后的订阅：全局覆写 → 订阅自己的覆写 → 全局脚本。
+/// 返回值再交给 `build` / `build_cantabox`，端口、密钥、TUN 由它们最后写入，这里改不了。
+pub fn customize(
     sub_yaml: &str,
-    script: &crate::script::Script,
+    global: Option<&str>,
+    own: Option<&str>,
+    script: Option<&crate::script::Script>,
     cantabox: bool,
-) -> Result<String, String> {
-    let v = parse(sub_yaml)?;
+) -> Result<String, (Part, String)> {
+    let mut v = parse(sub_yaml).map_err(|e| (Part::Sub, e))?;
     if cantabox {
-        // 在脚本之前查：脚本删掉版本号就查不出来了
-        crate::subscription::check_version(&v)?;
+        // 在这里就查：后面哪一步把版本号去掉就查不出来了
+        crate::subscription::check_version(&v).map_err(|e| (Part::Sub, e))?;
     }
-    serde_yaml_ng::to_string(&crate::script::run(script, &v)?).map_err(|e| e.to_string())
+    for (part, text) in [(Part::Global, global), (Part::Own, own)] {
+        if let Some(text) = text {
+            let o = crate::overlay::parse(text).map_err(|e| (part, e))?;
+            crate::overlay::apply(v.as_mapping_mut().expect("parse 已确认是映射"), o);
+        }
+    }
+    let v = match script {
+        Some(script) => crate::script::run(script, &v).map_err(|e| (Part::Script, e))?,
+        None => v,
+    };
+    serde_yaml_ng::to_string(&v).map_err(|e| (Part::Sub, e.to_string()))
 }
 
 /// 本机的一个入口端口
@@ -1158,7 +1181,7 @@ mod tests {
             source: source.into(),
             profile: "s".into(),
         };
-        run_script(input, &script, cantabox)
+        customize(input, None, None, Some(&script), cantabox).map_err(|(_, e)| e)
     }
 
     #[test]
@@ -1193,6 +1216,81 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("请升级客户端"), "{e}");
+    }
+
+    /// 全局 → 订阅自己的 → 脚本，后面的看得到前面的结果
+    #[test]
+    fn overrides_run_before_the_script() {
+        let script = crate::script::Script {
+            source: "function main(c) { c.rules.unshift('S' + c.rules.length); return c }".into(),
+            profile: "s".into(),
+        };
+        let run = |sub: &str, global, own, script, cantabox| {
+            customize(sub, global, own, script, cantabox).map(|text| {
+                serde_yaml_ng::from_str::<Value>(&text).unwrap()["rules"]
+                    .as_sequence()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+        let sub = "cantabox: 1\nrules: [r, 'MATCH,X']\n";
+        let global = Some("prepend-rules: [g]\nappend-rules: [gz, 'MATCH,G']\n");
+        let own = Some("prepend-rules: [o]\nappend-rules: [oz]\n");
+        for (g, o, s, want) in [
+            (None, None, None, "r MATCH,X"),
+            (global, None, None, "g r gz MATCH,G MATCH,X"),
+            (global, own, None, "o g r gz oz MATCH,G MATCH,X"),
+            (global, own, Some(&script), "S7 o g r gz oz MATCH,G MATCH,X"),
+        ] {
+            assert_eq!(run(sub, g, o, s, true).unwrap(), want);
+        }
+        let bad = Some("rules: []");
+        let broken = crate::script::Script {
+            source: "nonsense(".into(),
+            profile: "s".into(),
+        };
+        for (sub, g, o, s, part) in [
+            ("rules: {", global, own, None, Part::Sub),
+            // 版本认不得时先说这个，不能让后面的步骤抹掉版本号
+            ("cantabox: 99", bad, bad, Some(&broken), Part::Sub),
+            (sub, bad, bad, Some(&broken), Part::Global),
+            (sub, global, bad, Some(&broken), Part::Own),
+            (sub, global, own, Some(&broken), Part::Script),
+        ] {
+            assert_eq!(run(sub, g, o, s, true).unwrap_err().0, part);
+        }
+    }
+
+    /// 覆写也算配置来源：监听面、TUN 开关、控制接口由设置决定，要拆给中转、要拒绝的节点照旧
+    #[test]
+    fn overrides_cannot_touch_client_settings() {
+        let own = "dns: {enable: true, listen: '0.0.0.0:53', nameserver: [1.1.1.1]}\ntun: {enable: true, stack: gvisor, device: evil0, file-descriptor: 3, mtu: 1400}\n";
+        let custom = |own: &str, sub: &str| customize(sub, None, Some(own), None, true).unwrap();
+        let sub = "cantabox: 1\nproxies: []\n";
+        let off = built(&custom(own, sub), &Settings::default());
+        assert_eq!(off["tun"]["enable"], false);
+        assert_eq!(off["tun"]["mtu"], 1400);
+        let on = built(&custom(own, sub), &tun_on());
+        assert_eq!(on["tun"]["enable"], true);
+        assert_eq!(on["tun"]["stack"], "gvisor");
+        assert!(on["tun"].get("file-descriptor").is_none(), "过白名单");
+        for out in [&off, &on] {
+            assert_eq!(out["dns"]["nameserver"][0], "1.1.1.1", "别的要生效");
+            assert!(out["dns"].get("listen").is_none());
+            assert_eq!(out["mixed-port"], 7890);
+            assert_eq!(out["allow-lan"], false);
+            assert_eq!(out["external-controller"], "127.0.0.1:12345");
+            assert_eq!(out["secret"], "sek");
+        }
+        let relay = "append-proxies:\n  - {name: n, type: naive, server: a, port: 1, username: u, password: p}\n  - {name: s, type: snell, server: a, port: 1, psk: p, version: 5, userkey: k}\n";
+        let b = build_cantabox(&custom(relay, sub), &Settings::default(), &params(), &rp());
+        assert_eq!(b.unwrap().relay.unwrap().summary, "naive ×1、snell ×1");
+        let easytier = "prepend-proxies: [{name: e, type: easytier}]";
+        let e = build(&custom(easytier, sub), &Settings::default(), &params()).unwrap_err();
+        assert!(e.contains("easytier"), "{e}");
     }
 
     fn sb(body: &str) -> serde_json::Value {

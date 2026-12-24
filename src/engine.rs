@@ -1375,7 +1375,8 @@ impl Engine {
                     source,
                     profile: sub.name.clone(),
                 };
-                config::run_script(&body, &script, sub.kind == "cantabox")
+                config::customize(&body, None, None, Some(&script), sub.kind == "cantabox")
+                    .map_err(|(_, e)| e)
             });
         g.script_error = r.as_ref().err().cloned();
         r
