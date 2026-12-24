@@ -1,0 +1,19 @@
+<!-- 应用图标的唯一来源：一只打开盖子在唱歌的纸箱（Canta = 唱，Box = 盒子）。改完跑 swift packaging/icon.swift 重出各个 PNG 与 ico -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824">
+  <defs>
+    <linearGradient id="board" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17907f"/>
+      <stop offset="1" stop-color="#0c6b62"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#board)"/>
+  <!-- 箱口、两边翻开的箱盖、箱身 -->
+  <path d="M272 412L350 322H674L752 412Z" fill="#7a4a25"/>
+  <path d="M272 418L350 322L226 256A14 14 0 0 0 208 259L146 330A14 14 0 0 0 150 352Z" fill="#e9b97f"/>
+  <path d="M752 418L674 322L798 256A14 14 0 0 1 816 259L878 330A14 14 0 0 1 874 352Z" fill="#e9b97f"/>
+  <path d="M272 404H752V716A52 52 0 0 1 700 768H324A52 52 0 0 1 272 716Z" fill="#ffe3b8"/>
+  <!-- 眯着的眼、张开的嘴、舌头 -->
+  <path d="M352 550Q396 488 440 550M584 550Q628 488 672 550" fill="none" stroke="#3b2416" stroke-width="38" stroke-linecap="round"/>
+  <path d="M440 596H584V628A72 72 0 0 1 440 628Z" fill="#3b2416" stroke="#3b2416" stroke-width="24" stroke-linejoin="round"/>
+  <path d="M462 676A72 72 0 0 1 562 676A76 76 0 0 1 462 676Z" fill="#f0654a"/>
+</svg>
