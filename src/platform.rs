@@ -27,6 +27,11 @@ pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "DejaVu Sans Mono"
 };
 
+/// 开发实例：不碰整台机器共用的东西（见 `engine::host`）。设了就算，写成 `=true` 之类也不能漏
+pub fn dev_instance() -> bool {
+    std::env::var_os("CANTABOX_DEV").is_some_and(|v| !v.is_empty())
+}
+
 /// 安装要复制进服务目录的东西，都由托盘（用户态）找好再传进来
 pub struct InstallArgs {
     pub exe: PathBuf,

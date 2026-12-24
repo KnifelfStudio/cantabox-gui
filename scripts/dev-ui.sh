@@ -1,6 +1,6 @@
 #!/bin/sh
 # 在隔离的 HOME 里起托盘和窗口看界面：假订阅，混合端口 17890，不碰真实数据目录。关窗即结束。
-# 注意：“系统代理”“TUN”开关改的是整台机器，这里挡不住。
+# CANTABOX_DEV=1：系统代理开关只打一行日志，TUN 服务当作没装，不碰正在用的那个 CantaBox。
 # 路径放 /tmp 下是因为 macOS 的套接字路径上限 104 字节。
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,6 +33,7 @@ fi
 cargo build --release --manifest-path "$root/Cargo.toml"
 export CANTABOX_MIHOMO="${CANTABOX_MIHOMO:-$root/spikes/relay/bin/mihomo}"
 export CANTABOX_SINGBOX="${CANTABOX_SINGBOX:-$root/spikes/relay/bin/sing-box}"
+export CANTABOX_DEV=1
 export HOME="$H"
 "$root/target/release/cantabox-gui" &
 tray=$!

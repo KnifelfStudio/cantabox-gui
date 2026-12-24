@@ -79,6 +79,36 @@ impl ServiceCfg {
     }
 }
 
+/// 引擎改整台机器的两条路：系统代理（`proxy`）和 TUN 服务。开发实例两条都断开（7a 设计 §1.1）：
+/// 服务的套接字全机共用，托盘启动时会把服务里在跑的内核当孤儿停掉，直接断了正在用的那个 CantaBox 的网
+fn host(store: &Store, dev: bool, proxy: ProxyFn) -> (ProxyFn, ServiceCfg) {
+    if !dev {
+        return (proxy, ServiceCfg::system(store));
+    }
+    let refuse = || {
+        Err(tr!(
+            "开发实例（CANTABOX_DEV）不能动 TUN 服务",
+            "A development instance (CANTABOX_DEV) must not touch the TUN service"
+        )
+        .to_string())
+    };
+    let proxy: ProxyFn = Box::new(|port, on| {
+        eprintln!("cantabox-gui: 开发实例，没有改系统代理（端口 {port}，开 = {on}）");
+        Ok(())
+    });
+    let svc = ServiceCfg {
+        // 没人在听的地址，状态就是“未安装”。Windows 上套接字是命名管道，不在目录里
+        socket: if cfg!(windows) {
+            r"\\.\pipe\cantabox-gui.no-service".into()
+        } else {
+            store.dir().join("no-service.sock")
+        },
+        install: Box::new(refuse),
+        uninstall: Box::new(refuse),
+    };
+    (proxy, svc)
+}
+
 /// `launchctl bootstrap`、`systemctl restart`、`sc start` 返回时服务可能还没绑好套接字/管道：装完每 100 毫秒问一次，等它应答再开 TUN，
 /// 否则装完紧接着的第一次开 TUN 会失败
 fn wait_ready(mut state: impl FnMut() -> ServiceState, timeout: Duration) -> Result<(), String> {
@@ -373,8 +403,9 @@ impl Engine {
         let bin = kernel::find_binary(Flavor::Mihomo, &store);
         // 找不到 sing-box 不算错：只有订阅里真有中转节点时才需要它
         let singbox = kernel::find_binary(Flavor::SingBox, &store);
-        let svc = ServiceCfg::system(&store);
-        Self::with(store, bin, singbox, Box::new(crate::sysproxy::set), svc)
+        let dev = crate::platform::dev_instance();
+        let (proxy, svc) = host(&store, dev, Box::new(crate::sysproxy::set));
+        Self::with(store, bin, singbox, proxy, svc)
     }
 
     pub fn with(
@@ -4160,6 +4191,34 @@ mod tests {
         fail.store(false, Ordering::SeqCst);
         eng.uninstall_service().unwrap();
         assert_eq!(eng.status().error, None, "卸载成功要清掉旧错误");
+    }
+
+    /// 开发实例和用户正在用的那个共用一台机器的系统代理与 TUN 服务，两样都不能碰。
+    /// 真正改系统代理的函数由参数给，这个测试写坏了也改不到本机；安装放最后断言，前面不过就走不到
+    #[test]
+    fn dev_instance_never_touches_the_machine() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        for dev in [true, false] {
+            let calls: Calls = Default::default();
+            let seen = calls.clone();
+            let real: ProxyFn = Box::new(move |port, on| {
+                seen.lock().unwrap().push((port, on));
+                Ok(())
+            });
+            let (proxy, svc) = host(&store, dev, real);
+            proxy(7890, true).unwrap();
+            proxy(7890, false).unwrap();
+            if !dev {
+                assert_eq!(calls.lock().unwrap().len(), 2);
+                assert_eq!(svc.socket, Path::new(crate::platform::SERVICE_SOCKET));
+                continue;
+            }
+            assert!(calls.lock().unwrap().is_empty());
+            assert_ne!(svc.socket, Path::new(crate::platform::SERVICE_SOCKET));
+            assert_eq!(service::state(&svc.socket), ServiceState::NotInstalled);
+            assert!((svc.install)().is_err() && (svc.uninstall)().is_err());
+        }
     }
 
     #[test]

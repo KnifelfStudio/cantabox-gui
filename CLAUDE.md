@@ -15,7 +15,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```sh
 cargo build --release                 # release 配置：opt-level=s, LTO, strip, panic=abort（内存指标以此为准）
 cargo run -- ui                       # 直接起窗口进程；无参数 = 托盘进程；其他参数报错退出码 2（`service --owner-uid <uid>` 只能由安装的服务调用，非 root 会拒绝）
-scripts/dev-ui.sh                     # 隔离 HOME + 假订阅起托盘和窗口看界面（端口 17890），关窗即结束；DEV_EMPTY=1 看空状态。别点系统代理、TUN 开关，它们改整台机器
+scripts/dev-ui.sh                     # 隔离 HOME + 假订阅起托盘和窗口看界面（端口 17890），关窗即结束；DEV_EMPTY=1 看空状态。带 CANTABOX_DEV=1：系统代理、TUN 开关不碰本机。自己起托盘时也必须带它并隔离 HOME，否则会停掉正在用的那个 CantaBox 的内核
 cargo test                            # 全部单测（tray 测试会起 /bin/sleep 和 kill，仅 Unix）
 cargo test tray::tests::lock_is_exclusive_and_released_on_drop   # 单个测试
 cargo clippy --all-targets && cargo fmt
