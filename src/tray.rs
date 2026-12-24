@@ -260,6 +260,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
+                    e2.auto_test();
                     e2.update_due();
                 }
             });
@@ -377,6 +378,7 @@ mod tests {
             silent_start: false,
             close_on_switch: true,
             node_sort: "default".into(),
+            auto_test_min: 0,
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
         }

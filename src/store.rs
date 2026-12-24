@@ -53,9 +53,12 @@ pub struct Settings {
     pub close_on_switch: bool,
     /// 代理页的节点排序，取值见 `NODE_SORTS`
     pub node_sort: String,
+    /// 每隔几分钟给当前节点测一次速，0 = 关，取值见 `AUTO_TESTS`
+    pub auto_test_min: u32,
 }
 
 pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
+pub const AUTO_TESTS: [u32; 5] = [0, 5, 15, 30, 60];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -74,6 +77,7 @@ impl Default for Settings {
             test_sites: default_sites(),
             close_on_switch: true,
             node_sort: "default".into(),
+            auto_test_min: 0,
         }
     }
 }

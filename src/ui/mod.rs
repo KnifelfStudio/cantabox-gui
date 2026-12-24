@@ -11,26 +11,22 @@ mod traffic;
 
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
-use crate::kernel::Api;
+use crate::kernel::{Api, TEST_TIMEOUT_MS, test_url};
 use crate::service::ServiceState;
 use model::{
-    Delay, arrange_nodes, banner, current_node, delay_from_history, effective_mode, format_usage,
-    headline, keep_group, kind_id, kind_label, node_detail, proxy_groups, relative_time, testable,
-    used_ratio,
+    Delay, Tested, arrange_nodes, banner, current_node, delay_from_history, effective_mode,
+    format_usage, headline, keep_group, kind_id, kind_label, node_detail, proxy_groups,
+    relative_time, set_of, settle, testable, used_ratio,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// 延迟测试的地址与超时（4a 设计 §4）
-const TEST_URL: &str = "https://www.gstatic.com/generate_204";
-const TEST_TIMEOUT_MS: u32 = 5000;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
@@ -47,8 +43,7 @@ struct State {
     proxies: Value,
     /// 代理页选中的组
     group: String,
-    /// 这次打开窗口后测过的结果，按节点名记
-    delays: HashMap<String, Delay>,
+    delays: Tested,
     testing: bool,
     /// 正在单独测速的节点
     testing_nodes: HashSet<String>,
@@ -65,18 +60,10 @@ struct State {
 }
 
 impl State {
-    /// 这次测过的用测的结果，没测过的看内核历史
+    /// 刚测过的用测的结果，否则看内核历史（见 `model::settle`）
     fn delay_of(&self, name: &str, proxy: &Value) -> Delay {
-        let tested = self.delays.get(name).copied();
+        let tested = self.delays.get(name).map(|(d, _)| *d);
         tested.unwrap_or_else(|| delay_from_history(proxy))
-    }
-
-    /// 测速访问的地址
-    fn url(&self) -> String {
-        match self.test_url.as_str() {
-            "" => TEST_URL.into(),
-            url => url.into(),
-        }
     }
 }
 
@@ -172,7 +159,7 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
             .find(|g| g.name == s.group)?;
         s.testing = true;
         render(&ui.global::<crate::Bridge>(), s);
-        Some((api, g, s.active.clone(), s.url()))
+        Some((api, g, s.active.clone(), test_url(&s.test_url)))
     });
     let Some((api, group, active, url)) = job else {
         return;
@@ -190,7 +177,7 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
                     Ok(map) if s.active == active => {
                         for name in group.all {
                             let d = map.get(&name).map_or(Delay::Timeout, |ms| Delay::Ms(*ms));
-                            s.delays.insert(name, d);
+                            s.delays.insert(name, (d, Instant::now()));
                         }
                     }
                     Ok(_) => {}
@@ -210,10 +197,9 @@ fn test_node(w: &slint::Weak<crate::MainWindow>, name: String) {
         if !s.testing_nodes.insert(name.clone()) {
             return None;
         }
-        let set = s.proxies["proxies"][name.as_str()]["provider-name"].as_str();
-        let set = set.filter(|set| !set.is_empty()).map(str::to_string);
+        let set = set_of(&s.proxies["proxies"][name.as_str()]).map(str::to_string);
         render(&ui.global::<crate::Bridge>(), s);
-        Some((api, set, s.active.clone(), s.url()))
+        Some((api, set, s.active.clone(), test_url(&s.test_url)))
     });
     let Some((api, set, active, url)) = job else {
         return;
@@ -232,7 +218,8 @@ fn test_node(w: &slint::Weak<crate::MainWindow>, name: String) {
                 s.testing_nodes.remove(&name);
                 match result {
                     Ok(ms) => {
-                        s.delays.insert(name, ms.map_or(Delay::Timeout, Delay::Ms));
+                        let d = ms.map_or(Delay::Timeout, Delay::Ms);
+                        s.delays.insert(name, (d, Instant::now()));
                     }
                     Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
                 }
@@ -282,6 +269,8 @@ struct Snapshot {
     status: Status,
     subs: Vec<crate::SubRow>,
     proxies: Value,
+    /// 开始读 `proxies` 的时刻
+    read_at: Instant,
 }
 
 fn load(l: &Link) -> Result<Snapshot, String> {
@@ -291,6 +280,7 @@ fn load(l: &Link) -> Result<Snapshot, String> {
     let Resp::Subs(subs) = l.call(Req::Subs)? else {
         return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
+    let read_at = Instant::now();
     let proxies = api_of(&status)
         .and_then(|api| api.nodes().ok())
         .map_or(Value::Null, |n| n.proxies);
@@ -323,6 +313,7 @@ fn load(l: &Link) -> Result<Snapshot, String> {
         status,
         subs,
         proxies,
+        read_at,
     })
 }
 
@@ -363,6 +354,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_silent_start(st.silent_start);
     b.set_close_on_switch(st.close_on_switch);
     b.set_node_sort(st.node_sort.as_str().into());
+    b.set_auto_test(i32::try_from(st.auto_test_min).unwrap_or(0));
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
     let (title, note, level, removable) = model::service_text(st.service);
@@ -390,6 +382,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         s.service = Some(st.service);
         s.test_url = st.test_url.clone();
         s.proxies = v.proxies;
+        settle(&mut s.delays, &s.proxies, v.read_at);
         for row in &mut v.subs {
             row.busy = s.updating.contains(&row.id);
         }

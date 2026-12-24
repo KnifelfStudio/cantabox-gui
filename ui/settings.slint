@@ -246,7 +246,7 @@ export component SettingsPage inherits VerticalLayout {
                         Divider { }
                         SettingRow {
                             title: @tr("测速地址");
-                            note: @tr("代理页“全部测速”访问它；留空用默认");
+                            note: @tr("测速时访问它；留空用默认");
                             error: Bridge.url-error;
                             focused: url.focused || apply-url.focused;
                             reveal(y, h) => { root.show(y, h); }
@@ -263,6 +263,21 @@ export component SettingsPage inherits VerticalLayout {
                                 text: @tr("应用");
                                 label: @tr("应用测速地址");
                                 clicked => { Bridge.set-test-url(url.text); }
+                            }
+                        }
+                        Divider { }
+                        auto := SettingRow {
+                            title: @tr("自动测速");
+                            note: @tr("每隔几分钟测一次正在用的节点");
+                            reveal(y, h) => { root.show(y, h); }
+                            Segmented {
+                                for m in [0, 5, 15, 30, 60]: Segment {
+                                    compact: true;
+                                    text: m == 0 ? @tr("关") : @tr("{} 分钟", m);
+                                    current: Bridge.auto-test == m;
+                                    picked => { Bridge.set-auto-test(m); }
+                                    changed focused => { if (self.focused) { auto.show-self(); } }
+                                }
                             }
                         }
                         Divider { }

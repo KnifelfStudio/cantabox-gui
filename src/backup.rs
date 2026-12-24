@@ -1,7 +1,7 @@
 //! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
 use crate::hotkey;
 use crate::store::{
-    NODE_SORTS, Settings, Store, SubMeta, check_sites, valid_test_url, write_private,
+    AUTO_TESTS, NODE_SORTS, Settings, Store, SubMeta, check_sites, valid_test_url, write_private,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -106,6 +106,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         || !["dark", "light"].contains(&s.theme.as_str())
         || !["zh", "en"].contains(&s.lang.as_str())
         || !NODE_SORTS.contains(&s.node_sort.as_str())
+        || !AUTO_TESTS.contains(&s.auto_test_min)
         || !valid_test_url(&s.test_url)
         || !hotkeys_ok
         || check_sites(&s.test_sites).is_err()
@@ -241,6 +242,7 @@ mod tests {
             ("主题", with("/settings/theme", json!("blue"))),
             ("语言", with("/settings/lang", json!("fr"))),
             ("排序", with("/settings/node_sort", json!("x"))),
+            ("自动测速", with("/settings/auto_test_min", json!(1))),
             ("测速地址", with("/settings/test_url", json!("ftp://x"))),
             (
                 "测试网站",

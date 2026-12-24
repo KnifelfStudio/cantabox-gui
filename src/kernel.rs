@@ -260,6 +260,15 @@ pub struct Api {
     pub secret: String,
 }
 
+/// 测速的缺省地址与超时（4a 设计 §4）
+const TEST_URL: &str = "https://www.gstatic.com/generate_204";
+pub const TEST_TIMEOUT_MS: u32 = 5000;
+
+/// 测速访问哪里：设置里填的，空 = 缺省
+pub fn test_url(set: &str) -> String {
+    if set.is_empty() { TEST_URL } else { set }.into()
+}
+
 pub struct Nodes {
     /// 形状同 `/proxies`；节点集里的节点带 `provider-name`
     pub proxies: serde_json::Value,

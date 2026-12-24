@@ -3,7 +3,8 @@ use crate::engine::{KernelInfo, Status, UpdateCheck};
 use crate::service::ServiceState;
 use crate::update::AppCheck;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
@@ -206,6 +207,9 @@ pub enum Delay {
     Ms(u32),
 }
 
+/// 这次打开窗口后测过的结果和测完的时刻，按节点名记
+pub type Tested = HashMap<String, (Delay, Instant)>;
+
 /// 页面初次加载时看内核历史：mihomo 失败记 0；sing-box 失败清空，只能显示“未测”
 pub fn delay_from_history(proxy: &Value) -> Delay {
     match proxy["history"]
@@ -262,6 +266,19 @@ pub fn arrange_nodes(nodes: &mut Vec<(String, Delay)>, filter: &str, sort: &str)
         "name" => nodes.sort_by_cached_key(|(name, _)| name.to_lowercase()),
         _ => {}
     }
+}
+
+/// 内核历史里已经有的结果不用再记：之后以历史为准，托盘定时测出来的才显示得出来。
+/// 读历史（`read_at`）之后才测完的留到下次；sing-box 失败时清空历史，“超时”只有这里记着，也留着
+pub fn settle(tested: &mut Tested, proxies: &Value, read_at: Instant) {
+    tested.retain(|name, (_, at)| {
+        *at > read_at || delay_from_history(&proxies["proxies"][name.as_str()]) == Delay::Unknown
+    });
+}
+
+/// 节点所在的节点集；不在集里的为 None
+pub fn set_of(proxy: &Value) -> Option<&str> {
+    proxy["provider-name"].as_str().filter(|s| !s.is_empty())
 }
 
 /// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 .slint 里
@@ -536,6 +553,29 @@ mod tests {
         }
     }
 
+    /// 窗口自己测的结果只管到内核历史跟上为止，不然托盘定时测出来的一直显示不出来
+    #[test]
+    fn settle_prefers_newer_kernel_history() {
+        let read_at = Instant::now();
+        let (before, after) = (
+            read_at - std::time::Duration::from_secs(1),
+            read_at + std::time::Duration::from_secs(1),
+        );
+        let proxies = v(r#"{"proxies":{
+          "历史有了":{"history":[{"delay":9}]},
+          "读完才测的":{"history":[{"delay":9}]},
+          "sing-box 失败清空历史":{"history":[]}}}"#);
+        let mut tested = Tested::from([
+            ("历史有了".into(), (Delay::Ms(1), before)),
+            ("读完才测的".into(), (Delay::Ms(1), after)),
+            ("sing-box 失败清空历史".into(), (Delay::Timeout, before)),
+        ]);
+        settle(&mut tested, &proxies, read_at);
+        let mut left: Vec<&String> = tested.keys().collect();
+        left.sort();
+        assert_eq!(left, ["sing-box 失败清空历史", "读完才测的"]);
+    }
+
     #[test]
     fn arrange_nodes_cases() {
         use Delay::{Ms, Timeout, Unknown};
@@ -661,6 +701,7 @@ mod tests {
             silent_start: false,
             close_on_switch: true,
             node_sort: "default".into(),
+            auto_test_min: 0,
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
         }

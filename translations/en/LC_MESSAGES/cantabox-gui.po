@@ -284,8 +284,8 @@ msgstr "Apply mixed port"
 msgid "测速地址"
 msgstr "Test URL"
 
-msgid "代理页“全部测速”访问它；留空用默认"
-msgstr "“Test all” on the Proxies page fetches it; empty uses the default"
+msgid "测速时访问它；留空用默认"
+msgstr "Delay tests fetch it; empty uses the default"
 
 msgid "应用测速地址"
 msgstr "Apply test URL"
@@ -593,3 +593,15 @@ msgstr "Search nodes"
 
 msgid "没有匹配的节点"
 msgstr "No matching nodes"
+
+msgid "自动测速"
+msgstr "Automatic delay test"
+
+msgid "每隔几分钟测一次正在用的节点"
+msgstr "Tests the node in use every few minutes"
+
+msgid "关"
+msgstr "Off"
+
+msgid "{} 分钟"
+msgstr "{} min"

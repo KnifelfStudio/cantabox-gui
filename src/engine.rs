@@ -10,11 +10,11 @@ use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    NODE_SORTS, RunInfo, Settings, Site, Store, SubMeta, check_sites, random_hex, valid_test_url,
-    write_private,
+    AUTO_TESTS, NODE_SORTS, RunInfo, Settings, Site, Store, SubMeta, check_sites, random_hex,
+    valid_test_url, write_private,
 };
 use crate::subscription;
-use crate::ui::model::{Group, proxy_groups};
+use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
 use crate::update::{self, AppCheck, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -188,6 +188,7 @@ pub struct Status {
     pub silent_start: bool,
     pub close_on_switch: bool,
     pub node_sort: String,
+    pub auto_test_min: u32,
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
     pub hotkey_errors: BTreeMap<String, String>,
@@ -232,6 +233,8 @@ struct Inner {
     /// 关的时候要按它关：设置里的混合端口可能已经改了
     sysproxy_port: Option<u16>,
     tick_at: (Instant, SystemTime),
+    /// 上次自动测速
+    tested_at: Option<Instant>,
     /// 订阅 → 自动更新失败后，什么时候可以再试
     retry_update_at: BTreeMap<String, Instant>,
     retry_apply_at: Option<Instant>,
@@ -451,6 +454,7 @@ impl Engine {
             error: None,
             sysproxy_port: None,
             tick_at: (Instant::now(), SystemTime::now()),
+            tested_at: None,
             retry_update_at: BTreeMap::new(),
             retry_apply_at: None,
         };
@@ -1741,6 +1745,16 @@ impl Engine {
         self.set_pref(|s| s.node_sort = sort.into())
     }
 
+    pub fn set_auto_test(&self, minutes: u32) -> Result<(), String> {
+        if !AUTO_TESTS.contains(&minutes) {
+            return Err(trf!(
+                "不能每 {minutes} 分钟测速一次",
+                "Cannot test every {minutes} minutes"
+            ));
+        }
+        self.set_pref(|s| s.auto_test_min = minutes)
+    }
+
     pub fn set_theme(&self, theme: &str) -> Result<(), String> {
         if !["dark", "light"].contains(&theme) {
             return Err(trf!("未知外观：{theme}", "Unknown appearance: {theme}"));
@@ -1961,6 +1975,7 @@ impl Engine {
             silent_start: s.silent_start,
             close_on_switch: s.close_on_switch,
             node_sort: s.node_sort,
+            auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
             hotkey_errors: self.hotkey_errors().clone(),
         }
@@ -2122,6 +2137,35 @@ impl Engine {
                 // 只有中转挂了：走重载路径（新 sing-box → 重载 mihomo → 停旧），mihomo 进程不重启
                 let _ = self.apply_locked(&mut g);
             }
+        }
+    }
+
+    /// 设置了间隔就定时给正在用的节点测一次速，结果进内核历史，窗口从那里读（7a 设计 §1.5）。
+    /// 托盘在 `update_due` 的那个线程里调，最多等一次测速超时
+    pub fn auto_test(&self) {
+        let s = self.store.load_settings();
+        let every = Duration::from_secs(60 * u64::from(s.auto_test_min));
+        let (api, mode_switch) = {
+            let mut g = self.g();
+            if every.is_zero()
+                || g.tested_at.is_some_and(|t| t.elapsed() < every)
+                || !Self::running(&mut g)
+            {
+                return;
+            }
+            g.tested_at = Some(Instant::now());
+            let Some(k) = &g.kernel else { return };
+            (k.api.clone(), g.mode_switch)
+        };
+        let Ok(nodes) = api.nodes() else { return };
+        let mode = if mode_switch { &s.mode } else { "rule" };
+        let Some((_, node)) = current_node(&nodes.proxies, mode) else {
+            return;
+        };
+        let proxy = &nodes.proxies["proxies"][node.as_str()];
+        if testable(proxy) {
+            let url = kernel::test_url(&s.test_url);
+            let _ = api.node_delay(set_of(proxy), &node, &url, kernel::TEST_TIMEOUT_MS);
         }
     }
 
@@ -2912,6 +2956,9 @@ mod tests {
         eng.set_node_sort("delay").unwrap();
         assert!(eng.set_node_sort("x").is_err());
         assert_eq!(eng.status().node_sort, "delay");
+        eng.set_auto_test(5).unwrap();
+        assert!(eng.set_auto_test(1).is_err());
+        assert_eq!(eng.status().auto_test_min, 5);
         assert!(eng.set_theme("blue").is_err());
         assert!(eng.set_lang("fr").is_err());
         assert_eq!(prefs(), want);
@@ -3472,6 +3519,40 @@ mod tests {
         assert_eq!(alive().len(), 2, "模式没变");
         t.eng.set_mode("global").unwrap();
         assert!(alive().is_empty(), "{:?}", alive());
+    }
+
+    /// 定时测的是正在用的那个节点，结果进内核历史，窗口从那里读（7a 设计 §1.5）
+    #[test]
+    fn auto_test_tests_the_node_in_use() {
+        let Some(t) = t() else { return };
+        // 节点集里的节点走另一个接口；连不上也会在历史里记一笔，正好数测了几次
+        let (url, _) = serve(
+            "proxy-providers:\n  S: {type: inline, payload: [{name: a, type: socks5, server: 127.0.0.1, port: 1}, {name: b, type: socks5, server: 127.0.0.1, port: 1}]}\n\
+             proxy-groups:\n  - {name: PROXY, type: select, use: [S]}\nrules: ['MATCH,PROXY']\n",
+        );
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.select("PROXY", "b").unwrap();
+        let api = t.eng.g().kernel.as_ref().unwrap().api.clone();
+        let tests = || {
+            let nodes = api.nodes().unwrap().proxies;
+            ["a", "b"].map(|n| nodes["proxies"][n]["history"].as_array().unwrap().len())
+        };
+        t.eng.auto_test();
+        assert_eq!(tests(), [0, 0], "缺省是关的");
+        t.eng.set_auto_test(5).unwrap();
+        t.eng.auto_test();
+        assert_eq!(tests(), [0, 1]);
+        t.eng.auto_test();
+        assert_eq!(tests(), [0, 1], "没到五分钟");
+        let again = || {
+            t.eng.g().tested_at = None;
+            t.eng.auto_test();
+        };
+        again();
+        assert_eq!(tests(), [0, 2]);
+        t.eng.set_mode("direct").unwrap();
+        again();
+        assert_eq!(tests(), [0, 2], "直连没有节点可测");
     }
 
     /// 托盘节点菜单的数据：只有能手动选的组，内核没起就没有

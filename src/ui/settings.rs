@@ -489,6 +489,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }
         act(&wk, &l, Req::SetCloseOnSwitch(on), "");
     });
+    hook!(on_set_auto_test, |wk, l, minutes| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_auto_test(minutes);
+        }
+        act(&wk, &l, Req::SetAutoTest(minutes.unsigned_abs()), "");
+    });
     hook!(on_record_hotkey, |wk, _l, action| {
         if let Some(w) = wk.upgrade() {
             let b = w.global::<crate::Bridge>();
