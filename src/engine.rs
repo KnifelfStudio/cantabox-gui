@@ -2377,16 +2377,15 @@ impl Engine {
         g.kernel.as_ref().filter(|_| running).map(|k| k.api.clone())
     }
 
-    /// 能手动选节点的组，托盘菜单用（5b 设计 §3）。内核没跑返回空
-    pub fn groups(&self) -> Vec<Group> {
+    /// 能手动选节点的组和现在走的节点，托盘的菜单与悬停提示用（5b 设计 §3、7d 设计 §4）。内核没跑返回空
+    pub fn groups(&self, mode: &str) -> (Vec<Group>, Option<String>) {
         // 请求在锁外发
         let Some(proxies) = self.api().and_then(|a| a.proxies().ok()) else {
-            return vec![];
+            return (vec![], None);
         };
-        proxy_groups(&proxies)
-            .into_iter()
-            .filter(|g| g.manual)
-            .collect()
+        let groups = proxy_groups(&proxies).into_iter().filter(|g| g.manual);
+        let node = current_node(&proxies, mode).map(|(_, node)| node);
+        (groups.collect(), node)
     }
 
     pub fn status(&self) -> Status {
@@ -4373,7 +4372,7 @@ mod tests {
         expect_conns(&api, &[], "服务里的");
         let line = api.traffic().unwrap().lines().next().unwrap().unwrap();
         assert!(crate::ui::traffic::parse(&line).is_some(), "{line}");
-        assert!(!t.eng.groups().is_empty());
+        assert!(!t.eng.groups("rule").0.is_empty());
     }
 
     /// 规则写进当前订阅的覆写、马上生效，那条连接断开重连；不成就当没点过
@@ -4519,19 +4518,23 @@ mod tests {
     #[test]
     fn groups_lists_manual_groups_only() {
         let Some(t) = t() else { return };
-        assert!(t.eng.groups().is_empty());
+        assert_eq!(t.eng.groups("rule"), (vec![], None));
         let (url, _) = serve(
             "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a, b]}\n  - {name: AUTO, type: url-test, proxies: [a], url: \"http://127.0.0.1:9/\", interval: 3600}\nrules:\n  - MATCH,PROXY\n",
         );
         t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         let now = |name: &str| {
-            let groups = t.eng.groups();
+            let (groups, _) = t.eng.groups("rule");
             groups.into_iter().find(|g| g.name == name).map(|g| g.now)
         };
+        let node = |mode: &str| t.eng.groups(mode).1;
         assert_eq!(now("PROXY").as_deref(), Some("a"));
         assert_eq!(now("AUTO"), None);
         t.eng.select("PROXY", "b").unwrap();
         assert_eq!(now("PROXY").as_deref(), Some("b"));
+        // 悬停提示里的当前节点
+        assert_eq!(node("rule").as_deref(), Some("b"));
+        assert_eq!(node("direct").as_deref(), Some("直连"));
     }
 
     /// 网速靠它接上新起来的内核：端口和密钥每次都变

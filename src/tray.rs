@@ -1,4 +1,3 @@
-use crate::TraySub;
 use crate::deeplink::clean;
 use crate::engine::{Engine, Status};
 use crate::follow::Follow;
@@ -8,8 +7,9 @@ use crate::meter;
 use crate::service::ServiceState;
 use crate::store::{Store, SubMeta};
 use crate::sysproxy::{Syntax, proxy_env};
-use crate::ui::model::{Group, headline};
+use crate::ui::model::{Group, effective_mode, headline};
 use crate::ui::traffic;
+use crate::{TrayState, TraySub};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use slint::{ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
@@ -71,6 +71,53 @@ pub fn status_text(s: &Status, active_name: Option<&str>, failed: Option<&str>) 
         .into(),
         _ => base,
     }
+}
+
+/// 图标说的是流量现在怎么走，不是开关拨到哪：内核没跑、系统代理被改走时不能显示成开着
+pub fn icon_state(s: &Status) -> TrayState {
+    match (s.running && s.tun, proxy_works(s)) {
+        (true, _) => TrayState::Tun,
+        (_, true) => TrayState::Proxy,
+        _ => TrayState::Off,
+    }
+}
+
+fn proxy_works(s: &Status) -> bool {
+    s.running && s.system_proxy && s.proxy_error.is_none()
+}
+
+/// 悬停提示：状态，下一行是当前节点。再下一行的网速由界面接上，给它留着位置：Windows 只放得下 127 个 UTF-16 单元
+pub fn tip_text(s: &Status, node: Option<&str>) -> String {
+    let mut on = Vec::new();
+    if s.running && s.tun {
+        on.push("TUN");
+    }
+    if proxy_works(s) {
+        on.push(tr!("系统代理", "System proxy"));
+    }
+    let state = match (s.running, on.is_empty()) {
+        (false, _) => tr!("未运行", "Not running").to_string(),
+        (_, true) => tr!("运行中", "Running").to_string(),
+        _ => on.join(" + "),
+    };
+    let head = format!("CantaBox · {state}");
+    let node = clean(node.unwrap_or(""), usize::MAX);
+    if node.is_empty() {
+        return head;
+    }
+    // 两个换行
+    let room = 127 - meter::TIP_MAX - 2 - head.encode_utf16().count();
+    if node.encode_utf16().count() <= room {
+        return format!("{head}\n{node}");
+    }
+    let mut left = room - 1;
+    let fits = |c: &char| {
+        let ok = c.len_utf16() <= left;
+        left = left.saturating_sub(c.len_utf16());
+        ok
+    };
+    let short: String = node.chars().take_while(fits).collect();
+    format!("{head}\n{short}…")
 }
 
 /// “卸载 TUN 服务”菜单项是否可用。坏的/旧的服务也要能卸；
@@ -313,13 +360,16 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
         let subs = sub_items(&e.subs(), s.active.as_deref());
         let name = subs.iter().find(|m| m.current).map(|m| m.name.as_str());
         let text = status_text(&s, name, FAILED.get(Instant::now()).as_deref());
-        let groups = e.groups();
+        let (groups, node) = e.groups(effective_mode(&s));
+        let (icon, tip) = (icon_state(&s), tip_text(&s, node.as_deref()));
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(t) = w.upgrade()
                 && SHOWN.with(|shown| newer(shown, n))
             {
                 crate::i18n::select_ui();
                 t.set_status_text(text.into());
+                t.set_state(icon);
+                t.set_tip(tip.into());
                 t.set_running(s.running);
                 t.set_sysproxy(s.system_proxy);
                 t.set_mode(s.mode.into());
@@ -574,6 +624,81 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn icon_and_tip_cases() {
+        use crate::TrayState::*;
+        for (running, tun, sys, broken, icon, head) in [
+            (false, false, false, false, Off, "未运行"),
+            // 开关拨着、内核没跑：流量没有经过我们，不能显示成开着
+            (false, true, true, false, Off, "未运行"),
+            (true, false, false, false, Off, "运行中"),
+            (true, false, true, false, Proxy, "系统代理"),
+            // 被别的程序改走、已经停手
+            (true, false, true, true, Off, "运行中"),
+            (true, true, false, false, Tun, "TUN"),
+            (true, true, true, false, Tun, "TUN + 系统代理"),
+            (true, true, true, true, Tun, "TUN"),
+        ] {
+            let mut s = st(running, None, Some("a"));
+            (s.tun, s.system_proxy) = (tun, sys);
+            s.proxy_error = broken.then(|| "被改了".into());
+            assert_eq!(icon_state(&s), icon, "{running} {tun} {sys} {broken}");
+            assert_eq!(tip_text(&s, None), format!("CantaBox · {head}"));
+        }
+        // 节点名来自订阅
+        let mut s = st(true, None, Some("a"));
+        assert_eq!(
+            tip_text(&s, Some("香港 01\n\u{202e}x")),
+            "CantaBox · 运行中\n香港 01x"
+        );
+        assert_eq!(tip_text(&s, Some("\n")), "CantaBox · 运行中", "清完是空的");
+        // Windows 只放得下 127 个 UTF-16 单元，网速在最后一行，不能被节点名挤掉。旗子一个字符占 2 个单元，按字符截不行
+        (s.tun, s.system_proxy) = (true, true);
+        for name in ["节".repeat(300), "🇭🇰".repeat(100), "a🇭🇰".repeat(100)] {
+            let tip = tip_text(&s, Some(&name));
+            let len = tip.encode_utf16().count() + 1 + meter::TIP_MAX;
+            assert!((120..=127).contains(&len), "{len}");
+            assert!(tip.ends_with('…'), "{tip}");
+        }
+    }
+
+    /// 单色、色弱、深浅菜单栏上都要分得开：缩到 16 像素、去掉颜色、叠在底色上比。
+    /// 100 是照着看定的：盾不镶浅边时在深色底上只有 82，看着和系统代理那张差不多
+    #[test]
+    fn icons_differ_without_color() {
+        let gray = |name: &str, bar: f32| -> Vec<f32> {
+            let path = format!("{}/assets/{name}.png", env!("CARGO_MANIFEST_DIR"));
+            let image = slint::Image::load_from_path(path.as_ref()).unwrap();
+            let image = image.to_rgba8().unwrap();
+            let (w, cell) = (image.width() as usize, image.width() as usize / 16);
+            let px = image.as_slice();
+            let one = |i: usize| {
+                let all = (0..cell * cell).map(|k| {
+                    let p = px[(i / 16 * cell + k / cell) * w + i % 16 * cell + k % cell];
+                    let l = 0.3 * p.r as f32 + 0.59 * p.g as f32 + 0.11 * p.b as f32;
+                    bar + (l - bar) * p.a as f32 / 255.
+                });
+                all.sum::<f32>() / (cell * cell) as f32
+            };
+            (0..256).map(one).collect()
+        };
+        for bar in [30., 240.] {
+            for (a, b) in [
+                ("tray-off", "icon"),
+                ("icon", "tray-tun"),
+                ("tray-off", "tray-tun"),
+            ] {
+                let (x, y) = (gray(a, bar), gray(b, bar));
+                let far = x
+                    .iter()
+                    .zip(&y)
+                    .filter(|(x, y)| (*x - *y).abs() > 40.)
+                    .count();
+                assert!(far >= 100, "{a} 与 {b} 在底色 {bar} 上只有 {far} 个点不同");
+            }
+        }
+    }
 
     fn st(running: bool, error: Option<&str>, active: Option<&str>) -> crate::engine::Status {
         crate::engine::Status {

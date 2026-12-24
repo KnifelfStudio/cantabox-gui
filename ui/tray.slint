@@ -2,11 +2,18 @@ export struct TrayNode { name: string, current: bool }
 export struct TraySub { id: string, name: string, current: bool }
 export struct TrayGroup { name: string, nodes: [TrayNode] }
 
+/// 流量现在怎么走
+export enum TrayState { off, proxy, tun }
+
 export component TrayApp inherits SystemTrayIcon {
-    icon: @image-url("../assets/icon.png");
+    in property <TrayState> state;
+    icon: state == TrayState.tun ? @image-url("../assets/tray-tun.png")
+        : state == TrayState.proxy ? @image-url("../assets/icon.png")
+        : @image-url("../assets/tray-off.png");
     // 每秒会变的都不能在 `Menu {}` 里读：菜单里读到的属性一变，整个菜单就重建，正打开着的会被关掉
     title: root.speed-title;
-    tooltip: "CantaBox" + (root.speed-tip != "" ? "\n" + root.speed-tip : "");
+    tooltip: root.tip + (root.speed-tip != "" ? "\n" + root.speed-tip : "");
+    in property <string> tip: "CantaBox";
     /// 网速：macOS 写在图标旁边，别的平台只有悬停提示能放
     in property <string> speed-title;
     in property <string> speed-tip;
