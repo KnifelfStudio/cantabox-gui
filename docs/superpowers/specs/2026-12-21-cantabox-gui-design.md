@@ -73,12 +73,13 @@ B 的短板这样补 **[提]**：
 **处理流程**（每次更新、切换订阅、改设置都走同一条）：
 
 ```
-拉取 → 解析 → 全局脚本 → 写入客户端设置 → 拆出中转节点 → 内核自检 → 启动/重载
-                                                              └ 失败：保留或换回上一份能用的配置，提示原因
+拉取 → 解析 → 覆写 → 全局脚本 → 写入客户端设置 → 拆出中转节点 → 内核自检 → 启动/重载
+                                                                     └ 失败：保留或换回上一份能用的配置，提示原因
 ```
 
+- **覆写**（7c）：全局一份、每个订阅一份 YAML 文件，加规则、节点、策略组，改 DNS、hosts、TUN 参数，先全局后订阅，都在脚本之前。只认固定的九个键，作用范围同脚本；端口、TUN 开关、控制接口改不了。细节见 `specs/2026-12-24-phase7-verge-parity-design.md` §3.1。
 - **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存（5 秒、64 MiB；细节见 `specs/2026-12-23-phase5a-script-design.md`）。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]**
-- **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本和订阅都改不了它们。日志级别也固定（mihomo `warning`、sing-box `warn`）：日志文件不轮转，`info` 每个连接记一行；日志页读控制接口，不受影响（两个内核都实测过）。`dns.listen` 一律去掉，不然订阅能在所有网卡上开一个 DNS 服务器。
+- **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本、覆写和订阅都改不了它们。日志级别也固定（mihomo `warning`、sing-box `warn`）：日志文件不轮转，`info` 每个连接记一行；日志页读控制接口，不受影响（两个内核都实测过）。`dns.listen` 一律去掉，不然订阅能在所有网卡上开一个 DNS 服务器。
 - **provider 的存储路径**：`proxy-providers`、`rule-providers` 里只有 `type: file` 能写 `path`，会下载的由内核按网址哈希自己存。实测 `path: ./good.yaml` 会把远程内容写到可用配置上，`./candidate.yaml` 能在自检与重载之间换掉配置（2026-12-24）。
 - **地理数据**：订阅里的 `geox-url`、`geo-auto-update`、`geo-update-interval` 一律去掉。内核会把下载内容写到所有订阅共用的 `GeoSite.dat` 等文件上，实测试用一个订阅后换回原订阅，`GEOSITE` 规则仍按它的内容走，原本拒绝的域名变成直连（2026-12-24）。
 - **EasyTier 节点**：mihomo 的 `easytier` 是组网，对端能经它反向连进本机回环和局域网（实测），`proxies` 里有就拒绝整份订阅。provider 的正文客户端看不到，给每个 `proxy-providers` 并入 `exclude-type: easytier`；内核先筛类型、再执行 `override`，`override-expr` 能在筛过之后把类型改回来（实测），所以用了它的 provider 也拒绝。`tailscale`、`zerotier` 没有入向通道（看过 1.19.35 源码），照常放行（2026-12-24）。
@@ -205,6 +206,7 @@ proxies:
 - 控制接口过滤代理（4c）：3a 实测 mihomo 1.19.35 的 `PUT /configs` 能用 `payload` 塞进整份新配置、绕过上面的检查（额外监听任意地址、让 `ntp.write-to-system` 生效）。所以服务让内核在自己挑的端口上用自己生成的密钥听，托盘给的端口上是服务的代理，只认托盘给的密钥，只放行：`GET` `/version` `/configs` `/proxies` `/rules` `/providers/rules` `/connections` `/traffic` `/logs` `/group/{组}/delay`，7a 起加 `/proxies/{名}/delay` `/providers/proxies` `/providers/proxies/{集}/{名}/healthcheck`；`PUT /proxies/{组}`（体只有 `name`）；7a 起加 `PUT /providers/{proxies,rules}/{名}`（让内核重新下载，不许带体）；`DELETE /connections/{id}`；`PATCH /configs`（体只有 `mode`，值是 `rule`、`global`、`direct`）。其余一律 403。实现与解析限制见 `specs/2026-12-23-phase4c-settings-subs-design.md` §2 和 `src/guard.rs`。2026-12-23 用户在本机开 TUN 确认可用（macOS）。
 - 开 TUN 期间内核被杀或服务重启时没有 kill switch：实测 sing-box 被 `kill -9` 后约 4 秒、服务被 `kill -9` 后至少 8 秒才恢复，期间流量回落到原来的路径。
 - 订阅地址等同密码：文件权限 0600，日志与报错里只显示域名。
+- **`clash://` 链接**（7c）来自任意网页：只认 `install-config`，订阅地址只收 `http`、`https`，限长；名称去掉控制字符和改变书写方向的字符。用户在窗口里点“添加”之前不联网，只留最后一个。安装时只声明能处理，不抢默认。
 - 内核更新只从官方 GitHub Release 下载，校验摘要后再替换；新内核起不来就换回旧的。装了服务的，替换服务目录里的内核要再次请求管理员授权，不让服务自己接收可执行文件。
 - 设置里可以卸载服务；卸载应用时一并移除服务和它的目录。
 
@@ -212,7 +214,7 @@ proxies:
 
 页面：首页（流量曲线、当前节点、模式、开关）、代理（分组、测速、切换）、订阅、连接（筛选、断开）、规则、日志、测试（网站延迟与解锁）、设置。
 
-系统功能：TUN、系统代理（从菜单退出、注销、关机、被 SIGTERM 时关掉；被强杀的下次启动时恢复；只关还指着我们设的地址和端口的，别的代理软件后来改过的不动；7b 起开着时每 10 秒看一次，换了网络自动补设，另有缺省关的“防止被改掉”，1 分钟内重设 3 次仍被改就停手；可加绕过名单；Linux 支持 GNOME 与 KDE）、局域网访问与单独的 HTTP/SOCKS 端口（7b，见 §4、§8）、开机启动、静默启动、全局热键、全局脚本、托盘切换节点与模式、内核更新、应用更新检查（只在用户点时查，只提示版本号并打开发布页，见 `specs/2026-12-24-phase6c-update-design.md`）、手动备份与恢复。
+系统功能：TUN、系统代理（从菜单退出、注销、关机、被 SIGTERM 时关掉；被强杀的下次启动时恢复；只关还指着我们设的地址和端口的，别的代理软件后来改过的不动；7b 起开着时每 10 秒看一次，换了网络自动补设，另有缺省关的“防止被改掉”，1 分钟内重设 3 次仍被改就停手；可加绕过名单；Linux 支持 GNOME 与 KDE）、局域网访问与单独的 HTTP/SOCKS 端口（7b，见 §4、§8）、开机启动、静默启动、全局热键、全局脚本、覆写文件、从连接页加规则、`clash://` 导入（7c）、托盘切换节点与模式、内核更新、应用更新检查（只在用户点时查，只提示版本号并打开发布页，见 `specs/2026-12-24-phase6c-update-design.md`）、手动备份与恢复。
 
 - 规则/全局/直连切换：sing-box 订阅只有在配置里写了 `clash_mode` 规则时才显示，否则切了也没效果。
 - 外观沿用 CantaBox：默认暗色，可切亮色，中英双语。**[提]** 具体界面稿在第四阶段开始前单独确认。
