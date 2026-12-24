@@ -260,11 +260,11 @@ pub struct Api {
     pub secret: String,
 }
 
-#[allow(dead_code)] // 7a 后面的任务接上
 pub struct Nodes {
     /// 形状同 `/proxies`；节点集里的节点带 `provider-name`
     pub proxies: serde_json::Value,
     /// 集名 → 内核给的那一项，只有真的节点集
+    #[allow(dead_code)] // 7a 后面的任务接上
     pub sets: serde_json::Value,
 }
 
@@ -377,7 +377,6 @@ impl Api {
     }
 
     /// 全部节点：`/proxies` 并进节点集里的节点（mihomo 只在 `/providers/proxies` 里给它们，延迟历史也在那里）
-    #[allow(dead_code)] // 7a 后面的任务接上
     pub fn nodes(&self) -> Result<Nodes, String> {
         let mut proxies = self.proxies()?;
         // 拿不到节点集不该让整页空掉
@@ -449,7 +448,6 @@ impl Api {
     }
 
     /// 测一个节点，结果同时进内核的延迟历史。`set` 是它所在的节点集：那里的节点 `/proxies/{名}/delay` 回 404
-    #[allow(dead_code)] // 7a 后面的任务接上
     pub fn node_delay(
         &self,
         set: Option<&str>,

@@ -25,6 +25,8 @@ export struct Node {
     detail: string,
     level: int,
     current: bool,
+    /// 能单独测速（`detail` 是延迟）
+    testable: bool,
 }
 /// 节点网格一行两个（两列固定，行才能交给 ListView 虚拟化）
 export struct NodeRow { left: Node, right: Node }
@@ -154,6 +156,13 @@ export global Bridge {
     callback pick-group(string);
     callback select-node(string);
     callback test-group();
+    callback test-node(string);
+    /// 换组也留着，窗口关了才清
+    in-out property <string> nodes-filter;
+    callback nodes-filtered();
+    /// "default" | "delay" | "name"
+    in-out property <string> node-sort: "default";
+    callback set-node-sort(string);
 
     /// 进了哪一页：规则页按需读取，连接页和日志页要立刻画一次
     callback page-changed(int);

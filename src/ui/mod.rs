@@ -14,8 +14,9 @@ use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
 use crate::service::ServiceState;
 use model::{
-    Delay, banner, current_node, delay_from_history, effective_mode, format_usage, headline,
-    keep_group, kind_id, kind_label, node_detail, proxy_groups, relative_time, used_ratio,
+    Delay, arrange_nodes, banner, current_node, delay_from_history, effective_mode, format_usage,
+    headline, keep_group, kind_id, kind_label, node_detail, proxy_groups, relative_time, testable,
+    used_ratio,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -42,13 +43,15 @@ struct State {
     groups: Rc<VecModel<crate::GroupRow>>,
     nodes: Rc<VecModel<crate::NodeRow>>,
     hotkeys: Rc<VecModel<crate::HotkeyRow>>,
-    /// 内核 `/proxies` 的原样应答
+    /// 内核的全部节点和组，见 `Api::nodes`
     proxies: Value,
     /// 代理页选中的组
     group: String,
     /// 这次打开窗口后测过的结果，按节点名记
     delays: HashMap<String, Delay>,
     testing: bool,
+    /// 正在单独测速的节点
+    testing_nodes: HashSet<String>,
     /// 正在更新的订阅
     updating: HashSet<SharedString>,
     /// 设置页填的测速地址，空 = 缺省
@@ -66,6 +69,14 @@ impl State {
     fn delay_of(&self, name: &str, proxy: &Value) -> Delay {
         let tested = self.delays.get(name).copied();
         tested.unwrap_or_else(|| delay_from_history(proxy))
+    }
+
+    /// 测速访问的地址
+    fn url(&self) -> String {
+        match self.test_url.as_str() {
+            "" => TEST_URL.into(),
+            url => url.into(),
+        }
     }
 }
 
@@ -90,21 +101,34 @@ fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
     let groups = proxy_groups(&s.proxies);
     s.group = keep_group(&s.group, &groups);
     let selected = groups.iter().find(|g| g.name == s.group);
-    let nodes: Vec<crate::Node> = selected.map_or(vec![], |g| {
-        g.all
-            .iter()
-            .map(|name| {
-                let proxy = &s.proxies["proxies"][name.as_str()];
-                let (detail, level) = node_detail(proxy, s.delay_of(name, proxy));
-                crate::Node {
-                    name: name.as_str().into(),
-                    detail: detail.into(),
-                    level,
-                    current: *name == g.now,
-                }
-            })
-            .collect()
-    });
+    let proxy = |name: &str| &s.proxies["proxies"][name];
+    let delay = |name: &str| match proxy(name) {
+        p if testable(p) => s.delay_of(name, p),
+        _ => Delay::Unknown,
+    };
+    let mut names: Vec<_> = selected
+        .into_iter()
+        .flat_map(|g| &g.all)
+        .map(|name| (name.clone(), delay(name)))
+        .collect();
+    arrange_nodes(&mut names, &b.get_nodes_filter(), &b.get_node_sort());
+    let nodes: Vec<crate::Node> = names
+        .into_iter()
+        .map(|(name, delay)| {
+            let (detail, level) = if s.testing_nodes.contains(&name) {
+                ("…".into(), 0)
+            } else {
+                node_detail(proxy(&name), delay)
+            };
+            crate::Node {
+                detail: detail.into(),
+                level,
+                current: selected.is_some_and(|g| g.now == name),
+                testable: testable(proxy(&name)),
+                name: name.into(),
+            }
+        })
+        .collect();
     let rows = nodes
         .chunks(2)
         .map(|c| crate::NodeRow {
@@ -148,11 +172,7 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
             .find(|g| g.name == s.group)?;
         s.testing = true;
         render(&ui.global::<crate::Bridge>(), s);
-        let url = match s.test_url.as_str() {
-            "" => TEST_URL.to_string(),
-            url => url.to_string(),
-        };
-        Some((api, g, s.active.clone(), url))
+        Some((api, g, s.active.clone(), s.url()))
     });
     let Some((api, group, active, url)) = job else {
         return;
@@ -174,6 +194,46 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
                         }
                     }
                     Ok(_) => {}
+                    Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
+                }
+                render(&b, s);
+            });
+        });
+    });
+}
+
+/// 只测一个节点，不改选中的
+fn test_node(w: &slint::Weak<crate::MainWindow>, name: String) {
+    let Some(ui) = w.upgrade() else { return };
+    let job = STATE.with_borrow_mut(|s| {
+        let api = s.api.clone()?;
+        if !s.testing_nodes.insert(name.clone()) {
+            return None;
+        }
+        let set = s.proxies["proxies"][name.as_str()]["provider-name"].as_str();
+        let set = set.filter(|set| !set.is_empty()).map(str::to_string);
+        render(&ui.global::<crate::Bridge>(), s);
+        Some((api, set, s.active.clone(), s.url()))
+    });
+    let Some((api, set, active, url)) = job else {
+        return;
+    };
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let result = api.node_delay(set.as_deref(), &name, &url, TEST_TIMEOUT_MS);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = w.upgrade() else { return };
+            let b = w.global::<crate::Bridge>();
+            STATE.with_borrow_mut(|s| {
+                // 测的过程中换了订阅就丢掉：同名节点不是同一个
+                if s.active != active {
+                    return;
+                }
+                s.testing_nodes.remove(&name);
+                match result {
+                    Ok(ms) => {
+                        s.delays.insert(name, ms.map_or(Delay::Timeout, Delay::Ms));
+                    }
                     Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
                 }
                 render(&b, s);
@@ -232,8 +292,8 @@ fn load(l: &Link) -> Result<Snapshot, String> {
         return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
     let proxies = api_of(&status)
-        .and_then(|api| api.proxies().ok())
-        .unwrap_or_default();
+        .and_then(|api| api.nodes().ok())
+        .map_or(Value::Null, |n| n.proxies);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -302,6 +362,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_test_url(st.test_url.as_str().into());
     b.set_silent_start(st.silent_start);
     b.set_close_on_switch(st.close_on_switch);
+    b.set_node_sort(st.node_sort.as_str().into());
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
     let (title, note, level, removable) = model::service_text(st.service);
@@ -321,6 +382,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         if s.active != st.active {
             s.active = st.active.clone();
             s.delays.clear();
+            s.testing_nodes.clear();
             s.group.clear();
         }
         s.api = api_of(&st);
@@ -492,6 +554,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let bridge = w.global::<crate::Bridge>();
     bridge.set_theme(settings.theme.into());
     bridge.set_lang(settings.lang.into());
+    bridge.set_node_sort(settings.node_sort.into());
     bridge.set_data_dir(link.dir.display().to_string().into());
     bridge.set_app_version(env!("CARGO_PKG_VERSION").into());
     bridge.set_mono_font(crate::platform::MONO_FONT.into());
@@ -581,6 +644,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     {
         let wk = wk.clone();
         bridge.on_test_group(move || test_group(&wk));
+    }
+    {
+        let wk = wk.clone();
+        bridge.on_test_node(move |name| test_node(&wk, name.into()));
+    }
+    {
+        let wk = wk.clone();
+        bridge.on_nodes_filtered(move || {
+            let Some(w) = wk.upgrade() else { return };
+            STATE.with_borrow_mut(|s| render_proxies(&w.global::<crate::Bridge>(), s));
+        });
+    }
+    {
+        // 先在界面上生效，再让托盘记下
+        let (wk, l) = (wk.clone(), link.clone());
+        bridge.on_set_node_sort(move |sort| {
+            if let Some(w) = wk.upgrade() {
+                let b = w.global::<crate::Bridge>();
+                b.set_node_sort(sort.clone());
+                STATE.with_borrow_mut(|s| render_proxies(&b, s));
+            }
+            act(&wk, &l, Req::SetNodeSort(sort.into()), "");
+        });
     }
     live::wire(&w);
     settings::wire(&w, &link);

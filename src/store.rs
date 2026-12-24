@@ -51,7 +51,11 @@ pub struct Settings {
     pub test_sites: Vec<Site>,
     /// 切节点、切模式后断开还走着旧节点的连接（7a 设计 §1.3）
     pub close_on_switch: bool,
+    /// 代理页的节点排序，取值见 `NODE_SORTS`
+    pub node_sort: String,
 }
+
+pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -69,6 +73,7 @@ impl Default for Settings {
             hotkeys: BTreeMap::new(),
             test_sites: default_sites(),
             close_on_switch: true,
+            node_sort: "default".into(),
         }
     }
 }

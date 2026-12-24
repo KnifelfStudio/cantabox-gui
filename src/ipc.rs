@@ -49,6 +49,7 @@ pub enum Req {
     RemoveTestSite(String),
     SetSilentStart(bool),
     SetCloseOnSwitch(bool),
+    SetNodeSort(String),
     /// 再次启动应用时发给在跑的托盘
     ShowWindow,
     SetHotkey {
@@ -173,6 +174,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::RemoveTestSite(name) => unit(e.remove_test_site(&name)),
         Req::SetSilentStart(on) => unit(e.set_silent_start(on)),
         Req::SetCloseOnSwitch(on) => unit(e.set_close_on_switch(on)),
+        Req::SetNodeSort(s) => unit(e.set_node_sort(&s)),
         // 开窗是托盘的事，见 `After::ShowWindow`
         Req::ShowWindow => Resp::Ok,
         Req::SetHotkey { action, keys } => unit(e.set_hotkey(&action, keys.as_deref())),

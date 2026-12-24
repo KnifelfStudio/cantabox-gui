@@ -10,7 +10,8 @@ use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    RunInfo, Settings, Site, Store, SubMeta, check_sites, random_hex, valid_test_url, write_private,
+    NODE_SORTS, RunInfo, Settings, Site, Store, SubMeta, check_sites, random_hex, valid_test_url,
+    write_private,
 };
 use crate::subscription;
 use crate::ui::model::{Group, proxy_groups};
@@ -186,6 +187,7 @@ pub struct Status {
     pub test_sites: Vec<Site>,
     pub silent_start: bool,
     pub close_on_switch: bool,
+    pub node_sort: String,
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
     pub hotkey_errors: BTreeMap<String, String>,
@@ -1732,6 +1734,13 @@ impl Engine {
         self.set_pref(|s| s.close_on_switch = on)
     }
 
+    pub fn set_node_sort(&self, sort: &str) -> Result<(), String> {
+        if !NODE_SORTS.contains(&sort) {
+            return Err(trf!("未知排序：{sort}", "Unknown sort order: {sort}"));
+        }
+        self.set_pref(|s| s.node_sort = sort.into())
+    }
+
     pub fn set_theme(&self, theme: &str) -> Result<(), String> {
         if !["dark", "light"].contains(&theme) {
             return Err(trf!("未知外观：{theme}", "Unknown appearance: {theme}"));
@@ -1951,6 +1960,7 @@ impl Engine {
             test_sites: s.test_sites,
             silent_start: s.silent_start,
             close_on_switch: s.close_on_switch,
+            node_sort: s.node_sort,
             hotkeys: s.hotkeys,
             hotkey_errors: self.hotkey_errors().clone(),
         }
@@ -2899,6 +2909,9 @@ mod tests {
         for bad in ["ftp://x", "x.example", "http://", "https://a b"] {
             assert!(eng.set_test_url(bad).is_err(), "{bad}");
         }
+        eng.set_node_sort("delay").unwrap();
+        assert!(eng.set_node_sort("x").is_err());
+        assert_eq!(eng.status().node_sort, "delay");
         assert!(eng.set_theme("blue").is_err());
         assert!(eng.set_lang("fr").is_err());
         assert_eq!(prefs(), want);

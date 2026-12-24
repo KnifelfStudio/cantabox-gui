@@ -240,6 +240,30 @@ pub fn node_detail(proxy: &Value, delay: Delay) -> (String, i32) {
     }
 }
 
+/// 能单独测速的节点，也就是 `node_detail` 显示延迟的那些
+pub fn testable(proxy: &Value) -> bool {
+    proxy["now"].as_str().is_none_or(str::is_empty)
+        && !matches!(
+            proxy["type"].as_str(),
+            None | Some("Direct" | "Reject" | "RejectDrop")
+        )
+}
+
+/// 代理页的搜索与排序（取值见 `store::NODE_SORTS`）。没有延迟可比的排最后，其余一样的保持配置里的先后
+/// ponytail: 名称按字符编码比，中文不是拼音顺序、“2”排在“10”后面；要讲究就得引排序库
+pub fn arrange_nodes(nodes: &mut Vec<(String, Delay)>, filter: &str, sort: &str) {
+    let needle = filter.trim().to_lowercase();
+    nodes.retain(|(name, _)| name.to_lowercase().contains(&needle));
+    match sort {
+        "delay" => nodes.sort_by_key(|(_, d)| match d {
+            Delay::Ms(ms) => *ms,
+            Delay::Timeout | Delay::Unknown => u32::MAX,
+        }),
+        "name" => nodes.sort_by_cached_key(|(name, _)| name.to_lowercase()),
+        _ => {}
+    }
+}
+
 /// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 .slint 里
 pub const KINDS: [(&str, &str); 3] = [
     ("mihomo", "mihomo"),
@@ -497,6 +521,49 @@ mod tests {
     }
 
     #[test]
+    fn testable_cases() {
+        for (json, want) in [
+            (r#"{"type":"Socks5"}"#, true),
+            (r#"{"type":"Socks5","now":""}"#, true),
+            // 卡片上显示的不是延迟：测了也没地方看
+            (r#"{"type":"URLTest","now":"hk"}"#, false),
+            (r#"{"type":"Direct"}"#, false),
+            (r#"{"type":"RejectDrop"}"#, false),
+            // 组里有、内核没给的（比如节点集刚换过）
+            ("null", false),
+        ] {
+            assert_eq!(testable(&v(json)), want, "{json}");
+        }
+    }
+
+    #[test]
+    fn arrange_nodes_cases() {
+        use Delay::{Ms, Timeout, Unknown};
+        let all = [
+            ("香港 02", Ms(300)),
+            ("自动选择", Unknown),
+            ("HK b", Timeout),
+            ("hk A", Ms(20)),
+            ("日本", Unknown),
+            ("香港 01", Ms(20)),
+        ];
+        for (filter, sort, want) in [
+            ("", "default", "香港 02,自动选择,HK b,hk A,日本,香港 01"),
+            // 没有延迟的都排最后，一样的保持原来的先后
+            ("", "delay", "hk A,香港 01,香港 02,自动选择,HK b,日本"),
+            ("", "name", "hk A,HK b,日本,自动选择,香港 01,香港 02"),
+            ("Hk", "default", "HK b,hk A"),
+            (" 香港 ", "delay", "香港 01,香港 02"),
+            ("没有", "name", ""),
+        ] {
+            let mut nodes: Vec<_> = all.iter().map(|(n, d)| (n.to_string(), *d)).collect();
+            arrange_nodes(&mut nodes, filter, sort);
+            let got: Vec<&str> = nodes.iter().map(|n| n.0.as_str()).collect();
+            assert_eq!(got.join(","), want, "{filter:?} {sort}");
+        }
+    }
+
+    #[test]
     fn current_node_follows_now() {
         let m = v(r#"{"proxies":{
           "P":{"type":"Selector","now":"自动","all":["自动"]},
@@ -593,6 +660,7 @@ mod tests {
             test_sites: Vec::new(),
             silent_start: false,
             close_on_switch: true,
+            node_sort: "default".into(),
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
         }

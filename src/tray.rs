@@ -376,6 +376,7 @@ mod tests {
             test_sites: Vec::new(),
             silent_start: false,
             close_on_switch: true,
+            node_sort: "default".into(),
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
         }

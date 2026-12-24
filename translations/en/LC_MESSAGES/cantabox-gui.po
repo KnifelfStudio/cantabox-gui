@@ -578,3 +578,18 @@ msgstr "Close old connections after switching"
 
 msgid "换节点或模式后，断开还走着旧节点的连接"
 msgstr "After changing node or mode, close connections still using the old one"
+
+msgid "测速 {}"
+msgstr "Test {}"
+
+msgid "默认"
+msgstr "Default"
+
+msgid "延迟"
+msgstr "Delay"
+
+msgid "搜索节点"
+msgstr "Search nodes"
+
+msgid "没有匹配的节点"
+msgstr "No matching nodes"
