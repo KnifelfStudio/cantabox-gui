@@ -81,6 +81,31 @@ pub fn latest_app(src: &Source, current: &str, proxy: Option<u16>) -> Result<App
     }
 }
 
+/// 比 `current` 新的那一版里，`asset(版本)` 这个文件
+pub fn app_release(
+    src: &Source,
+    current: &str,
+    asset: impl Fn(&str) -> Option<String>,
+    proxy: Option<u16>,
+) -> Result<Release, String> {
+    let json = latest_json(src, APP_REPO, proxy)?;
+    let AppCheck::Newer(version) = parse_app_release(&json, current)? else {
+        return Err(tr!("已是最新", "Up to date").into());
+    };
+    let name = asset(&version).ok_or(tr!(
+        "这个平台没有安装包",
+        "There is no package for this platform"
+    ))?;
+    let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    // 上面核对过，标签只有数字和点，最多前面一个 v
+    let tag = v["tag_name"].as_str().unwrap_or_default();
+    Ok(Release {
+        url: format!("{}/{APP_REPO}/releases/download/{tag}/{name}", src.web),
+        sha256: digest_of(&v, &name)?,
+        version,
+    })
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Release {
     /// 不带 `v`
@@ -753,6 +778,49 @@ mod tests {
         ] {
             let e = pull(&testing::serve(routes), &d.path().join("s")).unwrap_err();
             assert!(e.contains(want), "{case}: {e}");
+        }
+    }
+
+    #[test]
+    fn app_release_cases() {
+        let sum = "AB".repeat(32);
+        let good = format!(
+            r#"{{"name":"app-0.2.0.dmg","digest":"sha256:{sum}","browser_download_url":"https://evil.example/x"}}"#
+        );
+        let json = |tag: &str, asset: &str| format!(r#"{{"tag_name":"{tag}","assets":[{asset}]}}"#);
+        for (what, body, ok) in [
+            ("好的", json("v0.2.0", &good), true),
+            ("版本一样", json("v0.1.0", &good), false),
+            ("版本更小", json("v0.0.9", &good), false),
+            ("没有这个文件", json("v0.2.0", r#"{"name":"other"}"#), false),
+            (
+                "没有摘要",
+                json("v0.2.0", r#"{"name":"app-0.2.0.dmg"}"#),
+                false,
+            ),
+            (
+                "不是 sha256",
+                json("v0.2.0", r#"{"name":"app-0.2.0.dmg","digest":"md5:00"}"#),
+                false,
+            ),
+            ("版本号带怪字符", json("v0.2.0/../x", &good), false),
+            ("不是发布信息", "junk".into(), false),
+        ] {
+            let path = format!("/repos/{APP_REPO}/releases/latest");
+            let src = testing::serve([(path, body.into_bytes())].into());
+            let got = app_release(&src, "0.1.0", |v| Some(format!("app-{v}.dmg")), None);
+            let want = Release {
+                version: "0.2.0".into(),
+                url: format!(
+                    "{}/{APP_REPO}/releases/download/v0.2.0/app-0.2.0.dmg",
+                    src.web
+                ),
+                sha256: sum.to_lowercase(),
+            };
+            match got {
+                Ok(r) => assert!(ok && r == want, "{what}: {r:?}"),
+                Err(e) => assert!(!ok && !e.is_empty(), "{what}: {e}"),
+            }
         }
     }
 

@@ -130,6 +130,11 @@ pub fn claim_links(exe: &str) -> Result<(), String> {
     }
 }
 
+/// deb 把程序装在这里（`scripts/package-linux.sh`）
+pub const PACKAGE_DIR: &str = "/usr/lib/cantabox-gui";
+/// dpkg 装过才有。别的发行版可能把同样的目录重新打成自己的包，那就不能用 apt 去换
+pub const DPKG_LIST: &str = "/var/lib/dpkg/info/cantabox-gui.list";
+
 /// 把用户 mihomo 家目录里的地理数据与 provider 缓存复制进服务的家目录（参数都已过 `sh_quote`）。
 /// 排除清单与 macOS 的 rsync 一致；`find -type f` 只取普通文件，不跟符号链接
 fn copy_user_home_cmd(user_home: &str, dest: &str) -> String {
@@ -236,7 +241,7 @@ pub fn pkexec_error(code: Option<i32>, stderr: &str) -> String {
     }
 }
 
-/// 弹 polkit 授权框并以 root 执行脚本；会阻塞到用户操作完，调用方放线程里。
+/// 弹 polkit 授权框并以 root 执行 TUN 服务的脚本；会阻塞到用户操作完，调用方放线程里。
 /// 脚本经命令行内联、不落临时文件：落盘的话，授权到执行之间同用户进程可以替换它（3a 设计 §4.1）
 #[cfg(target_os = "linux")]
 fn run_privileged(script: &str) -> Result<(), String> {
@@ -248,6 +253,11 @@ fn run_privileged(script: &str) -> Result<(), String> {
         )
         .into());
     }
+    pkexec(script)
+}
+
+/// 这里不查 systemd：升级 deb 用不着它
+fn pkexec(script: &str) -> Result<(), String> {
     let out = std::process::Command::new("pkexec")
         .args(["/bin/sh", "-c", script])
         .output()
@@ -276,6 +286,32 @@ fn run_privileged(_script: &str) -> Result<(), String> {
         "The Linux TUN service can only be installed on Linux"
     )
     .into())
+}
+
+/// 以 root 执行的升级脚本：先复制到别人写不了的新目录再核对，装的就是核对过的那份——
+/// 授权框开着的时候，用户目录里那份还能被同一个用户的别的程序换掉
+pub fn upgrade_script(deb: &Path, sha256: &str, version: &str) -> String {
+    let (deb, version) = (sh_quote(&deb.to_string_lossy()), sh_quote(version));
+    // 目录是 0755：apt 用另一个用户去读它。只有 root 写得了就够了
+    format!(
+        r#"set -e
+umask 022
+d=$(mktemp -d /var/tmp/cantabox-upgrade.XXXXXX)
+trap 'rm -rf "$d"' EXIT
+chmod 755 "$d"
+f="$d/cantabox-gui.deb"
+cp -- {deb} "$f"
+echo {sha256}"  $f" | sha256sum -c - >/dev/null 2>&1 || {{ echo 'sha256 mismatch' >&2; exit 3; }}
+[ "$(dpkg-deb -f "$f" Package)" = cantabox-gui ] || {{ echo 'not a cantabox-gui package' >&2; exit 3; }}
+[ "$(dpkg-deb -f "$f" Version)" = {version} ] || {{ echo 'unexpected version' >&2; exit 3; }}
+DEBIAN_FRONTEND=noninteractive apt-get install -y "$f" >&2
+"#
+    )
+}
+
+/// 弹 polkit 授权框装下载好的 deb
+pub fn upgrade(deb: &Path, sha256: &str, version: &str) -> Result<(), String> {
+    pkexec(&upgrade_script(deb, sha256, version))
 }
 
 pub fn install(a: &InstallArgs) -> Result<(), String> {
@@ -742,5 +778,71 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success(), "set -e 下空目录也要过");
+    }
+
+    /// 真的用 sh 跑，桩掉 `apt-get`、`dpkg-deb`。核对的必须是 root 自己那份：授权框开着的时候原来那份还能被换
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_script_installs_only_what_was_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let stubs = d.path().join("bin");
+        std::fs::create_dir(&stubs).unwrap();
+        let log = d.path().join("log");
+        let stub = |name: &str, body: &str| {
+            let f = stubs.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        let l = sh_quote(&log.to_string_lossy());
+        stub(
+            "apt-get",
+            &format!(
+                r#"for f; do :; done; {{ echo "$f"; ls -ld "$(dirname "$f")"; cat "$f"; }} >> {l}; exit ${{APT:-0}}"#
+            ),
+        );
+        stub(
+            "dpkg-deb",
+            r#"case "$3" in Package) echo "${PKG:-cantabox-gui}";; Version) echo 2.0.0;; esac"#,
+        );
+        if cfg!(target_os = "macos") {
+            stub("sha256sum", r#"exec shasum -a 256 "$@""#);
+        }
+        let deb = d.path().join("it's a $(touch x) file.deb");
+        std::fs::write(&deb, "package").unwrap();
+        let sum = crate::update::sha256(b"package");
+        let run = |sum: &str, version: &str, env: &[(&str, &str)]| {
+            let _ = std::fs::remove_file(&log);
+            let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(upgrade_script(&deb, sum, version))
+                .current_dir(d.path())
+                .env("PATH", path)
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+            )
+        };
+        let (ok, installed) = run(&sum, "2.0.0", &[]);
+        assert!(ok && installed.ends_with("package"), "{installed}");
+        let used = Path::new(installed.lines().next().unwrap());
+        assert_ne!(used.parent(), deb.parent());
+        assert!(installed.contains("drwxr-xr-x"), "别人写不了：{installed}");
+        assert!(!used.parent().unwrap().exists(), "用完要删");
+        assert!(!d.path().join("x").exists());
+
+        for (what, sum, version, env) in [
+            ("摘要不对", "0".repeat(64), "2.0.0", &[][..]),
+            ("版本不对", sum.clone(), "3.0.0", &[]),
+            ("不是我们的包", sum.clone(), "2.0.0", &[("PKG", "evil")]),
+        ] {
+            let (ok, installed) = run(&sum, version, env);
+            assert!(!ok && installed.is_empty(), "{what}");
+        }
+        assert!(!run(&sum, "2.0.0", &[("APT", "100")]).0, "装不上要报错");
     }
 }

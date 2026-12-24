@@ -166,7 +166,7 @@ pub fn on_open_url(f: impl Fn(String) + 'static) {
 pub fn on_open_url(_f: impl Fn(String) + 'static) {}
 
 /// 可执行文件所在的 `.app`；不在安装包里（直接 `cargo run`）是 None
-fn bundle_of(exe: &std::path::Path) -> Option<&std::path::Path> {
+pub fn bundle_of(exe: &std::path::Path) -> Option<&std::path::Path> {
     let app = exe.parent()?.parent()?.parent()?;
     let inside = exe.strip_prefix(app).ok()?.parent()?;
     (inside == std::path::Path::new("Contents/MacOS") && app.extension()? == "app").then_some(app)

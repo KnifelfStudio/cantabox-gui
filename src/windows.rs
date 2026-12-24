@@ -421,13 +421,94 @@ pub fn launcher_script(script: &str) -> String {
   $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '{}'
   exit $p.ExitCode
 }} catch {{
-  $e = $_.Exception
-  while ($e.InnerException) {{ $e = $e.InnerException }}
-  if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) {{ exit 1223 }}
-  exit 2
-}}",
+{LAUNCH_FAILED}",
         encoded_command(script)
     )
+}
+
+/// UAC 被取消是 1223，别的启动失败是 2
+const LAUNCH_FAILED: &str = r"  $e = $_.Exception
+  while ($e.InnerException) { $e = $e.InnerException }
+  if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { exit 1223 }
+  exit 2
+}";
+
+/// 提权运行的升级脚本：复制到新目录、核对、等托盘（`tray` 是它的进程号）退出、静默安装。
+/// 新目录建的时候就带着权限，只有 SYSTEM 与 Administrators 写得了。属主不给写（`OW`）：
+/// 沿用 Program Files 的默认权限的话，属主可能是用户自己，没提权的程序也改得了，核对就白做了。
+/// 安装程序在程序还开着时退出码是 2（`RefuseIfOpen`）：窗口和内核比托盘晚一点点才退完，等等再试
+pub fn upgrade_script(setup: &str, sha256: &str, tray: u32) -> String {
+    let setup = ps_str(setup);
+    format!(
+        r#"{PS_HEAD}  $d = Join-Path $env:ProgramFiles ('CantaBox-upgrade-' + [Guid]::NewGuid())
+  try {{
+    $s = 1
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;OW)')
+    [IO.Directory]::CreateDirectory($d, $acl) | Out-Null
+    $f = Join-Path $d 'setup.exe'
+    Copy-Item -LiteralPath {setup} -Destination $f
+    $s = 2
+    if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '{sha256}') {{ throw 'sha256 mismatch' }}
+    $s = 3
+    $t = Get-Process -Id {tray} -ErrorAction SilentlyContinue
+    if ($t -and -not $t.WaitForExit(120000)) {{ throw 'CantaBox did not quit' }}
+    $s = 4
+    for ($i = 0; ; $i++) {{
+      $p = Start-Process -FilePath $f -ArgumentList '/S' -Wait -PassThru
+      if ($p.ExitCode -eq 0) {{ break }}
+      if ($p.ExitCode -ne 2 -or $i -ge 10) {{ throw ('setup exit code ' + $p.ExitCode) }}
+      Start-Sleep -Seconds 1
+    }}
+  }} finally {{
+    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+  }}
+{PS_TAIL}"#
+    )
+}
+
+/// `upgrade_script` 里 `$s` 各值对应的步骤名
+pub fn upgrade_steps() -> [&'static str; 4] {
+    [
+        tr!("复制安装程序", "copying the installer"),
+        tr!("核对安装程序", "checking the installer"),
+        tr!("等待 CantaBox 退出", "waiting for CantaBox to quit"),
+        tr!("运行安装程序", "running the installer"),
+    ]
+}
+
+/// 同 `launcher_script`，但授权之后先输出一行 `ready`：安装要等托盘退出，托盘又要等到授权了才能退出
+pub fn ready_launcher(script: &str) -> String {
+    format!(
+        r"try {{
+  $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '{}'
+  $h = $p.Handle
+  [Console]::Out.WriteLine('ready')
+  [Console]::Out.Flush()
+  $p.WaitForExit()
+  exit $p.ExitCode
+}} catch {{
+{LAUNCH_FAILED}",
+        encoded_command(script)
+    )
+}
+
+/// 非提权地跑一段外壳脚本的命令行
+pub fn powershell(launcher: &str) -> Vec<String> {
+    let exe = system32(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut all = vec![exe.to_string_lossy().into_owned()];
+    all.extend(
+        [
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+        ]
+        .map(String::from),
+    );
+    all.push(launcher.into());
+    all
 }
 
 /// 提权脚本的退出码 → 给托盘看的文字（`steps` 是脚本里 `$s` 各值对应的步骤名，从 1 数起）
@@ -510,20 +591,10 @@ fn quiet(c: &mut std::process::Command) -> &mut std::process::Command {
 /// 弹 UAC 并以管理员执行脚本；会阻塞到用户操作完，调用方放线程里
 #[cfg(windows)]
 fn run_privileged(script: &str, steps: &[&str], what: &str) -> Result<(), String> {
-    let launcher = launcher_script(script);
-    let out = quiet(&mut std::process::Command::new(system32(
-        r"WindowsPowerShell\v1.0\powershell.exe",
-    )))
-    .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-    ])
-    .arg(&launcher)
-    .output()
-    .map_err(|e| trf!("无法运行 PowerShell：{e}", "Cannot run PowerShell: {e}"))?;
+    let argv = powershell(&launcher_script(script));
+    let out = quiet(std::process::Command::new(&argv[0]).args(&argv[1..]))
+        .output()
+        .map_err(|e| trf!("无法运行 PowerShell：{e}", "Cannot run PowerShell: {e}"))?;
     match out.status.code() {
         Some(0) => Ok(()),
         Some(c) => Err(exit_error(c, steps, what)),
@@ -985,6 +1056,8 @@ mod tests {
             ("install", install_script(&args())),
             ("uninstall", uninstall_script()),
             ("launcher", launcher_script("exit 0")),
+            ("upgrade", upgrade_script(r"C:\x", &"a".repeat(64), 1)),
+            ("ready", ready_launcher("exit 0")),
         ] {
             for (o, c) in [('{', '}'), ('(', ')')] {
                 // Base64 与引号里的字符串里没有括号；删掉单引号字符串再数，免得 '(OI)(CI)' 之类的扰乱
@@ -1052,6 +1125,8 @@ mod tests {
             ("install", inner.clone()),
             ("uninstall", uninstall_script()),
             ("launcher", launcher_script(&inner)),
+            ("upgrade", upgrade_script(r"C:\x", &"a".repeat(64), 1)),
+            ("ready", ready_launcher(&inner)),
         ] {
             // 纯 ASCII：脚本文本不依赖任何编码/区域设置（路径都在 Base64 里）
             assert!(script.is_ascii(), "{name} 含非 ASCII 字符");
@@ -1060,6 +1135,37 @@ mod tests {
                 Some(errs) => assert!(errs.is_empty(), "{name} 语法错误：\n{errs}"),
             }
         }
+    }
+
+    /// 复制到只有管理员能写的地方、核对、等托盘退出、安装：顺序错了就能被换掉，或者被自己拒绝
+    #[test]
+    fn upgrade_script_shape() {
+        let path = r"C:\Users\it's\upgrade\CantaBox-2.0.0-windows-x64-setup.exe";
+        let s = upgrade_script(path, &"a".repeat(64), 4321);
+        assert!(!s.contains("it's") && s.contains(&ps_str(path)));
+        let order = [
+            "$env:ProgramFiles",
+            "Copy-Item",
+            "Get-FileHash",
+            &"a".repeat(64),
+            "4321",
+            "'/S'",
+            "Remove-Item",
+            "exit 0",
+        ];
+        let at: Vec<_> = order.iter().map(|w| s.find(w).expect(w)).collect();
+        assert!(at.is_sorted(), "{at:?}\n{s}");
+        // 装的是复制出来、核对过的那份
+        assert_eq!(s.matches(&ps_str(path)).count(), 1);
+
+        let l = ready_launcher(&s);
+        assert!(l.contains(&encoded_command(&s)) && !l.contains('"'));
+        let at: Vec<_> = ["-Verb RunAs", "ready", "WaitForExit", "1223"]
+            .iter()
+            .map(|w| l.find(w).expect(w))
+            .collect();
+        assert!(at.is_sorted(), "{l}");
+        assert!(!l.contains("-Wait "), "等它跑完就没法说“好了”");
     }
 
     #[test]

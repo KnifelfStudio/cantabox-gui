@@ -62,7 +62,11 @@ fn own_exe() -> Result<String, String> {
 
 /// AppImage 里 `current_exe` 在临时挂载点上（`$APPDIR` 里），下次就没了，要指向 `$APPIMAGE` 那个文件。
 /// 两个变量会被子进程继承，程序不在 `$APPDIR` 里时不能信
-fn launch_path(exe: PathBuf, appdir: Option<OsString>, appimage: Option<OsString>) -> PathBuf {
+pub(crate) fn launch_path(
+    exe: PathBuf,
+    appdir: Option<OsString>,
+    appimage: Option<OsString>,
+) -> PathBuf {
     match appimage {
         Some(file) if !file.is_empty() && in_appimage(&exe, appdir.as_deref()) => file.into(),
         _ => exe,
@@ -123,7 +127,7 @@ pub(crate) fn entry_matches(path: &Path, content: &str) -> bool {
 }
 
 /// 可执行文件是不是在系统给未安装应用临时挂的路径上
-fn translocated(exe: &str) -> bool {
+pub(crate) fn translocated(exe: &str) -> bool {
     exe.contains("/AppTranslocation/")
 }
 
