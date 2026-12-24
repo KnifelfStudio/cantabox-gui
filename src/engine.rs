@@ -4085,8 +4085,8 @@ mod tests {
         let Some(t) = t() else { return };
         // 收下连接就挂着
         let web = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (p, o) = (web.local_addr().unwrap().port(), free_port());
-        let other = TcpListener::bind(("127.0.0.1", o)).unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let [p, o] = [&web, &other].map(|l| l.local_addr().unwrap().port());
         for l in [web, other] {
             std::thread::spawn(move || l.incoming().collect::<Vec<_>>());
         }
