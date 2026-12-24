@@ -214,12 +214,12 @@ proxies:
 
 ## 9. 第一版功能
 
-页面：首页（流量曲线、当前节点、模式、开关）、代理（分组、测速、切换）、订阅、连接（筛选、断开）、规则、日志、测试（网站延迟与解锁）、设置。
+页面：首页（流量曲线、当前节点、模式、开关）、代理（分组、测速、切换）、订阅、连接（筛选、断开）、规则、日志、测试（网站延迟与十二项解锁检测，后六项是 7f 加的）、设置。首页另有出口 IP、内核内存、连接数（7d）。
 
-系统功能：TUN、系统代理（从菜单退出、注销、关机、被 SIGTERM 时关掉；被强杀的下次启动时恢复；只关还指着我们设的地址和端口的，别的代理软件后来改过的不动；7b 起开着时每 10 秒看一次，换了网络自动补设，另有缺省关的“防止被改掉”，1 分钟内重设 3 次仍被改就停手；可加绕过名单；Linux 支持 GNOME 与 KDE）、局域网访问与单独的 HTTP/SOCKS 端口（7b，见 §4、§8）、开机启动、静默启动、全局热键、全局脚本、覆写文件、从连接页加规则、`clash://` 导入（7c）、托盘切换节点与模式、内核更新、应用更新检查（缺省只在用户点时查；7e 起可以打开每天自动查）、应用内升级（7e，用户确认后下载、校验、替换并重新打开，新版起不来换回旧的；换不了的装法仍打开下载页）、备份与恢复（手动；7e 起可以定时存在本地并传到 WebDAV）。
+系统功能：TUN、系统代理（从菜单退出、注销、关机、被 SIGTERM 时关掉；被强杀的下次启动时恢复；只关还指着我们设的地址和端口的，别的代理软件后来改过的不动；7b 起开着时每 10 秒看一次，换了网络自动补设，另有缺省关的“防止被改掉”，1 分钟内重设 3 次仍被改就停手；可加绕过名单；Linux 支持 GNOME 与 KDE）、局域网访问与单独的 HTTP/SOCKS 端口（7b，见 §4、§8）、开机启动、静默启动、全局热键、全局脚本、覆写文件、从连接页加规则、`clash://` 导入（7c）、托盘切换订阅、节点与模式，断开全部连接、复制代理环境变量、显示网速（7d）、内核更新、应用更新检查（缺省只在用户点时查；7e 起可以打开每天自动查）、应用内升级（7e，用户确认后下载、校验、替换并重新打开，新版起不来换回旧的；换不了的装法仍打开下载页）、备份与恢复（手动；7e 起可以定时存在本地并传到 WebDAV）、Windows 上放行应用商店程序访问本机代理（7f，手动点，能撤销）。
 
 - 规则/全局/直连切换：sing-box 订阅只有在配置里写了 `clash_mode` 规则时才显示，否则切了也没效果。
-- 外观沿用 CantaBox：默认暗色，可切亮色，中英双语。**[提]** 具体界面稿在第四阶段开始前单独确认。
+- 外观沿用 CantaBox：默认暗色，可切亮色或跟随系统（7f），中英双语。界面稿在第四阶段开始前确认过。
 
 ## 10. 分发 [提]
 
@@ -250,7 +250,7 @@ proxies:
 5. **补齐功能**：拆成 5a（全局脚本，见 `specs/2026-12-23-phase5a-script-design.md`）、5b（开机启动、静默启动、托盘切节点、热键，见 `specs/2026-12-23-phase5b-startup-tray-hotkey-design.md`）、5c（内核更新、备份恢复，见 `specs/2026-12-23-phase5c-update-backup-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5c.md`）、5d（测试页，见 `specs/2026-12-23-phase5d-test-page-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5d.md`）。
 6. **打包发布**：三平台安装包、签名、更新检查。拆成 6a（macOS 安装包，见 `specs/2026-12-23-phase6a-macos-package-design.md`；已完成，见 `docs/superpowers/phase6/report-6a.md`）、6b（GitHub 仓库与 Actions，Windows、Linux 包，见 `specs/2026-12-24-phase6b-ci-packages-design.md`；已完成，见 `docs/superpowers/phase6/report-6b.md`）、6c（应用内检查更新，以及应用升级后更换 TUN 服务里的旧副本，见 `specs/2026-12-24-phase6c-update-design.md`；已完成，见 `docs/superpowers/phase6/report-6c.md`）。
 
-7. **补齐与 Clash Verge Rev 的差距**：7a 代理与更新、7b 网络、7c 订阅与规则、7d 托盘与首页、7e 备份与更新、7f 收尾。见 `specs/2026-12-24-phase7-verge-parity-design.md`。
+7. **补齐与 Clash Verge Rev 的差距**：7a 代理与更新、7b 网络、7c 订阅与规则、7d 托盘与首页、7e 备份与更新、7f 收尾。见 `specs/2026-12-24-phase7-verge-parity-design.md`；都已在 macOS 的隔离环境里完成，报告在 `docs/superpowers/phase7/`。要动真机的检查还没做，照 `docs/superpowers/phase7/machine-checklist.md` 过一遍之后才算完。
 
 另一个独立项目：在 `cantabox` 仓库里输出超集格式，格式定稿后在那边单独设计。在此之前用手写的本地文件测试兼容模式。
 
