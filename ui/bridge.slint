@@ -322,6 +322,16 @@ export global Bridge {
     in property <string> app-newer;
     in property <string> app-error;
     callback open-download();
+    /// 应用能自己升级；不能就只有“打开下载页”
+    in property <bool> can-upgrade;
+    /// 确认时的说明
+    in property <string> upgrade-note;
+    callback upgrade();
+    /// 地理数据
+    in property <string> geo-note;
+    in property <string> geo-error;
+    in property <bool> geo-busy;
+    callback update-geo();
     /// 备份与恢复。`restore-file` 非空 = 选好了文件、在等确认
     in-out property <string> restore-file;
     in property <string> restore-name;

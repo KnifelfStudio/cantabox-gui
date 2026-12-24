@@ -439,22 +439,88 @@ pub fn kernel_row(k: &KernelInfo, check: Option<&UpdateCheck>, busy: bool) -> cr
     }
 }
 
-/// 设置页 CantaBox 那一行：（状态文字, 可下载的版本, 错误），空串 = 不显示
-pub fn app_row(check: Option<&Result<AppCheck, String>>) -> (String, String, String) {
-    let status = |s: String| (s, String::new(), String::new());
-    match check {
-        None => Default::default(),
-        Some(Ok(AppCheck::Newer(v))) => (
-            trf!("有新版本 {v}", "Version {v} is available"),
-            v.clone(),
-            String::new(),
-        ),
-        Some(Ok(AppCheck::Latest)) => status(tr!("已是最新", "Up to date").into()),
-        Some(Ok(AppCheck::NoRelease)) => {
-            status(tr!("还没有发布版本", "No release published yet").into())
-        }
-        Some(Err(e)) => (String::new(), String::new(), headline(e)),
+/// 设置页 CantaBox 那一行。空串 = 不显示
+#[derive(Debug, PartialEq, Default)]
+pub struct AppRow {
+    pub status: String,
+    /// 可以下载的版本
+    pub newer: String,
+    pub error: String,
+}
+
+/// `failed`：上次升级没成的原因
+pub fn app_row(
+    check: Option<&Result<AppCheck, String>>,
+    upgrading: bool,
+    failed: Option<&str>,
+) -> AppRow {
+    let status = |s: &str| AppRow {
+        status: s.into(),
+        ..Default::default()
+    };
+    if upgrading {
+        return status(tr!("正在下载并安装…", "Downloading and installing…"));
     }
+    let row = match check {
+        None => AppRow::default(),
+        Some(Ok(AppCheck::Newer(v))) => AppRow {
+            newer: v.clone(),
+            ..status(&trf!("有新版本 {v}", "Version {v} is available"))
+        },
+        Some(Ok(AppCheck::Latest)) => status(tr!("已是最新", "Up to date")),
+        Some(Ok(AppCheck::NoRelease)) => status(tr!("还没有发布版本", "No release published yet")),
+        Some(Err(e)) => AppRow {
+            error: headline(e),
+            ..Default::default()
+        },
+    };
+    match failed {
+        Some(e) if row.error.is_empty() => AppRow {
+            error: headline(e),
+            ..row
+        },
+        _ => row,
+    }
+}
+
+/// 点“下载并安装”之后的说明。说的要和实际一样：托盘退出、内核停掉的几秒里流量不走代理
+pub fn upgrade_note(os: &str, version: &str) -> String {
+    let what = trf!(
+        "下载 {version} 后 CantaBox 会退出再自动打开，中间几秒流量不走代理",
+        "After downloading {version}, CantaBox quits and reopens by itself; traffic bypasses the proxy for a few seconds"
+    );
+    let ask = match os {
+        "macos" => "",
+        "windows" => tr!("；系统会弹出授权框", "; Windows asks for permission"),
+        _ => tr!(
+            "；用 deb 安装的会弹出授权框",
+            "; a deb installation asks for authorization"
+        ),
+    };
+    format!("{what}{ask}")
+}
+
+/// 地理数据那一行的说明。`service`：装着 TUN 服务，那边的一份也要换
+pub fn geo_note(at: Option<u64>, now: u64, service: ServiceState) -> String {
+    let have = match at {
+        Some(at) => {
+            let ago = ago(at, now);
+            trf!("本机这份是{ago}的", "local copy from {ago}")
+        }
+        None => tr!("本机还没有", "no local copy yet").into(),
+    };
+    // 和引擎重装服务的条件一样
+    let ask = match service {
+        ServiceState::NotInstalled | ServiceState::OtherUser => "",
+        _ => tr!(
+            "；TUN 服务里的也要换，会弹出授权框",
+            "; the TUN service's copy is replaced too, which asks for authorization"
+        ),
+    };
+    trf!(
+        "按国家、网站分类的规则用它；{have}{ask}",
+        "Used by rules that match countries and site categories; {have}{ask}"
+    )
 }
 
 /// 绕过名单输入框：逗号、分号（含中文的）、空白都算分隔，从别的程序复制来的能直接用
@@ -876,21 +942,74 @@ mod tests {
 
     #[test]
     fn app_row_cases() {
-        let row = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
-        for (check, want) in [
-            (None, row("", "", "")),
+        let row = |status: &str, newer: &str, error: &str| AppRow {
+            status: status.into(),
+            newer: newer.into(),
+            error: error.into(),
+        };
+        let newer = || Some(Ok(AppCheck::Newer("0.2.0".into())));
+        for (check, upgrading, failed, want) in [
+            (None, false, None, row("", "", "")),
+            (newer(), false, None, row("有新版本 0.2.0", "0.2.0", "")),
+            // 在下的时候没有按钮可点
+            (newer(), true, None, row("正在下载并安装…", "", "")),
+            // 没成：还能再试，也能去下载页
             (
-                Some(Ok(AppCheck::Newer("0.2.0".into()))),
-                row("有新版本 0.2.0", "0.2.0", ""),
+                newer(),
+                false,
+                Some("没空间\n更多"),
+                row("有新版本 0.2.0", "0.2.0", "没空间"),
             ),
-            (Some(Ok(AppCheck::Latest)), row("已是最新", "", "")),
-            (Some(Ok(AppCheck::NoRelease)), row("还没有发布版本", "", "")),
+            // 退回来之后窗口是新开的，还没查过更新
+            (None, false, Some("退回来了"), row("", "", "退回来了")),
+            (
+                Some(Ok(AppCheck::Latest)),
+                false,
+                None,
+                row("已是最新", "", ""),
+            ),
+            (
+                Some(Ok(AppCheck::NoRelease)),
+                false,
+                None,
+                row("还没有发布版本", "", ""),
+            ),
             (
                 Some(Err("拉取 h 失败：x\n更多".into())),
+                false,
+                Some("上次的"),
                 row("", "", "拉取 h 失败：x"),
             ),
         ] {
-            assert_eq!(app_row(check.as_ref()), want, "{check:?}");
+            let got = app_row(check.as_ref(), upgrading, failed);
+            assert_eq!(got, want, "{check:?} {upgrading} {failed:?}");
+        }
+    }
+
+    /// 授权框弹不弹各平台不一样，说错了用户会以为是假的
+    #[test]
+    fn upgrade_note_says_what_will_happen() {
+        for (os, password) in [("macos", false), ("linux", true), ("windows", true)] {
+            let s = upgrade_note(os, "0.2.0");
+            assert!(s.contains("0.2.0") && s.contains("不走代理"), "{s}");
+            assert_eq!(s.contains("授权"), password, "{os}: {s}");
+        }
+    }
+
+    #[test]
+    fn geo_note_cases() {
+        for (at, service, age, password) in [
+            (Some(1000), ServiceState::NotInstalled, "3 天前", false),
+            (Some(1000), ServiceState::Ready, "3 天前", true),
+            (Some(1000), ServiceState::Outdated, "3 天前", true),
+            (Some(1000), ServiceState::Unavailable, "3 天前", true),
+            // 别人的服务我们不去动
+            (Some(1000), ServiceState::OtherUser, "3 天前", false),
+            (None, ServiceState::NotInstalled, "还没有", false),
+        ] {
+            let s = geo_note(at, 1000 + 3 * 86400, service);
+            assert!(s.contains(age), "{s}");
+            assert_eq!(s.contains("授权"), password, "{service:?}: {s}");
         }
     }
 

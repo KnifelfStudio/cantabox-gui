@@ -384,8 +384,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_override_error(error(&st.override_error).into());
     b.set_sub_override_error(error(&st.sub_override_error).into());
     backups::show(&b, &st, &v.backups);
-    b.set_auto_check(st.auto_check);
-    settings::found(&b, &st.updates);
+    settings::show_updates(&b, &st);
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);

@@ -1,6 +1,6 @@
 //! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
 use super::{Link, act, ask, model, reload, sync};
-use crate::engine::{ConfigView, KernelInfo, UpdateCheck};
+use crate::engine::{ConfigView, KernelInfo, Status, UpdateCheck, now};
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
 use crate::store::{PortKind, Store};
@@ -20,6 +20,9 @@ struct Kernels {
     checks: Vec<UpdateCheck>,
     /// CantaBox 自己的
     app: Option<Result<AppCheck, String>>,
+    upgrading: bool,
+    /// 上次升级没成的原因
+    upgrade_error: Option<String>,
     /// 正在更新的那个
     busy: Option<String>,
     /// 原地更新：整个换掉会让键盘焦点丢失
@@ -43,10 +46,13 @@ fn render_kernels(b: &crate::Bridge<'_>) {
     });
     b.set_kernels(ModelRc::from(rows));
     // 换语言也走这里，状态文字跟着换
-    let (status, newer, error) = KERNELS.with_borrow(|k| model::app_row(k.app.as_ref()));
-    b.set_app_status(status.into());
-    b.set_app_newer(newer.into());
-    b.set_app_error(error.into());
+    let row = KERNELS
+        .with_borrow(|k| model::app_row(k.app.as_ref(), k.upgrading, k.upgrade_error.as_deref()));
+    let note = model::upgrade_note(std::env::consts::OS, &row.newer);
+    b.set_upgrade_note(note.into());
+    b.set_app_status(row.status.into());
+    b.set_app_newer(row.newer.into());
+    b.set_app_error(row.error.into());
 }
 
 fn load_kernels(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -83,10 +89,15 @@ fn check_updates(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-/// 自动检查查到的：没手动查过就先照它显示
-pub(super) fn found(b: &crate::Bridge<'_>, updates: &[(String, String)]) {
+/// 状态里和更新有关的。自动检查查到的，没手动查过就先照它显示
+pub(super) fn show_updates(b: &crate::Bridge<'_>, st: &Status) {
+    b.set_auto_check(st.auto_check);
+    b.set_can_upgrade(st.can_upgrade);
+    b.set_geo_note(model::geo_note(st.geo_at, now(), st.service).into());
     KERNELS.with_borrow_mut(|k| {
-        for (name, version) in updates {
+        k.upgrading = st.upgrading;
+        k.upgrade_error = st.upgrade_error.clone();
+        for (name, version) in &st.updates {
             if k.info.iter().any(|i| i.name == *name) {
                 if !k.checks.iter().any(|c| c.name == *name) {
                     k.checks.push(UpdateCheck {
@@ -101,6 +112,51 @@ pub(super) fn found(b: &crate::Bridge<'_>, updates: &[(String, String)]) {
         }
     });
     render_kernels(b);
+}
+
+/// 成了的话托盘会退出，窗口跟着被关掉，等不到应答
+fn upgrade(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let started = KERNELS.with_borrow_mut(|k| !std::mem::replace(&mut k.upgrading, true));
+    if !started {
+        return;
+    }
+    render_kernels(&ui.global::<crate::Bridge>());
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, Req::Upgrade, move |w, resp| {
+        let Err(e) = resp else { return };
+        KERNELS.with_borrow_mut(|k| {
+            k.upgrading = false;
+            k.upgrade_error = Some(e.clone());
+        });
+        render_kernels(&w.global::<crate::Bridge>());
+        reload(&wk, &link, Some(headline(&e)));
+    });
+}
+
+fn update_geo(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_geo_busy() {
+        return;
+    }
+    b.set_geo_busy(true);
+    b.set_geo_error("".into());
+    let (wk, link) = (w.clone(), l.clone());
+    // 装了 TUN 服务的话可能一直停在系统授权框上
+    ask(w, l, Req::UpdateGeo, move |w, resp| {
+        let b = w.global::<crate::Bridge>();
+        b.set_geo_busy(false);
+        let message = match resp {
+            Ok(Resp::Changed(false)) => tr!("地理数据已是最新", "Geo data is up to date").into(),
+            Ok(_) => tr!("地理数据已更新", "Geo data updated").into(),
+            Err(e) => {
+                b.set_geo_error(headline(&e).into());
+                headline(&e)
+            }
+        };
+        reload(&wk, &link, Some(message));
+    });
 }
 
 /// 浏览器从窗口进程拉起，理由同 `edit`
@@ -514,6 +570,8 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     }
     hook!(on_open_settings, |wk, l| open_settings(&wk, &l));
     hook!(on_check_updates, |wk, l| check_updates(&wk, &l));
+    hook!(on_upgrade, |wk, l| upgrade(&wk, &l));
+    hook!(on_update_geo, |wk, l| update_geo(&wk, &l));
     hook!(on_open_download, |wk, _l| open_download(&wk));
     hook!(on_update_kernel, |wk, l, name| update_kernel(
         &wk,

@@ -561,8 +561,23 @@ msgstr "Clear the hotkey for {}"
 msgid "软件更新"
 msgstr "Updates"
 
-msgid "内核从 GitHub 官方发布下载、校验后替换；CantaBox 本身只提示新版本"
-msgstr "Cores are downloaded from their official GitHub releases and verified; for CantaBox itself you are only told about a new version"
+msgid "都从 GitHub 官方发布下载，核对摘要后替换"
+msgstr "Everything is downloaded from official GitHub releases and checked against the published digest"
+
+msgid "地理数据"
+msgstr "Geo data"
+
+msgid "更新地理数据"
+msgstr "Update geo data"
+
+msgid "下载并安装"
+msgstr "Download and install"
+
+msgid "取消安装新版本"
+msgstr "Cancel installing the new version"
+
+msgid "确认安装"
+msgstr "Install"
 
 msgid "打开下载页"
 msgstr "Open download page"

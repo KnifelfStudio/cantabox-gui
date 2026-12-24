@@ -178,6 +178,9 @@ export component SettingsPage inherits VerticalLayout {
     property <bool> refocus;
     /// 恢复确认或取消之后焦点放回“选择文件”
     property <bool> refocus-restore;
+    /// 正在等升级确认；取消之后焦点放回“下载并安装”
+    property <bool> asking-upgrade;
+    property <bool> refocus-upgrade;
     spacing: 12px;
 
     init => { Bridge.open-settings(); }
@@ -186,6 +189,8 @@ export component SettingsPage inherits VerticalLayout {
         self.confirming = false;
         self.refocus = false;
         self.refocus-restore = false;
+        self.asking-upgrade = false;
+        self.refocus-upgrade = false;
         scroll.content-y = 0px;
         Bridge.open-settings();
     }
@@ -818,7 +823,7 @@ export component SettingsPage inherits VerticalLayout {
                         Divider { }
                         updates := SettingRow {
                             title: @tr("软件更新");
-                            note: @tr("内核从 GitHub 官方发布下载、校验后替换；CantaBox 本身只提示新版本");
+                            note: @tr("都从 GitHub 官方发布下载，核对摘要后替换");
                             reveal(y, h) => { root.show(y, h); }
                             check := AppButton {
                                 height: 32px;
@@ -869,19 +874,60 @@ export component SettingsPage inherits VerticalLayout {
                             }
                         }
                         Divider { }
+                        geo := SettingRow {
+                            title: @tr("地理数据");
+                            note: Bridge.geo-note;
+                            error: Bridge.geo-error;
+                            reveal(y, h) => { root.show(y, h); }
+                            AppButton {
+                                height: 32px;
+                                text: Bridge.geo-busy ? @tr("更新中…") : @tr("更新");
+                                label: @tr("更新地理数据");
+                                changed focused => { if (self.focused) { geo.show-self(); } }
+                                clicked => { Bridge.update-geo(); }
+                            }
+                        }
+                        Divider { }
                         SettingRow { title: @tr("数据目录"); note: Bridge.data-dir; mono-note: true; }
                         Divider { }
                         cantabox := SettingRow {
+                            property <bool> asking: root.asking-upgrade && Bridge.app-newer != "";
                             title: "CantaBox " + Bridge.app-version;
-                            note: "GPL-3.0";
+                            note: self.asking ? Bridge.upgrade-note : "GPL-3.0";
                             error: Bridge.app-error;
                             reveal(y, h) => { root.show(y, h); }
-                            if Bridge.app-status != "": Muted { text: Bridge.app-status; vertical-alignment: center; }
-                            if Bridge.app-newer != "": AppButton {
+                            if Bridge.app-status != "" && !cantabox.asking: Muted { text: Bridge.app-status; vertical-alignment: center; }
+                            if Bridge.app-newer != "" && !cantabox.asking: AppButton {
                                 height: 32px;
                                 text: @tr("打开下载页");
                                 changed focused => { if (self.focused) { cantabox.show-self(); } }
                                 clicked => { Bridge.open-download(); }
+                            }
+                            if Bridge.app-newer != "" && Bridge.can-upgrade && !cantabox.asking: AppButton {
+                                height: 32px;
+                                text: @tr("下载并安装");
+                                init => { if (root.refocus-upgrade) { root.refocus-upgrade = false; self.focus(); } }
+                                changed focused => { if (self.focused) { cantabox.show-self(); } }
+                                clicked => { root.asking-upgrade = true; }
+                            }
+                            if cantabox.asking: AppButton {
+                                height: 32px;
+                                text: @tr("取消");
+                                label: @tr("取消安装新版本");
+                                init => { self.focus(); }
+                                changed focused => { if (self.focused) { cantabox.show-self(); } }
+                                clicked => { root.refocus-upgrade = true; root.asking-upgrade = false; }
+                            }
+                            if cantabox.asking: AppButton {
+                                height: 32px;
+                                text: @tr("确认安装");
+                                changed focused => { if (self.focused) { cantabox.show-self(); } }
+                                clicked => {
+                                    // 按钮会消失，焦点交给“检查更新”
+                                    check.focus();
+                                    root.asking-upgrade = false;
+                                    Bridge.upgrade();
+                                }
                             }
                         }
                     }
