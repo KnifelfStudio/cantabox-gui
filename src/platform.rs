@@ -5,6 +5,7 @@
 //! 每个平台模块对外只需提供：`SERVICE_SOCKET`、`install(&InstallArgs)`、`uninstall()`、`registered()`。
 //! 其余（找安装者、起服务、把内核绑在服务生命期上）Unix 两个平台共用，写在这里。
 use std::ffi::{OsStr, OsString};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -382,9 +383,96 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
     Ok(())
 }
 
+// ---- 本机的局域网地址（7b 设计 §2.2）：只用来显示给用户抄到别的设备上 ----
+
+/// 别的设备连得到吗。TUN 与虚拟机、容器的网段它们到不了，显示出来会误导
+fn is_lan(name: &str, ip: Ipv4Addr) -> bool {
+    const VIRTUAL: [&str; 6] = ["bridge", "br-", "docker", "veth", "virbr", "vmnet"];
+    // 198.18.0.0/15 是 mihomo 给 TUN 用的
+    let tun = ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18;
+    !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || tun)
+        && !VIRTUAL.iter().any(|v| name.starts_with(v))
+}
+
+#[cfg(unix)]
+pub fn lan_addrs() -> Vec<Ipv4Addr> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: 成功时 `list` 指向系统分配的链表，读完用 `freeifaddrs` 还掉，中途不留引用
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return found;
+        }
+        let mut at = list;
+        while let Some(i) = at.as_ref() {
+            at = i.ifa_next;
+            // 点对点的是隧道
+            let skip = i.ifa_flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 != 0;
+            if skip
+                || i.ifa_addr.is_null()
+                || (*i.ifa_addr).sa_family != libc::AF_INET as libc::sa_family_t
+            {
+                continue;
+            }
+            let addr = i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy();
+            if is_lan(&name, ip) {
+                found.push(ip);
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    found
+}
+
+// ponytail: 按计算机名解析，拿不到网卡名，虚拟机网卡（Hyper-V、WSL）和 sing-box 的 TUN 会混进来，多显示几个
+// 连不上的地址；有人被误导再换成 `GetAdaptersAddresses`
+#[cfg(windows)]
+pub fn lan_addrs() -> Vec<Ipv4Addr> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let all = (name.as_str(), 0).to_socket_addrs();
+    all.into_iter()
+        .flatten()
+        .filter_map(|a| match a.ip() {
+            IpAddr::V4(ip) if is_lan("", ip) => Some(ip),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只显示别的设备真的连得到的地址：TUN、容器和虚拟机的网段它们到不了
+    #[test]
+    fn lan_addrs_skip_tunnels_and_bridges() {
+        for (name, ip, want) in [
+            ("en0", "192.168.1.5", true),
+            ("wlan0", "10.0.0.2", true),
+            ("以太网", "172.16.3.4", true),
+            // 有的办公网直接发公网地址
+            ("eth0", "203.0.113.7", true),
+            ("lo", "127.0.0.1", false),
+            ("en1", "169.254.3.3", false),
+            // mihomo 的 TUN（Windows 上看不出是隧道）
+            ("Meta", "198.18.0.1", false),
+            ("Meta", "198.19.255.1", false),
+            ("docker0", "172.17.0.1", false),
+            ("br-1a2b", "172.18.0.1", false),
+            ("veth12", "172.17.0.2", false),
+            ("virbr0", "192.168.122.1", false),
+            ("bridge100", "192.168.64.1", false),
+            ("vmnet8", "192.168.150.1", false),
+            ("en2", "0.0.0.0", false),
+        ] {
+            assert_eq!(is_lan(name, ip.parse().unwrap()), want, "{name} {ip}");
+        }
+        // 真的读一遍本机：不出错，也不混进回环地址
+        assert!(lan_addrs().iter().all(|ip| !ip.is_loopback()));
+    }
 
     /// AppImage 里的当前程序在临时挂载点上，启动项要指向那个文件本身。
     /// 两个变量会被子进程继承（从别的 AppImage 里的终端启动我们），所以要核对程序确实在挂载点里

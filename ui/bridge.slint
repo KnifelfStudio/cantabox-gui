@@ -290,13 +290,29 @@ export global Bridge {
     /// 字段下面的红字，空 = 没有
     in property <string> port-error;
     in property <string> url-error;
-    /// 正在应用混合端口 / 卸载服务：按钮禁用
+    in property <string> bypass-error;
+    /// 上次改的是哪个端口（0 混合、1 HTTP、2 SOCKS）：报错和“应用中”显示在它那一行
+    in property <int> port-row;
+    /// 正在应用端口 / 卸载服务：按钮禁用
     in property <bool> port-busy;
     in property <bool> uninstall-busy;
     callback open-settings();
     callback set-theme(string);
     callback set-lang(string);
-    callback set-mixed-port(string);
+    /// 单独的端口，0 = 关
+    in property <int> http-port;
+    in property <int> socks-port;
+    callback set-port(int, string);
+    /// 局域网里的设备也能用这几个端口；`lan-address` 是它们该填的地址，没开是空
+    in-out property <bool> allow-lan;
+    in property <string> lan-address;
+    callback set-allow-lan(bool);
+    /// 系统代理：防篡改、绕过名单、被改掉又设不回去的原因
+    in-out property <bool> proxy-guard;
+    in property <string> proxy-bypass;
+    in property <string> proxy-error;
+    callback set-proxy-guard(bool);
+    callback set-proxy-bypass(string);
     callback set-test-url(string);
     callback uninstall-service();
     /// 开机启动看系统里的启动项，静默启动在设置文件里

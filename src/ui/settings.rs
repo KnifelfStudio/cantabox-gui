@@ -182,6 +182,7 @@ fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let b = ui.global::<crate::Bridge>();
     b.set_port_error("".into());
     b.set_url_error("".into());
+    b.set_bypass_error("".into());
     b.set_recording("".into());
     b.set_restore_file("".into());
     b.set_autostart(crate::platform::autostart_enabled());
@@ -251,29 +252,53 @@ fn restore(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
+/// `row`：哪个端口，按 `PortKind` 排
+fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, row: i32, text: &str) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
     if b.get_port_busy() {
         return;
     }
-    let port = match model::parse_port(text) {
+    b.set_port_row(row);
+    let kind = match row {
+        0 => PortKind::Mixed,
+        1 => PortKind::Http,
+        _ => PortKind::Socks,
+    };
+    let port = match model::parse_port(text, kind != PortKind::Mixed) {
         Ok(p) => p,
         Err(e) => return b.set_port_error(e.into()),
     };
     b.set_port_error("".into());
+    b.set_message("".into()); // 上一个端口的“已改为”
     b.set_port_busy(true);
     let (wk, link) = (w.clone(), l.clone());
-    ask(w, l, Req::SetPort(PortKind::Mixed, port), move |w, resp| {
+    ask(w, l, Req::SetPort(kind, port), move |w, resp| {
         let b = w.global::<crate::Bridge>();
         b.set_port_busy(false);
         let message = match resp {
-            Ok(_) => Some(trf!(
-                "混合端口已改为 {port}",
-                "Mixed port changed to {port}"
-            )),
+            Ok(_) if port == 0 => Some(tr!("端口已关闭", "Port closed").into()),
+            Ok(_) => Some(trf!("端口已改为 {port}", "Port changed to {port}")),
             Err(e) => {
                 b.set_port_error(headline(&e).into());
+                None
+            }
+        };
+        reload(&wk, &link, message);
+    });
+}
+
+fn set_bypass(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
+    let Some(ui) = w.upgrade() else { return };
+    ui.global::<crate::Bridge>().set_bypass_error("".into());
+    let (wk, link) = (w.clone(), l.clone());
+    let list = model::split_bypass(text);
+    ask(w, l, Req::SetProxyBypass(list), move |w, resp| {
+        let message = match resp {
+            Ok(_) => Some(tr!("已保存绕过名单", "Bypass list saved").into()),
+            Err(e) => {
+                w.global::<crate::Bridge>()
+                    .set_bypass_error(headline(&e).into());
                 None
             }
         };
@@ -465,7 +490,24 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         // 内核与关于那几行是进页面时拼好的文字，重取一遍
         open_settings(&wk, &l);
     });
-    hook!(on_set_mixed_port, |wk, l, text| set_port(&wk, &l, &text));
+    hook!(on_set_port, |wk, l, row, text| set_port(
+        &wk, &l, row, &text
+    ));
+    hook!(on_set_allow_lan, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_allow_lan(on);
+        }
+        act(&wk, &l, Req::SetAllowLan(on), "");
+    });
+    hook!(on_set_proxy_guard, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_proxy_guard(on);
+        }
+        act(&wk, &l, Req::SetProxyGuard(on), "");
+    });
+    hook!(on_set_proxy_bypass, |wk, l, text| set_bypass(
+        &wk, &l, &text
+    ));
     hook!(on_set_test_url, |wk, l, url| set_url(&wk, &l, url.into()));
     hook!(on_uninstall_service, |wk, l| uninstall(&wk, &l));
     hook!(on_update_service, |wk, l| update_service(&wk, &l));

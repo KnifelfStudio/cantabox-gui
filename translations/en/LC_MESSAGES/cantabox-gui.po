@@ -278,8 +278,47 @@ msgstr "Applying…"
 msgid "应用"
 msgstr "Apply"
 
-msgid "应用混合端口"
-msgstr "Apply mixed port"
+msgid "应用{}"
+msgstr "Apply {}"
+
+msgid "HTTP 端口"
+msgstr "HTTP port"
+
+msgid "另开一个只收 HTTP 代理的端口；留空不开"
+msgstr "An extra port that only takes HTTP proxy traffic; leave empty for none"
+
+msgid "SOCKS 端口"
+msgstr "SOCKS port"
+
+msgid "另开一个只收 SOCKS 代理的端口；留空不开"
+msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
+
+msgid "允许局域网连接"
+msgstr "Allow LAN connections"
+
+msgid "同一网络里的设备都能用你的代理，没有密码"
+msgstr "Any device on the same network can use your proxy, without a password"
+
+msgid "防止被改掉"
+msgstr "Keep it in place"
+
+msgid "别的程序改掉系统代理时自动设回来"
+msgstr "Set the system proxy again when another program changes it"
+
+msgid "绕过名单"
+msgstr "Bypass list"
+
+msgid "本机和内网一直不走代理；另外的域名、IP、网段填在这里，用逗号隔开"
+msgstr "This computer and private networks always bypass the proxy; add more domains, IPs or subnets, separated by commas"
+
+msgid "例如 *.example.com"
+msgstr "e.g. *.example.com"
+
+msgid "应用绕过名单"
+msgstr "Apply bypass list"
+
+msgid "测速与连接"
+msgstr "Delay tests and connections"
 
 msgid "测速地址"
 msgstr "Test URL"

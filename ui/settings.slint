@@ -61,6 +61,32 @@ component SettingRow inherits Rectangle {
     }
 }
 
+/// 一个入口端口。三个用同一套应用中、报错状态，`kind` 说是谁的
+component PortRow inherits SettingRow {
+    in property <int> kind;
+    /// 已经生效的端口，0 = 关
+    in property <int> port;
+    property <bool> mine: Bridge.port-row == root.kind;
+    error: self.mine ? Bridge.port-error : "";
+    focused: edit.focused || apply.focused;
+    edit := Input {
+        label: root.title;
+        text: root.port == 0 ? "" : root.port;
+        placeholder: root.kind == 0 ? "" : @tr("关");
+        width: 96px;
+        invalid: root.error != "";
+        enabled: !Bridge.port-busy;
+        accepted => { Bridge.set-port(root.kind, self.text); }
+    }
+    apply := AppButton {
+        height: 32px;
+        text: Bridge.port-busy && root.mine ? @tr("应用中…") : @tr("应用");
+        label: @tr("应用{}", root.title);
+        enabled: !Bridge.port-busy;
+        clicked => { Bridge.set-port(root.kind, edit.text); }
+    }
+}
+
 component Divider inherits Rectangle { height: 1px; background: Theme.line; }
 
 component Heading inherits Muted { font-weight: 700; }
@@ -221,29 +247,94 @@ export component SettingsPage inherits VerticalLayout {
                 Card {
                     VerticalLayout {
                         padding: 1px;
-                        SettingRow {
+                        PortRow {
+                            kind: 0;
                             title: @tr("混合端口");
                             note: @tr("系统代理与其他程序连 127.0.0.1 的这个端口");
-                            error: Bridge.port-error;
-                            focused: port.focused || apply-port.focused;
+                            port: Bridge.mixed-port;
                             reveal(y, h) => { root.show(y, h); }
-                            port := Input {
-                                label: @tr("混合端口");
-                                text: Bridge.mixed-port;
-                                width: 96px;
-                                invalid: Bridge.port-error != "";
-                                enabled: !Bridge.port-busy;
-                                accepted => { Bridge.set-mixed-port(self.text); }
+                        }
+                        Divider { }
+                        PortRow {
+                            kind: 1;
+                            title: @tr("HTTP 端口");
+                            note: @tr("另开一个只收 HTTP 代理的端口；留空不开");
+                            port: Bridge.http-port;
+                            reveal(y, h) => { root.show(y, h); }
+                        }
+                        Divider { }
+                        PortRow {
+                            kind: 2;
+                            title: @tr("SOCKS 端口");
+                            note: @tr("另开一个只收 SOCKS 代理的端口；留空不开");
+                            port: Bridge.socks-port;
+                            reveal(y, h) => { root.show(y, h); }
+                        }
+                        Divider { }
+                        SettingRow {
+                            title: @tr("允许局域网连接");
+                            note: @tr("同一网络里的设备都能用你的代理，没有密码")
+                                + (Bridge.lan-address != "" ? "\n" + Bridge.lan-address : "");
+                            focused: lan.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            VerticalLayout {
+                                alignment: center;
+                                lan := Switch {
+                                    label: @tr("允许局域网连接");
+                                    checked: Bridge.allow-lan;
+                                    toggled(on) => { Bridge.set-allow-lan(on); }
+                                }
                             }
-                            apply-port := AppButton {
-                                height: 32px;
-                                text: Bridge.port-busy ? @tr("应用中…") : @tr("应用");
-                                label: @tr("应用混合端口");
-                                enabled: !Bridge.port-busy;
-                                clicked => { Bridge.set-mixed-port(port.text); }
+                        }
+                    }
+                }
+                Heading { text: @tr("系统代理"); }
+                Card {
+                    VerticalLayout {
+                        padding: 1px;
+                        SettingRow {
+                            title: @tr("防止被改掉");
+                            note: @tr("别的程序改掉系统代理时自动设回来");
+                            error: Bridge.proxy-error;
+                            focused: keep-proxy.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            VerticalLayout {
+                                alignment: center;
+                                keep-proxy := Switch {
+                                    label: @tr("防止被改掉");
+                                    checked: Bridge.proxy-guard;
+                                    toggled(on) => { Bridge.set-proxy-guard(on); }
+                                }
                             }
                         }
                         Divider { }
+                        SettingRow {
+                            title: @tr("绕过名单");
+                            note: @tr("本机和内网一直不走代理；另外的域名、IP、网段填在这里，用逗号隔开");
+                            error: Bridge.bypass-error;
+                            focused: bypass.focused || apply-bypass.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            bypass := Input {
+                                label: @tr("绕过名单");
+                                text: Bridge.proxy-bypass;
+                                placeholder: @tr("例如 *.example.com");
+                                width: 260px;
+                                invalid: Bridge.bypass-error != "";
+                                accepted => { Bridge.set-proxy-bypass(self.text); }
+                            }
+                            apply-bypass := AppButton {
+                                height: 32px;
+                                text: @tr("应用");
+                                label: @tr("应用绕过名单");
+                                clicked => { Bridge.set-proxy-bypass(bypass.text); }
+                            }
+                        }
+                    }
+                }
+                Heading { text: @tr("测速与连接"); }
+                Card {
+                    VerticalLayout {
+                        padding: 1px;
                         SettingRow {
                             title: @tr("测速地址");
                             note: @tr("测速时访问它；留空用默认");

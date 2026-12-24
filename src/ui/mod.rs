@@ -273,6 +273,8 @@ struct Snapshot {
     /// 开始读 `proxies` 的时刻
     read_at: Instant,
     sets: Vec<crate::SetRow>,
+    /// 局域网里的设备该填的地址，没开是空
+    lan: String,
 }
 
 fn load(l: &Link) -> Result<Snapshot, String> {
@@ -309,7 +311,13 @@ fn load(l: &Link) -> Result<Snapshot, String> {
             id: m.id.into(),
         })
         .collect();
+    // 在后台线程里取：Windows 上要解析计算机名
+    let lan = match status.allow_lan {
+        true => model::lan_text(&crate::platform::lan_addrs(), status.mixed_port),
+        false => String::new(),
+    };
     Ok(Snapshot {
+        lan,
         status,
         subs,
         proxies,
@@ -338,6 +346,19 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_mode_switch(st.mode_switch);
     b.set_system_proxy(st.system_proxy);
     b.set_mixed_port(st.mixed_port.into());
+    b.set_http_port(st.http_port.into());
+    b.set_socks_port(st.socks_port.into());
+    b.set_allow_lan(st.allow_lan);
+    b.set_lan_address(v.lan.into());
+    b.set_proxy_guard(st.proxy_guard);
+    b.set_proxy_bypass(st.proxy_bypass.join(", ").into());
+    b.set_proxy_error(
+        st.proxy_error
+            .as_deref()
+            .map(headline)
+            .unwrap_or_default()
+            .into(),
+    );
     b.set_tun(st.tun);
     b.set_script(st.script);
     b.set_script_error(

@@ -7,6 +7,7 @@ export component Pressable inherits Rectangle {
     in property <bool> enabled: true;
     out property <bool> hovered: touch.has-hover && root.enabled;
     out property <bool> focused: focus.has-focus;
+    in property <color> ring: Theme.primary;
     callback activated();
     forward-focus: focus;
 
@@ -29,7 +30,7 @@ export component Pressable inherits Rectangle {
     Rectangle {
         border-radius: root.border-radius;
         border-width: focus.has-focus ? 2px : 0px;
-        border-color: Theme.primary;
+        border-color: root.ring;
     }
 }
 
@@ -126,6 +127,7 @@ export component Switch inherits Rectangle {
         activated => { root.toggled(!root.checked); }
         border-radius: 12px;
         background: root.checked ? Theme.primary : Theme.raised;
+        ring: root.checked ? Theme.fg : Theme.primary; // 开着时底色就是主色，主色的框看不见
         opacity: root.enabled ? 1 : 0.6;
         Rectangle {
             width: 18px;

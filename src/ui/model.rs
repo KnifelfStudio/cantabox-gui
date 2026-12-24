@@ -182,7 +182,12 @@ pub fn banner(st: Result<&Status, &str>) -> Option<(&'static str, String, bool)>
         }
         Ok(st) => st,
     };
-    let e = st.error.as_ref()?;
+    let Some(e) = &st.error else {
+        // 开关看着是开的，其实已经被别的程序改掉
+        let e = st.proxy_error.as_ref()?;
+        let title = tr!("系统代理没有生效", "The system proxy is not in effect");
+        return Some((title, headline(e), false));
+    };
     let title = if st.running {
         tr!("上次应用失败", "Last apply failed")
     } else {
@@ -422,8 +427,32 @@ pub fn app_row(check: Option<&Result<AppCheck, String>>) -> (String, String, Str
     }
 }
 
-/// 混合端口输入框。和引擎用同一个范围，当场就能说清
-pub fn parse_port(s: &str) -> Result<u16, String> {
+/// 绕过名单输入框：逗号、分号（含中文的）、空白都算分隔，从别的程序复制来的能直接用
+pub fn split_bypass(s: &str) -> Vec<String> {
+    s.split(|c: char| c.is_whitespace() || ",;，；、".contains(c))
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// 局域网里的设备该填的地址。有线、无线都连着时哪个都行
+pub fn lan_text(addrs: &[std::net::Ipv4Addr], port: u16) -> String {
+    if addrs.is_empty() {
+        return tr!("没有连上局域网", "Not connected to a local network").into();
+    }
+    let all: Vec<String> = addrs.iter().map(|ip| format!("{ip}:{port}")).collect();
+    trf!(
+        "其他设备填 {}",
+        "On other devices use {}",
+        all.join(tr!(" 或 ", " or "))
+    )
+}
+
+/// 端口输入框。和引擎用同一个范围，当场就能说清。`can_close`：空着或填 0 是关掉
+pub fn parse_port(s: &str, can_close: bool) -> Result<u16, String> {
+    if can_close && matches!(s.trim(), "" | "0") {
+        return Ok(0);
+    }
     s.trim().parse().ok().filter(|p| *p >= 1024).ok_or_else(|| {
         tr!(
             "端口要在 1024–65535 之间",
@@ -753,6 +782,15 @@ mod tests {
             banner(Ok(&status(false, Some("自检失败\n第二行"), Some("a")))),
             Some(("内核未运行", "自检失败".into(), true))
         );
+        // 系统代理被别的程序改掉、已经停手：开关看着是开的，要说出来；内核的错误更要紧
+        for (error, want) in [
+            (None, ("系统代理没有生效", "已停手".into(), false)),
+            (Some("出错"), ("上次应用失败", "出错".into(), true)),
+        ] {
+            let mut st = status(true, error, Some("a"));
+            st.proxy_error = Some("已停手".into());
+            assert_eq!(banner(Ok(&st)), Some(want));
+        }
         // 内核在跑但上一次应用失败（如中转起不来）：不能看起来一切正常
         assert_eq!(
             banner(Ok(&status(true, Some("sing-box 启动失败"), Some("a")))),
@@ -862,12 +900,52 @@ mod tests {
             ("65535", Some(65535)),
             ("1023", None),
             ("65536", None),
-            ("0", None),
-            ("", None),
             ("78a", None),
             ("-1", None),
         ] {
-            assert_eq!(parse_port(input).ok(), want, "{input:?}");
+            for can_close in [true, false] {
+                assert_eq!(parse_port(input, can_close).ok(), want, "{input:?}");
+            }
+        }
+        // 单独的 HTTP、SOCKS 端口可以关，混合端口不行
+        for input in ["", " ", "0"] {
+            assert_eq!(parse_port(input, true), Ok(0), "{input:?}");
+            assert!(parse_port(input, false).is_err(), "{input:?}");
+        }
+    }
+
+    /// 从别处复制来的名单分隔符各不相同（Windows 用分号）
+    #[test]
+    fn split_bypass_cases() {
+        for (input, want) in [
+            ("", &[][..]),
+            (" , ，", &[]),
+            ("a.com", &["a.com"]),
+            (
+                "a.com, *.b.com，10.0.0.0/8",
+                &["a.com", "*.b.com", "10.0.0.0/8"],
+            ),
+            (
+                "a.com;b.com\nc.com d.com",
+                &["a.com", "b.com", "c.com", "d.com"],
+            ),
+        ] {
+            assert_eq!(split_bypass(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn lan_text_cases() {
+        let ip = |s: &str| s.parse().unwrap();
+        for (addrs, want) in [
+            (vec![], "没有连上局域网"),
+            (vec![ip("192.168.1.5")], "其他设备填 192.168.1.5:7890"),
+            (
+                vec![ip("192.168.1.5"), ip("10.0.0.2")],
+                "其他设备填 192.168.1.5:7890 或 10.0.0.2:7890",
+            ),
+        ] {
+            assert_eq!(lan_text(&addrs, 7890), want);
         }
     }
 
