@@ -477,13 +477,13 @@ pub fn lan_addrs() -> Vec<Ipv4Addr> {
 mod tests {
     use super::*;
 
-    /// 只显示别的设备真的连得到的地址：TUN、容器和虚拟机的网段它们到不了
     #[test]
     fn dev_instance_never_claims_links() {
         let e = claim_links_in(true).unwrap_err();
         assert!(e.contains("开发实例"), "{e}");
     }
 
+    /// 只显示别的设备真的连得到的地址：TUN、容器和虚拟机的网段它们到不了
     #[test]
     fn lan_addrs_skip_tunnels_and_bridges() {
         for (name, ip, want) in [

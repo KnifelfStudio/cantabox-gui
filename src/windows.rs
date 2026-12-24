@@ -11,11 +11,11 @@ use std::path::Path;
 pub const SERVICE_SOCKET: &str = r"\\.\pipe\cantabox-gui.service";
 pub const SERVICE_NAME: &str = "CantaBoxTun";
 
+/// 当前用户的 `clash://` 打开方式（`HKCU` 下）
+#[cfg(any(windows, test))]
+const LINK_KEY: &str = r"Software\Classes\clash";
 /// 开机启动的注册表项（`HKCU` 下），值名 `CantaBox`
 #[cfg(any(windows, test))]
-/// 当前用户的 `clash://` 打开方式
-#[cfg_attr(not(windows), allow(dead_code))]
-const LINK_KEY: &str = r"Software\Classes\clash";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Run 项的值是一条命令行，路径要带引号（Windows 路径里不会有 `"`）
