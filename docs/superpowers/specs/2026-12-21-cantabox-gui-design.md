@@ -78,12 +78,14 @@ B 的短板这样补 **[提]**：
 ```
 
 - **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存（5 秒、64 MiB；细节见 `specs/2026-12-23-phase5a-script-design.md`）。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]**
-- **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本和订阅都改不了它们。
-- **sing-box 订阅**的 `inbounds` 整个换成客户端的（本地端口，加上开启时的 TUN；订阅自带 TUN 入站时沿用它的地址等参数），并写入 `experimental.clash_api`。订阅是不可信内容，顶层只取 `dns`、`ntp`、`certificate`、`http_clients`、`endpoints`、`outbounds`、`route`，另留日志级别和不带 `path` 的 `cache_file`；`tor` 出站与 wireguard 以外的端点报错。sing-box 解析键名不区分大小写（实测 1.14.10），所以带大写或非 ASCII 字段名的订阅整份拒绝（`headers`、`predefined` 里的键除外）。`cache_id` 固定为订阅 id。
+- **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本和订阅都改不了它们。日志级别也固定（mihomo `warning`、sing-box `warn`）：日志文件不轮转，`info` 每个连接记一行；日志页读控制接口，不受影响（两个内核都实测过）。`dns.listen` 一律去掉，不然订阅能在所有网卡上开一个 DNS 服务器。
+- **provider 的存储路径**：`proxy-providers`、`rule-providers` 里只有 `type: file` 能写 `path`，会下载的由内核按网址哈希自己存。实测 `path: ./good.yaml` 会把远程内容写到可用配置上，`./candidate.yaml` 能在自检与重载之间换掉配置（2026-12-24）。
+- **sing-box 订阅**的 `inbounds` 整个换成客户端的（本地端口，加上开启时的 TUN；订阅自带 TUN 入站时沿用它的地址等参数），并写入 `experimental.clash_api`。订阅是不可信内容，顶层只取 `dns`、`ntp`、`certificate`、`http_clients`、`endpoints`、`outbounds`、`route`，另留不带 `path` 的 `cache_file`；`tor` 出站与 wireguard 以外的端点报错。sing-box 解析键名不区分大小写（实测 1.14.10），所以带大写或非 ASCII 字段名的订阅整份拒绝（`headers`、`predefined` 里的键除外）。`cache_id` 固定为订阅 id。
 - **DNS 缺省值**：开 TUN 而 Clash 配置没有启用 `dns` 时，写入一份缺省的 fake-ip DNS，否则 TUN 下域名解析会出问题。配置自带 DNS 时不动它。
 - **延迟缺省值**：mihomo 配置没写 `unified-delay` 时补 `true`（订阅写了按订阅），测速与自动测速组量的是已建连接上的一个往返。内核缺省关时建连和握手也算进去，同一节点的数值是 Clash Verge Rev 的两倍以上（2026-12-23 实测：模拟 100 ms 往返、http 测速地址，关约 204 ms，开约 102 ms）。sing-box 订阅不受影响。**[定]**
 - **系统 DNS**（macOS）：开 TUN 时，服务把所有启用的网络服务的 DNS 换成 `223.5.5.5`，内核停掉时还原（期间被别人改过的不覆盖）；原值记在服务目录的 `dns.json`，服务启动时补还原。原因：系统 DNS 是路由器这类局域网地址时，查询按直连路由走物理网卡，`dns-hijack` 收不到，应用拿到污染结果（2026-12-23 实测：发给路由器的 `www.google.com` AAAA 返回 `2001::1`，发给公网 DNS 的返回假 IP）。代价：TUN 开着时解析不了路由器提供的局域网域名（`.local` 不受影响）；期间新增的网络服务不会换。Linux、Windows 没做，也没验证过是否需要。**[提]**
-- **自检**：`mihomo -t` 或 `sing-box check`，兼容模式两份都检查。自检通过但启动后控制接口迟迟不响应（如端口被占），也算失败，换回上一份。
+- **自检**：`mihomo -t` 或 `sing-box check`，兼容模式两份都检查。自检通过但启动后控制接口迟迟不响应，也算失败，换回上一份。
+- **本机端口**：起内核之前先查混合端口（mihomo 要 TCP 和 UDP，sing-box 只要 TCP），绑不上就报错、不启动。不能靠内核自己报：mihomo 绑不上只记一行日志、照常运行，看起来像启动成功，系统代理会指向占着端口的那个程序；sing-box 才会退出（2026-12-24）。
 - **重载**：mihomo 走 `PUT /configs`；sing-box 1.14.10 的同名接口是空操作，只能重启进程（自检通过才停旧起新，内容没变不重启）。兼容模式下先启动新的 sing-box，再重载 mihomo，最后停掉旧的 sing-box，中间不会有指向空端口的节点。
 
 ## 5. 超集格式 v1（草案）
@@ -205,7 +207,7 @@ proxies:
 
 页面：首页（流量曲线、当前节点、模式、开关）、代理（分组、测速、切换）、订阅、连接（筛选、断开）、规则、日志、测试（网站延迟与解锁）、设置。
 
-系统功能：TUN、系统代理（异常退出后下次启动时恢复）、开机启动、静默启动、全局热键、全局脚本、托盘切换节点与模式、内核更新、应用更新检查（只在用户点时查，只提示版本号并打开发布页，见 `specs/2026-12-24-phase6c-update-design.md`）、手动备份与恢复。
+系统功能：TUN、系统代理（从菜单退出、注销、关机、被 SIGTERM 时关掉；被强杀的下次启动时恢复）、开机启动、静默启动、全局热键、全局脚本、托盘切换节点与模式、内核更新、应用更新检查（只在用户点时查，只提示版本号并打开发布页，见 `specs/2026-12-24-phase6c-update-design.md`）、手动备份与恢复。
 
 - 规则/全局/直连切换：sing-box 订阅只有在配置里写了 `clash_mode` 规则时才显示，否则切了也没效果。
 - 外观沿用 CantaBox：默认暗色，可切亮色，中英双语。**[提]** 具体界面稿在第四阶段开始前单独确认。

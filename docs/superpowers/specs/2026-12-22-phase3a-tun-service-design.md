@@ -105,8 +105,8 @@
 
 ### 4.4 TUN 配置（托盘侧生成，`config.rs`）
 
-- **mihomo**：`tun` 只保留订阅里的 `stack`、`mtu`、`dns-hijack`、`route-address`、`route-exclude-address`、`strict-route`，其余丢掉；`dns-hijack` 订阅没写时缺省 `[any:53]`（Clash Verge 的默认值，第一阶段 TUN 用例也这样写；没有它，fake-ip 下应用的 DNS 查询进不了 mihomo）；强制 `enable: true`、`auto-route: true`、`auto-detect-interface: true`；`stack` 缺省 `system`（第一阶段实测用的）。`dns` 没启用时写入缺省 fake-ip DNS（§4，取值同 `spikes/relay` 里已验证的）。有中转节点时在规则最前面加 `PROCESS-NAME,sing-box,DIRECT`（兜底，主要靠 `auto_detect_interface`；2b-A 推迟到此）。
-- **sing-box**：入站 = 本地 mixed + `tun`（`address`、`auto_route: true`，订阅自带的 `tun` 入站只沿用白名单字段）；`route.auto_detect_interface: true`；没有 `hijack-dns` 规则就在 `route.rules` 最前面补一条。**[验]** 具体字段与 DNS 劫持规则以真实订阅为准。
+- **mihomo**：`tun` 只保留订阅里的 `stack`、`mtu`、`dns-hijack`、`route-address`、`route-exclude-address`、`strict-route`，其余丢掉；`dns-hijack` 订阅没写时缺省 `[any:53]`（Clash Verge 的默认值，第一阶段 TUN 用例也这样写；没有它，fake-ip 下应用的 DNS 查询进不了 mihomo）；强制 `enable: true`、`auto-route: true`、`auto-detect-interface: true`；`stack` 缺省 `system`（第一阶段实测用的）。`dns` 没启用时写入缺省 fake-ip DNS（§4，取值同 `spikes/relay` 里已验证的）。有中转节点时在规则最前面加 `PROCESS-NAME,sing-box,DIRECT`（Windows 上是 `sing-box.exe`；兜底，主要靠 `auto_detect_interface`；2b-A 推迟到此）。
+- **sing-box**：入站 = 本地 mixed + `tun`（`address`、`auto_route: true`，订阅自带的 `tun` 入站只沿用白名单字段）；`route.auto_detect_interface: true`；没有 `hijack-dns` 规则就在 `route.rules` 最前面补一条 `{"port": 53, "action": "hijack-dns"}`（2026-12-24 更正：原来写的 `protocol: dns` 要前面有 sniff 才认得出来，放在第一条实测永远不命中）。**[验]** 没用真实订阅验过。
 - 关 TUN 时 mihomo 订阅自带的 `tun` 仍强制关闭（现有行为不变）。
 
 ### 4.5 托盘入口
@@ -123,7 +123,7 @@
 |---|---|
 | 删除 | 现有 `STRIPPED` 全部，加 `listeners`、`tunnels`、`dns.listen`（root 能绑 53）、`ss-config`、`vmess-config`、`tuic-server`（实测它们按配置里的地址开监听，不受 `bind-address` 约束）；`STRIPPED` 本身也补上这三项以及 `listeners`、`tunnels`，托盘与服务共用，所以不开 TUN 时托盘也不再放行订阅自带的这些监听（行为变化，订阅自定义的 `listeners` 不再生效） |
 | 强制 | `external-controller` = `127.0.0.1:<port>`、`secret`、`allow-lan: false`、`bind-address: 127.0.0.1`、`ntp.write-to-system: false`（实测它真的会改系统时间，见 §6） |
-| 校验，不合格整份拒绝 | `mixed-port`、控制端口 ≥ 1024；`proxy-providers` / `rule-providers` 的 `path` 必须是不含 `..` 的相对路径（键名按不区分大小写匹配：实测 mihomo 把 `Path`、`PATH` 也当作 `path`）；YAML 合并键 `<<` 先展开（嵌套的、链式模板逐层展开，最多 8 遍）、展开后仍有的 `<<` 与任何 YAML 标签一律拒绝（内核的 Go 解析器会把它们重新展开，带回已删除的字段）。托盘生成配置时同样先做这一步 |
+| 校验，不合格整份拒绝 | `mixed-port`、控制端口 ≥ 1024；`proxy-providers` / `rule-providers` 的 `path` 必须是不含 `..` 的相对路径（键名按不区分大小写匹配：实测 mihomo 把 `Path`、`PATH` 也当作 `path`），通过后除了 `type: file` 的一律去掉 `path`（2026-12-24：相对路径也能指到服务自己的 `candidate.yaml`，见主设计 §4）；YAML 合并键 `<<` 先展开（嵌套的、链式模板逐层展开，最多 8 遍）、展开后仍有的 `<<` 与任何 YAML 标签一律拒绝（内核的 Go 解析器会把它们重新展开，带回已删除的字段）。托盘生成配置时同样先做这一步 |
 | 白名单 | `tun` 按 §4.4 |
 
 **sing-box（JSON）**：复用 `build_singbox` 的同一套检查，抽成一个共用函数让托盘与服务都调：顶层白名单、`tor` 出站与 wireguard 以外端点拒绝、`ntp.write_to_system`、`log.output`、`cache_file.path`、字段名大小写与非 ASCII 整份拒绝（2b-B 实测 sing-box 键名不区分大小写）。入站由服务重建：只允许 `tun`（白名单字段）与 `mixed`（强制 `127.0.0.1`、端口 ≥ 1024）；`clash_api` 强制为 `127.0.0.1:<port>` 与随机密钥。
