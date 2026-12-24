@@ -4,6 +4,7 @@ mod logs;
 // 托盘节点菜单复用 `proxy_groups`
 pub(crate) mod model;
 mod rules;
+mod sets;
 mod settings;
 mod subs;
 mod testpage;
@@ -26,7 +27,7 @@ use std::error::Error;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
@@ -271,6 +272,7 @@ struct Snapshot {
     proxies: Value,
     /// 开始读 `proxies` 的时刻
     read_at: Instant,
+    sets: Vec<crate::SetRow>,
 }
 
 fn load(l: &Link) -> Result<Snapshot, String> {
@@ -281,12 +283,10 @@ fn load(l: &Link) -> Result<Snapshot, String> {
         return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
     let read_at = Instant::now();
-    let proxies = api_of(&status)
-        .and_then(|api| api.nodes().ok())
-        .map_or(Value::Null, |n| n.proxies);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let nodes = api_of(&status).and_then(|api| api.nodes().ok());
+    let (proxies, sets) = nodes.map_or_else(Default::default, |n| (n.proxies, n.sets));
+    let now = sets::now();
+    let sets = sets::parse(&sets, now);
     let subs = subs
         .into_iter()
         .map(|m| crate::SubRow {
@@ -314,6 +314,7 @@ fn load(l: &Link) -> Result<Snapshot, String> {
         subs,
         proxies,
         read_at,
+        sets,
     })
 }
 
@@ -375,6 +376,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             s.active = st.active.clone();
             s.delays.clear();
             s.testing_nodes.clear();
+            sets::reset();
             s.group.clear();
         }
         s.api = api_of(&st);
@@ -383,6 +385,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         s.test_url = st.test_url.clone();
         s.proxies = v.proxies;
         settle(&mut s.delays, &s.proxies, v.read_at);
+        sets::show(sets::NODES, v.sets);
         for row in &mut v.subs {
             row.busy = s.updating.contains(&row.id);
         }
@@ -662,6 +665,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         });
     }
     live::wire(&w);
+    sets::wire(&w, &link);
     settings::wire(&w, &link);
     subs::wire(&w, &link);
     testpage::wire(&w, &link);

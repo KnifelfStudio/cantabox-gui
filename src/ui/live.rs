@@ -1,6 +1,6 @@
 //! 连接、规则、日志三页（4b）的接线：读内核、记住页面状态、把结果写进 `Bridge`。
 //! 判断在 `rules.rs` 等纯函数模块里。
-use super::{conns, logs, rules, sync};
+use super::{conns, logs, rules, sets, sync};
 use crate::kernel::Api;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
@@ -160,6 +160,13 @@ pub fn status(w: &crate::MainWindow, main: Option<Api>, relay: Option<Api>) {
     }
 }
 
+/// 规则集更新过了，正看着规则就重读
+pub fn reload_rules(w: &crate::MainWindow) {
+    if w.get_page() == RULES_PAGE {
+        fetch_rules(w);
+    }
+}
+
 /// 几万条规则不常看，离开页面就还掉
 fn drop_rules() {
     VIEW.with_borrow_mut(|v| {
@@ -177,10 +184,10 @@ fn fetch_rules(w: &crate::MainWindow) {
     let Some(api) = api else { return };
     let w = w.as_weak();
     std::thread::spawn(move || {
-        let result = api.rules().map(|v| {
-            // 条数只是附注，取不到不影响列表
-            rules::parse(&v, &api.rule_providers().unwrap_or_default())
-        });
+        // 条数只是附注，取不到不影响列表
+        let providers = api.rule_providers().unwrap_or_default();
+        let result = api.rules().map(|v| rules::parse(&v, &providers));
+        let rule_sets = sets::parse(&providers["providers"], sets::now());
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = w.upgrade() else { return };
             let b = w.global::<crate::Bridge>();
@@ -188,6 +195,7 @@ fn fetch_rules(w: &crate::MainWindow) {
                 if v.rules_gen != id {
                     return;
                 }
+                sets::show(sets::RULES, rule_sets);
                 match result {
                     Ok(list) => {
                         v.all_rules = list;

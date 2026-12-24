@@ -67,6 +67,16 @@ export struct KernelRow {
     /// 查询或更新失败的原因
     error: string,
 }
+/// 节点集或规则集
+export struct SetRow {
+    name: string,
+    /// 条数和更新时间
+    detail: string,
+    /// 正在更新
+    busy: bool,
+    /// 上次更新失败的原因
+    error: string,
+}
 export struct RuleRow {
     /// 匹配顺序，从 1 起
     index: int,
@@ -163,6 +173,15 @@ export global Bridge {
     /// "default" | "delay" | "name"
     in-out property <string> node-sort: "default";
     callback set-node-sort(string);
+
+    /// 节点集、规则集。`kind` 是内核接口里的名字："proxies" | "rules"
+    in property <[SetRow]> node-sets;
+    in property <[SetRow]> rule-sets;
+    /// 正在全部更新
+    in property <bool> node-sets-busy;
+    in property <bool> rule-sets-busy;
+    callback update-set(kind: string, name: string);
+    callback update-sets(kind: string);
 
     /// 进了哪一页：规则页按需读取，连接页和日志页要立刻画一次
     callback page-changed(int);

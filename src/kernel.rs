@@ -273,7 +273,6 @@ pub struct Nodes {
     /// 形状同 `/proxies`；节点集里的节点带 `provider-name`
     pub proxies: serde_json::Value,
     /// 集名 → 内核给的那一项，只有真的节点集
-    #[allow(dead_code)] // 7a 后面的任务接上
     pub sets: serde_json::Value,
 }
 
@@ -477,7 +476,6 @@ impl Api {
     }
 
     /// 让内核重新下载一个节点集（`kind` = `proxies`）或规则集（`rules`），等它下完。失败时旧内容继续用
-    #[allow(dead_code)] // 7a 后面的任务接上
     pub fn update_provider(&self, kind: &str, name: &str) -> Result<(), String> {
         // 内核自己的下载时限是 20 秒，等够它，才拿得到它给的原因
         let mut r = self

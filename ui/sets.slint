@@ -1,0 +1,86 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Label, ListKeys, Muted, Placeholder } from "widgets.slint";
+import { Bridge, SetRow } from "bridge.slint";
+
+/// 节点集、规则集共用的子页：看条数和更新时间，让内核重新下载
+export component SetsPage inherits VerticalLayout {
+    /// 内核接口里的名字："proxies" | "rules"
+    in property <string> kind;
+    in property <string> title;
+    in property <string> back-text;
+    in property <[SetRow]> sets;
+    in property <bool> all-busy;
+    callback back();
+    spacing: 12px;
+
+    HorizontalLayout {
+        height: 36px;
+        vertical-stretch: 0;
+        spacing: 8px;
+        Label { text: root.title; font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        if root.sets.length > 0: VerticalLayout {
+            alignment: center;
+            // 更新中不禁用：禁用会丢掉键盘焦点，重复点由 Rust 挡
+            AppButton {
+                text: root.all-busy ? @tr("更新中…") : @tr("全部更新");
+                clicked => { Bridge.update-sets(root.kind); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: root.back-text;
+                init => { self.focus(); }
+                clicked => { root.back(); }
+            }
+        }
+    }
+
+    Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 1px;
+            if root.sets.length > 0: ListKeys {
+                offset-y <=> rows.content-y;
+                view-height: rows.visible-height;
+                content-height: rows.content-height;
+                rows := ListView {
+                    for set in root.sets: Rectangle {
+                        height: 56px;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 3px;
+                                Label { text: set.name; overflow: elide; }
+                                Muted {
+                                    text: set.error != "" ? @tr("更新失败：{}", set.error) : set.detail;
+                                    color: set.error != "" ? Theme.bad : Theme.muted;
+                                    overflow: elide;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                AppButton {
+                                    text: set.busy ? @tr("更新中…") : @tr("更新");
+                                    label: self.text + " " + set.name;
+                                    clicked => { Bridge.update-set(root.kind, set.name); }
+                                }
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                    }
+                }
+            }
+            // 停在这里时内核停了，或者换了没有集的订阅
+            if root.sets.length == 0: Placeholder {
+                vertical-stretch: 1;
+                text: Bridge.running ? @tr("当前订阅没有这种集") : @tr("内核未运行");
+            }
+        }
+    }
+}

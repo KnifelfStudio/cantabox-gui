@@ -73,6 +73,9 @@ component NodeCard inherits Rectangle {
 }
 
 export component ProxiesPage inherits VerticalLayout {
+    callback open-sets();
+    /// 从节点集返回：焦点放回入口，用过即清
+    in-out property <bool> from-sets;
     spacing: 12px;
 
     HorizontalLayout {
@@ -86,6 +89,14 @@ export component ProxiesPage inherits VerticalLayout {
                 Segment { compact: true; text: @tr("默认"); current: Bridge.node-sort == "default"; picked => { Bridge.set-node-sort("default"); } }
                 Segment { compact: true; text: @tr("延迟"); current: Bridge.node-sort == "delay"; picked => { Bridge.set-node-sort("delay"); } }
                 Segment { compact: true; text: @tr("名称"); current: Bridge.node-sort == "name"; picked => { Bridge.set-node-sort("name"); } }
+            }
+        }
+        if Bridge.node-sets.length > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("节点集 {}", Bridge.node-sets.length);
+                init => { if (root.from-sets) { root.from-sets = false; self.focus(); } }
+                clicked => { root.open-sets(); }
             }
         }
         VerticalLayout {

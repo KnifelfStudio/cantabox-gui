@@ -605,3 +605,27 @@ msgstr "Off"
 
 msgid "{} 分钟"
 msgstr "{} min"
+
+msgid "节点集"
+msgstr "Node sets"
+
+msgid "规则集"
+msgstr "Rule sets"
+
+msgid "节点集 {}"
+msgstr "Node sets {}"
+
+msgid "规则集 {}"
+msgstr "Rule sets {}"
+
+msgid "返回代理"
+msgstr "Back to proxies"
+
+msgid "返回规则"
+msgstr "Back to rules"
+
+msgid "更新失败：{}"
+msgstr "Update failed: {}"
+
+msgid "当前订阅没有这种集"
+msgstr "The current subscription has none"
