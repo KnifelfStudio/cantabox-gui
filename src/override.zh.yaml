@@ -1,0 +1,24 @@
+## CantaBox 覆写：并进 mihomo 与 CantaBox 订阅的配置。保存后自动生效；写错了会继续用上一份能用的。
+## 只能写下面这些键，要用哪个就去掉行首的“# ”。端口、TUN 开关、控制接口仍由设置决定。
+
+## 规则：prepend 放在最前面，append 放在末尾的 MATCH 之前
+# prepend-rules:
+#   - DOMAIN-SUFFIX,example.com,DIRECT
+# append-rules:
+#   - DOMAIN-SUFFIX,example.org,我的策略组
+
+## 节点与策略组：和订阅里重名的，在原来的位置换掉
+# prepend-proxies: []
+# append-proxies:
+#   - {name: 我的节点, type: socks5, server: 192.168.1.2, port: 1080}
+# prepend-proxy-groups: []
+# append-proxy-groups:
+#   - {name: 我的策略组, type: select, proxies: [我的节点, DIRECT]}
+
+## 下面三个逐层合并，里面的列表整个换掉。订阅里没有 dns 时要自己写上 enable: true
+# dns:
+#   nameserver: [223.5.5.5]
+# hosts:
+#   nas.example.com: 192.168.1.2
+# tun:
+#   mtu: 1400

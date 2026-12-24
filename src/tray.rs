@@ -248,7 +248,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     )?;
 
     // 启动用本地上一份订阅，不等网络；之后每 10 秒看护内核、按间隔更新订阅。
-    // 中间每 2 秒看一次全局脚本有没有改过：要在同一个线程里，免得抢在 `start` 接管旧内核之前去应用
+    // 中间每 2 秒看一次覆写和全局脚本有没有改过：要在同一个线程里，免得抢在 `start` 接管旧内核之前去应用
     {
         let (e, w) = (engine.clone(), weak.clone());
         std::thread::spawn(move || {
@@ -277,7 +277,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 refresh(&e, &w);
                 for _ in 0..5 {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    if e.poll_script() {
+                    if e.poll_custom() {
                         refresh(&e, &w);
                     }
                 }
@@ -386,6 +386,8 @@ mod tests {
             service: crate::service::ServiceState::NotInstalled,
             script: false,
             script_error: None,
+            override_error: None,
+            sub_override_error: None,
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),

@@ -395,6 +395,7 @@ impl Store {
         for e in ["json", "yaml"] {
             let _ = std::fs::remove_file(self.dir.join("subs").join(id).with_extension(e));
         }
+        let _ = self.write_override(Some(id), None);
     }
 
     pub fn script_path(&self) -> PathBuf {
@@ -411,6 +412,48 @@ impl Store {
             );
             // 脚本里可能写着节点口令
             write_private(&path, template.as_bytes())?;
+        }
+        Ok(path)
+    }
+
+    /// 覆写文件（第七阶段设计 §3.1）；`sub` 为 None 是全局那份
+    pub fn override_path(&self, sub: Option<&str>) -> PathBuf {
+        match sub {
+            Some(id) => self.dir.join("subs").join(format!("{id}.override.yaml")),
+            None => self.dir.join("override.yaml"),
+        }
+    }
+
+    /// 没有这个文件是 None
+    pub fn read_override(&self, sub: Option<&str>) -> io::Result<Option<String>> {
+        match std::fs::read_to_string(self.override_path(sub)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            r => r.map(Some),
+        }
+    }
+
+    /// `text` 为 None = 删掉
+    pub fn write_override(&self, sub: Option<&str>, text: Option<&str>) -> io::Result<()> {
+        let path = self.override_path(sub);
+        match text {
+            Some(text) => write_private(&path, text.as_bytes()),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// 覆写文件不存在时写一份全是注释的模板。已有的不动
+    pub fn ensure_override(&self, sub: Option<&str>) -> io::Result<PathBuf> {
+        let path = self.override_path(sub);
+        if !path.exists() {
+            let template = if crate::i18n::en() {
+                include_str!("override.en.yaml")
+            } else {
+                include_str!("override.zh.yaml")
+            };
+            self.write_override(sub, Some(template))?;
         }
         Ok(path)
     }
@@ -580,6 +623,62 @@ mod tests {
             ],
         ] {
             assert!(check_sites(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn override_files() {
+        let (d, s) = store();
+        s.save_sub(&sub("a1"), Some("body")).unwrap();
+        for (id, file) in [
+            (None, "override.yaml"),
+            (Some("a1"), "subs/a1.override.yaml"),
+        ] {
+            assert_eq!(s.override_path(id), d.path().join(file));
+            assert_eq!(s.read_override(id).unwrap(), None);
+            s.write_override(id, None).unwrap(); // 本来就没有，不算错
+            // 第一次编辑给一份全是注释的模板，等于没有覆写
+            let path = s.ensure_override(id).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("prepend-rules") && text.contains("tun"));
+            assert!(text.lines().all(|l| l.is_empty() || l.starts_with('#')));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // 里面会写节点口令
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            s.write_override(id, Some("dns: {}\n")).unwrap();
+            s.ensure_override(id).unwrap();
+            assert_eq!(
+                s.read_override(id).unwrap().unwrap(),
+                "dns: {}\n",
+                "已有的不动"
+            );
+        }
+        // 覆写不是一份订阅，也不是订阅正文
+        assert_eq!(s.list_subs().len(), 1);
+        assert_eq!(s.read_body("a1").unwrap(), "body");
+        s.remove_sub("a1");
+        assert_eq!(s.read_override(Some("a1")).unwrap(), None, "跟着订阅删掉");
+        assert!(s.read_override(None).unwrap().is_some(), "全局的留着");
+    }
+
+    /// 模板里的例子去掉注释后要真的能用
+    #[test]
+    fn override_template_examples_are_valid() {
+        let (_d, s) = store();
+        let text = std::fs::read_to_string(s.ensure_override(None).unwrap()).unwrap();
+        for text in [
+            text.as_str(),
+            include_str!("override.zh.yaml"),
+            include_str!("override.en.yaml"),
+        ] {
+            // “## ”是说明，“# ”是例子
+            let examples: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# ")).collect();
+            assert!(examples.len() >= 9, "{text}");
+            crate::overlay::parse(&examples.join("\n")).unwrap();
+            crate::overlay::parse(text).unwrap();
         }
     }
 

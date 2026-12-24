@@ -2,7 +2,7 @@
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 use crate::backup;
-use crate::config::{self, RunParams};
+use crate::config::{self, Part, RunParams};
 use crate::hotkey;
 use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::mask;
@@ -217,6 +217,9 @@ pub struct Status {
     /// 全局脚本开关与上次出错原因（5a 设计 §3）
     pub script: bool,
     pub script_error: Option<String>,
+    /// 全局覆写、当前订阅自己的覆写上次出错原因（第七阶段设计 §3.1）
+    pub override_error: Option<String>,
+    pub sub_override_error: Option<String>,
     /// 界面偏好（见 `Settings`），窗口据此显示
     pub theme: String,
     pub lang: String,
@@ -251,6 +254,17 @@ pub struct KernelInfo {
     pub path: String,
 }
 
+/// None = 没有这个文件（脚本：开关关着）；读不了的是原因
+type Text = Option<Result<String, String>>;
+
+/// 用户自己的改动：两份覆写和全局脚本现在的内容
+#[derive(Default, Clone, PartialEq)]
+struct Custom {
+    global: Text,
+    own: Text,
+    script: Text,
+}
+
 struct Inner {
     kernel: Option<Kernel>,
     /// 兼容模式下 sing-box 中转进程（设计 §6）
@@ -263,8 +277,10 @@ struct Inner {
     mode_switch: bool,
     /// 全局脚本上次出错原因（5a 设计 §3）
     script_error: Option<String>,
-    /// 上次应用时读到的脚本内容；`poll_script` 发现不一样才重新应用
-    script_seen: Option<String>,
+    override_error: Option<String>,
+    sub_override_error: Option<String>,
+    /// 上次应用时读到的覆写和脚本；`poll_custom` 发现不一样才重新应用
+    custom_seen: Custom,
     params: Option<RunParams>,
     error: Option<String>,
     /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
@@ -500,7 +516,9 @@ impl Engine {
             compat: None,
             mode_switch: true,
             script_error: None,
-            script_seen: None,
+            override_error: None,
+            sub_override_error: None,
+            custom_seen: Custom::default(),
             params: None,
             error: None,
             sysproxy_port: None,
@@ -1171,7 +1189,7 @@ impl Engine {
 
     fn try_apply(&self, g: &mut Inner) -> Result<(), String> {
         let s = self.store.load_settings();
-        g.script_error = None;
+        (g.script_error, g.override_error, g.sub_override_error) = (None, None, None);
         let id = s
             .active
             .clone()
@@ -1186,7 +1204,7 @@ impl Engine {
         if sub.kind == "singbox" {
             return self.apply_singbox(g, &s, &id, &body);
         }
-        let body = self.scripted(g, &s, &sub, body)?;
+        let body = self.customized(g, &s, &sub, body)?;
         let bin = self.path(Flavor::Mihomo)?;
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
@@ -1350,44 +1368,80 @@ impl Engine {
         Ok(())
     }
 
-    /// 开着全局脚本时让它先改一遍订阅（5a 设计 §3）；关着原样返回
-    fn scripted(
+    fn read_custom(&self, s: &Settings, sub: &SubMeta) -> Custom {
+        let read = |own| {
+            let text = self.store.read_override(own).transpose()?;
+            Some(text.map_err(|e| trf!("读不了：{e}", "cannot read it: {e}")))
+        };
+        Custom {
+            global: read(None),
+            own: read(Some(&sub.id)),
+            script: s.script.then(|| {
+                std::fs::read_to_string(self.store.script_path()).map_err(|e| {
+                    trf!(
+                        "读取全局脚本失败：{e}",
+                        "Cannot read the global script: {e}"
+                    )
+                })
+            }),
+        }
+    }
+
+    /// 把覆写和全局脚本用在订阅上（第七阶段设计 §3.1、5a 设计 §3）；都没有就原样返回
+    fn customized(
         &self,
         g: &mut Inner,
         s: &Settings,
         sub: &SubMeta,
         body: String,
     ) -> Result<String, String> {
-        if !s.script {
+        g.custom_seen = self.read_custom(s, sub);
+        let c = &g.custom_seen;
+        if *c == Custom::default() {
             return Ok(body);
         }
-        let source = std::fs::read_to_string(self.store.script_path());
-        g.script_seen = source.as_ref().ok().cloned();
-        let r = source
-            .map_err(|e| {
-                trf!(
-                    "读取全局脚本失败：{e}",
-                    "Cannot read the global script: {e}"
-                )
-            })
-            .and_then(|source| {
-                let script = Script {
-                    source,
-                    profile: sub.name.clone(),
-                };
-                config::customize(&body, None, None, Some(&script), sub.kind == "cantabox")
-                    .map_err(|(_, e)| e)
+        let text = |part, t: &Text| match t {
+            Some(Err(e)) => Err((part, e.clone())),
+            Some(Ok(text)) => Ok(Some(text.clone())),
+            None => Ok(None),
+        };
+        let r = text(Part::Global, &c.global).and_then(|global| {
+            let own = text(Part::Own, &c.own)?;
+            let script = text(Part::Script, &c.script)?.map(|source| Script {
+                source,
+                profile: sub.name.clone(),
             });
-        g.script_error = r.as_ref().err().cloned();
-        r
+            let cantabox = sub.kind == "cantabox";
+            config::customize(
+                &body,
+                global.as_deref(),
+                own.as_deref(),
+                script.as_ref(),
+                cantabox,
+            )
+        });
+        r.map_err(|(part, e)| {
+            let (slot, e) = match part {
+                Part::Sub => return e,
+                Part::Global => (
+                    &mut g.override_error,
+                    trf!("全局覆写出错：{e}", "Global override failed: {e}"),
+                ),
+                Part::Own => (
+                    &mut g.sub_override_error,
+                    trf!("订阅覆写出错：{e}", "Subscription override failed: {e}"),
+                ),
+                Part::Script => (&mut g.script_error, e),
+            };
+            *slot = Some(e.clone());
+            e
+        })
     }
 
-    /// 当前订阅过不过全局脚本：sing-box 订阅的配置结构不同，不过（设计 §4）
-    fn script_applies(&self, s: &Settings) -> bool {
-        s.active
-            .as_deref()
-            .and_then(|id| self.find_sub(id))
-            .is_some_and(|m| m.kind != "singbox")
+    /// 当前订阅，要是它过覆写和全局脚本的话：sing-box 订阅的配置结构不同，不过（设计 §4）
+    fn customizable(&self, s: &Settings) -> Option<SubMeta> {
+        let sub = self.find_sub(s.active.as_deref()?)?;
+        (sub.kind != "singbox").then_some(sub)
     }
 
     /// sing-box 订阅：只有一个内核。它没有可用的热重载（`PUT /configs` 是空操作，设计 §4），混合端口和
@@ -1719,8 +1773,12 @@ impl Engine {
         let mut s = self.store.load_settings();
         let prev = s.active.replace(id.to_string());
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        let seen = g.custom_seen.clone();
         let r = self.apply_locked(&mut g);
         if r.is_err() {
+            // 换回原订阅：不还原的话 `poll_custom` 会当作它的覆写变了，重新应用一次，把错误冲掉
+            g.custom_seen = seen;
+            g.sub_override_error = None;
             let s = self.revert_setting(|s| s.active = prev);
             // 回退时按新订阅的 id 写过节点选择，换回原订阅后重写一次
             if Self::running(&mut g) {
@@ -1966,26 +2024,26 @@ impl Engine {
         s.script = on;
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         g.script_error = None;
-        if !self.script_applies(&s) {
+        if self.customizable(&s).is_none() {
             return Ok(());
         }
         self.apply_locked(&mut g)
     }
 
-    /// 脚本内容和上次应用时不一样就重新应用（5a 设计 §3）。应用过返回 true
-    pub fn poll_script(&self) -> bool {
-        let s = self.store.load_settings();
-        if !s.script || !self.script_applies(&s) {
-            return false;
-        }
+    /// 覆写、脚本的内容和上次应用时不一样就重新应用（5a 设计 §3）。应用过返回 true
+    pub fn poll_custom(&self) -> bool {
         // 锁内读：等锁期间别的应用可能刚读过更新的内容
         let mut g = self.g();
-        let now = std::fs::read_to_string(self.store.script_path()).ok();
-        if now == g.script_seen {
+        let s = self.store.load_settings();
+        let Some(sub) = self.customizable(&s) else {
+            return false;
+        };
+        let now = self.read_custom(&s, &sub);
+        if now == g.custom_seen {
             return false;
         }
-        // 先记下：应用要是在跑脚本之前就失败（比如没有内核），也不能每 2 秒重来一次
-        g.script_seen = now;
+        // 先记下：应用要是在读它们之前就失败，也不能每 2 秒重来一次
+        g.custom_seen = now;
         let _ = self.apply_locked(&mut g);
         true
     }
@@ -2160,6 +2218,8 @@ impl Engine {
             service,
             script: s.script,
             script_error: g.script_error.clone(),
+            override_error: g.override_error.clone(),
+            sub_override_error: g.sub_override_error.clone(),
             theme: s.theme,
             lang: s.lang,
             test_url: s.test_url,
@@ -2645,21 +2705,21 @@ mod tests {
         let write = |s: &str| std::fs::write(t.store.script_path(), s).unwrap();
         let add = "function main(c, name) { c.proxies.push({ name: 'by ' + name, type: 'direct' }); return c }";
         write(add);
-        assert!(t.eng.poll_script());
+        assert!(t.eng.poll_custom());
         assert!(has_proxy(&t.eng, "by sub"));
-        assert!(!t.eng.poll_script(), "内容没变不重新应用");
+        assert!(!t.eng.poll_custom(), "内容没变不重新应用");
 
         write("function main(c) { oops() }");
-        assert!(t.eng.poll_script());
+        assert!(t.eng.poll_custom());
         let st = t.eng.status();
         assert!(st.running && st.script, "开关保持打开");
         let e = st.script_error.expect("要有原因");
         assert!(e.contains("oops"), "{e}");
         assert!(has_proxy(&t.eng, "by sub"), "仍是上一份配置");
-        assert!(!t.eng.poll_script(), "坏脚本不反复应用");
+        assert!(!t.eng.poll_custom(), "坏脚本不反复应用");
 
         write(&add.replace("by ", "again "));
-        assert!(t.eng.poll_script());
+        assert!(t.eng.poll_custom());
         assert!(has_proxy(&t.eng, "again sub") && !has_proxy(&t.eng, "by sub"));
         assert_eq!(t.eng.status().script_error, None);
 
@@ -2684,11 +2744,130 @@ mod tests {
         t.eng.add_sub("x", &url, "singbox", None).unwrap();
         std::fs::write(t.store.script_path(), "nonsense(").unwrap();
         t.eng.set_script(true).unwrap();
-        assert!(!t.eng.poll_script());
+        assert!(!t.eng.poll_custom());
         t.eng.apply().unwrap();
         let st = t.eng.status();
         assert!(st.running && st.script);
         assert_eq!((st.error, st.script_error), (None, None));
+    }
+
+    /// 内核里现在的规则，一条一个 `条件>去向`
+    fn rules_of(e: &Engine) -> Vec<String> {
+        let g = e.inner.lock().unwrap();
+        let v = g.kernel.as_ref().unwrap().api.rules().unwrap();
+        let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+        let rules = v["rules"].as_array().unwrap().iter();
+        rules
+            .map(|r| format!("{}>{}", text(&r["payload"]), text(&r["proxy"])))
+            .collect()
+    }
+
+    #[test]
+    fn overrides_apply_and_reload_on_change() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("sub", &url, "mihomo", None).unwrap();
+        assert_eq!(rules_of(&t.eng), [">PROXY"]);
+        assert!(!t.eng.poll_custom(), "两份都没有就没事可做");
+
+        // 没开脚本也要看
+        let write =
+            |own: Option<&str>, text: Option<&str>| t.store.write_override(own, text).unwrap();
+        write(None, Some("prepend-rules: ['DOMAIN,g.example,a']\n"));
+        assert!(t.eng.poll_custom());
+        assert_eq!(rules_of(&t.eng), ["g.example>a", ">PROXY"]);
+        write(Some(&id), Some("prepend-rules: ['DOMAIN,o.example,b']\n"));
+        assert!(t.eng.poll_custom());
+        let both = ["o.example>b", "g.example>a", ">PROXY"];
+        assert_eq!(rules_of(&t.eng), both, "订阅自己的排前面");
+        assert!(!t.eng.poll_custom(), "内容没变不重新应用");
+
+        // 坏了：留着上一份配置，说清是哪一份，不反复应用
+        for (own, text, hint) in [
+            (Some(id.as_str()), "rules: []", "rules"),
+            (None, "dns: {", "YAML"),
+        ] {
+            let good = t.store.read_override(own).unwrap();
+            write(own, Some(text));
+            assert!(t.eng.poll_custom());
+            let st = t.eng.status();
+            let (mine, other) = match own {
+                Some(_) => (st.sub_override_error, st.override_error),
+                None => (st.override_error, st.sub_override_error),
+            };
+            assert!(mine.unwrap().contains(hint));
+            assert!(other.is_none() && st.running && st.error.is_some());
+            assert_eq!(rules_of(&t.eng), both, "仍是上一份配置");
+            assert!(!t.eng.poll_custom(), "坏的不反复应用");
+            write(own, good.as_deref());
+            assert!(t.eng.poll_custom(), "改好自动恢复");
+            let st = t.eng.status();
+            assert_eq!(
+                (st.error, st.override_error, st.sub_override_error),
+                (None, None, None)
+            );
+        }
+
+        // 去向不存在：不能悄悄跳过那条规则
+        write(
+            None,
+            Some("prepend-rules: ['DOMAIN,x.example,没有这个组']\n"),
+        );
+        assert!(t.eng.poll_custom());
+        assert!(t.eng.status().error.unwrap().contains("没有这个组"));
+        assert_eq!(rules_of(&t.eng), both);
+
+        write(None, None);
+        write(Some(&id), None);
+        assert!(t.eng.poll_custom());
+        assert_eq!(rules_of(&t.eng), [">PROXY"], "文件没了就是没有覆写");
+    }
+
+    /// 每个订阅的覆写各管各的；切换失败时错误不能算到原来的订阅头上，也不能被 2 秒一次的检查冲掉
+    #[test]
+    fn overrides_follow_their_subscription() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        let b = t.eng.add_sub("b", &url, "mihomo", None).unwrap();
+        let write = |id: &str, text| t.store.write_override(Some(id), Some(text)).unwrap();
+        write(&a, "prepend-rules: ['DOMAIN,a.example,a']\n");
+        write(&b, "prepend-rules: ['DOMAIN,b.example,b']\n");
+        t.eng.activate(&b).unwrap();
+        assert_eq!(rules_of(&t.eng), ["b.example>b", ">PROXY"]);
+        write(&a, "nonsense: 1");
+        assert!(!t.eng.poll_custom(), "没在用的那份改了不管");
+        let e = t.eng.activate(&a).unwrap_err();
+        assert!(e.contains("nonsense"), "{e}");
+        assert!(!t.eng.poll_custom());
+        let st = t.eng.status();
+        assert_eq!(st.active.as_deref(), Some(b.as_str()));
+        assert!(st.error.is_some() && st.sub_override_error.is_none());
+        assert_eq!(rules_of(&t.eng), ["b.example>b", ">PROXY"]);
+
+        // 托盘启动时覆写是坏的：用上一份配置起来
+        write(&b, "nonsense: 1");
+        t.eng.shutdown();
+        let e2 = engine_on(&t.store, &t.bin, &t.calls);
+        assert!(e2.start().is_err());
+        assert!(e2.status().running);
+        assert_eq!(rules_of(&e2), ["b.example>b", ">PROXY"]);
+        e2.shutdown();
+    }
+
+    #[test]
+    fn singbox_ignores_overrides() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SB);
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        for own in [None, Some(id.as_str())] {
+            t.store.write_override(own, Some("nonsense: 1")).unwrap();
+        }
+        assert!(!t.eng.poll_custom());
+        t.eng.apply().unwrap();
+        let st = t.eng.status();
+        assert!(st.running);
+        assert_eq!((st.override_error, st.sub_override_error), (None, None));
     }
 
     fn mihomo_pid(e: &Engine) -> u32 {
