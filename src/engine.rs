@@ -656,9 +656,9 @@ impl Engine {
         let port = self.store.load_settings().mixed_port;
         backup::write(&self.store, &new)?;
         g.retry_update_at = None;
-        // 同 `set_mixed_port`：内核起来后端口被占只记一行日志，系统代理会指向别人
+        // 同 `set_mixed_port`：端口绑不上就不换
         let wanted = self.store.load_settings().mixed_port;
-        let taken = (wanted != port && std::net::TcpListener::bind(("127.0.0.1", wanted)).is_err())
+        let taken = (wanted != port && kernel::port_taken(wanted, true).is_some())
             .then(|| {
                 self.revert_setting(|s| s.mixed_port = port);
                 trf!(
@@ -1553,7 +1553,7 @@ impl Engine {
         }
     }
 
-    /// 换混合端口（4c 设计 §3）：绑得上才动内核（内核起来后端口被占只记一行日志、照常运行），
+    /// 换混合端口（4c 设计 §3）：绑得上才动内核（热重载时端口被占，mihomo 只记一行日志、照常运行），
     /// 应用失败换回原端口
     pub fn set_mixed_port(&self, port: u16) -> Result<(), String> {
         if port < 1024 {
@@ -1569,12 +1569,9 @@ impl Engine {
         if port == prev {
             return Ok(());
         }
-        std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
-            trf!(
-                "端口 {port} 被别的程序占用，换一个端口",
-                "Port {port} is used by another program; pick another port"
-            )
-        })?;
+        if let Some(proto) = kernel::port_taken(port, true) {
+            return Err(kernel::busy_error(port, proto));
+        }
         s.mixed_port = port;
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         if s.active.is_none() {
@@ -2720,6 +2717,10 @@ mod tests {
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let bp = busy.local_addr().unwrap().port();
         assert!(t.eng.set_mixed_port(bp).unwrap_err().contains("占用"));
+        // mihomo 连 UDP 一起要：只有 UDP 被占也不行
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let up = udp.local_addr().unwrap().port();
+        assert!(t.eng.set_mixed_port(up).unwrap_err().contains("占用"));
         assert!(t.eng.set_mixed_port(80).is_err());
         assert_eq!(t.store.load_settings().mixed_port, old);
         assert!(listening(old));
@@ -2738,6 +2739,41 @@ mod tests {
         assert_eq!(t.store.load_settings().mixed_port, new);
         assert!(listening(new));
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
+    }
+
+    /// 混合端口被别的程序占着：mihomo 只记一行日志照常跑，不能当成启动成功（主设计 §4）
+    #[test]
+    fn busy_mixed_port_is_an_error_for_both_kernels() {
+        let Some(t) = t2() else { return };
+        let mut s = t.store.load_settings();
+        s.system_proxy = true;
+        t.store.save_settings(&s).unwrap();
+        let (mu, _a) = serve(GOOD);
+        let (su, _b) = serve(SB);
+        let tcp = TcpListener::bind(("127.0.0.1", s.mixed_port)).unwrap();
+        for (url, kind) in [(&mu, "mihomo"), (&su, "singbox")] {
+            let e = t.eng.add_sub(kind, url, kind, None).unwrap_err();
+            assert!(e.contains("占用") && e.contains("TCP"), "{kind}: {e}");
+            assert!(!t.eng.status().running, "{kind}");
+        }
+        assert!(
+            !t.calls.lock().unwrap().iter().any(|c| c.1),
+            "没有内核就不能开系统代理"
+        );
+        drop(tcp);
+        let id = |kind: &str| {
+            let subs = t.store.list_subs();
+            subs.into_iter().find(|m| m.kind == kind).unwrap().id
+        };
+
+        // mihomo 的混合端口连 UDP 一起要，sing-box 不要
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", s.mixed_port)).unwrap();
+        let e = t.eng.activate(&id("mihomo")).unwrap_err();
+        assert!(e.contains("UDP"), "{e}");
+        t.eng.activate(&id("singbox")).unwrap();
+        drop(udp);
+        t.eng.activate(&id("mihomo")).unwrap();
+        assert!(crate::kernel::wait_port(s.mixed_port));
     }
 
     /// 给窗口看的配置里不能有任何口令：节点的、中转的、控制接口的
@@ -3352,6 +3388,24 @@ mod tests {
             .as_ref()
             .unwrap()
             .in_service()
+    }
+
+    /// 服务里起的内核同样先查端口（`busy_mixed_port_is_an_error_for_both_kernels` 只走用户态）
+    #[cfg(unix)]
+    #[test]
+    fn busy_mixed_port_is_an_error_in_the_service() {
+        let Some(t) = t_svc() else { return };
+        tun_setting(&t, true);
+        let port = t.store.load_settings().mixed_port;
+        let busy = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (url, _) = serve(GOOD);
+        let e = t.eng.add_sub("x", &url, "mihomo", None).unwrap_err();
+        assert!(e.contains("占用"), "{e}");
+        assert!(!svc_status(&t.socket).0);
+        drop(busy);
+        let id = t.store.list_subs().remove(0).id;
+        t.eng.activate(&id).unwrap();
+        assert!(main_in_service(&t.eng));
     }
 
     #[cfg(unix)]

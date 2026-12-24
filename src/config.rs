@@ -1,5 +1,6 @@
 //! 订阅内容 + 客户端设置 → 内核配置（设计 §4）。纯函数。
 //! 监听面（端口、控制接口、密钥）在订阅内容之后写入，订阅改不了。
+use crate::kernel::Flavor;
 use crate::store::Settings;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
@@ -129,6 +130,23 @@ pub fn run_script(
         crate::subscription::check_version(&v)?;
     }
     serde_yaml_ng::to_string(&crate::script::run(script, &v)?).map_err(|e| e.to_string())
+}
+
+/// 内核配置里的本机入口端口：mihomo 的 `mixed-port`，sing-box 第一个带端口的入站
+pub(crate) fn entry_port(f: Flavor, config: &str) -> Option<u16> {
+    let port = match f {
+        Flavor::Mihomo => serde_yaml_ng::from_str::<Value>(config)
+            .ok()?
+            .get("mixed-port")?
+            .as_u64()?,
+        Flavor::SingBox => serde_json::from_str::<J>(config)
+            .ok()?
+            .get("inbounds")?
+            .as_array()?
+            .iter()
+            .find_map(|i| i.get("listen_port")?.as_u64())?,
+    };
+    u16::try_from(port).ok()
 }
 
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
@@ -376,12 +394,12 @@ pub fn build_singbox(
 
 /// 这份配置是不是要开 TUN：决定内核由谁起（TUN 要 root 服务起，设计 §4.3）。
 /// 解析失败当作不要，让后面的自检去报真正的格式错误。
-pub fn wants_tun(f: crate::kernel::Flavor, body: &str) -> bool {
+pub fn wants_tun(f: Flavor, body: &str) -> bool {
     match f {
-        crate::kernel::Flavor::Mihomo => {
+        Flavor::Mihomo => {
             serde_yaml_ng::from_str::<Value>(body).is_ok_and(|v| v["tun"]["enable"] == true)
         }
-        crate::kernel::Flavor::SingBox => serde_json::from_str::<J>(body).is_ok_and(|v| {
+        Flavor::SingBox => serde_json::from_str::<J>(body).is_ok_and(|v| {
             v["inbounds"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|i| i["type"] == "tun"))
