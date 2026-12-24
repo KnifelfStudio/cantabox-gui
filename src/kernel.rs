@@ -604,6 +604,12 @@ impl Api {
         self.stream("/traffic")
     }
 
+    /// `/memory`：内核每秒写一行 `{"inuse":字节,..}`，第一行恒为 0。
+    /// `/connections` 里也有个 `memory`，mihomo 给的恒为 0，用不了
+    pub fn memory(&self) -> Result<impl std::io::BufRead + use<>, String> {
+        self.stream("/memory")
+    }
+
     /// `/logs`：每行 `{"type":级别,"payload":正文}`。级别只决定这条流给多细，不改内核配置。
     /// mihomo 要到有第一行可给时才回响应头，这个调用可能一直阻塞，只在后台线程里用
     pub fn logs(&self, level: &str) -> Result<impl std::io::BufRead + use<>, String> {
@@ -1733,6 +1739,13 @@ mod tests {
             let line = k.api.traffic().unwrap().lines().next().unwrap().unwrap();
             let v: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert!(v["up"].is_u64() && v["down"].is_u64(), "{line}");
+            // 第一行恒为 0
+            let mut lines = k.api.memory().unwrap().lines();
+            let used = lines.nth(1).unwrap().unwrap();
+            assert!(
+                crate::ui::live::memory(&used).is_some(),
+                "{flavor:?} {used}"
+            );
             k.stop();
         }
     }

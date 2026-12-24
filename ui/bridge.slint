@@ -123,6 +123,8 @@ export global Bridge {
     /// name 空 = 没有当前订阅
     in property <SubRow> active-sub;
     /// 速度数值和单位、纵轴刻度、曲线的 SVG 路径（视框 600×150），都由 Rust 算好
+    /// 首页标题旁：内核内存与连接数，内核没跑时为空
+    in property <string> core-info;
     in property <string> down-value: "0";
     in property <string> down-unit: "B/s";
     in property <string> up-value: "0";

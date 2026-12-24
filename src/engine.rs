@@ -4372,6 +4372,8 @@ mod tests {
         expect_conns(&api, &[], "服务里的");
         let line = api.traffic().unwrap().lines().next().unwrap().unwrap();
         assert!(crate::ui::traffic::parse(&line).is_some(), "{line}");
+        let line = api.memory().unwrap().lines().nth(1).unwrap().unwrap();
+        assert!(crate::ui::live::memory(&line).is_some(), "{line}");
         assert!(!t.eng.groups("rule").0.is_empty());
     }
 

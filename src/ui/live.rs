@@ -1,6 +1,7 @@
 //! 连接、规则、日志三页（4b）的接线：读内核、记住页面状态、把结果写进 `Bridge`。
 //! 判断在 `rules.rs` 等纯函数模块里。
 use super::{conns, logs, rules, sets, sync};
+use crate::follow::Follow;
 use crate::kernel::Api;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 页号，对应 `window.slint`
+const HOME_PAGE: i32 = 0;
 const CONNS_PAGE: i32 = 3;
 const RULES_PAGE: i32 = 4;
 const LOGS_PAGE: i32 = 5;
@@ -76,6 +78,62 @@ struct View {
     all_rules: Vec<rules::Rule>,
     /// 每次发起读取或丢弃结果加一，过期的应答不用
     rules_gen: u64,
+    /// 首页的内核内存：首页看得见才连着
+    memory: Follow,
+    used: Option<u64>,
+}
+
+/// `/memory` 的一行。0 是还没量
+pub fn memory(line: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    v["inuse"].as_u64().filter(|b| *b > 0)
+}
+
+fn core_info(used: Option<u64>, conns: usize) -> String {
+    let conns = trf!("连接 {conns}", "Connections {conns}");
+    match used.map(conns::size) {
+        Some(used) => trf!("内核内存 {used} · {conns}", "Core memory {used} · {conns}"),
+        None => conns,
+    }
+}
+
+fn home_seen(page: i32, minimized: Option<bool>, visible: Option<bool>) -> bool {
+    page == HOME_PAGE && minimized != Some(true) && visible != Some(false)
+}
+
+/// 首页标题旁的内核内存与连接数。连接数用连接页本来就在记的那份，不另外问
+fn show_core(w: &crate::MainWindow, v: &mut View) {
+    use slint::winit_030::WinitWindowAccessor;
+    let ask = |f: fn(&slint::winit_030::winit::window::Window) -> Option<bool>| {
+        w.window().with_winit_window(f).flatten()
+    };
+    let seen = home_seen(
+        w.get_page(),
+        ask(|w| w.is_minimized()),
+        ask(|w| w.is_visible()),
+    );
+    let (shared, wk) = (v.shared.clone(), w.as_weak());
+    v.memory.set(
+        seen,
+        move || shared.main.lock().unwrap().clone()?.memory().ok(),
+        move |turn, line| {
+            let (turn, used) = (turn.clone(), line.as_deref().and_then(memory));
+            let _ = wk.upgrade_in_event_loop(move |_| {
+                if turn.valid() {
+                    VIEW.with_borrow_mut(|v| v.used = used);
+                }
+            });
+        },
+    );
+    if !seen {
+        v.used = None;
+        return;
+    }
+    let running = v.shared.main.lock().unwrap().is_some();
+    let conns = v.shared.conns.lock().unwrap().0.active.len();
+    let info = running.then(|| core_info(v.used, conns));
+    w.global::<crate::Bridge>()
+        .set_core_info(info.unwrap_or_default().into());
 }
 
 pub fn wire(w: &crate::MainWindow) {
@@ -94,6 +152,7 @@ pub fn wire(w: &crate::MainWindow) {
             move || {
                 let Some(w) = wk.upgrade() else { return };
                 let b = w.global::<crate::Bridge>();
+                VIEW.with_borrow_mut(|v| show_core(&w, v));
                 VIEW.with_borrow_mut(|v| match w.get_page() {
                     CONNS_PAGE if v.shared.conns.lock().unwrap().1 != v.conns_drawn => {
                         render_conns(&b, v);
@@ -616,4 +675,42 @@ fn render_logs(b: &crate::Bridge<'_>, v: &mut View) {
         })
         .collect();
     sync(&v.logs, rows);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_info_cases() {
+        for (line, want) in [
+            (r#"{"inuse":38797312,"oslimit":0}"#, Some(38797312)),
+            // 两个内核的第一行都是 0：还没量，不是真的不占内存
+            (r#"{"inuse":0,"oslimit":0}"#, None),
+            (r#"{"inuse":-1}"#, None),
+            (r#"{"up":1}"#, None),
+            ("not json", None),
+            ("", None),
+        ] {
+            assert_eq!(memory(line), want, "{line}");
+        }
+        assert_eq!(core_info(Some(38797312), 12), "内核内存 37 MB · 连接 12");
+        assert_eq!(core_info(None, 0), "连接 0");
+    }
+
+    /// 只有正看着首页才去取
+    #[test]
+    fn home_seen_cases() {
+        for (page, minimized, visible, want) in [
+            (0, Some(false), Some(true), true),
+            // Wayland 上问不出来，当作看得见
+            (0, None, None, true),
+            (0, Some(true), Some(true), false),
+            (0, Some(false), Some(false), false),
+            (1, Some(false), Some(true), false),
+        ] {
+            let seen = home_seen(page, minimized, visible);
+            assert_eq!(seen, want, "{page} {minimized:?} {visible:?}");
+        }
+    }
 }

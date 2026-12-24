@@ -1,6 +1,6 @@
 mod addrule;
 mod conns;
-mod live;
+pub(crate) mod live;
 mod logs;
 // 托盘节点菜单复用 `proxy_groups`
 pub(crate) mod model;

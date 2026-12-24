@@ -42,7 +42,10 @@ fn allowed(method: &str, target: &str, body: &[u8]) -> Option<Vec<u8>> {
     match (method, parts.as_slice()) {
         (
             "GET",
-            ["version" | "configs" | "proxies" | "rules" | "connections" | "traffic" | "logs"]
+            [
+                "version" | "configs" | "proxies" | "rules" | "connections" | "traffic" | "memory"
+                | "logs",
+            ]
             | ["providers", "rules" | "proxies"]
             | ["group" | "proxies", _, "delay"]
             | ["providers", "proxies", _, _, "healthcheck"],
@@ -347,6 +350,7 @@ mod tests {
             ("GET", "/providers/rules", "", ""),
             ("GET", "/connections", "", ""),
             ("GET", "/traffic", "", ""),
+            ("GET", "/memory", "", ""),
             ("GET", "/logs?level=debug", "", ""),
             (
                 "GET",
@@ -406,6 +410,8 @@ mod tests {
             ("POST", "/restart", ""),
             ("POST", "/upgrade", ""),
             ("GET", "/debug/pprof", ""),
+            ("PUT", "/memory", ""),
+            ("GET", "/memory/x", ""),
             ("DELETE", "/configs", ""),
             ("DELETE", "/connections", ""),
             // PATCH 只许改 mode；Go 按不区分大小写匹配键名，多一个键都不行
