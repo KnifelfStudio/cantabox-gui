@@ -2715,7 +2715,7 @@ mod tests {
         t.eng.set_system_proxy(true).unwrap();
         let old = t.store.load_settings().mixed_port;
         let listening = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
-        assert!(listening(old));
+        assert!(crate::kernel::wait_port(old));
 
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let bp = busy.local_addr().unwrap().port();
@@ -2725,6 +2725,7 @@ mod tests {
         assert!(listening(old));
 
         let new = free_port();
+        assert!(crate::kernel::wait_bindable(new));
         t.eng.set_mixed_port(new).unwrap();
         assert_eq!(t.eng.status().mixed_port, new);
         assert!(listening(new) && !listening(old));
@@ -3122,7 +3123,7 @@ mod tests {
     }
 
     fn port_open(t: &T) -> bool {
-        std::net::TcpStream::connect(("127.0.0.1", t.store.load_settings().mixed_port)).is_ok()
+        crate::kernel::wait_port(t.store.load_settings().mixed_port)
     }
 
     #[test]
