@@ -91,8 +91,10 @@ pub enum Req {
     Config,
     /// 两个内核的版本与路径
     About,
-    /// 查两个内核和应用自己有没有新版本（联网，只在用户点时）
+    /// 查两个内核和应用自己有没有新版本（联网）
     CheckUpdates,
+    /// 每天自动查一次
+    SetAutoCheck(bool),
     /// "mihomo" | "sing-box"。下载加替换，可能要几分钟
     UpdateKernel(String),
     /// 备份导出到这个路径
@@ -255,6 +257,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::About => Resp::About(e.about()),
         // ponytail: 三项串行查，断网时最坏约 90 秒按钮才回来；嫌慢就并行
         Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
+        Req::SetAutoCheck(on) => unit(e.set_auto_check(on)),
         Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
         Req::Backup(path) => unit(e.backup(&path)),
         Req::Restore(path) => restored(e, e.restore(&path)),

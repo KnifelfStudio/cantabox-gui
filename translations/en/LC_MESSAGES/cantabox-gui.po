@@ -884,3 +884,9 @@ msgstr "Uploading…"
 
 msgid "立即上传"
 msgstr "Upload now"
+
+msgid "每天自动检查"
+msgstr "Check every day"
+
+msgid "只提示，不下载；关着时不会自己联网去查"
+msgstr "Only tells you, never downloads. When off, nothing is checked on its own"

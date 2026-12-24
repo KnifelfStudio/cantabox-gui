@@ -1,6 +1,7 @@
 //! 托盘定时做的杂事（定时备份、自动检查更新）上次做到哪了，存 `chores.json`。只管到没到点和落盘，做在引擎。
 use crate::store::write_private;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -14,6 +15,10 @@ pub struct Chores {
     pub backup_print: String,
     /// 等着传到 WebDAV 上的那一份
     pub upload: Option<String>,
+    /// 上次自动检查更新，Unix 秒。没查成的不算
+    pub checked_at: u64,
+    /// 查到的最新版本，按 `CantaBox`、内核名。和现在的比过才知道要不要提示
+    pub found: BTreeMap<String, String>,
 }
 
 const FILE: &str = "chores.json";

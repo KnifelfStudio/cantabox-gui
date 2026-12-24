@@ -242,6 +242,9 @@ pub struct Status {
     pub webdav: Option<DavInfo>,
     /// 定时备份没传成的原因，传成了才清掉
     pub webdav_error: Option<String>,
+    pub auto_check: bool,
+    /// 自动检查查到的、比现在用的新的版本（名字, 版本）
+    pub updates: Vec<(String, String)>,
     pub node_sort: String,
     pub auto_test_min: u32,
     pub hotkeys: BTreeMap<String, String>,
@@ -387,8 +390,14 @@ struct ChoreState {
     retry_backup_at: Option<Instant>,
     webdav_error: Option<String>,
     retry_upload_at: Option<Instant>,
+    retry_check_at: Option<Instant>,
 }
 
+/// 查更新的结果里应用自己叫什么
+const APP: &str = "CantaBox";
+/// 自动检查更新：每天一次；没查成，多久之后再试
+const CHECK_EVERY: u64 = 86400;
+const CHECK_RETRY: Duration = Duration::from_secs(3600);
 /// 定时杂事没做成，隔多久再试
 const CHORE_RETRY: Duration = Duration::from_secs(600);
 
@@ -699,10 +708,75 @@ impl Engine {
             .into()
     }
 
-    /// 应用自己有没有新版本（6c 设计 §1）。只在用户点“检查更新”时调，应用不主动联网
+    /// 应用自己有没有新版本（6c 设计 §1）。用户点“检查更新”时调，开了自动检查的每天调一次
     pub fn check_app_update(&self) -> Result<AppCheck, String> {
         let r = self.releases.get_or_init(Releases::github);
         update::latest_app(&r.source, env!("CARGO_PKG_VERSION"), self.proxy_port())
+    }
+
+    pub fn set_auto_check(&self, on: bool) -> Result<(), String> {
+        self.set_pref(|s| s.auto_check = on)
+    }
+
+    /// 每天查一次有没有新版本，托盘定时调（7e 设计 §5.4）。只记下来，不下载。
+    /// 没查成的 1 小时后再试，不报错：没有网的时候天天如此，报了只是添乱，手动查时看得到原因
+    pub fn check_due(&self) {
+        if !self.store.load_settings().auto_check {
+            return;
+        }
+        {
+            let c = self.chores();
+            if !chores::due(c.saved.checked_at, CHECK_EVERY, now())
+                || c.retry_check_at.is_some_and(|t| Instant::now() < t)
+            {
+                return;
+            }
+        }
+        let app = self.check_app_update().map(|c| match c {
+            AppCheck::Newer(v) => Some(v),
+            AppCheck::Latest | AppCheck::NoRelease => None,
+        });
+        let mut results = vec![(APP, app)];
+        let pinned = self.releases.get_or_init(Releases::github).pinned;
+        for f in [Flavor::Mihomo, Flavor::SingBox] {
+            if !pinned[f as usize] {
+                let latest = self.latest_release(f).map(|r| Some(r.version));
+                results.push((f.label(), latest));
+            }
+        }
+        let mut c = self.chores();
+        let failed = results.iter().any(|(_, r)| r.is_err());
+        c.retry_check_at = failed.then(|| Instant::now() + CHECK_RETRY);
+        if !failed {
+            c.saved.checked_at = now();
+        }
+        for (name, r) in results {
+            match r {
+                Ok(Some(v)) => _ = c.saved.found.insert(name.into(), v),
+                Ok(None) => _ = c.saved.found.remove(name),
+                Err(_) => {} // 留着上次查到的
+            }
+        }
+        self.save_chores(&c);
+    }
+
+    /// 自动检查查到的里面，比现在用的新的。可能要起内核问版本，不能拿着锁调
+    fn updates(&self, s: &Settings) -> Vec<(String, String)> {
+        if !s.auto_check {
+            return Vec::new();
+        }
+        let found = self.chores().saved.found.clone();
+        let app = (APP, env!("CARGO_PKG_VERSION").to_string());
+        let cores = [Flavor::Mihomo, Flavor::SingBox].map(|f| (f.label(), self.kernel_version(f)));
+        [app]
+            .into_iter()
+            .chain(cores)
+            .filter_map(|(name, now)| {
+                let v = found.get(name)?;
+                let newer = kernel::version_key(v) > kernel::version_key(&now);
+                (newer && !now.is_empty()).then(|| (name.into(), v.clone()))
+            })
+            .collect()
     }
 
     /// 下载并换上最新版（5c 设计 §1）。下载、解包在各种锁外
@@ -2643,6 +2717,7 @@ impl Engine {
 
     pub fn status(&self) -> Status {
         // 要连服务（最长 5 秒），在锁外问
+        let updates = self.updates(&self.store.load_settings());
         let service = service::state(&self.svc.socket);
         let mut g = self.g();
         let running = Self::running(&mut g);
@@ -2706,6 +2781,8 @@ impl Engine {
                 auto: c.auto,
             }),
             webdav_error,
+            auto_check: s.auto_check,
+            updates,
             node_sort: s.node_sort,
             auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
@@ -6517,6 +6594,111 @@ mod tests {
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(port, false)));
         assert!(!t.store.mihomo_dir().join("good.yaml").exists());
         assert!(t.store.load_run().is_none());
+    }
+
+    // ---- 自动检查更新（7e 设计 §5.4）----
+
+    #[test]
+    fn auto_check_is_quiet_unless_asked() {
+        const LATEST: &str = "/repos/KnifelfStudio/cantabox-gui/releases/latest";
+        let (_d, eng) = bare(no_service());
+        let ok = Arc::new(Mutex::new(true));
+        let up = ok.clone();
+        let server = webdav::testing::serve(move |r| {
+            if !*up.lock().unwrap() {
+                return 500.into();
+            }
+            let body = match r.path.as_str() {
+                LATEST => r#"{"tag_name":"v99.0.0"}"#.to_string(),
+                p => {
+                    // 内核的发布信息里要有本平台的文件和摘要
+                    let f = if p.contains("mihomo") {
+                        Flavor::Mihomo
+                    } else {
+                        Flavor::SingBox
+                    };
+                    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+                    let name = update::asset_name(f, os, arch, "0.0.1").unwrap();
+                    let digest = format!("sha256:{}", "a".repeat(64));
+                    serde_json::json!({"tag_name": "v0.0.1",
+                        "assets": [{"name": name, "digest": digest}]})
+                    .to_string()
+                }
+            };
+            webdav::testing::Answer(200, vec![], body.into_bytes())
+        });
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let use_fake = |e: &Engine| {
+            let source = Source {
+                api: base.clone(),
+                web: base.clone(),
+            };
+            let pinned = [false; 2];
+            assert!(e.releases.set(Releases { source, pinned }).is_ok());
+            e.set_path(Flavor::Mihomo, Err("没有".into()));
+        };
+        let later = |e: &Engine, secs: u64| {
+            let mut c = e.chores();
+            c.saved.checked_at -= secs;
+            c.saved.save(e.store.dir()).unwrap();
+        };
+        use_fake(&eng);
+
+        // 缺省关着：怎么调都不联网，换个新进程也一样
+        for _ in 0..50 {
+            eng.check_due();
+        }
+        let e2 = restarted(&eng);
+        use_fake(&e2);
+        e2.check_due();
+        assert!(!e2.status().auto_check);
+        assert!(server.take().is_empty());
+
+        // 开了：应用和两个内核各查一次，之后一天内都不查，重启也不查
+        e2.set_auto_check(true).unwrap();
+        e2.check_due();
+        assert_eq!(server.take().len(), 3);
+        // 内核没有比现在新的（测试里没有内核，版本是空的，不算有新版本可提示）
+        let newer = [("CantaBox".to_string(), "99.0.0".to_string())];
+        assert_eq!(e2.status().updates, newer);
+        e2.check_due();
+        let e3 = restarted(&e2);
+        use_fake(&e3);
+        e3.check_due();
+        assert!(server.take().is_empty());
+        assert_eq!(e3.status().updates, newer, "重启后提示还在");
+
+        // 一天之后再查；没查成的不算查过，但也不是马上又试
+        later(&e3, 86400);
+        *ok.lock().unwrap() = false;
+        e3.check_due();
+        assert_eq!(server.take().len(), 3);
+        for _ in 0..10 {
+            e3.check_due();
+        }
+        assert!(server.take().is_empty());
+        assert_eq!(e3.status().updates, newer, "没查成时留着上次查到的");
+        *ok.lock().unwrap() = true;
+        e3.chores().retry_check_at = Some(Instant::now());
+        e3.check_due();
+        assert_eq!(server.take().len(), 3);
+
+        // 已经升到那个版本了就不再提示；关掉也不提示
+        let mut c = e3.chores();
+        let this = env!("CARGO_PKG_VERSION").to_string();
+        c.saved.found.insert("CantaBox".into(), this);
+        drop(c);
+        assert_eq!(e3.status().updates, []);
+        e3.chores()
+            .saved
+            .found
+            .insert("CantaBox".into(), "99".into());
+        assert_eq!(e3.status().updates.len(), 1);
+        e3.set_auto_check(false).unwrap();
+        assert_eq!(e3.status().updates, []);
+        for r in server.take() {
+            assert!(!r.head.contains("authorization"), "{}", r.head);
+        }
     }
 
     // ---- WebDAV（7e 设计 §5.2）----

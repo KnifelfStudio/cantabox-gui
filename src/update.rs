@@ -34,6 +34,9 @@ pub enum AppCheck {
     NoRelease,
 }
 
+/// 版本号要显示在菜单和界面上
+const TAG_LIMIT: usize = 32;
+
 /// 应用自己发布在哪（6c 设计 §1）
 const APP_REPO: &str = "KnifelfStudio/cantabox-gui";
 
@@ -51,8 +54,9 @@ fn parse_app_release(json: &str, current: &str) -> Result<AppCheck, String> {
         .as_deref()
         .map(|t| t.strip_prefix('v').unwrap_or(t))
         .filter(|v| {
-            v.split('.')
-                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            v.len() <= TAG_LIMIT
+                && v.split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
         .ok_or_else(|| {
             tr!(
@@ -137,7 +141,8 @@ pub fn parse_release(
     let tag = v["tag_name"].as_str().ok_or_else(bad)?;
     let version = tag.strip_prefix('v').unwrap_or(tag);
     // 版本号会拼进地址和文件名
-    if !version.starts_with(|c: char| c.is_ascii_digit())
+    if version.len() > TAG_LIMIT
+        || !version.starts_with(|c: char| c.is_ascii_digit())
         || !version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
@@ -621,6 +626,11 @@ mod tests {
             (r#"{"tag_name":"v0.2.0-beta.1"}"#, "0.1.0", None),
             (r#"{"tag_name":"v1/../2"}"#, "0.1.0", None),
             (r#"{"tag_name":"v1..2"}"#, "0.1.0", None),
+            (
+                r#"{"tag_name":"v111111111111111111111111111111111"}"#,
+                "0.1.0",
+                None,
+            ),
             (r#"{"tag_name":"v"}"#, "0.1.0", None),
             (r#"{"tag_name":""}"#, "0.1.0", None),
             (r#"{}"#, "0.1.0", None),

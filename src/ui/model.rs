@@ -788,6 +788,8 @@ mod tests {
             backup_error: None,
             webdav: None,
             webdav_error: None,
+            auto_check: false,
+            updates: Vec::new(),
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),

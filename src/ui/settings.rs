@@ -83,6 +83,26 @@ fn check_updates(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
+/// 自动检查查到的：没手动查过就先照它显示
+pub(super) fn found(b: &crate::Bridge<'_>, updates: &[(String, String)]) {
+    KERNELS.with_borrow_mut(|k| {
+        for (name, version) in updates {
+            if k.info.iter().any(|i| i.name == *name) {
+                if !k.checks.iter().any(|c| c.name == *name) {
+                    k.checks.push(UpdateCheck {
+                        name: name.clone(),
+                        newer: Some(version.clone()),
+                        error: None,
+                    });
+                }
+            } else if k.app.is_none() && name == "CantaBox" {
+                k.app = Some(Ok(AppCheck::Newer(version.clone())));
+            }
+        }
+    });
+    render_kernels(b);
+}
+
 /// 浏览器从窗口进程拉起，理由同 `edit`
 fn open_download(w: &slint::Weak<crate::MainWindow>) {
     let Some(ui) = w.upgrade() else { return };
@@ -565,6 +585,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             w.global::<crate::Bridge>().set_tray_speed(on);
         }
         act(&wk, &l, Req::SetTraySpeed(on), "");
+    });
+    hook!(on_set_auto_check, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_auto_check(on);
+        }
+        act(&wk, &l, Req::SetAutoCheck(on), "");
     });
     hook!(on_set_close_on_switch, |wk, l, on| {
         if let Some(w) = wk.upgrade() {

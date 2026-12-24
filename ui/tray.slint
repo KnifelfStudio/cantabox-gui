@@ -18,6 +18,8 @@ export component TrayApp inherits SystemTrayIcon {
     in property <string> speed-title;
     in property <string> speed-tip;
     in property <string> status-text: @tr("启动中…");
+    /// 自动检查查到了新版本，空 = 没有
+    in property <string> update-text;
     in property <bool> sysproxy;
     in property <string> mode: "rule";
     in property <bool> mode-switch: true;
@@ -42,6 +44,7 @@ export component TrayApp inherits SystemTrayIcon {
     callback update-active();
     Menu {
         MenuItem { title: root.status-text; enabled: false; }
+        if root.update-text != "": MenuItem { title: root.update-text; activated => { root.open-window(); } }
         MenuItem { title: @tr("打开窗口"); activated => { root.open-window(); } }
         MenuItem { title: (root.sysproxy ? "✓ " : "") + @tr("系统代理"); activated => { root.toggle-sysproxy(); } }
         MenuItem { title: (root.tun ? "✓ " : "") + @tr("TUN 模式"); activated => { root.toggle-tun(); } }

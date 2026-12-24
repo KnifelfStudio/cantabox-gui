@@ -68,6 +68,8 @@ pub struct Settings {
     pub tray_speed: bool,
     /// 每隔几小时存一份备份（7e 设计 §5.1），0 = 关，取值见 `BACKUP_EVERY`
     pub backup_every_h: u32,
+    /// 每天查一次有没有新版本。关着时应用不主动联网
+    pub auto_check: bool,
 }
 
 impl Settings {
@@ -162,6 +164,7 @@ impl Default for Settings {
             proxy_bypass: Vec::new(),
             tray_speed: false,
             backup_every_h: 0,
+            auto_check: false,
         }
     }
 }

@@ -62,6 +62,19 @@ pub fn status_text(s: &Status, active_name: Option<&str>, failed: Option<&str>) 
     text
 }
 
+/// 菜单里“有新版本”那一项，空 = 没有
+fn update_text(updates: &[(String, String)]) -> String {
+    if updates.is_empty() {
+        return String::new();
+    }
+    let all: Vec<String> = updates.iter().map(|(n, v)| format!("{n} {v}")).collect();
+    trf!(
+        "有新版本：{}",
+        "Update available: {}",
+        all.join(tr!("、", ", "))
+    )
+}
+
 /// `failed` 是刚才那次菜单动作为什么没成
 fn main_status(s: &Status, active_name: Option<&str>, failed: Option<&str>) -> String {
     let base = if s.running {
@@ -393,6 +406,7 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_mode(s.mode.into());
                 t.set_mode_switch(s.mode_switch);
                 t.set_tun(s.tun);
+                t.set_update_text(update_text(&s.updates).into());
                 t.set_service_installed(service_installed(s.service));
                 set_subs(&t, subs);
                 set_groups(&t, groups);
@@ -521,6 +535,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     e2.backup_due();
                     e2.upload_due();
+                    e2.check_due();
                 }
             });
             // 换没换网络、系统代理有没有被改。读系统代理要等外部命令（Linux 上还要等 D-Bus），也不能耽误看护内核
@@ -764,6 +779,8 @@ mod tests {
             backup_error: None,
             webdav: None,
             webdav_error: None,
+            auto_check: false,
+            updates: Vec::new(),
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),
@@ -873,6 +890,23 @@ mod tests {
         assert_eq!(
             status_text(&s, Some("机场"), None),
             "运行中 · 机场 · 备份没有传到 WebDAV"
+        );
+    }
+
+    #[test]
+    fn update_text_cases() {
+        let u = |list: &[(&str, &str)]| {
+            let list: Vec<_> = list
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect();
+            update_text(&list)
+        };
+        assert_eq!(u(&[]), "");
+        assert_eq!(u(&[("CantaBox", "0.2.0")]), "有新版本：CantaBox 0.2.0");
+        assert_eq!(
+            u(&[("CantaBox", "0.2.0"), ("mihomo", "1.20.0")]),
+            "有新版本：CantaBox 0.2.0、mihomo 1.20.0"
         );
     }
 
