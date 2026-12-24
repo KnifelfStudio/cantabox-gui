@@ -191,6 +191,25 @@ fn claim_links_in(dev: bool) -> Result<(), String> {
     imp::claim_links(&exe)
 }
 
+/// 应用商店装的程序缺省连不上本机的代理，要单独放行。只有 Windows 这样
+pub const STORE_APPS: bool = cfg!(windows);
+
+/// 放行，或撤销放行。改的是整台机器的设置，开发实例里不许真改。会弹授权框，放后台线程
+pub fn store_apps(allow: bool) -> Result<(), String> {
+    store_apps_in(dev_instance(), allow)
+}
+
+fn store_apps_in(dev: bool, allow: bool) -> Result<(), String> {
+    if dev {
+        return Err(tr!(
+            "开发实例，没有改系统设置",
+            "Development instance; system settings were not changed"
+        )
+        .into());
+    }
+    crate::windows::store_apps(allow)
+}
+
 /// 打开脚本用的程序与参数。Windows 不能走默认关联：`.js` 默认交给脚本宿主**执行**
 fn editor(os: &str) -> (&'static str, &'static [&'static str]) {
     match os {
@@ -588,6 +607,14 @@ mod tests {
     fn dev_instance_never_claims_links() {
         let e = claim_links_in(true).unwrap_err();
         assert!(e.contains("开发实例"), "{e}");
+    }
+
+    #[test]
+    fn dev_instance_never_touches_store_apps() {
+        for allow in [true, false] {
+            let e = store_apps_in(true, allow).unwrap_err();
+            assert!(e.contains("开发实例"), "{e}");
+        }
     }
 
     /// 只显示别的设备真的连得到的地址：TUN、容器和虚拟机的网段它们到不了

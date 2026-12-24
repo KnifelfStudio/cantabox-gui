@@ -624,6 +624,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     bridge.set_app_version(env!("CARGO_PKG_VERSION").into());
     bridge.set_mono_font(crate::platform::MONO_FONT.into());
     bridge.set_speed_in_title(crate::platform::SPEED_IN_TITLE);
+    bridge.set_store_shown(crate::platform::STORE_APPS);
     STATE.with_borrow(|s| {
         bridge.set_subs(ModelRc::from(s.subs.clone()));
         bridge.set_groups(ModelRc::from(s.groups.clone()));

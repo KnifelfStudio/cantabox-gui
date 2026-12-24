@@ -94,6 +94,29 @@ Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$upgrade
 Stop-Process -Id $service.Id -Force
 Start-Sleep -Seconds 3
 
+Write-Host '== 放行、撤销应用商店程序'
+# 全新的机器上未必有应用商店程序：自己建一个应用容器，名字照应用商店的样子
+Add-Type -Namespace Smoke -Name Native -MemberDefinition @'
+[DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+public static extern int CreateAppContainerProfile(string name, string display, string description, IntPtr capabilities, uint count, out IntPtr sid);
+[DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+public static extern int DeleteAppContainerProfile(string name);
+'@
+$container = 'cantabox.smoke_8wekyb3d8bbwe'
+$ptr = [IntPtr]::Zero
+Check ([Smoke.Native]::CreateAppContainerProfile($container, 'smoke', 'smoke', [IntPtr]::Zero, 0, [ref]$ptr) -eq 0) '建不了应用容器'
+$sid = (New-Object Security.Principal.SecurityIdentifier $ptr).Value
+function Allowed { ((CheckNetIsolation.exe LoopbackExempt -s) -split '\s+') -contains $sid }
+Check (-not (Allowed)) '还没放行就已经在名单里'
+foreach ($allow in '1', '0') {
+  $env:SMOKE_ALLOW = $allow
+  & $driver --ignored --exact windows::tests::smoke_store_apps --nocapture
+  Check ($LASTEXITCODE -eq 0) "放行=$allow 没有成功"
+  CheckNetIsolation.exe LoopbackExempt -s
+  Check ((Allowed) -eq ($allow -eq '1')) "放行=$allow 之后名单不对"
+}
+[Smoke.Native]::DeleteAppContainerProfile($container) | Out-Null
+
 Write-Host '== 卸载连 TUN 服务一起移除'
 # NSIS 的卸载程序先把自己拷走再退出，要等目录消失
 Start-Process "$app\uninstall.exe" -ArgumentList '/S' -Wait

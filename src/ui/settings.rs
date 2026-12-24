@@ -441,6 +441,31 @@ fn claim_links(w: &slint::Weak<crate::MainWindow>) {
     });
 }
 
+/// 放行（撤销）应用商店程序。只碰系统设置，不经托盘
+fn store_apps(w: &slint::Weak<crate::MainWindow>, allow: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_store_busy() != 0 {
+        return;
+    }
+    b.set_store_busy(if allow { 1 } else { 2 });
+    b.set_store_error("".into());
+    let w = w.clone();
+    std::thread::spawn(move || {
+        // 可能一直停在系统授权框上
+        let result = crate::platform::store_apps(allow);
+        let _ = w.upgrade_in_event_loop(move |w| {
+            let b = w.global::<crate::Bridge>();
+            b.set_store_busy(0);
+            match result {
+                Ok(()) if allow => b.set_message(tr!("已放行", "Allowed").into()),
+                Ok(()) => b.set_message(tr!("已撤销", "Reverted").into()),
+                Err(e) => b.set_store_error(e.into()),
+            }
+        });
+    });
+}
+
 fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let Some(ui) = w.upgrade() else { return };
     ui.global::<crate::Bridge>().set_uninstall_busy(true);
@@ -631,6 +656,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             Some(id.as_str()).filter(|id| !id.is_empty())
         )));
     hook!(on_claim_links, |wk, _l| claim_links(&wk));
+    hook!(on_store_apps, |wk, _l, allow| store_apps(&wk, allow));
     hook!(on_set_autostart, |wk, _l, on| set_autostart(&wk, on));
     hook!(on_set_silent_start, |wk, l, on| {
         if let Some(w) = wk.upgrade() {

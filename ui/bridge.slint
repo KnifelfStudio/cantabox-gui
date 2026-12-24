@@ -442,6 +442,11 @@ export global Bridge {
     in property <bool> links-ours;
     in property <string> links-error;
     callback claim-links();
+    /// 应用商店程序的放行，只有 Windows 有这一行。`store-busy`：1 正在放行、2 正在撤销（多半停在授权框上）
+    in property <bool> store-shown;
+    in property <int> store-busy;
+    in property <string> store-error;
+    callback store-apps(bool);
 
     /// 最终配置页。state：0 读取中、1 就绪、2 内核未运行、3 失败
     in property <int> config-state;

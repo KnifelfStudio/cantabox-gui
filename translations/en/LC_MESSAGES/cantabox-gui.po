@@ -905,3 +905,24 @@ msgstr "Check every day"
 
 msgid "只提示，不下载；关着时不会自己联网去查"
 msgstr "Only tells you, never downloads. When off, nothing is checked on its own"
+
+msgid "应用商店程序"
+msgstr "Microsoft Store apps"
+
+msgid "让应用商店装的程序能连上本机代理；代价是它们从此也能访问这台电脑上的其他服务。新装了程序要再点一次"
+msgstr "Lets apps from the Microsoft Store reach the local proxy. The cost: they can then reach every other service on this computer too. Click again after installing new apps"
+
+msgid "等待授权…"
+msgstr "Waiting for authorization…"
+
+msgid "放行"
+msgstr "Allow"
+
+msgid "撤销"
+msgstr "Undo"
+
+msgid "放行应用商店程序"
+msgstr "Allow Microsoft Store apps"
+
+msgid "撤销应用商店程序的放行"
+msgstr "Undo for Microsoft Store apps"

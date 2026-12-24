@@ -477,6 +477,69 @@ pub fn upgrade_steps() -> [&'static str; 4] {
     ]
 }
 
+/// 提权运行：放行（或撤销）`sid` 这个用户装的应用商店程序，让它们连得上本机的代理（7f 计划 §5）。
+/// - 提权的可能是另一个管理员账户，所以列的是传进来的用户的，不是“当前用户”的；按应用容器的 SID 改，
+///   按名字改的话系统会去当前用户那里找。
+/// - 应用商店的包名以 13 位的发布者编号结尾；浏览器自己建的沙箱没有，不碰。
+/// - 每次改的退出码不看（撤销一个没放行过的也会报错），最后以系统列出来的为准：
+///   一个程序都没有退出 3，有 n 个没成退出 2000 + n
+fn store_apps_script(sid: &str, allow: bool) -> String {
+    let sid = ps_str(sid);
+    let (flag, want) = if allow {
+        ("-a", "$true")
+    } else {
+        ("-d", "$false")
+    };
+    format!(
+        r#"{PS_HEAD}  $s = 1
+  $root = 'Registry::HKEY_USERS\' + {sid} + '_Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
+  $apps = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue | Where-Object {{ $_.PSChildName -match '^S-1-15-2-[0-9-]+$' -and $_.GetValue('Moniker') -match '_[a-z0-9]{{13}}$' }} | ForEach-Object {{ $_.PSChildName }})
+  if ($apps.Count -eq 0) {{ exit 3 }}
+  $s = 2
+  $tool = Join-Path ([Environment]::SystemDirectory) 'CheckNetIsolation.exe'
+  foreach ($a in $apps) {{ & $tool LoopbackExempt {flag} ('-p=' + $a) | Out-Null }}
+  $s = 3
+  $now = (& $tool LoopbackExempt -s) -split '\s+'
+  $bad = @($apps | Where-Object {{ ($now -contains $_) -ne {want} }})
+  if ($bad.Count -gt 0) {{ exit (2000 + [Math]::Min($bad.Count, 999)) }}
+{PS_TAIL}"#
+    )
+}
+
+/// `store_apps_script` 的退出码 → 给用户看的文字
+fn store_apps_error(code: i32, allow: bool) -> String {
+    match code {
+        3 => tr!(
+            "没有找到应用商店装的程序",
+            "No Microsoft Store apps were found"
+        )
+        .into(),
+        2001..=2999 if allow => trf!(
+            "有 {} 个程序没有放行成功，其余的可以了",
+            "{} apps could not be allowed; the rest are done",
+            code - 2000
+        ),
+        2001..=2999 => trf!(
+            "有 {} 个程序没有撤销成功，其余的可以了",
+            "{} apps could not be reverted; the rest are done",
+            code - 2000
+        ),
+        _ => exit_error(
+            code,
+            &[
+                tr!("读取应用列表", "listing the apps"),
+                tr!("修改设置", "changing the setting"),
+                tr!("核对结果", "checking the result"),
+            ],
+            if allow {
+                tr!("放行", "Allowing")
+            } else {
+                tr!("撤销", "Reverting")
+            },
+        ),
+    }
+}
+
 /// 同 `launcher_script`，但授权之后先输出一行 `ready`：安装要等托盘退出，托盘又要等到授权了才能退出
 pub fn ready_launcher(script: &str) -> String {
     format!(
@@ -576,6 +639,20 @@ pub fn uninstall() -> Result<(), String> {
     )
 }
 
+/// 放行或撤销当前用户装的应用商店程序。弹 UAC，会阻塞到用户操作完
+#[cfg(windows)]
+pub fn store_apps(allow: bool) -> Result<(), String> {
+    match elevate(&store_apps_script(&current_owner()?, allow))? {
+        0 => Ok(()),
+        code => Err(store_apps_error(code, allow)),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn store_apps(_allow: bool) -> Result<(), String> {
+    Err(tr!("只有 Windows 需要这样做", "Only Windows needs this").into())
+}
+
 /// 系统目录里的程序，不从 PATH 或程序目录找
 pub(crate) fn system32(exe: &str) -> std::path::PathBuf {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -588,18 +665,24 @@ fn quiet(c: &mut std::process::Command) -> &mut std::process::Command {
     c
 }
 
-/// 弹 UAC 并以管理员执行脚本；会阻塞到用户操作完，调用方放线程里
 #[cfg(windows)]
 fn run_privileged(script: &str, steps: &[&str], what: &str) -> Result<(), String> {
+    match elevate(script)? {
+        0 => Ok(()),
+        code => Err(exit_error(code, steps, what)),
+    }
+}
+
+/// 弹 UAC 并以管理员执行脚本，给出退出码；会阻塞到用户操作完，调用方放线程里
+#[cfg(windows)]
+fn elevate(script: &str) -> Result<i32, String> {
     let argv = powershell(&launcher_script(script));
     let out = quiet(std::process::Command::new(&argv[0]).args(&argv[1..]))
         .output()
         .map_err(|e| trf!("无法运行 PowerShell：{e}", "Cannot run PowerShell: {e}"))?;
-    match out.status.code() {
-        Some(0) => Ok(()),
-        Some(c) => Err(exit_error(c, steps, what)),
-        None => Err(tr!("PowerShell 异常退出", "PowerShell exited abnormally").into()),
-    }
+    out.status
+        .code()
+        .ok_or_else(|| tr!("PowerShell 异常退出", "PowerShell exited abnormally").into())
 }
 
 #[cfg(not(windows))]
@@ -935,13 +1018,15 @@ mod tests {
         );
     }
 
+    const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1000";
+
     fn args() -> InstallArgs {
         InstallArgs {
             exe: r"C:\Users\张 三\it's ‘fancy’\cantabox-gui.exe".into(),
             mihomo: r"C:\k\mihomo.exe".into(),
             singbox: r"C:\k\sing-box.exe".into(),
             user_mihomo_home: r"C:\Users\张 三\AppData\Roaming\cantabox-gui\mihomo".into(),
-            owner: "S-1-5-21-1004336348-1177238915-682003330-1000".into(),
+            owner: SID.into(),
         }
     }
 
@@ -996,7 +1081,7 @@ mod tests {
             assert!(!s.contains(plain), "{plain} 不该以明文出现\n{s}");
         }
         assert!(s.contains(&ps_str(r"C:\k\mihomo.exe")));
-        assert!(s.contains(&ps_str("S-1-5-21-1004336348-1177238915-682003330-1000")));
+        assert!(s.contains(&ps_str(SID)));
         // 步骤标记递增，且顺序正确
         let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("缺 {needle}\n{s}"));
         for w in 1..=6 {
@@ -1057,6 +1142,7 @@ mod tests {
             ("uninstall", uninstall_script()),
             ("launcher", launcher_script("exit 0")),
             ("upgrade", upgrade_script(r"C:\x", &"a".repeat(64), 1)),
+            ("store apps", store_apps_script(SID, true)),
             ("ready", ready_launcher("exit 0")),
         ] {
             for (o, c) in [('{', '}'), ('(', ')')] {
@@ -1126,6 +1212,7 @@ mod tests {
             ("uninstall", uninstall_script()),
             ("launcher", launcher_script(&inner)),
             ("upgrade", upgrade_script(r"C:\x", &"a".repeat(64), 1)),
+            ("store apps", store_apps_script(SID, true)),
             ("ready", ready_launcher(&inner)),
         ] {
             // 纯 ASCII：脚本文本不依赖任何编码/区域设置（路径都在 Base64 里）
@@ -1135,6 +1222,60 @@ mod tests {
                 Some(errs) => assert!(errs.is_empty(), "{name} 语法错误：\n{errs}"),
             }
         }
+    }
+
+    /// 列出来 → 逐个改 → 用系统自己报的核对。列的是点按钮的那个用户装的，不是提权账户的
+    #[test]
+    fn store_apps_script_shape() {
+        for (allow, flag, not) in [
+            (true, "LoopbackExempt -a ", " -d "),
+            (false, "LoopbackExempt -d ", " -a "),
+        ] {
+            let s = store_apps_script(SID, allow);
+            assert!(!s.contains("S-1-5-21") && !s.contains("HKCU") && !s.contains("CURRENT_USER"));
+            assert!(!s.contains(not), "{s}");
+            let order = [
+                "$s = 1\n",
+                r"HKEY_USERS\",
+                &ps_str(SID),
+                "exit 3",
+                "$s = 2\n",
+                // 不靠 PATH
+                "Join-Path ([Environment]::SystemDirectory) 'CheckNetIsolation.exe'",
+                flag,
+                "$s = 3\n",
+                "LoopbackExempt -s",
+                "exit (2000 + ",
+                "exit 0",
+            ];
+            let at: Vec<_> = order.iter().map(|w| s.find(w).expect(w)).collect();
+            assert!(at.is_sorted(), "{at:?}\n{s}");
+            assert_eq!(s.matches("CheckNetIsolation").count(), 1);
+        }
+    }
+
+    #[test]
+    fn store_apps_errors_are_told_apart() {
+        for (code, allow, want) in [
+            (1223, true, "用户取消了授权"),
+            (3, true, "没有找到"),
+            (2001, true, "有 1 个程序没有放行"),
+            (2012, false, "有 12 个程序没有撤销"),
+            (101, true, "放行失败：读取应用列表"),
+            (103, false, "撤销失败：核对结果"),
+            (2, true, "无法启动提权的 PowerShell"),
+        ] {
+            let e = store_apps_error(code, allow);
+            assert!(e.contains(want), "{code}: {e}");
+        }
+    }
+
+    /// 冒烟脚本用（`scripts/smoke-windows.ps1`）：真的提权放行、撤销，结果由脚本用系统的工具查
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "会改整台机器的设置，由冒烟脚本带着环境变量跑"]
+    fn smoke_store_apps() {
+        store_apps(std::env::var("SMOKE_ALLOW").unwrap() == "1").unwrap();
     }
 
     /// 复制到只有管理员能写的地方、核对、等托盘退出、安装：顺序错了就能被换掉，或者被自己拒绝

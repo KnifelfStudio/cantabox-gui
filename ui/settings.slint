@@ -443,6 +443,27 @@ export component SettingsPage inherits VerticalLayout {
                                 clicked => { Bridge.set-proxy-bypass(bypass.text); }
                             }
                         }
+                        if Bridge.store-shown: Divider { }
+                        if Bridge.store-shown: SettingRow {
+                            title: @tr("应用商店程序");
+                            note: @tr("让应用商店装的程序能连上本机代理；代价是它们从此也能访问这台电脑上的其他服务。新装了程序要再点一次");
+                            error: Bridge.store-error;
+                            focused: allow-store.focused || undo-store.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            // 等待时不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡掉
+                            allow-store := AppButton {
+                                height: 32px;
+                                text: Bridge.store-busy == 1 ? @tr("等待授权…") : @tr("放行");
+                                label: @tr("放行应用商店程序");
+                                clicked => { Bridge.store-apps(true); }
+                            }
+                            undo-store := AppButton {
+                                height: 32px;
+                                text: Bridge.store-busy == 2 ? @tr("等待授权…") : @tr("撤销");
+                                label: @tr("撤销应用商店程序的放行");
+                                clicked => { Bridge.store-apps(false); }
+                            }
+                        }
                     }
                 }
                 Heading { text: @tr("测速与连接"); }
