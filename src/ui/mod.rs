@@ -383,9 +383,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let error = |e: &Option<String>| e.as_deref().map(headline).unwrap_or_default();
     b.set_override_error(error(&st.override_error).into());
     b.set_sub_override_error(error(&st.sub_override_error).into());
-    b.set_backup_every(i32::try_from(st.backup_every_h).unwrap_or(0));
-    b.set_backup_error(error(&st.backup_error).into());
-    backups::show(&v.backups);
+    backups::show(&b, &st, &v.backups);
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);

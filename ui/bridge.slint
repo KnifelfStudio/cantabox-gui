@@ -336,6 +336,29 @@ export global Bridge {
     in property <string> backup-busy;
     callback restore-backup(string);
     callback remove-backup(string);
+    /// WebDAV。`webdav-set` = 填过了；密码托盘不给，留空就是不改
+    in property <bool> webdav-set;
+    in property <string> webdav-url;
+    in property <string> webdav-user;
+    in-out property <string> webdav-pass;
+    in-out property <bool> webdav-auto;
+    /// 正在试能不能用
+    in property <bool> webdav-saving;
+    /// 填得不对或连不上；后台没传成的原因
+    in property <string> webdav-bad;
+    in property <string> webdav-error;
+    in property <bool> webdav-uploading;
+    callback set-webdav(url: string, user: string);
+    callback set-webdav-auto(bool);
+    callback remove-webdav();
+    callback upload-backup();
+    /// 那边存着的，点了才去取。state：0 没取、1 读取中、2 就绪
+    in property <int> remote-state;
+    in property <[BackupRow]> remote-backups;
+    in property <string> remote-busy;
+    callback load-remote();
+    callback restore-remote(string);
+    callback remove-remote(string);
     in property <string> data-dir;
     in property <string> app-version;
     /// 当前平台的等宽字体

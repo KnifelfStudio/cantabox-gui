@@ -4,6 +4,7 @@ use crate::backup::File;
 use crate::engine::{ConfigView, Engine, KernelInfo, NewRule, Status, SubEdit, UpdateCheck};
 use crate::store::{PortKind, SubMeta};
 use crate::update::AppCheck;
+use crate::webdav;
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
 };
@@ -104,6 +105,14 @@ pub enum Req {
     Backups,
     RestoreBackup(String),
     RemoveBackup(String),
+    /// `pass` 空 = 沿用原来的
+    SetWebdav(webdav::Config),
+    RemoveWebdav,
+    /// 以下几个要联网。名字同样是列表里的文件名
+    UploadBackup,
+    RemoteBackups,
+    RestoreRemote(String),
+    RemoveRemote(String),
     Select {
         group: String,
         name: String,
@@ -144,9 +153,12 @@ fn after(req: &Req) -> After {
         | Req::About
         | Req::CheckUpdates
         | Req::Backup(_)
-        | Req::Backups => After::Nothing,
+        | Req::Backups
+        | Req::RemoteBackups => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
-        Req::SetHotkey { .. } | Req::Restore(_) | Req::RestoreBackup(_) => After::Hotkeys,
+        Req::SetHotkey { .. } | Req::Restore(_) | Req::RestoreBackup(_) | Req::RestoreRemote(_) => {
+            After::Hotkeys
+        }
         _ => After::Changed,
     }
 }
@@ -250,6 +262,12 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetBackupEvery(hours) => unit(e.set_backup_every(hours)),
         Req::Backups => Resp::Backups(e.backups()),
         Req::RemoveBackup(name) => unit(e.remove_backup(&name)),
+        Req::SetWebdav(new) => unit(e.set_webdav(new)),
+        Req::RemoveWebdav => unit(e.remove_webdav()),
+        Req::UploadBackup => unit(e.upload_backup()),
+        Req::RemoteBackups => e.remote_backups().map_or_else(Resp::Err, Resp::Backups),
+        Req::RestoreRemote(name) => restored(e, e.restore_remote(&name)),
+        Req::RemoveRemote(name) => unit(e.remove_remote(&name)),
         Req::Select { group, name } => unit(e.select(&group, &name)),
     }
 }
@@ -424,6 +442,9 @@ mod tests {
             (Req::SetBackupEvery(24), After::Changed),
             (Req::Backups, After::Nothing),
             (Req::RestoreBackup("../x".into()), After::Hotkeys),
+            (Req::RestoreRemote("../x".into()), After::Hotkeys),
+            (Req::RemoteBackups, After::Nothing),
+            (Req::UploadBackup, After::Changed),
             (Req::ShowWindow, After::ShowWindow),
             (Req::OpenLink(Secret("clash://x".into())), After::ShowWindow),
             (

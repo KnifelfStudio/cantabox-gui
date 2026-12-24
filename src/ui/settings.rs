@@ -185,6 +185,8 @@ pub(super) fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_bypass_error("".into());
     b.set_recording("".into());
     b.set_restore_file("".into());
+    b.set_webdav_pass("".into());
+    b.set_webdav_bad("".into());
     b.set_autostart(crate::platform::autostart_enabled());
     b.set_links_error("".into());
     load_links(w);

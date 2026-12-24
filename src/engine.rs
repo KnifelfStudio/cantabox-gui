@@ -1,11 +1,12 @@
 //! 托盘进程的核心：订阅库、内核进程、系统代理的唯一所有者（设计 §4 处理流程、§7）。
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
-use crate::backup;
+use crate::backup::{self, Backup};
 use crate::chores::{self, Chores};
 use crate::config::{self, Part, RunParams};
 use crate::deeplink::Import;
 use crate::hotkey;
+use crate::ipc::Secret;
 use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::mask;
 use crate::overlay::{self, Match};
@@ -20,6 +21,7 @@ use crate::subscription;
 use crate::sysproxy;
 use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
 use crate::update::{self, AppCheck, Source};
+use crate::webdav::{self, Dav};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -237,11 +239,22 @@ pub struct Status {
     pub backup_every_h: u32,
     /// 定时备份没存成的原因，存成了才清掉
     pub backup_error: Option<String>,
+    pub webdav: Option<DavInfo>,
+    /// 定时备份没传成的原因，传成了才清掉
+    pub webdav_error: Option<String>,
     pub node_sort: String,
     pub auto_test_min: u32,
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
     pub hotkey_errors: BTreeMap<String, String>,
+}
+
+/// 填过的 WebDAV。密码不给窗口
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DavInfo {
+    pub url: String,
+    pub user: Secret,
+    pub auto: bool,
 }
 
 /// 给一条连接加的规则
@@ -372,6 +385,8 @@ struct ChoreState {
     backup_error: Option<String>,
     /// 没做成的，什么时候可以再试
     retry_backup_at: Option<Instant>,
+    webdav_error: Option<String>,
+    retry_upload_at: Option<Instant>,
 }
 
 /// 定时杂事没做成，隔多久再试
@@ -383,6 +398,9 @@ pub struct Engine {
     releases: OnceLock<Releases>,
     /// 本机现在的局域网地址。没设就是没有：测试漏了设，也不会真的对外监听
     lan: OnceLock<LanAddrs>,
+    /// 测试里假的 WebDAV 在哪；正式代码只收 https，造不出明文的
+    #[cfg(test)]
+    dav_base: OnceLock<ureq::http::Uri>,
     /// 一次只更新一个内核
     updating: Mutex<()>,
     store: Store,
@@ -592,6 +610,8 @@ impl Engine {
         Arc::new(Engine {
             releases: OnceLock::new(),
             lan: OnceLock::new(),
+            #[cfg(test)]
+            dav_base: OnceLock::new(),
             updating: Mutex::new(()),
             store,
             bins: Mutex::new([bin, singbox]),
@@ -912,9 +932,134 @@ impl Engine {
             backup::save(&self.backups_dir(), at, &bytes).map_err(fail)?
         };
         // 先记在内存里再落盘：这个文件写不了的话，也不能每 10 秒多存一份
+        let upload = !same && webdav::Config::load(self.store.dir()).is_some_and(|c| c.auto);
         let mut c = self.chores();
+        if upload {
+            c.saved.upload = Some(file.clone());
+            c.retry_upload_at = None; // 新的一份不用等上一份的重试时间
+        }
         (c.saved.backup_at, c.saved.backup_file, c.saved.backup_print) = (at, file, print);
         c.saved.save(self.store.dir()).map_err(fail)
+    }
+
+    /// 填过的 WebDAV。会取引擎锁，拿着锁时不能调
+    fn dav(&self, c: &webdav::Config) -> Result<Dav, String> {
+        let dav = Dav::new(c, self.proxy_port())?;
+        #[cfg(test)]
+        let dav = dav.at(self.dav_base.get());
+        Ok(dav)
+    }
+
+    fn saved_dav(&self) -> Result<Dav, String> {
+        let c = webdav::Config::load(self.store.dir());
+        self.dav(&c.ok_or(tr!("还没有填 WebDAV", "WebDAV is not set up"))?)
+    }
+
+    /// 先试过能用才保存。`new.pass` 空 = 沿用原来的，只在地址和用户名都没换时行：
+    /// 不然把地址改成别人的，原来的密码就送过去了
+    pub fn set_webdav(&self, mut new: webdav::Config) -> Result<(), String> {
+        new.url = webdav::check_url(&new.url)?;
+        let old = webdav::Config::load(self.store.dir());
+        let old = old.filter(|o| o.url == new.url && o.user == new.user);
+        if new.pass.0.is_empty() {
+            let Some(old) = &old else {
+                return Err(tr!("要填密码", "Enter the password").into());
+            };
+            new.pass = old.pass.clone();
+        }
+        // 只拨“同时上传”时不用再试：那台服务器这会儿可能正好连不上
+        if old.as_ref().is_none_or(|o| o.pass != new.pass) {
+            self.dav(&new)?.connect()?;
+        }
+        new.save(self.store.dir())
+            .map_err(|e| trf!("保存失败：{e}", "Cannot save: {e}"))?;
+        let mut c = self.chores();
+        (c.webdav_error, c.retry_upload_at) = (None, None);
+        // 手头最新的那份也传：内容一直不变的话，等不到下一份
+        let latest = Some(c.saved.backup_file.clone());
+        c.saved.upload = latest.filter(|f| new.auto && !f.is_empty());
+        self.save_chores(&c);
+        Ok(())
+    }
+
+    pub fn remove_webdav(&self) -> Result<(), String> {
+        webdav::Config::remove(self.store.dir())
+            .map_err(|e| trf!("删除失败：{e}", "Cannot delete: {e}"))?;
+        let mut c = self.chores();
+        (c.webdav_error, c.retry_upload_at, c.saved.upload) = (None, None, None);
+        self.save_chores(&c);
+        Ok(())
+    }
+
+    /// 写不了也照常继续：记在内存里了，最坏是重启后多做一次
+    fn save_chores(&self, c: &ChoreState) {
+        if let Err(e) = c.saved.save(self.store.dir()) {
+            eprintln!("cantabox-gui: 写 chores.json 失败: {e}");
+        }
+    }
+
+    /// 现在就传一份。不占本地那 10 份
+    pub fn upload_backup(&self) -> Result<(), String> {
+        let dav = self.saved_dav()?;
+        let bytes = self.export()?;
+        backup::parse(&bytes)?; // 理由同 `backup`
+        dav.put(&backup::file_name(now()), &bytes)?;
+        // 比等着传的那份新，那份不用传了
+        let mut c = self.chores();
+        (c.webdav_error, c.retry_upload_at, c.saved.upload) = (None, None, None);
+        self.save_chores(&c);
+        Ok(())
+    }
+
+    /// 把定时备份新存的那一份传上去，托盘定时调。只记着最新的一份：没传成的那几天的不补
+    pub fn upload_due(&self) {
+        let Some(config) = webdav::Config::load(self.store.dir()).filter(|c| c.auto) else {
+            return;
+        };
+        let name = {
+            let c = self.chores();
+            if c.retry_upload_at.is_some_and(|t| Instant::now() < t) {
+                return;
+            }
+            let Some(name) = c.saved.upload.clone() else {
+                return;
+            };
+            name
+        };
+        // 本地那份读不出来（被删了）就算了，没有可传的
+        let bytes = self
+            .backup_path(&name)
+            .ok()
+            .and_then(|p| std::fs::read(p).ok());
+        let r = match bytes {
+            Some(bytes) => self.dav(&config).and_then(|dav| dav.put(&name, &bytes)),
+            None => Ok(()),
+        };
+        // 传的这几分钟里换了服务器或者删掉了：结果不算数
+        if webdav::Config::load(self.store.dir()) != Some(config) {
+            return;
+        }
+        let mut c = self.chores();
+        c.retry_upload_at = r.is_err().then(|| Instant::now() + CHORE_RETRY);
+        if r.is_ok() && c.saved.upload.as_ref() == Some(&name) {
+            c.saved.upload = None;
+            self.save_chores(&c);
+        }
+        c.webdav_error = r.err();
+    }
+
+    pub fn remote_backups(&self) -> Result<Vec<backup::File>, String> {
+        self.saved_dav()?.list()
+    }
+
+    /// 和从别人那里拿来的备份一样不可信，走同一个 `backup::parse`
+    pub fn restore_remote(&self, name: &str) -> Result<(), String> {
+        let bytes = self.saved_dav()?.get(name)?;
+        self.restore_from(backup::parse(&bytes)?)
+    }
+
+    pub fn remove_remote(&self, name: &str) -> Result<(), String> {
+        self.saved_dav()?.delete(name)
     }
 
     /// 整个覆盖本机数据后按恢复出来的当前订阅应用。应用失败时数据仍是恢复出来的
@@ -925,7 +1070,10 @@ impl Engine {
             return Err(tr!("备份文件超过 64 MiB", "The backup is larger than 64 MiB").into());
         }
         // 先读完再动手：选的可能正是下面要覆盖的 before-restore.json
-        let new = backup::parse(&std::fs::read(path).map_err(read_err)?)?;
+        self.restore_from(backup::parse(&std::fs::read(path).map_err(read_err)?)?)
+    }
+
+    fn restore_from(&self, new: Backup) -> Result<(), String> {
         let mut g = self.g();
         write_private(
             &self.store.dir().join("before-restore.json"),
@@ -2498,6 +2646,11 @@ impl Engine {
         let service = service::state(&self.svc.socket);
         let mut g = self.g();
         let running = Self::running(&mut g);
+        // 只取一次：写在下面的结构体里，两把同样的锁会自己等自己
+        let (backup_error, webdav_error) = {
+            let c = self.chores();
+            (c.backup_error.clone(), c.webdav_error.clone())
+        };
         let s = self.store.load_settings();
         Status {
             running,
@@ -2546,7 +2699,13 @@ impl Engine {
             close_on_switch: s.close_on_switch,
             tray_speed: s.tray_speed,
             backup_every_h: s.backup_every_h,
-            backup_error: self.chores().backup_error.clone(),
+            backup_error,
+            webdav: webdav::Config::load(self.store.dir()).map(|c| DavInfo {
+                url: c.url,
+                user: c.user,
+                auto: c.auto,
+            }),
+            webdav_error,
             node_sort: s.node_sort,
             auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
@@ -2776,6 +2935,7 @@ mod tests {
     use crate::kernel::free_port;
     use crate::kernel::{kill9, pid_alive};
     use crate::store::{RunInfo, Settings, Store};
+    use crate::webdav::testing::{Disk, Server};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::sync::{Arc, Mutex};
@@ -6357,6 +6517,227 @@ mod tests {
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(port, false)));
         assert!(!t.store.mihomo_dir().join("good.yaml").exists());
         assert!(t.store.load_run().is_none());
+    }
+
+    // ---- WebDAV（7e 设计 §5.2）----
+
+    fn dav_config(url: &str, pass: &str, auto: bool) -> webdav::Config {
+        webdav::Config {
+            url: url.into(),
+            user: Secret("someone".into()),
+            pass: Secret(pass.into()),
+            auto,
+        }
+    }
+
+    const DAV: &str = "https://dav.example/files/someone";
+
+    /// 填好了 WebDAV 的引擎，请求实际发到本机的假服务器
+    fn with_dav(auto: bool) -> (tempfile::TempDir, Arc<Engine>, Server, Arc<Disk>) {
+        let (d, eng) = bare(no_service());
+        let (server, disk) = webdav::testing::disk();
+        eng.dav_base.set(server.base()).unwrap();
+        eng.set_webdav(dav_config(DAV, "hunter2", auto)).unwrap();
+        (d, eng, server, disk)
+    }
+
+    #[test]
+    fn webdav_password_never_leaves_its_file() {
+        let (_d, eng, server, disk) = with_dav(false);
+        assert!(*disk.folder.lock().unwrap(), "填好就试过能不能用");
+        let file = eng.store.dir().join("webdav.json");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("hunter2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        eng.set_theme("light").unwrap();
+        let settings = std::fs::read_to_string(eng.store.dir().join("settings.json")).unwrap();
+        let exported = String::from_utf8(eng.export().unwrap()).unwrap();
+        let status = serde_json::to_string(&eng.status()).unwrap();
+        for text in [&settings, &exported] {
+            assert!(!text.contains("dav.example"), "{text}");
+        }
+        for text in [
+            &settings,
+            &exported,
+            &status,
+            &format!("{:?}", eng.status()),
+        ] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        assert!(!format!("{:?}", eng.status()).contains("Secret(\"someone"));
+        let info = eng.status().webdav.unwrap();
+        assert_eq!(
+            (info.url.as_str(), info.auto),
+            ("https://dav.example/files/someone/", false)
+        );
+
+        // 地址、用户名没换可以不重填密码；换了就必须，不然原来的密码会送到新地址去
+        eng.set_webdav(dav_config(DAV, "", true)).unwrap();
+        assert!(eng.status().webdav.unwrap().auto);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("hunter2"));
+        server.take();
+        let mut other = dav_config(DAV, "", true);
+        other.user = Secret("other".into());
+        for c in [dav_config("https://evil.example/", "", true), other] {
+            assert!(eng.set_webdav(c).is_err());
+        }
+        assert!(server.take().is_empty(), "没问密码就一个请求都不发");
+        assert!(
+            eng.set_webdav(dav_config("http://dav.example/", "x", true))
+                .is_err()
+        );
+        // 用不了的不保存
+        *disk.broken.lock().unwrap() = 401;
+        assert!(eng.set_webdav(dav_config(DAV, "wrong", true)).is_err());
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("wrong"));
+
+        eng.remove_webdav().unwrap();
+        assert!(!file.exists() && eng.status().webdav.is_none());
+        eng.remove_webdav().unwrap();
+        assert!(eng.remote_backups().is_err() && eng.upload_backup().is_err());
+    }
+
+    #[test]
+    fn scheduled_backup_uploads_the_new_file() {
+        let (_d, eng, server, disk) = with_dav(true);
+        let tick = || {
+            eng.backup_due();
+            eng.upload_due();
+        };
+        let remote = || {
+            disk.files
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let names = || {
+            eng.backups()
+                .into_iter()
+                .map(|f| f.name)
+                .rev()
+                .collect::<Vec<_>>()
+        };
+        tick();
+        assert!(remote().is_empty(), "没开定时备份");
+        eng.set_backup_every(24).unwrap();
+        tick();
+        assert_eq!(remote(), names());
+        assert_eq!(remote().len(), 1);
+
+        // 没变就不传
+        server.take();
+        age_backup(&eng, 24);
+        tick();
+        assert!(server.take().is_empty());
+
+        // 服务器坏着：本地照样有，原因看得见，不每 10 秒试一次，重启也不忘
+        *disk.broken.lock().unwrap() = 507;
+        eng.set_theme("light").unwrap();
+        age_backup(&eng, 24);
+        tick();
+        tick();
+        assert_eq!(server.take().len(), 1);
+        assert_eq!((eng.backups().len(), remote().len()), (2, 1));
+        let st = eng.status();
+        assert!(st.webdav_error.is_some() && st.backup_error.is_none());
+
+        // 期间又存了一份：只传最新的
+        eng.set_theme("dark").unwrap();
+        eng.set_lang("en").unwrap();
+        age_backup(&eng, 25);
+        eng.backup_due();
+        assert_eq!(eng.backups().len(), 3);
+        *disk.broken.lock().unwrap() = 0;
+        let e2 = restarted(&eng);
+        e2.dav_base.set(server.base()).unwrap();
+        e2.upload_due();
+        assert_eq!(server.take().len(), 1);
+        let newest = names().pop().unwrap();
+        let local = std::fs::read(eng.backups_dir().join(&newest)).unwrap();
+        assert_eq!(disk.files.lock().unwrap()[&newest], local);
+        e2.upload_due();
+        assert!(server.take().is_empty(), "传过了就不再传");
+
+        eng.chores().retry_upload_at = None;
+        eng.upload_due();
+        assert_eq!(eng.status().webdav_error, None);
+    }
+
+    /// 先开的定时备份、后填的 WebDAV：内容一直没变的话，那边会一份都没有
+    #[test]
+    fn turning_auto_upload_on_sends_the_latest_one() {
+        let (_d, eng, _server, disk) = with_dav(false);
+        eng.set_backup_every(24).unwrap();
+        eng.backup_due();
+        eng.upload_due();
+        assert!(disk.files.lock().unwrap().is_empty());
+        eng.set_webdav(dav_config(DAV, "", true)).unwrap();
+        eng.upload_due();
+        assert_eq!(disk.files.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remote_backup_restores_through_the_same_check() {
+        let (_d, eng, _server, disk) = with_dav(false);
+        eng.set_theme("light").unwrap();
+        eng.upload_backup().unwrap();
+        eng.set_theme("dark").unwrap();
+        let list = eng.remote_backups().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(eng.backups().is_empty(), "立即上传不占本地的 10 份");
+        eng.restore_remote(&list[0].name).unwrap();
+        assert_eq!(eng.status().theme, "light");
+        assert!(eng.status().webdav.is_some(), "恢复不动 WebDAV 的设置");
+
+        eng.set_theme("dark").unwrap();
+        for junk in ["", "<html>", r#"{"cantabox_backup":2}"#] {
+            let mut files = disk.files.lock().unwrap();
+            files.insert(list[0].name.clone(), junk.into());
+            drop(files);
+            assert!(eng.restore_remote(&list[0].name).is_err(), "{junk}");
+        }
+        assert!(eng.restore_remote("../settings.json").is_err());
+        assert_eq!(eng.status().theme, "dark");
+        eng.remove_remote(&list[0].name).unwrap();
+        assert_eq!(eng.remote_backups().unwrap(), vec![]);
+    }
+
+    /// 服务器收了请求不应答：界面和看护内核照常
+    #[test]
+    fn slow_server_does_not_hold_the_engine() {
+        let (_d, eng) = bare(no_service());
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let server = webdav::testing::serve(move |r| {
+            if r.method == "PUT" {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            }
+            207.into()
+        });
+        eng.dav_base.set(server.base()).unwrap();
+        eng.set_webdav(dav_config(DAV, "hunter2", true)).unwrap();
+        eng.set_backup_every(24).unwrap();
+        eng.backup_due();
+        let e2 = eng.clone();
+        let upload = std::thread::spawn(move || e2.upload_due());
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        eng.status();
+        eng.tick();
+        eng.set_theme("light").unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(!upload.is_finished());
+        // 传到一半把 WebDAV 删了：结果作废，不留下一条没有主人的错误
+        eng.remove_webdav().unwrap();
+        release.send(()).unwrap();
+        upload.join().unwrap();
+        assert_eq!(eng.status().webdav_error, None);
+        assert_eq!(eng.chores().saved.upload, None);
     }
 
     // ---- 定时备份（7e 设计 §5.1）----

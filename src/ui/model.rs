@@ -786,6 +786,8 @@ mod tests {
             tray_speed: false,
             backup_every_h: 0,
             backup_error: None,
+            webdav: None,
+            webdav_error: None,
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),

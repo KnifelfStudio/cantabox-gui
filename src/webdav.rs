@@ -2,11 +2,13 @@
 //! 备份是明文，密码能打开整个网盘，应答又来自外面：重定向、报错、列表里的名字都按不可信处理。
 use crate::backup::{self, File};
 use crate::ipc::Secret;
+use crate::store::write_private;
 use crate::subscription::{cantabox_ua, percent_decode};
 use crate::windows::b64;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::Duration;
 use ureq::http::uri::Authority;
 use ureq::http::{Method, Request, Uri};
@@ -21,8 +23,31 @@ pub struct Config {
     pub auto: bool,
 }
 
+const FILE: &str = "webdav.json";
+
+impl Config {
+    /// 没填过、读不出来都是 None
+    pub fn load(dir: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(dir.join(FILE)).ok()?).ok()
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        write_private(&dir.join(FILE), &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn remove(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(dir.join(FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// 我们的文件都在用户给的地址下面这个目录里
 const FOLDER: &str = "CantaBox/";
+/// 列目录时问什么：只要名字，别的都不需要
+const LIST: &[u8] =
+    br#"<?xml version="1.0"?><propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>"#;
 /// 列表的应答上限
 const LIST_LIMIT: u64 = 4 << 20;
 /// 最多列几份。远端不替用户清理，多出来的是旧的
@@ -177,6 +202,29 @@ impl Dav {
         })
     }
 
+    /// 测试里改指本机的假服务器
+    #[cfg(test)]
+    pub fn at(self, base: Option<&Uri>) -> Self {
+        let base = base.cloned().unwrap_or(self.base);
+        Self { base, ..self }
+    }
+
+    /// 填好之后试一次：能登录、能建出我们的目录
+    pub fn connect(&self) -> Result<(), String> {
+        let status = self.send(&method("PROPFIND"), "", LIST, LIST_LIMIT)?.0;
+        let status = match status {
+            404 => self.send(&method("MKCOL"), "", b"", LIST_LIMIT)?.0,
+            207 => return Ok(()),
+            // 普通网页：什么方法都应答一个页面
+            200..=299 => 405,
+            _ => status,
+        };
+        match status {
+            200..=299 => Ok(()),
+            _ => Err(self.explain(status)),
+        }
+    }
+
     /// 报错里只放它：地址的路径里常常有用户名
     fn host(&self) -> &str {
         self.base.host().unwrap_or_default()
@@ -184,8 +232,7 @@ impl Dav {
 
     /// 存着的备份，新的在前。目录还没建 = 一份都没有
     pub fn list(&self) -> Result<Vec<File>, String> {
-        let ask = br#"<?xml version="1.0"?><propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>"#;
-        match self.send(&method("PROPFIND"), "", ask, LIST_LIMIT)? {
+        match self.send(&method("PROPFIND"), "", LIST, LIST_LIMIT)? {
             (207, body) => Ok(names(&String::from_utf8_lossy(&body))),
             (404, _) => Ok(Vec::new()),
             // 普通网页：什么方法都应答一个页面
@@ -812,6 +859,21 @@ mod tests {
     #[test]
     fn failures_are_told_apart() {
         let mut kinds = std::collections::HashSet::new();
+        // 填完试的那一次也说得清
+        for (find, make, ok) in [
+            (207, 500, true),
+            (404, 201, true),
+            (404, 409, false),
+            (404, 403, false),
+            (401, 201, false),
+            (200, 201, false),
+        ] {
+            let server = serve(move |r| match r.method.as_str() {
+                "PROPFIND" => find.into(),
+                _ => make.into(),
+            });
+            assert_eq!(server.dav().connect().is_ok(), ok, "{find} {make}");
+        }
         for status in [401, 404, 405, 413, 500, 507] {
             let server = serve(move |r| match r.method.as_str() {
                 "MKCOL" => 409.into(),

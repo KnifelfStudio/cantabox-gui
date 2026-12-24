@@ -12,6 +12,8 @@ pub struct Chores {
     /// 上次存的那一份：文件名和内容摘要（`Backup::fingerprint`）
     pub backup_file: String,
     pub backup_print: String,
+    /// 等着传到 WebDAV 上的那一份
+    pub upload: Option<String>,
 }
 
 const FILE: &str = "chores.json";

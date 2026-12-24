@@ -239,6 +239,8 @@ export component Input inherits Rectangle {
     in-out property <string> text <=> edit.text;
     in property <bool> invalid;
     in property <bool> enabled: true;
+    /// 密码：显示成圆点，读屏也不念内容
+    in property <bool> secret;
     out property <bool> focused: edit.has-focus;
     callback accepted();
     callback edited();
@@ -252,6 +254,7 @@ export component Input inherits Rectangle {
             accessible-label: root.label;
             placeholder-text: root.placeholder;
             enabled: root.enabled;
+            input-type: root.secret ? InputType.password : InputType.text;
             accepted => { root.accepted(); }
             edited => { root.edited(); }
         }

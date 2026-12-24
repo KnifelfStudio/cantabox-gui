@@ -815,3 +815,72 @@ msgstr "Replaces all subscriptions, overrides, settings and the script on this c
 
 msgid "处理中…"
 msgstr "Working…"
+
+msgid "地址"
+msgstr "Address"
+
+msgid "只收 https；备份放在它下面的 CantaBox 目录里，没有加密"
+msgstr "https only. Backups go into a CantaBox folder below it, unencrypted"
+
+msgid "WebDAV 地址"
+msgstr "WebDAV address"
+
+msgid "用户名"
+msgstr "User name"
+
+msgid "WebDAV 用户名"
+msgstr "WebDAV user name"
+
+msgid "密码"
+msgstr "Password"
+
+msgid "明文存在数据目录里，只有你能读；网盘有应用密码的，用应用密码"
+msgstr "Stored in plain text in the data folder, readable only by you. Use an app password if your provider has them"
+
+msgid "WebDAV 密码"
+msgstr "WebDAV password"
+
+msgid "已保存，不改就留空"
+msgstr "Saved; leave empty to keep it"
+
+msgid "连接中…"
+msgstr "Connecting…"
+
+msgid "保存 WebDAV 设置"
+msgstr "Save WebDAV settings"
+
+msgid "移除"
+msgstr "Remove"
+
+msgid "移除 WebDAV 设置"
+msgstr "Remove WebDAV settings"
+
+msgid "定时备份时同时上传"
+msgstr "Upload scheduled backups"
+
+msgid "现在没有开定时备份"
+msgstr "Scheduled backups are off"
+
+msgid "那边存着的备份"
+msgstr "Backups on the server"
+
+msgid "还没有备份"
+msgstr "No backups yet"
+
+msgid "不会自动删旧的：别的电脑可能也存在这里"
+msgstr "Old ones are never deleted automatically: other computers may use the same folder"
+
+msgid "刷新"
+msgstr "Refresh"
+
+msgid "列出"
+msgstr "List"
+
+msgid "列出 WebDAV 上的备份"
+msgstr "List the backups on WebDAV"
+
+msgid "上传中…"
+msgstr "Uploading…"
+
+msgid "立即上传"
+msgstr "Upload now"

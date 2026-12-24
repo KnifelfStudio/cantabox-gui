@@ -53,6 +53,12 @@ pub fn status_text(s: &Status, active_name: Option<&str>, failed: Option<&str>) 
             "{text} · the scheduled backup failed"
         );
     }
+    if s.webdav_error.is_some() {
+        return trf!(
+            "{text} · 备份没有传到 WebDAV",
+            "{text} · the backup was not uploaded to WebDAV"
+        );
+    }
     text
 }
 
@@ -514,6 +520,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     e2.backup_due();
+                    e2.upload_due();
                 }
             });
             // 换没换网络、系统代理有没有被改。读系统代理要等外部命令（Linux 上还要等 D-Bus），也不能耽误看护内核
@@ -755,6 +762,8 @@ mod tests {
             tray_speed: false,
             backup_every_h: 0,
             backup_error: None,
+            webdav: None,
+            webdav_error: None,
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),
@@ -857,6 +866,13 @@ mod tests {
         assert_eq!(
             status_text(&s, Some("机场"), Some("没切成")),
             "运行中 · 机场 · 上次操作失败：没切成 · 定时备份没有存成"
+        );
+        // 没传成：本地那份还在，两样都坏时先说更要紧的
+        let mut s = st(true, None, Some("a"));
+        s.webdav_error = Some("空间不够".into());
+        assert_eq!(
+            status_text(&s, Some("机场"), None),
+            "运行中 · 机场 · 备份没有传到 WebDAV"
         );
     }
 

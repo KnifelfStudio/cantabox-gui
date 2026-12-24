@@ -684,6 +684,117 @@ export component SettingsPage inherits VerticalLayout {
                         }
                     }
                 }
+                Heading { text: "WebDAV"; }
+                Card {
+                    VerticalLayout {
+                        padding: 1px;
+                        SettingRow {
+                            title: @tr("地址");
+                            note: @tr("只收 https；备份放在它下面的 CantaBox 目录里，没有加密");
+                            focused: dav-url.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            dav-url := Input {
+                                label: @tr("WebDAV 地址");
+                                text: Bridge.webdav-url;
+                                placeholder: "https://dav.example.com/dav";
+                                width: 320px;
+                                enabled: !Bridge.webdav-saving;
+                                accepted => { Bridge.set-webdav(dav-url.text, dav-user.text); }
+                            }
+                        }
+                        Divider { }
+                        SettingRow {
+                            title: @tr("用户名");
+                            focused: dav-user.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            dav-user := Input {
+                                label: @tr("WebDAV 用户名");
+                                text: Bridge.webdav-user;
+                                width: 320px;
+                                enabled: !Bridge.webdav-saving;
+                                accepted => { Bridge.set-webdav(dav-url.text, dav-user.text); }
+                            }
+                        }
+                        Divider { }
+                        dav := SettingRow {
+                            title: @tr("密码");
+                            note: @tr("明文存在数据目录里，只有你能读；网盘有应用密码的，用应用密码");
+                            error: Bridge.webdav-bad;
+                            focused: dav-pass.focused || dav-save.focused;
+                            reveal(y, h) => { root.show(y, h); }
+                            dav-pass := Input {
+                                label: @tr("WebDAV 密码");
+                                text <=> Bridge.webdav-pass;
+                                secret: true;
+                                placeholder: Bridge.webdav-set ? @tr("已保存，不改就留空") : "";
+                                width: 200px;
+                                enabled: !Bridge.webdav-saving;
+                                accepted => { Bridge.set-webdav(dav-url.text, dav-user.text); }
+                            }
+                            dav-save := AppButton {
+                                height: 32px;
+                                text: Bridge.webdav-saving ? @tr("连接中…") : @tr("保存");
+                                label: @tr("保存 WebDAV 设置");
+                                clicked => { Bridge.set-webdav(dav-url.text, dav-user.text); }
+                            }
+                            if Bridge.webdav-set: AppButton {
+                                height: 32px;
+                                text: @tr("移除");
+                                label: @tr("移除 WebDAV 设置");
+                                danger: true;
+                                plain: true;
+                                changed focused => { if (self.focused) { dav.show-self(); } }
+                                // 这个按钮会消失，先把焦点放到留得住的地方
+                                clicked => { dav-save.focus(); Bridge.remove-webdav(); }
+                            }
+                        }
+                        if Bridge.webdav-set: VerticalLayout {
+                            Divider { }
+                            SettingRow {
+                                title: @tr("定时备份时同时上传");
+                                note: Bridge.backup-every == 0 ? @tr("现在没有开定时备份") : "";
+                                error: Bridge.webdav-error;
+                                focused: dav-auto.focused;
+                                reveal(y, h) => { root.show(y, h); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    dav-auto := Switch {
+                                        label: @tr("定时备份时同时上传");
+                                        checked: Bridge.webdav-auto;
+                                        toggled(on) => { Bridge.set-webdav-auto(on); }
+                                    }
+                                }
+                            }
+                            Divider { }
+                            remote := SettingRow {
+                                title: @tr("那边存着的备份");
+                                note: Bridge.remote-state == 2 && Bridge.remote-backups.length == 0 ? @tr("还没有备份")
+                                    : @tr("不会自动删旧的：别的电脑可能也存在这里");
+                                focused: load.focused || upload.focused;
+                                reveal(y, h) => { root.show(y, h); }
+                                load := AppButton {
+                                    height: 32px;
+                                    text: Bridge.remote-state == 1 ? @tr("读取中…") : Bridge.remote-state == 2 ? @tr("刷新") : @tr("列出");
+                                    label: @tr("列出 WebDAV 上的备份");
+                                    clicked => { Bridge.load-remote(); }
+                                }
+                                upload := AppButton {
+                                    height: 32px;
+                                    text: Bridge.webdav-uploading ? @tr("上传中…") : @tr("立即上传");
+                                    clicked => { Bridge.upload-backup(); }
+                                }
+                            }
+                            BackupList {
+                                rows: Bridge.remote-backups;
+                                busy: Bridge.remote-busy;
+                                reveal(y, h) => { root.show(y, h); }
+                                restore(name) => { Bridge.restore-remote(name); }
+                                remove(name) => { Bridge.remove-remote(name); }
+                                leave => { load.focus(); }
+                            }
+                        }
+                    }
+                }
             }
 
             // 更新与关于
