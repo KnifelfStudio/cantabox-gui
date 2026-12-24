@@ -385,6 +385,7 @@ impl Api {
     }
 
     /// 全部节点：`/proxies` 并进节点集里的节点（mihomo 只在 `/providers/proxies` 里给它们，延迟历史也在那里）
+    /// ponytail: 窗口每 5 秒读一次。30 个组各 400 个节点时后一份有 2.6 MB，内核约占 2% CPU；嫌多就只在代理页读
     pub fn nodes(&self) -> Result<Nodes, String> {
         let mut proxies = self.proxies()?;
         // 拿不到节点集不该让整页空掉

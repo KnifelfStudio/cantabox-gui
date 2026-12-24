@@ -52,7 +52,7 @@
 **实测**（2026-12-24，mihomo 1.19.35、sing-box 1.14.10）：切节点、切模式后已建立的连接照常走原节点，`/connections` 里的 `chains` 也不变。
 
 - 设置 `close_on_switch`，缺省**开**。
-- 切节点：选中的节点真的变了，才断开 `chains` 里含这个策略组的连接。切模式：断全部。
+- 切节点：断开 `chains` 里这个策略组的前一项不是新节点的连接。`chains` 从节点排到最外层的组，组的前一项就是连接建立时它选的那个（7a 实测，两个内核一样）；所以重选同一个节点什么都不断，切换后刚建的连接也不会误断。切模式：模式真的变了才断全部。
 - 走现有的 `DELETE /connections/{id}`，放行清单里已有。断开失败不算切换失败。
 - 托盘、窗口、热键都经引擎，所以只在 `Engine::select`、`Engine::set_mode` 里做。
 
@@ -69,13 +69,15 @@
 - **搜索**：节点名包含即可，不分大小写，换组保留，关窗即清。
 - **排序**：默认 / 延迟 / 名称，存进设置（`node_sort`）。延迟排序时超时与没测过的排最后。
 - **单节点测速**：点节点卡片右侧的延迟文字，或键盘操作；测速中显示“…”。不改变选中的节点。
-- 节点集里的节点不能用 `GET /proxies/{名}/delay`（实测 404），要走 `GET /providers/proxies/{集}/{名}/healthcheck?url=&timeout=` **[验]**。
+- 节点集里的节点不能用 `GET /proxies/{名}/delay`（实测 404），要走 `GET /providers/proxies/{集}/{名}/healthcheck?url=&timeout=`（7a 实测成立：成功回 `{"delay":毫秒}`，连不上 503，超时 504）。
+- 节点集里的节点也不在 `GET /proxies` 的应答里，节点信息和延迟历史只在 `GET /providers/proxies` 里（7a 实测）。窗口和自动测速都读两份并起来的（`Api::nodes`）。
 - **自动测速**：设置 `auto_test_min`，0 = 关（缺省），可选 5、15、30、60 分钟。由托盘定时测当前节点，结果进内核的历史，窗口照旧从那里读。
 
 ### 1.6 规则集与节点集
 
 - 规则页列规则集，代理页列节点集：名称、条数、更新时间、“更新”，加“全部更新”。同一个组件用两次。没有就不显示入口；sing-box 的两个接口都返回空（实测），所以 sing-box 订阅看不到。
-- `PUT /providers/proxies/{名}`、`PUT /providers/rules/{名}`，实测内联类型回 204。
+- `PUT /providers/proxies/{名}`、`PUT /providers/rules/{名}`，实测内联类型回 204；下载失败回 503，原因在正文的 `message` 里，会带上整条地址，显示前去掉。
+- `/providers/proxies` 里每个写了 `proxies` 的组和 `default` 也各占一项，`vehicleType` 是 `Compatible`，要滤掉（7a 实测）。
 
 ### 1.7 放行清单与协议号
 
