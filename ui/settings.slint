@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppButton, Card, Label, Muted, Segment, Segmented, Input, Switch } from "widgets.slint";
-import { Bridge } from "bridge.slint";
+import { Bridge, BackupRow } from "bridge.slint";
 
 /// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野
 component SettingRow inherits Rectangle {
@@ -90,6 +90,81 @@ component PortRow inherits SettingRow {
 component Divider inherits Rectangle { height: 1px; background: Theme.line; }
 
 component Heading inherits Muted { font-weight: 700; }
+
+/// 存着的备份，一份一行。恢复和删除在行内再问一次
+component BackupList inherits VerticalLayout {
+    in property <[BackupRow]> rows;
+    /// 正在恢复或删除的那一份
+    in property <string> busy;
+    /// 在等确认的那一份；`deleting` = 要删，否则是要恢复
+    property <string> asked;
+    property <bool> deleting;
+    /// 取消之后焦点放回哪一份的哪个按钮：确认时原来的按钮已经销毁
+    property <string> back;
+    callback reveal(length, length);
+    callback restore(string);
+    callback remove(string);
+    /// 要删的那一行会消失，焦点交给别处
+    callback leave();
+    function ask(name: string, deleting: bool) {
+        root.back = "";
+        root.deleting = deleting;
+        root.asked = name;
+    }
+    for f in root.rows: VerticalLayout {
+        Divider { }
+        row := SettingRow {
+            property <bool> waiting: root.asked == f.name;
+            title: f.when;
+            note: !self.waiting ? f.detail : root.deleting ? @tr("删掉就找不回来了") : @tr("会覆盖本机全部订阅、覆写、设置和脚本");
+            mono-note: !self.waiting;
+            reveal(y, h) => { root.reveal(y, h); }
+            if root.busy == f.name: Muted { text: @tr("处理中…"); vertical-alignment: center; }
+            if !row.waiting: AppButton {
+                height: 32px;
+                text: @tr("恢复");
+                label: @tr("恢复{}的备份", f.when);
+                init => { if (root.back == f.name && !root.deleting) { root.back = ""; self.focus(); } }
+                changed focused => { if (self.focused) { row.show-self(); } }
+                clicked => { root.ask(f.name, false); }
+            }
+            if !row.waiting: AppButton {
+                height: 32px;
+                text: @tr("删除");
+                label: @tr("删除{}的备份", f.when);
+                danger: true;
+                plain: true;
+                init => { if (root.back == f.name && root.deleting) { root.back = ""; self.focus(); } }
+                changed focused => { if (self.focused) { row.show-self(); } }
+                clicked => { root.ask(f.name, true); }
+            }
+            if row.waiting: AppButton {
+                height: 32px;
+                text: @tr("取消");
+                label: root.deleting ? @tr("取消删除备份") : @tr("取消恢复备份");
+                init => { self.focus(); }
+                changed focused => { if (self.focused) { row.show-self(); } }
+                clicked => { root.back = f.name; root.asked = ""; }
+            }
+            if row.waiting: AppButton {
+                height: 32px;
+                text: root.deleting ? @tr("确认删除") : @tr("确认恢复");
+                danger: true;
+                changed focused => { if (self.focused) { row.show-self(); } }
+                clicked => {
+                    if (root.deleting) {
+                        root.leave();
+                        root.remove(f.name);
+                    } else {
+                        root.back = f.name;
+                        root.restore(f.name);
+                    }
+                    root.asked = "";
+                }
+            }
+        }
+    }
+}
 
 export component SettingsPage inherits VerticalLayout {
     /// 0 通用、1 网络、2 规则、3 备份、4 更新与关于。存在主窗口上，离开设置页再回来仍在原处
@@ -573,6 +648,39 @@ export component SettingsPage inherits VerticalLayout {
                                     Bridge.restore();
                                 }
                             }
+                        }
+                    }
+                }
+                Heading { text: @tr("定时备份"); }
+                Card {
+                    VerticalLayout {
+                        padding: 1px;
+                        schedule := SettingRow {
+                            title: @tr("隔多久存一份");
+                            note: @tr("存在数据目录里，留最近 10 份；和上一份一样就不存");
+                            error: Bridge.backup-error;
+                            reveal(y, h) => { root.show(y, h); }
+                            every := Segmented {
+                                property <bool> take-focus;
+                                for h in [0, 6, 12, 24, 72, 168]: Segment {
+                                    compact: true;
+                                    text: h == 0 ? @tr("关") : h == 24 ? @tr("每天") : h == 168 ? @tr("每周")
+                                        : h > 24 ? @tr("{} 天", h / 24) : @tr("{} 小时", h);
+                                    current: Bridge.backup-every == h;
+                                    picked => { Bridge.set-backup-every(h); }
+                                    changed focused => { if (self.focused) { schedule.show-self(); } }
+                                    property <bool> wanted: every.take-focus && self.current;
+                                    changed wanted => { if (self.wanted) { every.take-focus = false; self.focus(); } }
+                                }
+                            }
+                        }
+                        BackupList {
+                            rows: Bridge.backups;
+                            busy: Bridge.backup-busy;
+                            reveal(y, h) => { root.show(y, h); }
+                            restore(name) => { Bridge.restore-backup(name); }
+                            remove(name) => { Bridge.remove-backup(name); }
+                            leave => { every.take-focus = true; }
                         }
                     }
                 }

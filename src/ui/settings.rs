@@ -177,7 +177,7 @@ fn open_config(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+pub(super) fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
     b.set_port_error("".into());

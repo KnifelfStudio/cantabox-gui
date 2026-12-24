@@ -96,6 +96,9 @@ export struct UnlockRow { name: string, result: string, level: int, busy: bool }
 /// 设置页的一行热键。`keys` 是给人看的写法，空 = 没绑定
 export struct HotkeyRow { action: string, title: string, keys: string, error: string }
 
+/// 一份备份，本地存的或 WebDAV 上的。`when` 是“2 小时前”这样的说法
+export struct BackupRow { name: string, when: string, detail: string }
+
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
 export global Bridge {
     /// 至少成功取过一次状态（之前不显示空状态，免得一闪而过）
@@ -324,6 +327,15 @@ export global Bridge {
     callback backup();
     callback pick-restore();
     callback restore();
+    /// 每隔几小时存一份，0 = 关；没存成的原因
+    in-out property <int> backup-every;
+    in property <string> backup-error;
+    callback set-backup-every(int);
+    in property <[BackupRow]> backups;
+    /// 正在恢复或删除的那一份
+    in property <string> backup-busy;
+    callback restore-backup(string);
+    callback remove-backup(string);
     in property <string> data-dir;
     in property <string> app-version;
     /// 当前平台的等宽字体

@@ -1,4 +1,5 @@
 mod addrule;
+mod backups;
 mod conns;
 mod exitip;
 pub(crate) mod live;
@@ -280,6 +281,8 @@ struct Snapshot {
     sets: Vec<crate::SetRow>,
     /// 局域网里的设备该填的地址，没开是空
     lan: String,
+    /// 定时存下来的备份
+    backups: Vec<crate::backup::File>,
 }
 
 fn load(l: &Link) -> Result<Snapshot, String> {
@@ -287,6 +290,9 @@ fn load(l: &Link) -> Result<Snapshot, String> {
         return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
     let Resp::Subs(subs) = l.call(Req::Subs)? else {
+        return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
+    };
+    let Resp::Backups(backups) = l.call(Req::Backups)? else {
         return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
     let read_at = Instant::now();
@@ -322,6 +328,7 @@ fn load(l: &Link) -> Result<Snapshot, String> {
         false => String::new(),
     };
     Ok(Snapshot {
+        backups,
         lan,
         status,
         subs,
@@ -376,6 +383,9 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let error = |e: &Option<String>| e.as_deref().map(headline).unwrap_or_default();
     b.set_override_error(error(&st.override_error).into());
     b.set_sub_override_error(error(&st.sub_override_error).into());
+    b.set_backup_every(i32::try_from(st.backup_every_h).unwrap_or(0));
+    b.set_backup_error(error(&st.backup_error).into());
+    backups::show(&v.backups);
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);
@@ -728,6 +738,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     addrule::wire(&w, &link);
     sets::wire(&w, &link);
     settings::wire(&w, &link);
+    backups::wire(&w, &link);
     subs::wire(&w, &link);
     testpage::wire(&w, &link);
     exitip::wire(&w);

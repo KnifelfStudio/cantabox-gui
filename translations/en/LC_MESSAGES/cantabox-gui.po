@@ -773,3 +773,45 @@ msgstr "Opened by CantaBox"
 
 msgid "用 CantaBox 打开"
 msgstr "Open with CantaBox"
+
+msgid "定时备份"
+msgstr "Scheduled backups"
+
+msgid "隔多久存一份"
+msgstr "Back up every"
+
+msgid "存在数据目录里，留最近 10 份；和上一份一样就不存"
+msgstr "Kept in the data folder, newest 10. Skipped when nothing has changed"
+
+msgid "每天"
+msgstr "Day"
+
+msgid "每周"
+msgstr "Week"
+
+msgid "{} 天"
+msgstr "{} days"
+
+msgid "{} 小时"
+msgstr "{} h"
+
+msgid "恢复"
+msgstr "Restore"
+
+msgid "恢复{}的备份"
+msgstr "Restore the backup from {}"
+
+msgid "删除{}的备份"
+msgstr "Delete the backup from {}"
+
+msgid "取消删除备份"
+msgstr "Cancel deleting the backup"
+
+msgid "删掉就找不回来了"
+msgstr "This cannot be undone"
+
+msgid "会覆盖本机全部订阅、覆写、设置和脚本"
+msgstr "Replaces all subscriptions, overrides, settings and the script on this computer"
+
+msgid "处理中…"
+msgstr "Working…"

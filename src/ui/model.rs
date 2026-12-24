@@ -1,4 +1,5 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
+use crate::backup::File;
 use crate::engine::{KernelInfo, Status, UpdateCheck};
 use crate::service::ServiceState;
 use crate::update::AppCheck;
@@ -316,17 +317,35 @@ pub fn kind_id(label: &str) -> &'static str {
         .map_or("mihomo", |x| x.0)
 }
 
+pub fn backup_row(f: &File, now: u64) -> crate::BackupRow {
+    let detail = match f.size {
+        Some(size) => format!("{} · {}", f.name, super::conns::size(size)),
+        None => f.name.clone(),
+    };
+    crate::BackupRow {
+        name: f.name.as_str().into(),
+        when: ago(f.at, now).into(),
+        detail: detail.into(),
+    }
+}
+
+/// 别的机器写的时间可能比本机的钟快一点，也算刚刚
+fn ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        0..60 => tr!("刚刚", "just now").into(),
+        d @ 60..3600 => trf!("{} 分钟前", "{} min ago", d / 60),
+        d @ 3600..86400 => trf!("{} 小时前", "{} h ago", d / 3600),
+        d => trf!("{} 天前", "{} d ago", d / 86400),
+    }
+}
+
 /// 订阅上次更新时间的说法；0 = 没更新过
 pub fn relative_time(updated_at: u64, now: u64) -> String {
     if updated_at == 0 {
         return String::new();
     }
-    match now.saturating_sub(updated_at) {
-        0..60 => tr!("刚刚更新", "Updated just now").into(),
-        d @ 60..3600 => trf!("{} 分钟前更新", "Updated {} min ago", d / 60),
-        d @ 3600..86400 => trf!("{} 小时前更新", "Updated {} h ago", d / 3600),
-        d => trf!("{} 天前更新", "Updated {} d ago", d / 86400),
-    }
+    let ago = ago(updated_at, now);
+    trf!("{ago}更新", "Updated {ago}")
 }
 
 /// 用量条长度（0–1）；没有总量时 -1，界面不画条
@@ -1042,6 +1061,25 @@ mod tests {
         ] {
             assert_eq!(relative_time(then, now), want, "{then} {now}");
         }
+    }
+
+    #[test]
+    fn backup_row_cases() {
+        let file = |at, size| File {
+            name: crate::backup::file_name(at),
+            at,
+            size,
+        };
+        let row = backup_row(&file(1_798_191_000, Some(20 << 10)), 1_798_191_000 + 7200);
+        assert_eq!(row.when, "2 小时前");
+        assert_eq!(row.name, "cantabox-20261225T093000Z.json");
+        assert_eq!(row.detail, "cantabox-20261225T093000Z.json · 20 KB");
+        // WebDAV 上的不知道大小；别的机器的时钟可能快一点
+        let row = backup_row(&file(1_798_191_000, None), 1_798_190_990);
+        assert_eq!(
+            (row.when.as_str(), row.detail.as_str()),
+            ("刚刚", "cantabox-20261225T093000Z.json")
+        );
     }
 
     #[test]
