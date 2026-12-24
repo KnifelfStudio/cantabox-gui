@@ -1,4 +1,5 @@
 //! 节点集与规则集（7a 设计 §1.6）：两种集共用一套接线和一个页面组件。解析是纯函数。
+use super::conns::unix_secs;
 use super::model::relative_time;
 use super::rules::grouped;
 use super::{Link, STATE, live, reload, sync};
@@ -9,36 +10,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// 内核给的更新时间 → 秒。认不出或早于 1970 年（从没更新成功过时内核给公元 1 年）为 None。
-/// 不为一个时间格式引入日期库
-fn rfc3339(s: &str) -> Option<u64> {
-    let n = |s: &str, from: usize| s.get(from..from + 2)?.parse::<i64>().ok();
-    let year = s.get(..4)?.parse::<i64>().ok()?;
-    let (month, day) = (n(s, 5)?, n(s, 8)?);
-    let secs = n(s, 11)? * 3600 + n(s, 14)? * 60 + n(s, 17)?;
-    // 秒后面可能有小数，再后面是 `Z` 或 `±hh:mm`
-    let zone = s
-        .get(19..)?
-        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    let ahead = |z: &str| Some(n(z, 0)? * 3600 + n(z, 3)? * 60);
-    let offset = match zone.split_at_checked(1)? {
-        ("Z", _) => 0,
-        ("+", z) => ahead(z)?,
-        ("-", z) => -ahead(z)?,
-        _ => return None,
-    };
-    // 把三月当一年的开头，闰日就落在年尾
-    let (y, m) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let days =
-        365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day
-            - 719_469;
-    u64::try_from(days * 86400 + secs - offset).ok()
-}
 
 /// 更新失败的原因。内核会带上整条地址，和订阅地址一样可能含口令，去掉
 fn reason(e: &str) -> String {
@@ -57,7 +28,8 @@ pub fn parse(providers: &Value, now: u64) -> Vec<crate::SetRow> {
                 trf!("{n} 个节点", "Nodes: {n}")
             }
         };
-        let updated = match set["updatedAt"].as_str().and_then(rfc3339) {
+        // 从没更新成功过时内核给公元 1 年，解析出来是 None
+        let updated = match set["updatedAt"].as_str().and_then(unix_secs) {
             Some(at) => relative_time(at, now),
             None => tr!("没有更新过", "Never updated").into(),
         };
@@ -222,24 +194,6 @@ pub fn wire(w: &crate::MainWindow, link: &Link) {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn rfc3339_cases() {
-        for (s, want) in [
-            ("1970-01-02T00:00:01Z", Some(86401)),
-            ("2024-02-29T12:00:00Z", Some(1_709_208_000)),
-            // mihomo 给本地时区，小数秒位数不定
-            ("2026-12-24T14:06:10.123456-08:00", Some(1_798_149_970)),
-            ("2026-12-25T03:36:10.1+05:30", Some(1_798_149_970)),
-            ("0001-01-01T00:00:00Z", None),
-            ("2026-12-24", None),
-            ("2026-12-24T14:06:10", None),
-            ("时间不对的一串文字", None),
-            ("", None),
-        ] {
-            assert_eq!(rfc3339(s), want, "{s}");
-        }
-    }
 
     #[test]
     fn parse_cases() {
