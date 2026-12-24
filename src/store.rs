@@ -37,7 +37,7 @@ pub struct Settings {
     pub tun: bool,
     /// 全局脚本开关（5a 设计 §3）。脚本本身在 `Store::script_path`
     pub script: bool,
-    /// 界面外观："dark" | "light"
+    /// 界面外观，见 `THEMES`
     pub theme: String,
     /// 界面语言："zh" | "en"
     pub lang: String,
@@ -135,6 +135,8 @@ pub fn check_bypass(list: &[String]) -> Result<(), String> {
     }
 }
 
+/// 界面外观。`system` = 跟随系统，问不出系统的就是暗色
+pub const THEMES: [&str; 3] = ["dark", "light", "system"];
 pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
 pub const AUTO_TESTS: [u32; 5] = [0, 5, 15, 30, 60];
 pub const BACKUP_EVERY: [u32; 6] = [0, 6, 12, 24, 72, 168];

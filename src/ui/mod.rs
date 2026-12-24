@@ -616,6 +616,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let w = crate::MainWindow::new()?;
     crate::i18n::select_ui();
     let bridge = w.global::<crate::Bridge>();
+    answer_system_light(&w);
     bridge.set_theme(settings.theme.into());
     bridge.set_lang(settings.lang.into());
     bridge.set_node_sort(settings.node_sort.into());
@@ -767,13 +768,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             });
         });
     }
-    bridge.on_theme_applied(crate::macos::set_chrome);
+    bridge.on_theme_applied(|theme| crate::macos::set_chrome(&theme));
     // 启动时的那次要等事件循环起来（winit 之后才认外观设置）
     {
         let wk = wk.clone();
         slint::Timer::single_shot(Duration::ZERO, move || {
             if let Some(w) = wk.upgrade() {
-                crate::macos::set_chrome(w.global::<crate::Bridge>().get_theme() == "light");
+                crate::macos::set_chrome(&w.global::<crate::Bridge>().get_theme());
             }
         });
     }
@@ -781,9 +782,97 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// 界面问“系统是不是亮色”时从 Slint 自己那份读：三个平台都由它跟着系统更新（Linux 走桌面门户，winit 问不到），
+/// 问不出来是 `Unknown`，当暗色。要在选“跟随系统”之前接上：没接上时问过的那次不会再重算
+// ponytail: 公开接口里没有，用的是生成代码用的那套，升 Slint 小版本时可能编译不过（Cargo.toml 里锁着 ~1.19.1）
+fn answer_system_light(w: &crate::MainWindow) {
+    use slint::private_unstable_api::re_exports::{ColorScheme, WindowInner};
+    let slint = WindowInner::from_pub(w.window()).context().clone();
+    w.global::<crate::Bridge>()
+        .on_system_light(move || slint.color_scheme(None) == ColorScheme::Light);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::private_unstable_api::re_exports;
+    use std::cell::Cell;
+
+    /// 把真的界面画到内存里（订阅页：自绘的、自带的控件都有），给出最后一步的样子。每一步是（选的外观，系统报告的外观）。
+    /// 第一步设好就画，不转事件循环，也不等：就是打开窗口的第一帧。后面的是运行中切换，等自带控件的颜色过渡完
+    fn drawn(steps: &[(&'static str, re_exports::ColorScheme)]) -> Vec<u8> {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        struct Screen(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+        impl slint::platform::Platform for Screen {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+            fn duration_since_start(&self) -> Duration {
+                self.1.get()
+            }
+        }
+        let steps = steps.to_vec();
+        // Slint 的平台按线程各有一份，各用各的线程就互不影响
+        std::thread::spawn(move || {
+            let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            let clock = Rc::new(Cell::new(Duration::ZERO));
+            slint::platform::set_platform(Box::new(Screen(screen, clock.clone()))).unwrap();
+            let w = crate::MainWindow::new().unwrap();
+            w.window().set_size(slint::PhysicalSize::new(760, 520));
+            w.set_page(2);
+            answer_system_light(&w);
+            w.show().unwrap();
+            let shot = || w.window().take_snapshot().unwrap().as_bytes().to_vec();
+            let mut last = Vec::new();
+            for (i, (theme, system)) in steps.into_iter().enumerate() {
+                re_exports::WindowInner::from_pub(w.window())
+                    .context()
+                    .set_color_scheme(system);
+                w.global::<crate::Bridge>().set_theme(theme.into());
+                last = shot();
+                if i > 0 {
+                    clock.set(clock.get() + Duration::from_secs(1));
+                    slint::platform::update_timers_and_animations();
+                    last = shot();
+                }
+            }
+            last
+        })
+        .join()
+        .unwrap()
+    }
+
+    /// 自绘的颜色和自带控件的颜色一起跟着选的走：选定了就不受系统影响，选跟随就和系统一样，
+    /// 问不出系统外观时按暗色
+    #[test]
+    fn theme_follows_the_choice_then_the_system() {
+        use re_exports::ColorScheme::{Dark, Light, Unknown};
+        let dark = drawn(&[("dark", Dark)]);
+        let light = drawn(&[("light", Light)]);
+        assert!(dark != light);
+        for (steps, want, what) in [
+            (&[("dark", Light)][..], &dark, "暗"),
+            (&[("dark", Unknown)], &dark, "暗"),
+            (&[("light", Dark)], &light, "亮"),
+            (&[("light", Unknown)], &light, "亮"),
+            (&[("system", Dark)], &dark, "暗"),
+            (&[("system", Light)], &light, "亮"),
+            (&[("system", Unknown)], &dark, "暗"),
+            // 开着窗口时系统切换
+            (&[("system", Dark), ("system", Light)], &light, "亮"),
+            (&[("system", Light), ("system", Dark)], &dark, "暗"),
+            (&[("dark", Dark), ("dark", Light)], &dark, "暗"),
+            (&[("light", Light), ("light", Dark)], &light, "亮"),
+            // 开着窗口时改选择
+            (&[("dark", Light), ("system", Light)], &light, "亮"),
+            (&[("light", Dark), ("system", Dark)], &dark, "暗"),
+            (&[("system", Light), ("dark", Light)], &dark, "暗"),
+        ] {
+            assert!(drawn(steps) == *want, "{steps:?}：应该是{what}的");
+        }
+    }
 
     #[test]
     fn sync_keeps_model_in_step() {

@@ -212,10 +212,11 @@ pub fn claim_links(exe: &str) -> Result<(), String> {
     )
 }
 
-/// 标题栏跟着界面主题走：原生标题栏默认跟系统，会和界面撞色。须在事件循环启动后调用。
+/// 标题栏跟着选的外观走：原生标题栏默认跟系统，会和界面撞色。选了跟随就还给系统，
+/// 不还的话系统切换时我们也收不到通知（报来的一直是上次定的那个）。须在事件循环启动后调用。
 // ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证
 #[cfg(target_os = "macos")]
-pub fn set_chrome(light: bool) {
+pub fn set_chrome(theme: &str) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
         NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
@@ -225,18 +226,18 @@ pub fn set_chrome(light: bool) {
     };
     // SAFETY: AppKit 导出的常量字符串
     let name = unsafe {
-        if light {
-            NSAppearanceNameAqua
-        } else {
-            NSAppearanceNameDarkAqua
+        match theme {
+            "light" => Some(NSAppearanceNameAqua),
+            "system" => None,
+            _ => Some(NSAppearanceNameDarkAqua),
         }
     };
-    let look = NSAppearance::appearanceNamed(name);
+    let look = name.and_then(NSAppearance::appearanceNamed);
     NSApplication::sharedApplication(mtm).setAppearance(look.as_deref());
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn set_chrome(_light: bool) {}
+pub fn set_chrome(_theme: &str) {}
 
 // ---- TUN 服务的安装与卸载（设计 §4.1）----
 //

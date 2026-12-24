@@ -238,11 +238,12 @@ export component SettingsPage inherits VerticalLayout {
                         padding: 1px;
                         SettingRow {
                             title: @tr("外观");
-                            focused: dark.focused || light.focused;
+                            focused: dark.focused || light.focused || system.focused;
                             reveal(y, h) => { root.show(y, h); }
                             Segmented {
-                                dark := Segment { text: @tr("暗色"); current: Bridge.theme != "light"; picked => { Bridge.set-theme("dark"); } }
+                                dark := Segment { text: @tr("暗色"); current: Bridge.theme != "light" && Bridge.theme != "system"; picked => { Bridge.set-theme("dark"); } }
                                 light := Segment { text: @tr("亮色"); current: Bridge.theme == "light"; picked => { Bridge.set-theme("light"); } }
+                                system := Segment { text: @tr("跟随系统"); current: Bridge.theme == "system"; picked => { Bridge.set-theme("system"); } }
                             }
                         }
                         Divider { }

@@ -13,6 +13,11 @@ import { ConfigPage } from "configview.slint";
 import { TestPage } from "testpage.slint";
 import { SetsPage } from "sets.slint";
 
+/// 自带控件（输入框、下拉框）跟着主题走。用绑定而不是在 `changed` 里赋值：和自绘的颜色在同一帧里变
+component PaletteSync {
+    in-out property <ColorScheme> scheme <=> Palette.color-scheme;
+}
+
 export component MainWindow inherits Window {
     title: "CantaBox";
     // Windows 任务栏与 Linux 的窗口列表取这个图标；macOS 用应用包里的
@@ -46,14 +51,10 @@ export component MainWindow inherits Window {
         Bridge.page-changed(root.page);
     }
 
-    // 自带控件（输入框、下拉框）和系统标题栏跟着主题走
-    property <bool> light: Theme.light;
-    function apply-theme() {
-        Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark;
-        Bridge.theme-applied(root.light);
-    }
-    init => { root.apply-theme(); }
-    changed light => { root.apply-theme(); }
+    PaletteSync { scheme: Theme.light ? ColorScheme.light : ColorScheme.dark; }
+    // 系统标题栏由 Rust 去改；启动时的那次也在那边
+    property <string> theme: Bridge.theme;
+    changed theme => { Bridge.theme-applied(root.theme); }
 
     HorizontalLayout {
         Rectangle {

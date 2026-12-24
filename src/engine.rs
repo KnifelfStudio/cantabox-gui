@@ -16,7 +16,7 @@ use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
     AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, PortKind, RunInfo, Settings, Site, Store, SubMeta,
-    check_bypass, check_ports, check_sites, random_hex, valid_test_url, write_private,
+    THEMES, check_bypass, check_ports, check_sites, random_hex, valid_test_url, write_private,
 };
 use crate::subscription;
 use crate::sysproxy;
@@ -2559,7 +2559,7 @@ impl Engine {
     }
 
     pub fn set_theme(&self, theme: &str) -> Result<(), String> {
-        if !["dark", "light"].contains(&theme) {
+        if !THEMES.contains(&theme) {
             return Err(trf!("未知外观：{theme}", "Unknown appearance: {theme}"));
         }
         self.set_pref(|s| s.theme = theme.into())
@@ -4058,7 +4058,10 @@ mod tests {
             (s.theme, s.lang, s.test_url)
         };
         assert_eq!(prefs(), ("dark".into(), "zh".into(), String::new()));
-        eng.set_theme("light").unwrap();
+        for theme in ["system", "dark", "light"] {
+            eng.set_theme(theme).unwrap();
+            assert_eq!(eng.status().theme, theme);
+        }
         eng.set_lang("en").unwrap();
         eng.set_test_url(" http://x.example/204 ").unwrap();
         let want = ("light".into(), "en".into(), "http://x.example/204".into());

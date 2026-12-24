@@ -1,8 +1,8 @@
 //! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
 use crate::hotkey;
 use crate::store::{
-    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, Settings, Store, SubMeta, check_bypass, check_ports,
-    check_sites, valid_test_url, write_private,
+    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, Settings, Store, SubMeta, THEMES, check_bypass,
+    check_ports, check_sites, valid_test_url, write_private,
 };
 use crate::ui::model::ymd;
 use crate::update::sha256;
@@ -242,7 +242,7 @@ pub fn check(bytes: &[u8]) -> Result<Backup, String> {
     });
     if check_ports(s.ports()).is_err()
         || !["rule", "global", "direct"].contains(&s.mode.as_str())
-        || !["dark", "light"].contains(&s.theme.as_str())
+        || !THEMES.contains(&s.theme.as_str())
         || !["zh", "en"].contains(&s.lang.as_str())
         || !NODE_SORTS.contains(&s.node_sort.as_str())
         || !AUTO_TESTS.contains(&s.auto_test_min)
@@ -359,7 +359,7 @@ mod tests {
         s.save_settings(&Settings {
             mixed_port: 7001,
             mode: "global".into(),
-            theme: "light".into(),
+            theme: "system".into(),
             active: Some("a1".into()),
             tun: true,
             system_proxy: true,
@@ -395,7 +395,7 @@ mod tests {
         let s = to.load_settings();
         assert_eq!(
             (s.mixed_port, s.mode.as_str(), s.theme.as_str(), s.script),
-            (7001, "global", "light", true)
+            (7001, "global", "system", true)
         );
         assert_eq!(s.active.as_deref(), Some("a1"));
         assert_eq!(s.hotkeys["window"], "control+alt+KeyP");

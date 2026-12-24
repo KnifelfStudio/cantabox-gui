@@ -168,8 +168,11 @@ export global Bridge {
     in-out property <string> edit-url;
     /// true = 编辑页的地址框
     callback pick-file(bool);
-    /// 主题换了（true = 亮色）：系统标题栏要由 Rust 去改
-    callback theme-applied(bool);
+    /// 选的外观换了：系统标题栏要由 Rust 去改
+    callback theme-applied(string);
+    /// 系统现在是不是亮色。只能问 Rust：`Palette.color-scheme` 被我们设成了自己的结果，读不到系统的。
+    /// 那边读的是 Slint 的属性，系统一变，用到它的绑定会自己重算
+    pure callback system-light() -> bool;
     callback save-sub(string, string, string, string, string, string);
     in property <bool> edit-busy;
     in property <string> edit-error;
@@ -297,7 +300,7 @@ export global Bridge {
     /// 行号；-1 = 全部
     callback check-unlock(int);
 
-    /// 设置页。外观与语言："dark"/"light"、"zh"/"en"
+    /// 设置页。外观与语言："dark"/"light"/"system"、"zh"/"en"
     in property <string> theme: "dark";
     in property <string> lang: "zh";
     in property <string> test-url;

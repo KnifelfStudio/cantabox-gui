@@ -272,6 +272,9 @@ msgstr "Dark"
 msgid "亮色"
 msgstr "Light"
 
+msgid "跟随系统"
+msgstr "System"
+
 msgid "语言 / Language"
 msgstr "Language / 语言"
 
