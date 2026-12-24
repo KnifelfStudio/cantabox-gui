@@ -97,6 +97,8 @@ pub enum Req {
     SetAutoCheck(bool),
     /// "mihomo" | "sing-box"。下载加替换，可能要几分钟
     UpdateKernel(String),
+    /// 更新地理数据。装了 TUN 服务的会弹系统授权框
+    UpdateGeo,
     /// 备份导出到这个路径
     Backup(PathBuf),
     /// 用这个备份整个覆盖本机数据
@@ -134,6 +136,8 @@ pub enum Resp {
     About(Vec<KernelInfo>),
     Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
     Backups(Vec<File>),
+    /// 更新地理数据：换了没有，false = 已是最新
+    Changed(bool),
 }
 
 /// 请求处理完托盘还要做什么
@@ -259,6 +263,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
         Req::SetAutoCheck(on) => unit(e.set_auto_check(on)),
         Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
+        Req::UpdateGeo => e.update_geo().map_or_else(Resp::Err, Resp::Changed),
         Req::Backup(path) => unit(e.backup(&path)),
         Req::Restore(path) => restored(e, e.restore(&path)),
         Req::RestoreBackup(name) => restored(e, e.restore_backup(&name)),

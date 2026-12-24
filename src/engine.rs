@@ -5,6 +5,7 @@ use crate::backup::{self, Backup};
 use crate::chores::{self, Chores};
 use crate::config::{self, Part, RunParams};
 use crate::deeplink::Import;
+use crate::geo;
 use crate::hotkey;
 use crate::ipc::Secret;
 use crate::kernel::{self, Api, Flavor, Kernel};
@@ -245,6 +246,8 @@ pub struct Status {
     pub auto_check: bool,
     /// 自动检查查到的、比现在用的新的版本（名字, 版本）
     pub updates: Vec<(String, String)>,
+    /// 地理数据是什么时候的，Unix 秒
+    pub geo_at: Option<u64>,
     pub node_sort: String,
     pub auto_test_min: u32,
     pub hotkeys: BTreeMap<String, String>,
@@ -827,6 +830,107 @@ impl Engine {
         Ok(())
     }
 
+    /// 更新地理数据（7e 设计 §5.6）。false = 已是最新，什么都没动。查、下、试都在各种锁外
+    pub fn update_geo(&self) -> Result<bool, String> {
+        let _u = self.updating.try_lock().map_err(|_| {
+            tr!(
+                "正在更新内核或地理数据",
+                "A core or geo data update is already running"
+            )
+        })?;
+        let exe = self.path(Flavor::Mihomo)?;
+        let src = &self.releases.get_or_init(Releases::github).source;
+        let proxy = self.proxy_port();
+        // 不放在 mihomo 的目录里：装服务时整个目录会复制过去
+        let staging = self.store.dir().join("geo-staging");
+        let r = geo::latest(src, proxy)
+            .and_then(|rels| geo::fetch(&rels, &self.store.mihomo_dir(), &staging, proxy))
+            .and_then(|changed| {
+                if changed.is_empty() {
+                    return Ok(false);
+                }
+                geo::check(&exe, &staging)?;
+                // 与开关 TUN、更新服务不能交叠：都可能弹授权框
+                let _t = self.toggle_guard()?;
+                self.install_geo(&exe, &staging, &changed).map(|()| true)
+            });
+        let _ = std::fs::remove_dir_all(&staging);
+        r
+    }
+
+    /// 换上去并重启内核：热重载不会重读这几个文件（实测）。装了 TUN 服务的，服务里那份也要换，
+    /// 换不成就全部换回来：两边不一样的话，开不开 TUN 分流结果会不同
+    fn install_geo(&self, exe: &Path, staging: &Path, files: &[String]) -> Result<(), String> {
+        let home = self.store.mihomo_dir();
+        let reinstall = !matches!(
+            service::state(&self.svc.socket),
+            ServiceState::NotInstalled | ServiceState::OtherUser
+        );
+        let keep = staging.join("old");
+        std::fs::create_dir_all(&keep).map_err(update::io_err)?;
+        // 自己这边的内核停了再换：Windows 上正开着的文件换不掉。服务里的读的是它自己那份，不用停
+        let replace = |g: &mut Inner, swap: &mut dyn FnMut() -> Result<(), String>| {
+            let ours = Self::main_is(g, Flavor::Mihomo)
+                && g.kernel.as_ref().is_some_and(|k| !k.in_service());
+            let relay = g.relay.is_some();
+            if ours {
+                Self::stop_kernels(g);
+            }
+            let swapped = swap();
+            let started = if ours {
+                self.restart_good(g, relay)
+            } else {
+                Ok(())
+            };
+            swapped.and(started)
+        };
+        let mut swapped = None;
+        let failed = |e| trf!("地理数据没有更新：{e}", "The geo data was not updated: {e}");
+        let mut r = {
+            let mut g = self.g();
+            // 新数据里可能没有正在用的分类
+            let good = home.join("good.yaml");
+            if good.is_file() {
+                kernel::check(Flavor::Mihomo, exe, staging, &good).map_err(failed)?;
+            }
+            replace(&mut g, &mut || {
+                swapped = Some(update::swap(staging, &home, files, Some(&keep))?);
+                Ok(())
+            })
+        };
+        // 授权框可能一直开着，在引擎锁外装
+        let mut installed = false;
+        if r.is_ok() && reinstall {
+            r = (self.svc.install)();
+            installed = r.is_ok();
+        }
+        let mut g = self.g();
+        // 重装服务时，服务里的内核跟着没了
+        if installed && g.kernel.as_ref().is_some_and(|k| k.in_service()) {
+            let relay = g.relay.is_some();
+            r = self.restart_good(&mut g, relay);
+        }
+        let Err(e) = r else { return Ok(()) };
+        if let Some(swapped) = swapped {
+            let mut undo = Some(swapped);
+            let _ = replace(&mut g, &mut || {
+                if let Some(swapped) = undo.take() {
+                    swapped.undo();
+                }
+                Ok(())
+            });
+        }
+        drop(g);
+        if installed {
+            // 服务里的也要换回去，要再授权一次
+            let _ = (self.svc.install)();
+            let mut g = self.g();
+            let relay = g.relay.is_some();
+            let _ = self.restart_good(&mut g, relay);
+        }
+        Err(failed(e))
+    }
+
     fn pids(g: &Inner) -> (Option<u32>, Option<u32>) {
         (
             g.kernel.as_ref().map(Kernel::pid),
@@ -865,7 +969,7 @@ impl Engine {
         let (swapped, before, used) = {
             let g = self.g(); // 自检读的可用配置不能中途换掉
             self.check_with(f, exe)?;
-            let swapped = update::swap(staging, bin, files)?;
+            let swapped = update::swap(staging, bin, files, None)?;
             self.set_path(f, Ok(bin.join(f.exe())));
             let used = Self::main_is(&g, f) || f == Flavor::SingBox && g.relay.is_some();
             (swapped, Self::pids(&g), used)
@@ -2783,6 +2887,7 @@ impl Engine {
             webdav_error,
             auto_check: s.auto_check,
             updates,
+            geo_at: geo::updated_at(&self.store.mihomo_dir()),
             node_sort: s.node_sort,
             auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
@@ -6594,6 +6699,175 @@ mod tests {
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(port, false)));
         assert!(!t.store.mihomo_dir().join("good.yaml").exists());
         assert!(t.store.load_run().is_none());
+    }
+
+    // ---- 地理数据（7e 设计 §5.6）----
+
+    /// 能查地理数据的引擎，本机这份里 `localhost` 是被拦的
+    fn geo_engine(t: &T, source: Source) -> std::net::SocketAddr {
+        use crate::geo::testing::{files, install};
+        install(&t.store.mihomo_dir(), &files("localhost"));
+        let pinned = [true; 2];
+        assert!(t.eng.releases.set(Releases { source, pinned }).is_ok());
+        let (url, _) = serve("proxies: []\nrules:\n  - GEOSITE,cn,REJECT\n  - MATCH,DIRECT\n");
+        t.eng.add_sub("g", &url, "mihomo", None).unwrap();
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = site.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut c in site.incoming().flatten() {
+                let _ = c.read(&mut [0; 1024]);
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                );
+            }
+        });
+        addr
+    }
+
+    /// `localhost` 经内核走不走得通
+    fn reaches(t: &T, site: std::net::SocketAddr) -> bool {
+        let port = t.store.load_settings().mixed_port;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let host = format!("localhost:{}", site.port());
+        write!(
+            c,
+            "GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut got = String::new();
+        let _ = c.read_to_string(&mut got);
+        got.ends_with("hi")
+    }
+
+    fn geo_now(t: &T) -> Vec<Vec<u8>> {
+        let home = t.store.mihomo_dir();
+        let names = crate::geo::testing::files("x").into_keys();
+        names
+            .map(|n| std::fs::read(home.join(n)).unwrap())
+            .collect()
+    }
+
+    /// 热重载不会重读（实测），得真的重启过才算更新了
+    #[test]
+    fn geo_update_changes_routing() {
+        use crate::geo::testing::{files, publish};
+        let Some(t) = t() else { return };
+        let (server, source, _) = publish(files("other.test"), |_| {});
+        let site = geo_engine(&t, source);
+        let pid = mihomo_pid(&t.eng);
+        assert!(!reaches(&t, site));
+
+        assert!(t.eng.update_geo().unwrap());
+        assert!(reaches(&t, site));
+        let want: Vec<_> = files("other.test").into_values().collect();
+        assert_eq!(geo_now(&t), want);
+        let updated = mihomo_pid(&t.eng);
+        assert_ne!(updated, pid);
+        // 装 TUN 服务时整个目录会复制过去，别留下多余的
+        let left = |ext: &str| {
+            let names = std::fs::read_dir(t.store.mihomo_dir()).unwrap().flatten();
+            names
+                .filter(|e| e.file_name().to_string_lossy().ends_with(ext))
+                .count()
+        };
+        assert_eq!(left(".old"), 0);
+        assert!(!t.store.dir().join("geo-staging").exists());
+
+        // 已是最新：不下、不重启
+        server.take();
+        assert!(!t.eng.update_geo().unwrap());
+        assert_eq!(server.take().len(), 1);
+        assert_eq!(mihomo_pid(&t.eng), updated);
+        t.eng.shutdown();
+    }
+
+    #[test]
+    fn bad_geo_data_changes_nothing() {
+        use crate::geo::testing::{files, geosite, publish};
+        let Some(t) = t() else { return };
+        let (_server, source, published) = publish(files("other.test"), |_| {});
+        let site = geo_engine(&t, source);
+        let (pid, before) = (mihomo_pid(&t.eng), geo_now(&t));
+        let put = |name: &'static str, body: Vec<u8>| {
+            let mut p = published.lock().unwrap();
+            *p = files("other.test");
+            p.insert(name, body);
+        };
+        let same = |what: &str| {
+            assert!(t.eng.update_geo().is_err(), "{what}");
+            assert_eq!(geo_now(&t), before, "{what}");
+            assert_eq!(mihomo_pid(&t.eng), pid, "{what}");
+        };
+        for name in files("x").into_keys() {
+            put(name, b"junk".to_vec());
+            same(name);
+        }
+        published.lock().unwrap().remove("ASN.mmdb");
+        same("少一个文件");
+
+        // 新数据里没有正在用的分类：换上去内核就起不来了
+        put("GeoSite.dat", geosite("CN", "other.test"));
+        let mut both = geosite("CN", "localhost");
+        both.extend(geosite("ADS", "ads.test"));
+        std::fs::write(t.store.mihomo_dir().join("GeoSite.dat"), both).unwrap();
+        let (url, _) = serve("proxies: []\nrules:\n  - GEOSITE,ads,REJECT\n  - MATCH,DIRECT\n");
+        let id = t.eng.add_sub("ads", &url, "mihomo", None).unwrap();
+        t.eng.activate(&id).unwrap();
+        let (pid, before) = (mihomo_pid(&t.eng), geo_now(&t));
+        assert!(t.eng.update_geo().is_err());
+        assert_eq!((geo_now(&t), mihomo_pid(&t.eng)), (before, pid));
+        assert!(reaches(&t, site));
+        t.eng.shutdown();
+    }
+
+    /// 服务里有自己的一份，要重装服务才换得到。取消授权时两边都得是旧的，不然开不开 TUN 分流不一样
+    #[test]
+    fn geo_update_covers_the_tun_service() {
+        use crate::geo::testing::{files, publish};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let Some(mut ts) = t_svc() else { return };
+        let (cancel, asked): (Arc<AtomicBool>, Arc<AtomicU32>) = Default::default();
+        let (c2, a2, sock) = (cancel.clone(), asked.clone(), ts.socket.clone());
+        with_svc(
+            &mut ts.t,
+            ServiceCfg {
+                socket: ts.socket.clone(),
+                install: Box::new(move || {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                    if c2.load(Ordering::SeqCst) {
+                        return Err("用户取消".into());
+                    }
+                    service::call(&sock, &service::Req::Stop).map(|_| ())
+                }),
+                uninstall: Box::new(|| Ok(())),
+            },
+        );
+        let (_server, source, _) = publish(files("other.test"), |_| {});
+        let site = geo_engine(&ts.t, source);
+        let before = geo_now(&ts.t);
+        cancel.store(true, Ordering::SeqCst);
+        // TUN 关着，内核在自己这边：先换上重启过，取消之后要换回来
+        let e = ts.eng.update_geo().unwrap_err();
+        assert!(e.contains("用户取消"), "{e}");
+        assert_eq!(geo_now(&ts.t), before);
+        assert!(!reaches(&ts.t, site), "内核也得是读着旧数据的");
+
+        // TUN 开着，内核在服务里：取消就完全没动过
+        ts.eng.set_tun(true).unwrap();
+        let pid = mihomo_pid(&ts.eng);
+        assert!(ts.eng.update_geo().is_err());
+        assert_eq!((geo_now(&ts.t), mihomo_pid(&ts.eng)), (before, pid));
+
+        cancel.store(false, Ordering::SeqCst);
+        asked.store(0, Ordering::SeqCst);
+        assert!(ts.eng.update_geo().unwrap());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_ne!(mihomo_pid(&ts.eng), pid);
+        assert_eq!(svc_status(&ts.socket), (true, mihomo_pid(&ts.eng)));
+        assert!(!ts.eng.update_geo().unwrap());
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "没有新的就不要密码");
+        ts.eng.shutdown();
     }
 
     // ---- 自动检查更新（7e 设计 §5.4）----

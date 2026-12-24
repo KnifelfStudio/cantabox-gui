@@ -12,6 +12,7 @@ mod config;
 mod deeplink;
 mod engine;
 mod follow;
+mod geo;
 mod guard;
 mod harden;
 mod hotkey;

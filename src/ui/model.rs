@@ -790,6 +790,7 @@ mod tests {
             webdav_error: None,
             auto_check: false,
             updates: Vec::new(),
+            geo_at: None,
             node_sort: "default".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),
