@@ -16,19 +16,21 @@ pub fn bypass_list() -> Vec<String> {
 }
 
 #[cfg(unix)]
-fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
+fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let o = Command::new(cmd)
         .args(args)
         .output()
         .map_err(|e| trf!("无法运行 {cmd}：{e}", "Cannot run {cmd}: {e}"))?;
     if o.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&o.stdout).into())
     } else {
-        Err(trf!(
-            "{cmd} 失败：{}",
-            "{cmd} failed: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
-        ))
+        // `networksetup` 把错误写在标准输出，标准错误是空的
+        let err = [&o.stderr, &o.stdout]
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| o.status.to_string());
+        Err(trf!("{cmd} 失败：{err}", "{cmd} failed: {err}"))
     }
 }
 
@@ -44,34 +46,65 @@ pub fn macos_services(out: &str) -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 pub fn set(port: u16, on: bool) -> Result<(), String> {
-    let o = Command::new("networksetup")
-        .arg("-listallnetworkservices")
-        .output()
-        .map_err(|e| trf!("无法运行 networksetup：{e}", "Cannot run networksetup: {e}"))?;
+    macos_set(&|args| run("networksetup", args), port, on)
+}
+
+/// 每个网络服务都试一遍。开：有一个设成就算开了，不然一个设不了代理的服务（如某些 VPN）会让功能整个不能用；
+/// 一个都没成就把设到一半的收回来再报错。关：还开着代理却关不掉的才算失败，引擎会记着下次再关。
+/// `networksetup` 是参数，测试里换成假的
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_set(
+    networksetup: &dyn Fn(&[&str]) -> Result<String, String>,
+    port: u16,
+    on: bool,
+) -> Result<(), String> {
+    const KINDS: [&str; 3] = ["webproxy", "securewebproxy", "socksfirewallproxy"];
+    let services = macos_services(&networksetup(&["-listallnetworkservices"])?);
     let (p, bypass) = (port.to_string(), bypass_list());
-    for svc in macos_services(&String::from_utf8_lossy(&o.stdout)) {
-        if on {
-            for cmd in [
-                "-setwebproxy",
-                "-setsecurewebproxy",
-                "-setsocksfirewallproxy",
-            ] {
-                run("networksetup", &[cmd, &svc, HOST, &p])?;
-            }
-            let mut args = vec!["-setproxybypassdomains", svc.as_str()];
-            args.extend(bypass.iter().map(String::as_str));
-            run("networksetup", &args)?;
-        } else {
-            for cmd in [
-                "-setwebproxystate",
-                "-setsecurewebproxystate",
-                "-setsocksfirewallproxystate",
-            ] {
-                run("networksetup", &[cmd, &svc, "off"])?;
+    let turn_on = |svc: &str| {
+        for k in KINDS {
+            networksetup(&[&format!("-set{k}"), svc, HOST, &p])?;
+        }
+        let mut args = vec!["-setproxybypassdomains", svc];
+        args.extend(bypass.iter().map(String::as_str));
+        networksetup(&args).map(drop)
+    };
+    let turn_off = |svc: &str| {
+        let mut r = Ok(());
+        for k in KINDS {
+            if let Err(e) = networksetup(&[&format!("-set{k}state"), svc, "off"])
+                // 不支持代理的服务关的命令也报错，但它本来就没开
+                && networksetup(&[&format!("-get{k}"), svc])
+                    .is_ok_and(|o| o.contains("Enabled: Yes"))
+            {
+                r = Err(e);
             }
         }
+        r
+    };
+    let failed: Vec<String> = services
+        .iter()
+        .filter_map(|svc| {
+            let r = if on { turn_on(svc) } else { turn_off(svc) };
+            r.err().map(|e| format!("{svc}: {e}"))
+        })
+        .collect();
+    if failed.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    if on {
+        if failed.len() < services.len() {
+            eprintln!(
+                "cantabox-gui: 部分网络服务没设上系统代理: {}",
+                failed.join("; ")
+            );
+            return Ok(());
+        }
+        for svc in &services {
+            let _ = turn_off(svc);
+        }
+    }
+    Err(failed.join("; "))
 }
 
 #[cfg(windows)]
@@ -97,7 +130,8 @@ pub fn set(port: u16, on: bool) -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn set(port: u16, on: bool) -> Result<(), String> {
     // ponytail: 只支持 GNOME 系（gsettings）；KDE 等以后按桌面环境分支
-    let gs = |schema: &str, key: &str, val: &str| run("gsettings", &["set", schema, key, val]);
+    let gs =
+        |schema: &str, key: &str, val: &str| run("gsettings", &["set", schema, key, val]).map(drop);
     if on {
         for s in ["http", "https", "socks"] {
             let schema = format!("org.gnome.system.proxy.{s}");
@@ -152,6 +186,70 @@ mod tests {
             assert!(b.contains(&want.to_string()), "缺 {want}");
         }
         assert!(!b.contains(&"172.32.*".to_string()));
+    }
+
+    /// 一个服务出错不能连累别的：开的时候有一个设成就算开了，关的时候全都要试到
+    #[test]
+    fn every_macos_service_is_tried() {
+        const ALL: [&str; 3] = ["Wi-Fi", "USB LAN", "Bridge"];
+        // 会失败的服务、它们的代理现在开着吗；开的结果、关的结果（Err 里要有的字）
+        for (bad, enabled, on_want, off_want) in [
+            (&[][..], true, Ok(()), Ok(())),
+            (&["USB LAN"], true, Ok(()), Err("USB LAN")),
+            // 不支持代理的服务：关的命令报错，但本来就没开
+            (&["USB LAN"], false, Ok(()), Ok(())),
+            (&ALL, true, Err("Wi-Fi"), Err("Bridge")),
+        ] {
+            for (on, want) in [(true, on_want), (false, off_want)] {
+                let calls = std::cell::RefCell::new(Vec::new());
+                let fake = |args: &[&str]| {
+                    if args == ["-listallnetworkservices"] {
+                        return Ok(format!("说明\n{}\n*Off\n", ALL.join("\n")));
+                    }
+                    calls.borrow_mut().push(args[..2].join(" "));
+                    match args[0].starts_with("-get") {
+                        true => Ok(format!("Enabled: {}\n", if enabled { "Yes" } else { "No" })),
+                        // http 那一样能设上，后面的才失败：正好停在一半
+                        false if bad.contains(&args[1]) && !args[0].starts_with("-setwebproxy") => {
+                            Err("模拟失败".into())
+                        }
+                        false => Ok(String::new()),
+                    }
+                };
+                let r = macos_set(&fake, 7890, on);
+                let what = format!("{bad:?} enabled={enabled} on={on}: {r:?}");
+                match want {
+                    Ok(()) => assert!(r.is_ok(), "{what}"),
+                    Err(w) => assert!(r.unwrap_err().contains(w), "{what}"),
+                }
+                // 关，或者开失败了要收回：每个服务的三样都要关到
+                if !on || want.is_err() {
+                    for svc in ALL {
+                        for k in ["webproxy", "securewebproxy", "socksfirewallproxy"] {
+                            let c = format!("-set{k}state {svc}");
+                            assert!(calls.borrow().contains(&c), "{what}：没有 {c}");
+                        }
+                    }
+                } else {
+                    let c = "-setproxybypassdomains Bridge".to_string();
+                    assert!(calls.borrow().contains(&c), "{what}：没有 {c}");
+                }
+            }
+        }
+        let broken = |_: &[&str]| Err("列不出服务".to_string());
+        for on in [true, false] {
+            assert!(macos_set(&broken, 7890, on).is_err(), "列不出服务 on={on}");
+        }
+    }
+
+    /// 实测 `networksetup` 把错误写在标准输出，标准错误是空的
+    #[cfg(unix)]
+    #[test]
+    fn error_text_falls_back_to_stdout() {
+        for script in ["echo why; exit 4", "echo no; echo why >&2; exit 4"] {
+            let e = run("sh", &["-c", script]).unwrap_err();
+            assert!(e.contains("why") && !e.contains("no"), "{script}: {e}");
+        }
     }
 
     /// 会真的改系统设置，手动跑：cargo test sysproxy -- --ignored
