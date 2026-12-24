@@ -3,7 +3,7 @@ use super::{Link, act, ask, model, reload, sync};
 use crate::engine::{ConfigView, KernelInfo, UpdateCheck};
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
-use crate::store::Store;
+use crate::store::{PortKind, Store};
 use crate::update::AppCheck;
 use model::headline;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -264,7 +264,7 @@ fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
     b.set_port_error("".into());
     b.set_port_busy(true);
     let (wk, link) = (w.clone(), l.clone());
-    ask(w, l, Req::SetMixedPort(port), move |w, resp| {
+    ask(w, l, Req::SetPort(PortKind::Mixed, port), move |w, resp| {
         let b = w.global::<crate::Bridge>();
         b.set_port_busy(false);
         let message = match resp {

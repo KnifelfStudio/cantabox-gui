@@ -71,6 +71,18 @@ impl Settings {
     pub fn ports(&self) -> [u16; 3] {
         [self.mixed_port, self.http_port, self.socks_port]
     }
+
+    pub fn set_ports(&mut self, ports: [u16; 3]) {
+        [self.mixed_port, self.http_port, self.socks_port] = ports;
+    }
+}
+
+/// 本机的三个入口。数值是 `Settings::ports` 里的下标
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum PortKind {
+    Mixed,
+    Http,
+    Socks,
 }
 
 /// 三个入口端口（按 `Settings::ports` 的顺序）的规则，改端口和恢复备份都走它。混合端口不能关：系统代理指着它

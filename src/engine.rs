@@ -10,8 +10,8 @@ use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    AUTO_TESTS, NODE_SORTS, RunInfo, Settings, Site, Store, SubMeta, check_sites, random_hex,
-    valid_test_url, write_private,
+    AUTO_TESTS, NODE_SORTS, PortKind, RunInfo, Settings, Site, Store, SubMeta, check_ports,
+    check_sites, random_hex, valid_test_url, write_private,
 };
 use crate::subscription;
 use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
@@ -167,6 +167,10 @@ pub struct Status {
     pub system_proxy: bool,
     pub active: Option<String>,
     pub mixed_port: u16,
+    /// 单独的 HTTP、SOCKS 端口，0 = 关
+    pub http_port: u16,
+    pub socks_port: u16,
+    pub allow_lan: bool,
     /// 兼容模式的原因（如 `naive ×1`）；没有中转节点时为 None（设计 §6）
     pub compat: Option<String>,
     /// 兼容模式下 sing-box 中转的控制接口（端口, 密钥），窗口读它的日志流（4b 设计 §3）
@@ -718,19 +722,26 @@ impl Engine {
                 "Cannot save the current data before restoring: {e}"
             )
         })?;
-        let port = self.store.load_settings().mixed_port;
+        let local = self.store.load_settings();
         backup::write(&self.store, &new)?;
         g.retry_update_at.clear();
-        // 同 `set_mixed_port`：端口绑不上就不换
-        let wanted = self.store.load_settings().mixed_port;
-        let taken = (wanted != port && kernel::port_taken(wanted, true, false).is_some())
-            .then(|| {
-                self.revert_setting(|s| s.mixed_port = port);
-                trf!(
-                    "已恢复，但端口 {wanted} 被别的程序占用，混合端口保持 {port}",
-                    "Restored, but port {wanted} is used by another program; the mixed port stays {port}"
-                )
-            });
+        // 同 `set_port`：绑不上就不换。三个一起换或一起不换，混着用可能撞在一起；
+        // 本机正用着的不算被占，换的时候先停旧内核再起新的
+        let wanted = self.store.load_settings().ports();
+        let keep_ports = || self.revert_setting(|s| s.set_ports(local.ports()));
+        let busy = wanted.into_iter().enumerate().find(|(i, p)| {
+            let udp = *i != PortKind::Http as usize;
+            *p != 0
+                && !local.ports().contains(p)
+                && kernel::port_taken(*p, udp, local.allow_lan).is_some()
+        });
+        let taken = busy.map(|(_, p)| {
+            keep_ports();
+            trf!(
+                "已恢复，但端口 {p} 被别的程序占用，本机端口保持原样",
+                "Restored, but port {p} is used by another program; the local ports stay as they were"
+            )
+        });
         if self.store.load_settings().active.is_none() {
             // 没有可跑的订阅：停掉，可用配置也删掉，免得重启时又拉起来
             Self::stop_kernels(&mut g);
@@ -751,12 +762,12 @@ impl Engine {
             self.persist_run(&g);
             return taken.map_or(Ok(()), Err);
         }
-        let r = self.apply_locked(&mut g);
-        // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
-        if g.sysproxy_port.is_some() {
-            let _ = self.set_proxy(&mut g, true);
+        if let Err(e) = self.apply_locked(&mut g) {
+            keep_ports(); // 还在跑的是原来的内核，系统代理也还指着它
+            return Err(e);
         }
-        r.and(taken.map_or(Ok(()), Err))
+        self.repoint_proxy(&mut g);
+        taken.map_or(Ok(()), Err)
     }
 
     pub fn about(&self) -> Vec<KernelInfo> {
@@ -827,6 +838,19 @@ impl Engine {
     /// root 与非 root 不能热切换（3a 设计 §4.3）
     fn placed(g: &Inner, s: &Settings) -> bool {
         g.kernel.as_ref().is_some_and(|k| k.in_service() == s.tun)
+    }
+
+    /// 在跑的 mihomo 听的端口与设置一致。不一致也只能停旧起新：热重载时端口绑不上它照样回成功，
+    /// 起之前才查得准（主设计 §4）；关掉局域网时，已经连进来的设备也要断
+    fn same_entries(&self, s: &Settings) -> bool {
+        let entries = |config: &str| config::entries(Flavor::Mihomo, config);
+        let none = RunParams {
+            controller_port: 0,
+            secret: String::new(),
+        };
+        let good = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
+        let want = config::build("{}", s, &none);
+        want.is_ok_and(|w| entries(&w) == entries(&good.unwrap_or_default()))
     }
 
     /// 主内核放在哪由配置内容决定（3a 设计 §4.3）：要 TUN 就交给服务（root）起，否则自己起。
@@ -1118,10 +1142,10 @@ impl Engine {
         let home = self.store.mihomo_dir();
         let sdir = self.store.singbox_dir();
         let alive = Self::running(g) && Self::main_is(g, Flavor::Mihomo);
-        let running = alive && Self::placed(g, &s);
+        let running = alive && Self::placed(g, &s) && self.same_entries(&s);
         if !alive && let Some(mut r) = g.relay.take() {
             // mihomo 没在跑，旧中转没有用处；留着会在新配置起不来时成为孤儿（run.json 只记一个）。
-            // 只是位置不对（刚开关 TUN）时旧 mihomo 还活着：中转先留着，新配置在动手之前就失败的话
+            // 只是位置或端口不对时旧 mihomo 还活着：中转先留着，新配置在动手之前就失败的话
             // 旧的一对原样继续
             r.stop();
             g.compat = None;
@@ -1218,7 +1242,7 @@ impl Engine {
                 return Err(e);
             }
         } else {
-            // 主内核还是 sing-box（刚切换订阅类型）或位置不对（刚开关 TUN）：先停旧再起新，腾出混合端口；
+            // 主内核还是 sing-box（刚切换订阅类型）、位置不对（刚开关 TUN）或端口变了：先停旧再起新，腾出端口；
             // 服务一次只管一个内核，旧的服务句柄必须在新的起来之前停掉（之后再停会停掉新的）。
             // 旧中转（位置不对时还活着）在下面换上新中转后停；起不来则由 restore_good 停
             if let Some(mut k) = g.kernel.take() {
@@ -1686,44 +1710,73 @@ impl Engine {
         Ok(())
     }
 
-    /// 换混合端口（4c 设计 §3）：绑得上才动内核（热重载时端口被占，mihomo 只记一行日志、照常运行），
-    /// 应用失败换回原端口
-    pub fn set_mixed_port(&self, port: u16) -> Result<(), String> {
-        if port < 1024 {
-            return Err(tr!(
-                "混合端口要在 1024–65535 之间",
-                "The mixed port must be between 1024 and 65535"
-            )
-            .into());
+    /// 应用用户刚改、已存下的设置。失败就改回去，内核按原设置恢复
+    fn apply_or_revert(
+        &self,
+        g: &mut Inner,
+        revert: impl FnOnce(&mut Settings),
+    ) -> Result<(), String> {
+        let r = self.apply_locked(g);
+        if r.is_err() {
+            let s = self.revert_setting(revert);
+            if Self::running(g) {
+                // 在动手之前就失败，旧内核还在
+                self.after_start(g, &s);
+            } else {
+                self.restore_good(g);
+            }
         }
+        r
+    }
+
+    /// `after_start` 只在开关状态变化时动系统代理，混合端口变了要自己重指
+    fn repoint_proxy(&self, g: &mut Inner) {
+        let port = self.store.load_settings().mixed_port;
+        if g.sysproxy_port.is_some_and(|p| p != port) {
+            let _ = self.set_proxy(g, true);
+        }
+    }
+
+    /// 换一个入口端口（4c 设计 §3、7b 设计 §2.3），0 = 关。先查占用再动内核，免得白断一次连接；
+    /// 应用失败换回原端口
+    pub fn set_port(&self, kind: PortKind, port: u16) -> Result<(), String> {
         let mut g = self.g();
         let mut s = self.store.load_settings();
-        let prev = s.mixed_port;
-        if port == prev {
+        let prev = s.ports();
+        let mut ports = prev;
+        ports[kind as usize] = port;
+        if ports == prev {
             return Ok(());
         }
-        if let Some(proto) = kernel::port_taken(port, true, false) {
+        check_ports(ports)?;
+        // 按 mihomo 的要求查：sing-box 不要 UDP，但订阅类型随时会换
+        let udp = kind != PortKind::Http;
+        if port != 0
+            && let Some(proto) = kernel::port_taken(port, udp, s.allow_lan)
+        {
             return Err(kernel::busy_error(port, proto));
         }
-        s.mixed_port = port;
+        s.set_ports(ports);
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         if s.active.is_none() {
             return Ok(());
         }
-        let r = self.apply_locked(&mut g);
-        if r.is_err() {
-            let s = self.revert_setting(|s| s.mixed_port = prev);
-            if Self::running(&mut g) {
-                self.after_start(&mut g, &s);
-            } else {
-                self.restore_good(&mut g);
-            }
+        self.apply_or_revert(&mut g, |s| s.set_ports(prev))?;
+        self.repoint_proxy(&mut g);
+        Ok(())
+    }
+
+    /// 局域网里的设备能不能用这几个端口（7b 设计 §2.2）。端口在别的地址上被占着的话，停掉自己的内核才查得出来，
+    /// 由起内核前的检查报错、换回
+    pub fn set_allow_lan(&self, on: bool) -> Result<(), String> {
+        let mut g = self.g();
+        let mut s = self.store.load_settings();
+        let prev = std::mem::replace(&mut s.allow_lan, on);
+        self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        if s.active.is_none() || prev == on {
+            return Ok(());
         }
-        // `after_start` 只在开关状态变化时动系统代理，端口变了要自己重指
-        if g.sysproxy_port.is_some() {
-            let _ = self.set_proxy(&mut g, true);
-        }
-        r
+        self.apply_or_revert(&mut g, |s| s.allow_lan = prev)
     }
 
     /// 内核用不着的偏好，只落盘
@@ -1957,6 +2010,9 @@ impl Engine {
             system_proxy: s.system_proxy,
             active: s.active,
             mixed_port: s.mixed_port,
+            http_port: s.http_port,
+            socks_port: s.socks_port,
+            allow_lan: s.allow_lan,
             compat: g.compat.clone().filter(|_| running),
             relay: g
                 .relay
@@ -2027,18 +2083,8 @@ impl Engine {
             g.error = None;
             return Ok(());
         }
-        let r = self.apply_locked(&mut g);
-        if r.is_err() {
-            // 用户触发的失败：开关回到原状，按原设置恢复（开失败 → 非 TUN 的旧内核；关失败 → 旧的 TUN 配置）
-            let s = self.revert_setting(|s| s.tun = prev);
-            if Self::running(&mut g) {
-                // 在动手之前就失败，旧内核还在原位置
-                self.after_start(&mut g, &s);
-            } else {
-                self.restore_good(&mut g);
-            }
-        }
-        r
+        // 开失败 → 非 TUN 的旧内核；关失败 → 旧的 TUN 配置
+        self.apply_or_revert(&mut g, |s| s.tun = prev)
     }
 
     /// 先关 TUN（内核回到用户位置）再卸：应用失败也照卸，服务已死也要能卸（3a 设计 §4.5）。
@@ -2996,23 +3042,32 @@ mod tests {
         t.eng.add_sub("x", &url, "mihomo", None).unwrap();
         t.eng.set_system_proxy(true).unwrap();
         let old = t.store.load_settings().mixed_port;
-        let listening = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
         assert!(crate::kernel::wait_port(old));
 
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let bp = busy.local_addr().unwrap().port();
-        assert!(t.eng.set_mixed_port(bp).unwrap_err().contains("占用"));
+        assert!(
+            t.eng
+                .set_port(PortKind::Mixed, bp)
+                .unwrap_err()
+                .contains("占用")
+        );
         // mihomo 连 UDP 一起要：只有 UDP 被占也不行
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let up = udp.local_addr().unwrap().port();
-        assert!(t.eng.set_mixed_port(up).unwrap_err().contains("占用"));
-        assert!(t.eng.set_mixed_port(80).is_err());
+        assert!(
+            t.eng
+                .set_port(PortKind::Mixed, up)
+                .unwrap_err()
+                .contains("占用")
+        );
+        assert!(t.eng.set_port(PortKind::Mixed, 80).is_err());
         assert_eq!(t.store.load_settings().mixed_port, old);
         assert!(listening(old));
 
         let new = free_port();
         assert!(crate::kernel::wait_bindable(new));
-        t.eng.set_mixed_port(new).unwrap();
+        t.eng.set_port(PortKind::Mixed, new).unwrap();
         assert_eq!(t.eng.status().mixed_port, new);
         assert!(listening(new) && !listening(old));
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
@@ -3020,10 +3075,107 @@ mod tests {
         // 应用失败（订阅内容被改坏）：端口换回原来的
         let m = t.store.list_subs().remove(0);
         t.store.save_sub(&m, Some(NAIVE)).unwrap();
-        assert!(t.eng.set_mixed_port(free_port()).is_err());
+        assert!(t.eng.set_port(PortKind::Mixed, free_port()).is_err());
         assert_eq!(t.store.load_settings().mixed_port, new);
         assert!(listening(new));
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(new, true)));
+    }
+
+    fn listening(port: u16) -> bool {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }
+
+    /// 单独的 HTTP、SOCKS 端口：开、换、关。系统代理只指混合端口，不跟着动
+    #[test]
+    fn extra_ports_open_move_and_close() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        let calls = t.calls.lock().unwrap().len();
+        let mixed = t.store.load_settings().mixed_port;
+        for kind in [PortKind::Http, PortKind::Socks] {
+            let a = open_port(&t, kind);
+            assert!(crate::kernel::wait_port(a));
+            let b = open_port(&t, kind);
+            assert!(crate::kernel::wait_port(b) && !listening(a), "{kind:?}");
+            let e = t.eng.set_port(kind, mixed).unwrap_err();
+            assert!(e.contains("相同"), "{e}");
+            assert!(listening(b), "{kind:?}");
+        }
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let taken = udp.local_addr().unwrap().port();
+        let e = t.eng.set_port(PortKind::Socks, taken).unwrap_err();
+        assert!(e.contains("UDP"), "{e}");
+        let st = t.eng.status();
+        assert!(listening(st.http_port) && listening(st.socks_port));
+        t.eng.set_port(PortKind::Http, 0).unwrap();
+        assert!(!listening(st.http_port) && crate::kernel::wait_port(st.socks_port));
+        assert_eq!(t.calls.lock().unwrap().len(), calls);
+    }
+
+    /// 开关局域网要停旧起新：热重载时端口绑不上 mihomo 也回成功，关掉后已经连进来的设备也不会断。
+    /// 内核换成一个脚本，起之前把配置改回只听本机，测试不真的对局域网监听
+    #[cfg(unix)]
+    #[test]
+    fn allow_lan_restarts_the_kernel() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(mut t) = t() else { return };
+        let bin = t.store.dir().join("loopback-mihomo");
+        let real = crate::platform::sh_quote(&t.bin.to_string_lossy());
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = -d ]; then\n  sed 's/^allow-lan: true$/allow-lan: false/; s/^bind-address: .*$/bind-address: 127.0.0.1/' \"$4\" > \"$4.local\"\n  exec {real} -d \"$2\" -f \"$4.local\"\nfi\nexec {real} \"$@\"\n"
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        t.eng = engine_on(&t.store, &bin, &t.calls);
+        let lan = |t: &T| {
+            let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+            (t.eng.status().allow_lan, good.contains("allow-lan: true"))
+        };
+        // 没有订阅时只记设置
+        t.eng.set_allow_lan(true).unwrap();
+        t.eng.set_allow_lan(false).unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert_eq!(lan(&t), (false, false));
+
+        let before = main_pid(&t.eng);
+        t.eng.set_allow_lan(true).unwrap();
+        assert_eq!(lan(&t), (true, true));
+        let opened = main_pid(&t.eng);
+        assert_ne!(opened, before);
+        // 和监听无关的改动照旧热重载
+        t.eng.apply().unwrap();
+        assert_eq!(main_pid(&t.eng), opened);
+
+        // 应用失败：设置、内核都回原样
+        let m = t.store.list_subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        assert!(t.eng.set_allow_lan(false).is_err());
+        assert_eq!(lan(&t), (true, true));
+        assert_eq!(main_pid(&t.eng), opened);
+        t.store.save_sub(&m, Some(GOOD)).unwrap();
+        t.eng.set_allow_lan(false).unwrap();
+        assert_eq!(lan(&t), (false, false));
+        assert_ne!(main_pid(&t.eng), opened);
+    }
+
+    /// 停掉旧内核后才查得出端口在别的地址上被占：换回只听本机的
+    #[test]
+    fn allow_lan_falls_back_when_the_port_is_taken_elsewhere() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let port = t.store.load_settings().mixed_port;
+        let Ok(_other) = TcpListener::bind(("::1", port)) else {
+            return eprintln!("跳过：没有 IPv6");
+        };
+        let e = t.eng.set_allow_lan(true).unwrap_err();
+        assert!(e.contains("占用"), "{e}");
+        let st = t.eng.status();
+        assert!(st.running && !st.allow_lan);
+        assert!(crate::kernel::wait_port(port));
     }
 
     /// 入口端口被别的程序占着：mihomo 只记一行日志照常跑，不能当成启动成功（主设计 §4）
@@ -5016,11 +5168,15 @@ mod tests {
 
     /// 换到一个空闲端口。`free_port` 刚给出的端口偶尔还被瞬时占着（多半是别的测试正在起子进程时
     /// 带走了那个套接字；实测失败后立刻又能绑上），换一个再试
-    fn move_port(t: &T) -> u16 {
+    fn open_port(t: &T, kind: PortKind) -> u16 {
         (0..5)
             .map(|_| free_port())
-            .find(|p| t.eng.set_mixed_port(*p).is_ok())
+            .find(|p| t.eng.set_port(kind, *p).is_ok())
             .expect("换不到空闲端口")
+    }
+
+    fn move_port(t: &T) -> u16 {
+        open_port(t, PortKind::Mixed)
     }
 
     #[test]
@@ -5079,6 +5235,67 @@ mod tests {
         let st = t.eng.status();
         assert!(st.running);
         assert_eq!((st.mixed_port, st.mode.as_str()), (mine, "rule"));
+    }
+
+    /// 三个端口不能一半新一半旧：混着用可能撞在一起
+    #[test]
+    fn restore_keeps_all_ports_when_one_is_taken() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        let taken = open_port(&t, PortKind::Socks);
+        let file = t.store.dir().join("x.json");
+        t.eng.backup(&file).unwrap();
+        t.eng.set_port(PortKind::Socks, 0).unwrap();
+        let mine = move_port(&t);
+        assert!(crate::kernel::wait_bindable(taken));
+        let _other = std::net::UdpSocket::bind(("127.0.0.1", taken)).unwrap();
+        let e = t.eng.restore(&file).unwrap_err();
+        assert!(e.contains(&taken.to_string()), "{e}");
+        assert_eq!(t.store.load_settings().ports(), [mine, 0, 0]);
+        assert!(crate::kernel::wait_port(mine));
+    }
+
+    /// 备份里的端口和本机的正好对调：都是自己占着的，不算被占；热重载换不过来（mihomo 照样回成功）
+    #[test]
+    fn restore_can_swap_ports() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        let a = t.store.load_settings().mixed_port;
+        let b = open_port(&t, PortKind::Http);
+        let file = t.store.dir().join("x.json");
+        t.eng.backup(&file).unwrap();
+        t.eng.set_port(PortKind::Http, 0).unwrap();
+        t.eng.set_port(PortKind::Mixed, b).unwrap();
+        t.eng.set_port(PortKind::Http, a).unwrap();
+
+        t.eng.restore(&file).unwrap();
+        assert_eq!(t.store.load_settings().ports(), [a, b, 0]);
+        assert!(crate::kernel::wait_port(a) && crate::kernel::wait_port(b));
+        let api = t.eng.g().kernel.as_ref().unwrap().api.clone();
+        let c = api.configs().unwrap();
+        assert_eq!((&c["mixed-port"], &c["port"]), (&a.into(), &b.into()));
+    }
+
+    /// 恢复出来的订阅起不来：在跑的还是原来的内核，端口与系统代理都要还指着它
+    #[test]
+    fn failed_restore_keeps_the_running_ports() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        t.eng.set_system_proxy(true).unwrap();
+        let m = t.store.list_subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        let file = t.store.dir().join("x.json");
+        t.eng.backup(&file).unwrap();
+        t.store.save_sub(&m, Some(GOOD)).unwrap();
+        let mine = move_port(&t);
+
+        assert!(t.eng.restore(&file).is_err());
+        assert!(t.eng.status().running);
+        assert_eq!(t.store.load_settings().ports(), [mine, 0, 0]);
+        assert_eq!(t.calls.lock().unwrap().last(), Some(&(mine, true)));
     }
 
     #[test]

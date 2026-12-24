@@ -1,7 +1,7 @@
 //! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
 use crate::engine::{ConfigView, Engine, KernelInfo, Status, SubEdit, UpdateCheck};
-use crate::store::SubMeta;
+use crate::store::{PortKind, SubMeta};
 use crate::update::AppCheck;
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
@@ -40,7 +40,8 @@ pub enum Req {
     UninstallService,
     /// 用现在的版本重装 TUN 服务，会弹系统授权框
     UpdateService,
-    SetMixedPort(u16),
+    SetPort(PortKind, u16),
+    SetAllowLan(bool),
     SetTestUrl(String),
     AddTestSite {
         name: String,
@@ -170,7 +171,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetScript(on) => unit(e.set_script(on)),
         Req::UninstallService => unit(e.uninstall_service()),
         Req::UpdateService => unit(e.update_service()),
-        Req::SetMixedPort(p) => unit(e.set_mixed_port(p)),
+        Req::SetPort(kind, p) => unit(e.set_port(kind, p)),
+        Req::SetAllowLan(on) => unit(e.set_allow_lan(on)),
         Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
         Req::AddTestSite { name, url } => unit(e.add_test_site(&name, &url)),
         Req::RemoveTestSite(name) => unit(e.remove_test_site(&name)),
