@@ -230,7 +230,8 @@ struct Inner {
     /// 关的时候要按它关：设置里的混合端口可能已经改了
     sysproxy_port: Option<u16>,
     tick_at: (Instant, SystemTime),
-    retry_update_at: Option<Instant>,
+    /// 订阅 → 自动更新失败后，什么时候可以再试
+    retry_update_at: BTreeMap<String, Instant>,
     retry_apply_at: Option<Instant>,
 }
 
@@ -448,7 +449,7 @@ impl Engine {
             error: None,
             sysproxy_port: None,
             tick_at: (Instant::now(), SystemTime::now()),
-            retry_update_at: None,
+            retry_update_at: BTreeMap::new(),
             retry_apply_at: None,
         };
         Arc::new(Engine {
@@ -713,7 +714,7 @@ impl Engine {
         })?;
         let port = self.store.load_settings().mixed_port;
         backup::write(&self.store, &new)?;
-        g.retry_update_at = None;
+        g.retry_update_at.clear();
         // 同 `set_mixed_port`：端口绑不上就不换
         let wanted = self.store.load_settings().mixed_port;
         let taken = (wanted != port && kernel::port_taken(wanted, true).is_some())
@@ -2077,54 +2078,65 @@ impl Engine {
         self.store.list_subs()
     }
 
-    /// 托盘每 10 秒调用：看护内核、按间隔更新订阅（设计 §6 内核看护、§4）。
+    /// 托盘每 10 秒调用：看护内核（设计 §6）。
     pub fn tick(&self) {
-        let due = {
-            let mut g = self.g();
-            let (mono, wall) = g.tick_at;
-            g.tick_at = (Instant::now(), SystemTime::now());
-            // 刚唤醒：挂钟走了而单调时钟没走（macOS/Linux 的单调时钟睡眠时暂停）
-            let slept = g.tick_at.1.duration_since(wall).unwrap_or_default()
-                > mono.elapsed() + Duration::from_secs(5);
-            let s = self.store.load_settings();
-            let has_bin = s
-                .active
-                .as_deref()
-                .and_then(|id| self.find_sub(id))
-                .is_some_and(|m| match m.kind.as_str() {
-                    "singbox" => self.path(Flavor::SingBox).is_ok(),
-                    _ => self.path(Flavor::Mihomo).is_ok(),
-                });
-            if has_bin {
-                // 位置与设置不符也算不健康：一个 tick 内停旧起新；重试仍受 retry_apply_at 节制，
-                // 回退仍受 placement_ok 限制（不会退回另一位置）
-                let healthy = Self::running(&mut g)
-                    && Self::placed(&g, &s)
-                    && (!slept || g.kernel.as_ref().is_some_and(|k| k.api.alive()));
-                let may_retry = g.retry_apply_at.is_none_or(|t| Instant::now() >= t);
-                if !healthy && may_retry {
-                    if let Some(mut k) = g.kernel.take() {
-                        k.stop();
-                    }
-                    // ponytail: mihomo 与 sing-box 没起来时都是 60 秒重试一次；设计 §6 写“按退避重启”，要指数退避就改这里
-                    let _ = self.apply_locked(&mut g);
-                } else if healthy && may_retry && g.relay.as_mut().is_some_and(|r| r.exited()) {
-                    // 只有中转挂了：走重载路径（新 sing-box → 重载 mihomo → 停旧），mihomo 进程不重启
-                    let _ = self.apply_locked(&mut g);
+        let mut g = self.g();
+        let (mono, wall) = g.tick_at;
+        g.tick_at = (Instant::now(), SystemTime::now());
+        // 刚唤醒：挂钟走了而单调时钟没走（macOS/Linux 的单调时钟睡眠时暂停）
+        let slept = g.tick_at.1.duration_since(wall).unwrap_or_default()
+            > mono.elapsed() + Duration::from_secs(5);
+        let s = self.store.load_settings();
+        let has_bin = s
+            .active
+            .as_deref()
+            .and_then(|id| self.find_sub(id))
+            .is_some_and(|m| match m.kind.as_str() {
+                "singbox" => self.path(Flavor::SingBox).is_ok(),
+                _ => self.path(Flavor::Mihomo).is_ok(),
+            });
+        if has_bin {
+            // 位置与设置不符也算不健康：一个 tick 内停旧起新；重试仍受 retry_apply_at 节制，
+            // 回退仍受 placement_ok 限制（不会退回另一位置）
+            let healthy = Self::running(&mut g)
+                && Self::placed(&g, &s)
+                && (!slept || g.kernel.as_ref().is_some_and(|k| k.api.alive()));
+            let may_retry = g.retry_apply_at.is_none_or(|t| Instant::now() >= t);
+            if !healthy && may_retry {
+                if let Some(mut k) = g.kernel.take() {
+                    k.stop();
                 }
+                // ponytail: mihomo 与 sing-box 没起来时都是 60 秒重试一次；设计 §6 写“按退避重启”，要指数退避就改这里
+                let _ = self.apply_locked(&mut g);
+            } else if healthy && may_retry && g.relay.as_mut().is_some_and(|r| r.exited()) {
+                // 只有中转挂了：走重载路径（新 sing-box → 重载 mihomo → 停旧），mihomo 进程不重启
+                let _ = self.apply_locked(&mut g);
             }
-            let retry_ok = g.retry_update_at.is_none_or(|t| Instant::now() >= t);
-            s.active
-                .as_deref()
-                .and_then(|id| self.find_sub(id))
-                .filter(|m| retry_ok && due(m, now()))
-                .map(|m| m.id)
-        };
-        if let Some(id) = due
-            && let Err(e) = self.update_sub(&id)
-        {
-            eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
-            self.g().retry_update_at = Some(Instant::now() + Duration::from_secs(600));
+        }
+    }
+
+    /// 到期的订阅逐个更新，不是当前的只存盘（见 `save_and_apply`）。拉取可能很久，
+    /// 托盘在单独的线程里定时调，不占看护内核的那个；只有它调，所以同时最多一个
+    pub fn update_due(&self) {
+        for SubMeta { id, .. } in self.subs() {
+            let retry_ok = {
+                let g = self.g();
+                let at = g.retry_update_at.get(&id);
+                at.is_none_or(|t| Instant::now() >= *t)
+            };
+            // 前面的可能拉了很久，这期间它也许已经手动更新过或删了，以现在的为准
+            if !retry_ok || !self.find_sub(&id).is_some_and(|m| due(&m, now())) {
+                continue;
+            }
+            let r = self.update_sub(&id);
+            let mut g = self.g();
+            if let Err(e) = r {
+                eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
+                let again = Instant::now() + Duration::from_secs(600);
+                g.retry_update_at.insert(id, again);
+            } else {
+                g.retry_update_at.remove(&id);
+            }
         }
     }
 
@@ -3145,6 +3157,71 @@ mod tests {
         ] {
             assert_eq!(due(&sub, now), want, "{sub:?}");
         }
+    }
+
+    /// 改成早就过期，下次检查时该更新
+    fn expire(t: &T, id: &str) {
+        let mut m = t.eng.find_sub(id).unwrap();
+        m.updated_at = 1;
+        t.store.save_sub(&m, None).unwrap();
+    }
+
+    /// 不只当前订阅：到期的都更新。一个失败不影响别的，也只有它自己等十分钟（7a 设计 §1.4）
+    #[test]
+    fn every_due_sub_is_updated() {
+        let Some(t) = t() else { return };
+        let (urls, bodies): (Vec<_>, Vec<_>) = (0..3).map(|_| serve(GOOD)).unzip();
+        let ids: Vec<String> = urls
+            .iter()
+            .map(|u| t.eng.add_sub(u, u, "mihomo", None).unwrap())
+            .collect();
+        let saved = |i: usize| t.store.read_body(&ids[i]).unwrap();
+        let serve_now = |i: usize, body: &str| *bodies[i].lock().unwrap() = body.into();
+        let error = |i: usize| t.eng.find_sub(&ids[i]).unwrap().error;
+        let good = || std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+
+        // 没到期的不拉
+        (0..3).for_each(|i| serve_now(i, GOOD_BA));
+        t.eng.update_due();
+        assert!((0..3).all(|i| saved(i) == GOOD));
+
+        serve_now(1, r#"{"outbounds":[]}"#);
+        ids.iter().for_each(|id| expire(&t, id));
+        t.eng.update_due();
+        assert_eq!((saved(0), saved(2)), (GOOD_BA.into(), GOOD_BA.into()));
+        assert_eq!((error(0), error(2)), (None, None));
+        assert_eq!(saved(1), GOOD, "拉回来的不对，留着旧的");
+        assert!(error(1).unwrap().contains("换订阅类型"));
+        assert_eq!(now_of(&t, "PROXY"), "b", "当前订阅的新内容已应用");
+
+        // 不是当前订阅：只存盘，内核能不能接受要到切过去才知道，在用的配置不动
+        let before = good();
+        let bad = "proxies: []\nproxy-groups:\n  - {name: G, type: select, proxies: [没有]}\n";
+        serve_now(1, GOOD_BA);
+        serve_now(2, bad);
+        expire(&t, &ids[2]);
+        t.eng.update_due();
+        assert_eq!(saved(2), bad);
+        assert_eq!(good(), before);
+        assert_eq!(saved(1), GOOD, "刚失败过，十分钟内不再拉");
+    }
+
+    /// 拉取可能要等几十秒：看护内核的线程不能被它占住
+    #[test]
+    fn tick_does_not_wait_for_updates() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        // 收下连接，不回话
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut m = t.eng.find_sub(&id).unwrap();
+        m.url = format!("http://{}/", silent.local_addr().unwrap());
+        t.store.save_sub(&m, None).unwrap();
+        expire(&t, &id);
+        let start = Instant::now();
+        t.eng.tick();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(t.eng.find_sub(&id).unwrap().error, None);
     }
 
     #[test]

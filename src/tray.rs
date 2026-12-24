@@ -255,6 +255,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if let Err(err) = e.start() {
                 eprintln!("cantabox-gui: 启动内核失败: {err}");
             }
+            // 要联网、可能很久的事单独一个线程，别耽误下面看护内核
+            let e2 = e.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    e2.update_due();
+                }
+            });
             loop {
                 refresh(&e, &w);
                 for _ in 0..5 {
