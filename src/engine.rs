@@ -109,6 +109,25 @@ fn host(store: &Store, dev: bool, proxy: ProxyFn) -> (ProxyFn, ServiceCfg) {
     (proxy, svc)
 }
 
+/// 断开 `old(chains)` 为真的连接，免得换了节点还走旧的（7a 设计 §1.3）。断不开不算切换失败。
+/// 要逐条发请求，调用时别拿着引擎锁
+fn close_conns(api: &kernel::Api, old: impl Fn(&[&str]) -> bool) {
+    let list = api.connections().unwrap_or_default();
+    for c in list["connections"].as_array().into_iter().flatten() {
+        let chains = c["chains"].as_array().into_iter().flatten();
+        let chains: Vec<&str> = chains.filter_map(|n| n.as_str()).collect();
+        if let Some(id) = c["id"].as_str().filter(|_| old(&chains)) {
+            let _ = api.close_connection(id);
+        }
+    }
+}
+
+/// `chains` 从节点到最外层的组，组的前一项就是建立连接时它选的那个。只看“经过这个组”的话，
+/// 切换之后刚建的连接、又点了一次原来那个节点都会误断
+fn left_behind(chains: &[&str], group: &str, now: &str) -> bool {
+    chains.windows(2).any(|w| w[1] == group && w[0] != now)
+}
+
 /// `launchctl bootstrap`、`systemctl restart`、`sc start` 返回时服务可能还没绑好套接字/管道：装完每 100 毫秒问一次，等它应答再开 TUN，
 /// 否则装完紧接着的第一次开 TUN 会失败
 fn wait_ready(mut state: impl FnMut() -> ServiceState, timeout: Duration) -> Result<(), String> {
@@ -166,6 +185,7 @@ pub struct Status {
     /// 测试页的网站（5d 设计 §3）
     pub test_sites: Vec<Site>,
     pub silent_start: bool,
+    pub close_on_switch: bool,
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
     pub hotkey_errors: BTreeMap<String, String>,
@@ -1642,14 +1662,21 @@ impl Engine {
         }
         // 读-改-写设置都在引擎锁里（同 set_tun/activate）：锁外读到的旧副本会冲掉并发写的 `tun`，
         // 两个并发的 write_private 还共用 settings.json.tmp
-        let g = self.g();
-        let mut s = self.store.load_settings();
-        s.mode = mode.to_string();
-        self.store.save_settings(&s).map_err(|e| e.to_string())?;
-        match &g.kernel {
-            Some(k) => k.api.set_mode(mode),
-            None => Ok(()),
+        let api = {
+            let g = self.g();
+            let mut s = self.store.load_settings();
+            let changed = s.mode != mode;
+            s.mode = mode.to_string();
+            self.store.save_settings(&s).map_err(|e| e.to_string())?;
+            let Some(k) = &g.kernel else { return Ok(()) };
+            k.api.set_mode(mode)?;
+            // 不认模式的 sing-box 订阅切了没效果，连接还走原来的路
+            (changed && g.mode_switch && s.close_on_switch).then(|| k.api.clone())
+        };
+        if let Some(api) = api {
+            close_conns(&api, |_| true);
         }
+        Ok(())
     }
 
     /// 换混合端口（4c 设计 §3）：绑得上才动内核（热重载时端口被占，mihomo 只记一行日志、照常运行），
@@ -1698,6 +1725,10 @@ impl Engine {
         let mut s = self.store.load_settings();
         f(&mut s);
         self.store.save_settings(&s).map_err(|e| e.to_string())
+    }
+
+    pub fn set_close_on_switch(&self, on: bool) -> Result<(), String> {
+        self.set_pref(|s| s.close_on_switch = on)
     }
 
     pub fn set_theme(&self, theme: &str) -> Result<(), String> {
@@ -1838,21 +1869,21 @@ impl Engine {
 
     /// 切换节点必须经托盘：mihomo 缓存按组名区分，多订阅会互相覆盖（设计 §7）。
     pub fn select(&self, group: &str, name: &str) -> Result<(), String> {
-        let g = self.g();
-        g.kernel
-            .as_ref()
-            .ok_or(tr!("内核未运行", "The core is not running"))?
-            .api
-            .select(group, name)?;
-        if let Some(mut m) = self
-            .store
-            .load_settings()
-            .active
-            .as_deref()
-            .and_then(|id| self.find_sub(id))
-        {
-            m.selected.insert(group.to_string(), name.to_string());
-            self.store.save_sub(&m, None).map_err(|e| e.to_string())?;
+        let api = {
+            let g = self.g();
+            let kernel = g.kernel.as_ref();
+            let api = kernel.ok_or(tr!("内核未运行", "The core is not running"))?;
+            let api = api.api.clone();
+            api.select(group, name)?;
+            let s = self.store.load_settings();
+            if let Some(mut m) = s.active.as_deref().and_then(|id| self.find_sub(id)) {
+                m.selected.insert(group.to_string(), name.to_string());
+                self.store.save_sub(&m, None).map_err(|e| e.to_string())?;
+            }
+            s.close_on_switch.then_some(api)
+        };
+        if let Some(api) = api {
+            close_conns(&api, |chains| left_behind(chains, group, name));
         }
         Ok(())
     }
@@ -1918,6 +1949,7 @@ impl Engine {
             test_url: s.test_url,
             test_sites: s.test_sites,
             silent_start: s.silent_start,
+            close_on_switch: s.close_on_switch,
             hotkeys: s.hotkeys,
             hotkey_errors: self.hotkey_errors().clone(),
         }
@@ -3281,6 +3313,75 @@ mod tests {
         assert_eq!(now_of(&t, "PROXY"), "b");
         t.eng.activate(&s2).unwrap();
         assert_eq!(now_of(&t, "PROXY"), "a");
+    }
+
+    /// 切换之后，还走着旧节点的连接要断；没受影响的不能动（7a 设计 §1.3）
+    #[test]
+    fn switching_closes_connections_left_behind() {
+        use std::io::{Read, Write};
+        let Some(t) = t() else { return };
+        // 收下连接就挂着
+        let web = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (p, o) = (web.local_addr().unwrap().port(), free_port());
+        let other = TcpListener::bind(("127.0.0.1", o)).unwrap();
+        for l in [web, other] {
+            std::thread::spawn(move || l.incoming().collect::<Vec<_>>());
+        }
+        let (url, _) = serve(&format!(
+            "proxies:\n  - {{name: a, type: direct}}\n  - {{name: b, type: direct}}\n\
+             proxy-groups:\n  - {{name: PROXY, type: select, proxies: [a, b]}}\n\
+             \x20 - {{name: OTHER, type: select, proxies: [a, b]}}\n\
+             rules: ['DST-PORT,{o},OTHER', 'MATCH,PROXY']\n"
+        ));
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let mixed = t.store.load_settings().mixed_port;
+        assert!(crate::kernel::wait_port(mixed));
+        let api = t.eng.g().kernel.as_ref().unwrap().api.clone();
+        // 连接表里每条最外层的组
+        let alive = || {
+            let v = api.connections().unwrap();
+            let conns = v["connections"].as_array().cloned().unwrap_or_default();
+            let group = |c: &serde_json::Value| c["chains"][1].as_str().unwrap().to_string();
+            let mut all: Vec<String> = conns.iter().map(group).collect();
+            all.sort();
+            all
+        };
+        let mut held = vec![];
+        let mut open = |port: u16| {
+            let before = alive().len();
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", mixed)).unwrap();
+            write!(c, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+            assert!(c.read(&mut [0; 256]).unwrap() > 0);
+            held.push(c);
+            // 内核先回 200 再去连，等它进连接表
+            assert!(
+                (0..100).any(|_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    alive().len() > before
+                }),
+                "连接没建起来"
+            );
+        };
+
+        open(p);
+        open(o);
+        t.eng.set_close_on_switch(false).unwrap();
+        t.eng.select("PROXY", "b").unwrap();
+        t.eng.set_mode("global").unwrap();
+        t.eng.set_mode("rule").unwrap();
+        assert_eq!(alive(), ["OTHER", "PROXY"], "设置关着就都留着");
+
+        t.eng.set_close_on_switch(true).unwrap();
+        t.eng.select("PROXY", "b").unwrap();
+        assert_eq!(alive(), ["OTHER"], "走 a 的那条断开，别的组不动");
+        open(p);
+        t.eng.select("PROXY", "b").unwrap();
+        assert_eq!(alive(), ["OTHER", "PROXY"], "已经走 b 的不断");
+
+        t.eng.set_mode("rule").unwrap();
+        assert_eq!(alive().len(), 2, "模式没变");
+        t.eng.set_mode("global").unwrap();
+        assert!(alive().is_empty(), "{:?}", alive());
     }
 
     /// 托盘节点菜单的数据：只有能手动选的组，内核没起就没有

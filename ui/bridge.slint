@@ -276,6 +276,9 @@ export global Bridge {
     in-out property <bool> silent-start;
     callback set-autostart(bool);
     callback set-silent-start(bool);
+    /// 切节点、切模式后断开还走着旧节点的连接
+    in-out property <bool> close-on-switch;
+    callback set-close-on-switch(bool);
     in property <[HotkeyRow]> hotkeys;
     /// 正在录入哪个动作的组合键，空 = 没有
     in-out property <string> recording;

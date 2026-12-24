@@ -301,6 +301,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     crate::i18n::select_ui();
     b.set_test_url(st.test_url.as_str().into());
     b.set_silent_start(st.silent_start);
+    b.set_close_on_switch(st.close_on_switch);
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
     let (title, note, level, removable) = model::service_text(st.service);

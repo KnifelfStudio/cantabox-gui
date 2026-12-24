@@ -592,6 +592,7 @@ mod tests {
             test_url: String::new(),
             test_sites: Vec::new(),
             silent_start: false,
+            close_on_switch: true,
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
         }

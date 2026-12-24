@@ -49,6 +49,8 @@ pub struct Settings {
     pub hotkeys: BTreeMap<String, String>,
     /// 测试页量延迟的网站（5d 设计 §3）。旧设置文件没有这个键，给缺省四项；删光了存的是空表
     pub test_sites: Vec<Site>,
+    /// 切节点、切模式后断开还走着旧节点的连接（7a 设计 §1.3）
+    pub close_on_switch: bool,
 }
 
 impl Default for Settings {
@@ -66,6 +68,7 @@ impl Default for Settings {
             silent_start: false,
             hotkeys: BTreeMap::new(),
             test_sites: default_sites(),
+            close_on_switch: true,
         }
     }
 }
@@ -430,6 +433,7 @@ mod tests {
         let old = s.load_settings();
         assert_eq!((old.mixed_port, old.tun), (7001, false));
         assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
+        assert!(old.close_on_switch, "缺省是开的，不能跟着 bool 的缺省值");
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);
     }

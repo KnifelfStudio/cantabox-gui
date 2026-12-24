@@ -48,6 +48,7 @@ pub enum Req {
     },
     RemoveTestSite(String),
     SetSilentStart(bool),
+    SetCloseOnSwitch(bool),
     /// 再次启动应用时发给在跑的托盘
     ShowWindow,
     SetHotkey {
@@ -171,6 +172,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::AddTestSite { name, url } => unit(e.add_test_site(&name, &url)),
         Req::RemoveTestSite(name) => unit(e.remove_test_site(&name)),
         Req::SetSilentStart(on) => unit(e.set_silent_start(on)),
+        Req::SetCloseOnSwitch(on) => unit(e.set_close_on_switch(on)),
         // 开窗是托盘的事，见 `After::ShowWindow`
         Req::ShowWindow => Resp::Ok,
         Req::SetHotkey { action, keys } => unit(e.set_hotkey(&action, keys.as_deref())),
