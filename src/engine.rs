@@ -767,6 +767,8 @@ impl Engine {
             let _g = self.g(); // 设置与订阅的改动在这把锁里
             backup::export(&self.store)?
         };
+        // 覆写是手写的，可能正坏着：恢复时整份都会被拒绝，那时才发现就晚了
+        backup::parse(&bytes)?;
         write_private(path, &bytes)
             .map_err(|e| trf!("写备份失败：{e}", "Cannot write the backup: {e}"))
     }
@@ -5757,6 +5759,15 @@ mod tests {
         assert_eq!(t.eng.subs().len(), 1);
         assert_eq!(main_pid(&t.eng), before);
         assert!(!t.store.dir().join("before-restore.json").exists());
+
+        // 覆写写到一半时导出：这样的备份恢复不了，当场就要说
+        let id = t.eng.subs()[0].id.clone();
+        t.store
+            .write_override(Some(&id), Some("nonsense: 1"))
+            .unwrap();
+        let out = t.store.dir().join("broken.json");
+        let e = t.eng.backup(&out).unwrap_err();
+        assert!(e.contains("nonsense") && !out.exists(), "{e}");
     }
 
     /// 备份里没有订阅：内核没有可跑的配置，停掉并关系统代理，重启托盘也不能把旧配置拉回来

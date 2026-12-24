@@ -7,7 +7,8 @@ use crate::store::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-const FORMAT: u32 = 1;
+/// 2 = 带覆写文件。1 的照常能读
+const FORMAT: u32 = 2;
 pub const LIMIT: u64 = 64 << 20;
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -16,12 +17,17 @@ pub struct Backup {
     settings: Settings,
     subs: Vec<Sub>,
     script: Option<String>,
+    /// 全局覆写
+    #[serde(rename = "override", default)]
+    overlay: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 struct Sub {
     meta: SubMeta,
     body: String,
+    #[serde(rename = "override", default)]
+    overlay: Option<String>,
 }
 
 fn read_err(e: std::io::Error) -> String {
@@ -38,7 +44,12 @@ pub fn export(store: &Store) -> Result<Vec<u8>, String> {
         .into_iter()
         .map(|meta| {
             let body = store.read_body(&meta.id).map_err(read_err)?;
-            Ok(Sub { meta, body })
+            let overlay = store.read_override(Some(&meta.id)).map_err(read_err)?;
+            Ok(Sub {
+                meta,
+                body,
+                overlay,
+            })
         })
         .collect::<Result<_, String>>()?;
     let script = match std::fs::read_to_string(store.script_path()) {
@@ -51,6 +62,7 @@ pub fn export(store: &Store) -> Result<Vec<u8>, String> {
         settings: store.load_settings(),
         subs,
         script,
+        overlay: store.read_override(None).map_err(read_err)?,
     };
     serde_json::to_vec_pretty(&b).map_err(|e| read_err(e.into()))
 }
@@ -69,7 +81,7 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
     let v: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|_| bad(tr!("不是 CantaBox 备份", "not a CantaBox backup")))?;
     match v["cantabox_backup"].as_u64() {
-        Some(n) if n == u64::from(FORMAT) => {}
+        Some(n) if (1..=u64::from(FORMAT)).contains(&n) => {}
         Some(n) => {
             return Err(trf!(
                 "不认识备份版本 {n}，请升级应用",
@@ -94,6 +106,16 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         }
         if !["mihomo", "singbox", "cantabox"].contains(&s.meta.kind.as_str()) {
             return Err(bad(tr!("订阅类型", "subscription type")));
+        }
+    }
+    let overlays = b.subs.iter().map(|s| (&s.overlay, s.meta.name.as_str()));
+    for (text, name) in overlays.chain([(&b.overlay, "")]) {
+        if let Some(Err(e)) = text.as_deref().map(crate::overlay::parse) {
+            let what = match name {
+                "" => trf!("全局覆写：{e}", "global override: {e}"),
+                _ => trf!("“{name}”的覆写：{e}", "override of “{name}”: {e}"),
+            };
+            return Err(bad(&what));
         }
     }
     let s = &mut b.settings;
@@ -121,17 +143,23 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
     Ok(b)
 }
 
-/// 整个覆盖数据目录里的订阅、设置、脚本。系统代理与 TUN 改的是整台机器，局域网访问没有密码：
+/// 整个覆盖数据目录里的订阅、覆写、设置、脚本。系统代理与 TUN 改的是整台机器，局域网访问没有密码：
 /// 保持本机现状，别人给的备份不能替用户打开
 pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
     for s in &b.subs {
         store.save_sub(&s.meta, Some(&s.body)).map_err(write_err)?;
+        store
+            .write_override(Some(&s.meta.id), s.overlay.as_deref())
+            .map_err(write_err)?;
     }
     for old in store.list_subs() {
         if !b.subs.iter().any(|s| s.meta.id == old.id) {
             store.remove_sub(&old.id);
         }
     }
+    store
+        .write_override(None, b.overlay.as_deref())
+        .map_err(write_err)?;
     match &b.script {
         Some(script) => {
             write_private(&store.script_path(), script.as_bytes()).map_err(write_err)?
@@ -169,6 +197,44 @@ mod tests {
             "selected": {"PROXY": "b"}
         }))
         .unwrap()
+    }
+
+    /// 覆写跟着备份走；目标机器上同名订阅、全局的残留都清掉，不然恢复出来的配置里混着本机的规则
+    #[test]
+    fn overrides_are_backed_up_and_leftovers_cleared() {
+        let (_a, from) = filled();
+        from.write_override(None, Some("dns: {}\n")).unwrap();
+        from.write_override(Some("a1"), Some("# 注释\nhosts: {}\n"))
+            .unwrap();
+        let read = |s: &Store| {
+            [None, Some("a1"), Some("b2")]
+                .map(|id| s.read_override(id).unwrap().unwrap_or_default())
+        };
+        let bytes = export(&from).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["cantabox_backup"], 2);
+        let dirty = || {
+            let (d, to) = store();
+            for id in [None, Some("a1"), Some("b2")] {
+                to.write_override(id, Some("tun: {}")).unwrap();
+            }
+            (d, to)
+        };
+        let (_b, to) = dirty();
+        write(&to, &parse(&bytes).unwrap()).unwrap();
+        assert_eq!(read(&to), ["dns: {}\n", "# 注释\nhosts: {}\n", ""]);
+
+        // 上一版的备份没有覆写
+        let mut old = v;
+        old["cantabox_backup"] = json!(1);
+        old.as_object_mut().unwrap().remove("override");
+        for sub in old["subs"].as_array_mut().unwrap() {
+            sub.as_object_mut().unwrap().remove("override");
+        }
+        let (_c, to) = dirty();
+        write(&to, &parse(&serde_json::to_vec(&old).unwrap()).unwrap()).unwrap();
+        assert_eq!(read(&to), ["", "", ""]);
+        assert_eq!(to.read_body("b2").unwrap(), "body b");
     }
 
     fn filled() -> (tempfile::TempDir, Store) {
@@ -239,7 +305,10 @@ mod tests {
         for (case, bytes) in [
             ("不是 JSON", b"proxies: []".to_vec()),
             ("别的 JSON", b"{}".to_vec()),
-            ("新版本", with("/cantabox_backup", json!(2))),
+            ("新版本", with("/cantabox_backup", json!(3))),
+            ("版本 0", with("/cantabox_backup", json!(0))),
+            ("全局覆写", with("/override", json!("rules: []"))),
+            ("订阅覆写", with("/subs/1/override", json!("dns: {"))),
             // id 会拼进文件名
             ("路径穿越", with("/subs/0/meta/id", json!("../x"))),
             ("大写 id", with("/subs/0/meta/id", json!("A1"))),
@@ -282,6 +351,8 @@ mod tests {
         ] {
             assert!(parse(&bytes).is_err(), "{case}");
         }
+        let e = parse(&with("/cantabox_backup", json!(3))).unwrap_err();
+        assert!(e.contains("请升级应用"), "{e}");
         // 指向不存在订阅的 active 当作没有，不拒绝整份备份
         let b = parse(&with("/settings/active", json!("zz"))).unwrap();
         assert_eq!(b.settings.active, None);
