@@ -1380,7 +1380,12 @@ impl Engine {
             .save_sub(&m, Some(&f.body))
             .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
         if self.store.load_settings().active.is_none() {
-            self.activate(&m.id)?;
+            self.activate(&m.id).map_err(|e| {
+                trf!(
+                    "订阅已保存，但没能启动：{e}",
+                    "The subscription is saved, but it could not start: {e}"
+                )
+            })?;
         }
         Ok(m.id)
     }
@@ -2754,6 +2759,8 @@ mod tests {
         for (url, kind) in [(&mu, "mihomo"), (&su, "singbox")] {
             let e = t.eng.add_sub(kind, url, kind, None).unwrap_err();
             assert!(e.contains("占用") && e.contains("TCP"), "{kind}: {e}");
+            // 订阅已经存下了，要说明白，免得用户再加一遍
+            assert!(e.contains("已保存"), "{kind}: {e}");
             assert!(!t.eng.status().running, "{kind}");
         }
         assert!(
