@@ -207,6 +207,24 @@ export component SettingsPage inherits VerticalLayout {
                         }
                     }
                 }
+                Card {
+                    VerticalLayout {
+                        padding: 1px;
+                        links := SettingRow {
+                            title: @tr("clash:// 链接");
+                            note: @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加");
+                            error: Bridge.links-error;
+                            reveal(y, h) => { root.show(y, h); }
+                            AppButton {
+                                height: 32px;
+                                text: Bridge.links-ours ? @tr("已由 CantaBox 打开") : @tr("用 CantaBox 打开");
+                                enabled: !Bridge.links-ours;
+                                changed focused => { if (self.focused) { links.show-self(); } }
+                                clicked => { Bridge.claim-links(); }
+                            }
+                        }
+                    }
+                }
                 Heading { text: @tr("热键"); }
                 Card {
                     VerticalLayout {
@@ -447,6 +465,20 @@ export component SettingsPage inherits VerticalLayout {
                 Card {
                     VerticalLayout {
                         padding: 1px;
+                        global-override := SettingRow {
+                            title: @tr("全局覆写");
+                            note: @tr("给所有 mihomo 与 CantaBox 订阅加规则、节点、策略组，改 DNS；保存后自动生效");
+                            error: Bridge.override-error;
+                            reveal(y, h) => { root.show(y, h); }
+                            AppButton {
+                                height: 32px;
+                                text: @tr("编辑覆写");
+                                label: @tr("编辑全局覆写");
+                                changed focused => { if (self.focused) { global-override.show-self(); } }
+                                clicked => { Bridge.edit-override(""); }
+                            }
+                        }
+                        Divider { }
                         script := SettingRow {
                             title: @tr("全局脚本");
                             note: @tr("改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效");
@@ -480,7 +512,7 @@ export component SettingsPage inherits VerticalLayout {
                         padding: 1px;
                         export-row := SettingRow {
                             title: @tr("导出备份");
-                            note: @tr("设置、订阅和脚本存成一个文件；订阅地址和节点密码是明文，注意保管");
+                            note: @tr("设置、订阅、覆写和脚本存成一个文件；订阅地址和节点密码是明文，注意保管");
                             reveal(y, h) => { root.show(y, h); }
                             AppButton {
                                 height: 32px;
@@ -494,8 +526,8 @@ export component SettingsPage inherits VerticalLayout {
                         restore-row := SettingRow {
                             property <bool> waiting: Bridge.restore-file != "";
                             title: @tr("从备份恢复");
-                            note: self.waiting ? @tr("会用 {} 覆盖本机全部订阅、设置和脚本", Bridge.restore-name)
-                                : @tr("覆盖本机全部订阅、设置和脚本；系统代理和 TUN 开关保持现状");
+                            note: self.waiting ? @tr("会用 {} 覆盖本机全部订阅、覆写、设置和脚本", Bridge.restore-name)
+                                : @tr("覆盖本机全部订阅、覆写、设置和脚本；系统代理和 TUN 开关保持现状");
                             reveal(y, h) => { root.show(y, h); }
                             if Bridge.restore-busy: AppButton { text: @tr("恢复中…"); enabled: false; }
                             if !Bridge.restore-busy && !restore-row.waiting: AppButton {

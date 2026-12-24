@@ -1,3 +1,4 @@
+mod addrule;
 mod conns;
 mod live;
 mod logs;
@@ -52,6 +53,8 @@ struct State {
     updating: HashSet<SharedString>,
     /// 设置页填的测速地址，空 = 缺省
     test_url: String,
+    /// 等着确认的 `clash://` 链接的编号
+    import: Option<u64>,
     /// 当前订阅，换了就清掉上一份的测速结果和选中组
     active: Option<String>,
     api: Option<Api>,
@@ -368,6 +371,9 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             .unwrap_or_default()
             .into(),
     );
+    let error = |e: &Option<String>| e.as_deref().map(headline).unwrap_or_default();
+    b.set_override_error(error(&st.override_error).into());
+    b.set_sub_override_error(error(&st.sub_override_error).into());
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);
@@ -413,6 +419,10 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         sync(&s.subs, v.subs);
         render(&b, s);
     });
+    // sing-box 订阅不过覆写，加不了规则
+    let kind = b.get_active_sub().kind;
+    b.set_can_add_rules(!kind.is_empty() && kind != kind_label("singbox"));
+    subs::show_import(w, st.import.clone());
     testpage::status(w, &st);
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
@@ -710,6 +720,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         });
     }
     live::wire(&w);
+    addrule::wire(&w, &link);
     sets::wire(&w, &link);
     settings::wire(&w, &link);
     subs::wire(&w, &link);

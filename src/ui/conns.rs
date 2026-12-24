@@ -1,4 +1,5 @@
 //! 连接页：`/connections` 快照 → 活动与已关闭两张表。纯函数。
+use crate::overlay::{Match, rule_line};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -19,6 +20,15 @@ pub struct Conn {
     pub down: u64,
     /// Unix 秒
     pub start: Option<u64>,
+    /// 给它加规则时匹配什么；None = 写不出能命中它的规则
+    pub key: Option<Key>,
+}
+
+/// 见 `Conn.key`
+#[derive(Debug, Clone, PartialEq)]
+pub enum Key {
+    Domain(String),
+    Ip(String),
 }
 
 impl Conn {
@@ -73,9 +83,29 @@ pub fn parse(v: &Value) -> Vec<Conn> {
                 up: c["upload"].as_u64().unwrap_or(0),
                 down: c["download"].as_u64().unwrap_or(0),
                 start: c["start"].as_str().and_then(unix_secs),
+                key: rule_key(m),
             })
         })
         .collect()
+}
+
+/// 嗅探出来的域名在 `sniffHost`，规则先按它匹配。有域名就不给 IP：那个地址是后面的规则解析出来的，
+/// 放在最前面的 IP 规则匹配不到（都是实测）
+fn rule_key(metadata: &Value) -> Option<Key> {
+    let text = |key: &str| metadata[key].as_str().unwrap_or("");
+    let name = [text("sniffHost"), text("host")];
+    let name = name.into_iter().find(|s| !s.is_empty());
+    let (kind, key) = match name {
+        Some(name) if name.parse::<std::net::IpAddr>().is_err() => {
+            (Match::Domain, Key::Domain(name.into()))
+        }
+        ip => (
+            Match::Ip,
+            Key::Ip(ip.unwrap_or(text("destinationIP")).into()),
+        ),
+    };
+    let (Key::Domain(value) | Key::Ip(value)) = &key;
+    rule_line(kind, value, "DIRECT").is_ok().then_some(key)
 }
 
 /// RFC 3339 → Unix 秒。内核的连接开始时间只有这一种写法，不为它引日期库
@@ -313,6 +343,7 @@ mod tests {
                 up: 1,
                 down: 2,
                 start: Some(1797994397),
+                key: Some(Key::Domain("www.youtube.com".into())),
             }]
         );
         // 目标是 IP 时 host 为空；IPv6 要加方括号；sing-box 的规则带动作，和线路重复，去掉
@@ -339,6 +370,48 @@ mod tests {
         // 没有连接：mihomo 给 null，sing-box 给空数组
         for empty in [r#"{"connections":null}"#, r#"{"connections":[]}"#, "{}"] {
             assert!(list(empty).is_empty(), "{empty}");
+        }
+    }
+
+    /// 实测（mihomo 1.19.35）：嗅探出来的域名在 `sniffHost`、规则按它匹配；带域名的连接，
+    /// `destinationIP` 是后面的规则解析出来的，最前面的 IP 规则匹配不到它，所以不给 IP
+    #[test]
+    fn rule_key_cases() {
+        let domain = |s: &str| Some(Key::Domain(s.into()));
+        let ip = |s: &str| Some(Key::Ip(s.into()));
+        for (meta, want) in [
+            (
+                r#""host":"a.example","destinationIP":"1.2.3.4""#,
+                domain("a.example"),
+            ),
+            (
+                r#""host":"","sniffHost":"s.example","destinationIP":"1.2.3.4""#,
+                domain("s.example"),
+            ),
+            (
+                r#""host":"a.example","sniffHost":"s.example""#,
+                domain("s.example"),
+            ),
+            (
+                r#""host":"a.example","sniffHost":"","destinationIP":"198.18.0.9""#,
+                domain("a.example"),
+            ),
+            (r#""host":"","destinationIP":"1.2.3.4""#, ip("1.2.3.4")),
+            (
+                r#""host":"","destinationIP":"2001:db8::1""#,
+                ip("2001:db8::1"),
+            ),
+            // 有的入站把 IP 也写在 host 里
+            (r#""host":"1.2.3.4","destinationIP":"""#, ip("1.2.3.4")),
+            // 临时编的地址、写不进规则的域名：没有能用的
+            (r#""host":"","destinationIP":"198.18.0.9""#, None),
+            (r#""host":"a,b","destinationIP":"1.2.3.4""#, None),
+            (r#""host":"""#, None),
+        ] {
+            let c = list(&format!(
+                r#"{{"connections":[{{"id":"x","metadata":{{{meta}}}}}]}}"#
+            ));
+            assert_eq!(c[0].key, want, "{meta}");
         }
     }
 
@@ -370,6 +443,7 @@ mod tests {
             up,
             down,
             start: Some(start),
+            key: None,
         }
     }
 

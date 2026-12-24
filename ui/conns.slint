@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, IconButton, Label, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, FormItem, IconButton, Label, Muted, Placeholder, SearchBox, Segment, Segmented, Select } from "widgets.slint";
 import { Bridge, ConnRow } from "bridge.slint";
 
 /// 定宽的速度列，只给箭头上色
@@ -55,6 +55,29 @@ component ConnItem inherits Rectangle {
             if conn.down == "": Text { accessible-role: none; text: conn.summary; color: root.gone ? Theme.muted : Theme.fg; horizontal-alignment: right; }
             Muted { accessible-role: none; text: root.sub; horizontal-alignment: right; }
         }
+        if Bridge.can-add-rules && root.conn.can-rule: VerticalLayout {
+            alignment: center;
+            IconButton {
+                // 焦点同下面的 ×：在它上面时顺序也要定住
+                property <string> held-id;
+                /// 表单关了，焦点回到打开它的那一行
+                property <bool> back: Bridge.rule-value == "" && Bridge.rule-conn == root.conn.id;
+                changed back => {
+                    if (self.back) {
+                        // 用过就清：行会换成别的连接，留着的话焦点会被抢走
+                        Bridge.rule-conn = "";
+                        self.focus();
+                    }
+                }
+                changed focused => {
+                    if self.focused { self.held-id = root.conn.id; }
+                    Bridge.conns-focus(self.held-id, self.focused);
+                }
+                icon: "M4 6H20M4 12H11M4 18H11M17 11V19M13 15H21";
+                label: @tr("给 {} 加规则", root.conn.host);
+                clicked => { Bridge.open-rule(root.conn.id); }
+            }
+        }
         if root.closable: VerticalLayout {
             alignment: center;
             // 关掉的行也留着它：藏掉的话，键盘刚按过的焦点就丢了
@@ -73,6 +96,61 @@ component ConnItem inherits Rectangle {
         }
     }
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+}
+
+component RuleForm inherits Card {
+    init => { cancel.focus(); }
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        Label { text: @tr("给 {} 加规则", Bridge.rule-value); font-weight: 700; overflow: elide; }
+        HorizontalLayout {
+            spacing: 12px;
+            FormItem {
+                title: @tr("匹配");
+                if Bridge.rule-by-ip: Label { height: 32px; text: @tr("目标 IP"); vertical-alignment: center; }
+                if !Bridge.rule-by-ip: Segmented {
+                    Segment {
+                        text: @tr("仅此域名");
+                        current: !Bridge.rule-suffix;
+                        picked => { Bridge.rule-suffix = false; Bridge.rule-changed(); }
+                    }
+                    Segment {
+                        text: @tr("域名及子域名");
+                        current: Bridge.rule-suffix;
+                        picked => { Bridge.rule-suffix = true; Bridge.rule-changed(); }
+                    }
+                }
+            }
+            FormItem {
+                title: @tr("去向");
+                horizontal-stretch: 1;
+                Select {
+                    label: @tr("去向");
+                    model: Bridge.rule-targets;
+                    current-value <=> Bridge.rule-target;
+                    changed current-value => { Bridge.rule-changed(); }
+                }
+            }
+        }
+        FormItem {
+            title: @tr("写进这份订阅的覆写，排在所有规则最前面");
+            Label { text: Bridge.rule-preview; font-family: Bridge.mono-font; font-size: 12px; wrap: word-wrap; }
+        }
+        if Bridge.mode != "rule": Muted { text: @tr("现在不是规则模式，切回规则模式才生效"); wrap: word-wrap; }
+        if Bridge.rule-error != "": Text { text: Bridge.rule-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            cancel := AppButton { text: @tr("取消"); clicked => { Bridge.close-rule(); } }
+            AppButton {
+                text: Bridge.rule-busy ? @tr("应用中…") : @tr("添加");
+                primary: true;
+                enabled: !Bridge.rule-busy && Bridge.rule-preview != "";
+                clicked => { Bridge.add-rule(); }
+            }
+        }
+    }
 }
 
 export component ConnsPage inherits VerticalLayout {
@@ -166,6 +244,8 @@ export component ConnsPage inherits VerticalLayout {
             AppButton { text: @tr("清空"); enabled: Bridge.conns-closed-count > 0; clicked => { Bridge.conns-clear(); } }
         }
     }
+
+    if Bridge.running && Bridge.rule-value != "": RuleForm { vertical-stretch: 0; }
 
     if Bridge.running: Card {
         vertical-stretch: 1;

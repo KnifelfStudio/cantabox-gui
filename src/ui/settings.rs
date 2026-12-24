@@ -83,7 +83,7 @@ fn check_updates(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-/// 浏览器从窗口进程拉起，理由同 `edit_script`
+/// 浏览器从窗口进程拉起，理由同 `edit`
 fn open_download(w: &slint::Weak<crate::MainWindow>) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
@@ -186,6 +186,8 @@ fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_recording("".into());
     b.set_restore_file("".into());
     b.set_autostart(crate::platform::autostart_enabled());
+    b.set_links_error("".into());
+    load_links(w);
     load_kernels(w, l);
 }
 
@@ -323,16 +325,42 @@ fn set_url(w: &slint::Weak<crate::MainWindow>, l: &Link, url: String) {
     });
 }
 
+/// 用系统的编辑器打开脚本或覆写，`ensure` 在没有时写一份模板。
 /// 编辑器从窗口进程拉起：有界面的进程拉起的才会到前台
-fn edit_script(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+fn edit(
+    w: &slint::Weak<crate::MainWindow>,
+    l: &Link,
+    ensure: impl FnOnce(&Store) -> std::io::Result<std::path::PathBuf>,
+) {
     let opened = Store::new(l.dir.clone())
-        .and_then(|s| s.ensure_script())
+        .and_then(|s| ensure(&s))
         .map_err(|e| e.to_string())
         .and_then(|path| crate::platform::edit_file(&path));
     if let (Err(e), Some(w)) = (opened, w.upgrade()) {
         w.global::<crate::Bridge>()
-            .set_message(trf!("打开脚本失败：{e}", "Cannot open the script: {e}").into());
+            .set_message(trf!("打开编辑器失败：{e}", "Cannot open the editor: {e}").into());
     }
+}
+
+/// `clash://` 链接归不归我们。Linux 上要起外部命令，放后台线程
+fn load_links(w: &slint::Weak<crate::MainWindow>) {
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let ours = crate::platform::links_ours();
+        let _ = w.upgrade_in_event_loop(move |w| w.global::<crate::Bridge>().set_links_ours(ours));
+    });
+}
+
+fn claim_links(w: &slint::Weak<crate::MainWindow>) {
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let error = crate::platform::claim_links().err().unwrap_or_default();
+        let shown = w.clone();
+        let _ = shown.upgrade_in_event_loop(move |w| {
+            w.global::<crate::Bridge>().set_links_error(error.into());
+        });
+        load_links(&w);
+    });
 }
 
 fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -517,7 +545,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }
         act(&wk, &l, Req::SetScript(on), "");
     });
-    hook!(on_edit_script, |wk, l| edit_script(&wk, &l));
+    hook!(on_edit_script, |wk, l| edit(&wk, &l, Store::ensure_script));
+    hook!(on_edit_override, |wk, l, id| edit(&wk, &l, |s| s
+        .ensure_override(
+            Some(id.as_str()).filter(|id| !id.is_empty())
+        )));
+    hook!(on_claim_links, |wk, _l| claim_links(&wk));
     hook!(on_set_autostart, |wk, _l, on| set_autostart(&wk, on));
     hook!(on_set_silent_start, |wk, l, on| {
         if let Some(w) = wk.upgrade() {

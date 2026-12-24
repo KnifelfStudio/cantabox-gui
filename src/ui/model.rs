@@ -83,6 +83,17 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
     out
 }
 
+/// 加规则时能选的去向：各策略组，再加直连和拒绝
+pub fn rule_targets(v: &Value) -> Vec<String> {
+    proxy_groups(v)
+        .into_iter()
+        .map(|g| g.name)
+        // GLOBAL 是全局模式用的
+        .filter(|n| n != "GLOBAL" && crate::overlay::usable_target(n))
+        .chain(["DIRECT", "REJECT"].map(String::from))
+        .collect()
+}
+
 /// 设置页的热键行：每个动作一行
 pub fn hotkey_rows(
     keys: &BTreeMap<String, String>,
@@ -506,6 +517,21 @@ mod tests {
 
     fn v(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn rule_targets_skip_what_a_rule_cannot_name() {
+        let v = serde_json::json!({"proxies": {
+            "GLOBAL": {"type": "Selector", "now": "PROXY", "all": ["DIRECT", "PROXY", "a,b", " x", "自动 选择", "hk"]},
+            "PROXY": {"type": "Selector", "now": "hk", "all": ["hk"]},
+            "a,b": {"type": "Selector", "now": "hk", "all": ["hk"]},
+            " x": {"type": "Selector", "now": "hk", "all": ["hk"]},
+            "自动 选择": {"type": "URLTest", "now": "hk", "all": ["hk"]},
+            "hk": {"type": "Shadowsocks"},
+        }});
+        // GLOBAL 是全局模式用的，规则里写它不对
+        assert_eq!(rule_targets(&v), ["PROXY", "自动 选择", "DIRECT", "REJECT"]);
+        assert_eq!(rule_targets(&Value::Null), ["DIRECT", "REJECT"]);
     }
 
     #[test]

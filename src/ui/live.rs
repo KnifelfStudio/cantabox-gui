@@ -410,6 +410,14 @@ fn disconnect(w: &crate::MainWindow, ids: Vec<String>) {
     });
 }
 
+/// 列表里的一条，和它是不是还活着
+pub(super) fn shown_conn(id: &str) -> Option<(conns::Conn, bool)> {
+    VIEW.with_borrow(|v| {
+        let e = v.shown_conns.iter().find(|e| e.conn.id == id)?;
+        Some((e.conn.clone(), e.ended.is_none()))
+    })
+}
+
 fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
     let c = v.shared.conns.lock().unwrap();
     let book = &c.0;
@@ -421,10 +429,10 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
         None => (&book.active, &book.closed, now_secs()),
     };
     // 指针停在活动列表上、或键盘焦点在某一行时定住顺序：新连接插进来行会下移，
-    // 指着的 × 就换成了别的连接
+    // 指着的 × 就换成了别的连接。“加规则”的表单开着时也定住：那条连接断了行还在，关掉表单焦点才有处可回
     let hold = v.frozen.is_none()
         && !closed_tab
-        && (v.conns_hover || !v.conns_focus.is_empty())
+        && (v.conns_hover || !v.conns_focus.is_empty() || !b.get_rule_value().is_empty())
         && !v.shown_conns.is_empty();
     if hold {
         conns::refresh(&mut v.shown_conns, active, closed, now);
@@ -470,6 +478,7 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
                 up: t.up.into(),
                 sub: t.bottom.into(),
                 closed: e.ended.is_some(),
+                can_rule: e.conn.key.is_some(),
             }
         })
         .collect::<Vec<_>>();

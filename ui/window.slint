@@ -41,6 +41,8 @@ export component MainWindow inherits Window {
         root.show-sets = false;
         root.from-sets = false;
         Bridge.editing = { };
+        Bridge.close-rule();
+        Bridge.rule-conn = "";
         Bridge.page-changed(root.page);
     }
 
