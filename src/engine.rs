@@ -166,6 +166,8 @@ struct Inner {
     relay: Option<Kernel>,
     /// 换 sing-box 的过程中另一个（新起的或待停的）；见 `RunInfo.relay_spare`
     relay_spare: Option<crate::store::ProcRef>,
+    /// 正在启动的主内核；见 `RunInfo.starting`
+    starting: Option<crate::store::ProcRef>,
     compat: Option<String>,
     mode_switch: bool,
     /// 全局脚本上次出错原因（5a 设计 §3）
@@ -382,6 +384,7 @@ impl Engine {
             kernel: None,
             relay: None,
             relay_spare: None,
+            starting: None,
             compat: None,
             mode_switch: true,
             script_error: None,
@@ -765,9 +768,13 @@ impl Engine {
     }
 
     /// 主内核放在哪由配置内容决定（3a 设计 §4.3）：要 TUN 就交给服务（root）起，否则自己起。
-    /// `cfg` 只会是引擎自己写的候选/好配置（合并键已展开，`wants_tun` 才看得准）。中转不走这里，永远在用户位置
+    /// `cfg` 只会是引擎自己写的候选/好配置（合并键已展开，`wants_tun` 才看得准）。中转不走这里，永远在用户位置。
+    /// 等它应答要好几秒，进程一起来就先落盘：这期间托盘没了，下次启动才找得到它。
+    /// 服务里的不用记：下次启动时按孤儿经服务停掉
+    #[allow(clippy::too_many_arguments)]
     fn start_kernel(
         &self,
+        g: &mut Inner,
         f: Flavor,
         bin: &Path,
         home: &Path,
@@ -780,8 +787,38 @@ impl Engine {
         if config::wants_tun(f, &content) {
             Kernel::spawn_in_service(f, &self.svc.socket, &content, p)
         } else {
-            Kernel::spawn(f, bin, home, cfg, p, log)
+            let r = Kernel::spawn(f, bin, home, cfg, p, log, |r| {
+                g.starting = Some(r);
+                self.persist_run(g);
+            });
+            g.starting = None;
+            if r.is_err() {
+                self.persist_run(g); // 成功的由 `after_start` 落盘
+            }
+            r
         }
+    }
+
+    /// 起中转。同 `start_kernel`，进程一起来就记作“换到一半”，由调用方换好后清掉
+    fn start_relay(
+        &self,
+        g: &mut Inner,
+        bin: &Path,
+        cfg: &Path,
+        p: &RunParams,
+    ) -> Result<Kernel, String> {
+        let dir = self.store.singbox_dir();
+        let log = dir.join("singbox.log");
+        let _ = std::fs::write(&log, "");
+        let r = Kernel::spawn(Flavor::SingBox, bin, &dir, cfg, p, &log, |r| {
+            g.relay_spare = Some(r);
+            self.persist_run(g);
+        });
+        if r.is_err() {
+            g.relay_spare = None;
+            self.persist_run(g);
+        }
+        r
     }
 
     fn stop_kernels(g: &mut Inner) {
@@ -801,17 +838,20 @@ impl Engine {
                 relay: g.relay.as_ref().map(Kernel::proc_ref),
                 compat: g.compat.clone(),
                 relay_spare: g.relay_spare.clone(),
+                starting: g.starting.clone(),
                 singbox: k.flavor == Flavor::SingBox,
                 service: k.in_service(),
             },
-            _ if g.proxy_applied || g.relay_spare.is_some() => RunInfo {
+            _ if g.proxy_applied || g.relay_spare.is_some() || g.starting.is_some() => RunInfo {
                 pid: 0,
                 port: 0,
                 secret: String::new(),
                 proxy_applied: g.proxy_applied,
-                relay: None,
+                // 换主内核的半路上旧中转还活着，也要记着
+                relay: g.relay.as_ref().map(Kernel::proc_ref),
                 compat: None,
                 relay_spare: g.relay_spare.clone(),
+                starting: g.starting.clone(),
                 singbox: false,
                 service: false,
             },
@@ -869,6 +909,22 @@ impl Engine {
             let adopt = |r: &crate::store::ProcRef| Kernel::adopt(Flavor::SingBox, r, None);
             if let Some(mut sp) = info.relay_spare.as_ref().and_then(adopt) {
                 sp.stop();
+            }
+            // 上次没等到它应答：凭密钥确认是它才能停（pid 可能已被别的进程用了），所以给它几秒。
+            // ponytail: 过了 3 秒仍不应答（sing-box 首次启动在下规则集）就不管了，它可能晚些占住混合端口，
+            // 那时启动会报端口被占；真有人碰到再放到后台多等一会儿
+            if let Some(r) = &info.starting {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(mut k) = adopt(r) {
+                        k.stop();
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
             let flavor = if info.singbox {
                 Flavor::SingBox
@@ -1004,11 +1060,7 @@ impl Engine {
             home.join("good.yaml"),
             home.join("mihomo.log"),
         );
-        let (scand, sgood, slog) = (
-            sdir.join("candidate.json"),
-            sdir.join("good.json"),
-            sdir.join("singbox.log"),
-        );
+        let (scand, sgood) = (sdir.join("candidate.json"), sdir.join("good.json"));
         let build = |rp: &RelayParams| -> Result<(String, Option<crate::relay::Relay>), String> {
             match sub.kind.as_str() {
                 "mihomo" => Ok((config::build(&body, &s, &params)?, None)),
@@ -1066,16 +1118,11 @@ impl Engine {
                     )
                 })?;
                 kernel::check(Flavor::SingBox, b, &sdir, &scand)?;
-                let _ = std::fs::write(&slog, "");
                 let p = RunParams {
                     controller_port: rp.controller_port,
                     secret: rp.secret.clone(),
                 };
-                let k = Kernel::spawn(Flavor::SingBox, b, &sdir, &scand, &p, &slog)?;
-                // 记下新起的：此刻被杀，重启时才不会留下没人管的 sing-box
-                g.relay_spare = Some(k.proc_ref());
-                self.persist_run(g);
-                Some(k)
+                Some(self.start_relay(g, b, &scand, &p)?)
             }
             _ => None,
         };
@@ -1099,7 +1146,7 @@ impl Engine {
                 k.stop();
             }
             let _ = std::fs::write(&log, ""); // ponytail: 日志每次启动截断，只留这一次的；日志页直接读内核接口、不读这个文件。要查历史时再做轮转
-            match self.start_kernel(Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
+            match self.start_kernel(g, Flavor::Mihomo, &bin, &home, &cand, &params, &log) {
                 Ok(k) => {
                     g.kernel = Some(k);
                     g.params = Some(params);
@@ -1230,10 +1277,7 @@ impl Engine {
         kernel::check(Flavor::SingBox, &bin, &dir, &cand)?;
         Self::stop_kernels(g);
         let _ = std::fs::write(&log, "");
-        // ponytail: 启动期间（最长 30 秒）托盘被杀，这个进程还没记进 run.json，会一直占着混合端口；
-        // 要根治就让 spawn 在等控制接口之前先把 pid 落盘（mihomo 路径同样）。服务里的不受此限：
-        // 下次启动时按孤儿经服务停掉
-        g.kernel = Some(self.start_kernel(Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
+        g.kernel = Some(self.start_kernel(g, Flavor::SingBox, &bin, &dir, &cand, &params, &log)?);
         g.params = Some(params);
         std::fs::rename(&cand, &good).map_err(|e| {
             trf!(
@@ -1259,6 +1303,7 @@ impl Engine {
         let dir = self.store.singbox_dir();
         Self::stop_kernels(g);
         if let Ok(k) = self.start_kernel(
+            g,
             Flavor::SingBox,
             bin,
             &dir,
@@ -1304,26 +1349,22 @@ impl Engine {
             else {
                 return;
             };
-            match Kernel::spawn(
-                Flavor::SingBox,
-                sb,
-                &sdir,
-                &sgood,
-                &p,
-                &sdir.join("singbox.log"),
-            ) {
+            match self.start_relay(g, sb, &sgood, &p) {
                 Ok(k) => relay = Some(k),
                 Err(_) => return,
             }
         }
-        match self.start_kernel(
+        let started = self.start_kernel(
+            g,
             Flavor::Mihomo,
             bin,
             &home,
             &good,
             &params,
             &home.join("mihomo.log"),
-        ) {
+        );
+        g.relay_spare = None;
+        match started {
             Ok(k) => {
                 g.kernel = Some(k);
                 g.params = Some(params);
@@ -1335,6 +1376,7 @@ impl Engine {
                 if let Some(mut r) = relay {
                     r.stop();
                 }
+                self.persist_run(g);
             }
         }
     }
@@ -2593,6 +2635,7 @@ mod tests {
                 secret: r.secret.clone(),
             },
             &dir.join("spare.log"),
+            |_| {},
         )
         .unwrap();
         let mut info = t.store.load_run().unwrap();
@@ -2610,6 +2653,84 @@ mod tests {
         assert_ne!(e2.inner.lock().unwrap().relay.as_ref().unwrap().pid(), sb);
         assert!(e2.status().running);
         e2.shutdown();
+    }
+
+    /// 托盘在等内核应答时没了：下次启动要停掉那个内核，不然它一直占着混合端口
+    #[test]
+    fn kernel_left_mid_start_is_stopped_next_time() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert!(crate::kernel::wait_port(t.store.load_settings().mixed_port));
+        let left = t.eng.inner.lock().unwrap().kernel.take().unwrap();
+        let old = left.proc_ref();
+        std::mem::forget(left);
+        t.store
+            .save_run(&RunInfo {
+                pid: 0,
+                port: 0,
+                secret: String::new(),
+                proxy_applied: false,
+                relay: None,
+                compat: None,
+                relay_spare: None,
+                starting: Some(old.clone()),
+                singbox: false,
+                service: false,
+            })
+            .unwrap();
+        let e2 = Down(engine_on(&t.store, &t.bin, &t.calls));
+        let r = e2.start();
+        let alive = Kernel::adopt(Flavor::Mihomo, &old, None);
+        let gone = alive.is_none();
+        if let Some(mut k) = alive {
+            k.stop();
+        }
+        assert!(gone, "启动到一半的内核应被停掉");
+        r.unwrap();
+        assert_ne!(mihomo_pid(&e2), old.pid);
+        assert!(t.store.load_run().unwrap().starting.is_none());
+    }
+
+    /// 内核进程一起来就要落盘：等它应答的这几秒里托盘没了，下次启动才找得到它
+    #[cfg(unix)]
+    #[test]
+    fn starting_kernel_is_recorded_before_it_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        for (kind, body) in [("mihomo", GOOD), ("singbox", SB), ("cantabox", SUPERSET)] {
+            let d = tempfile::tempdir().unwrap();
+            let store = Store::new(d.path().join("data")).unwrap();
+            store
+                .save_settings(&Settings {
+                    mixed_port: free_port(),
+                    ..Default::default()
+                })
+                .unwrap();
+            // 自检通过、起来后从不应答的内核
+            let fake = d.path().join("fake");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\ncase \"$1 $2\" in \"-d \"*|*\" run\") exec sleep 60;; esac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let eng = engine_with_sb(&store, &fake, Ok(fake.clone()), &Default::default());
+            let (url, _) = serve(body);
+            let adding = std::thread::spawn(move || eng.add_sub("x", &url, kind, None));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let pid = loop {
+                let run = store.load_run();
+                if let Some(r) = run.and_then(|i| i.starting.or(i.relay_spare)) {
+                    break r.pid;
+                }
+                assert!(Instant::now() < deadline, "{kind}：启动期间没有落盘");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(pid_alive(pid), "{kind}");
+            kill9(pid);
+            assert!(adding.join().unwrap().is_err(), "{kind}");
+            assert!(store.load_run().is_none(), "{kind}：没起来就不该再记着");
+        }
     }
 
     #[test]
@@ -3133,6 +3254,7 @@ mod tests {
                 relay: None,
                 compat: None,
                 relay_spare: None,
+                starting: None,
                 singbox: false,
                 service: false,
             })

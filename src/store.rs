@@ -134,6 +134,9 @@ pub struct RunInfo {
     /// 重启时无法判断 mihomo 到底指向哪个，所以不接管、停掉它、整体重来
     #[serde(default)]
     pub relay_spare: Option<ProcRef>,
+    /// 正在启动、控制接口还没应答的主内核。托盘此时没了，下次启动凭它停掉，不然它一直占着混合端口
+    #[serde(default)]
+    pub starting: Option<ProcRef>,
     /// 主内核是 sing-box（接管时要知道是哪种）
     #[serde(default)]
     pub singbox: bool,
@@ -525,6 +528,7 @@ mod tests {
             relay: None,
             compat: None,
             relay_spare: None,
+            starting: None,
             singbox: false,
             service: true,
         })

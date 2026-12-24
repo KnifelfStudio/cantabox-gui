@@ -488,6 +488,7 @@ pub(crate) fn kernel_command(
 }
 
 impl Kernel {
+    /// `started` 在进程一起来、还没应答时调用：调用方先记下它，等应答的这几秒里自己没了才不会留下孤儿
     pub fn spawn(
         f: Flavor,
         bin: &Path,
@@ -495,15 +496,11 @@ impl Kernel {
         config: &Path,
         p: &RunParams,
         log: &Path,
+        started: impl FnOnce(ProcRef),
     ) -> Result<Kernel, String> {
         wait_entry_free(f, config)?;
-        Self::spawn_with(
-            kernel_command(f, bin, home, config, false),
-            f,
-            p,
-            log,
-            false,
-        )
+        let cmd = kernel_command(f, bin, home, config, false);
+        Self::spawn_with(cmd, f, p, log, false, started)
     }
 
     /// 服务（root）起内核：同 `spawn`，只是环境清空、只留 `HOME`
@@ -516,7 +513,8 @@ impl Kernel {
         log: &Path,
     ) -> Result<Kernel, String> {
         wait_entry_free(f, config)?;
-        Self::spawn_with(kernel_command(f, bin, home, config, true), f, p, log, true)
+        let cmd = kernel_command(f, bin, home, config, true);
+        Self::spawn_with(cmd, f, p, log, true, |_| {})
     }
 
     /// `in_service`：这是服务（root/SYSTEM）起的内核，要把它的生命期绑在服务进程上（Windows 的 Job Object）
@@ -526,6 +524,7 @@ impl Kernel {
         p: &RunParams,
         log: &Path,
         in_service: bool,
+        started: impl FnOnce(ProcRef),
     ) -> Result<Kernel, String> {
         let logf = || {
             std::fs::OpenOptions::new()
@@ -558,6 +557,7 @@ impl Kernel {
             child: Some(child),
             svc: None,
         };
+        started(k.proc_ref());
         // sing-box 首次启动要先下载远程规则集才应答，给久一点
         let secs = match f {
             Flavor::Mihomo => 15,
@@ -967,6 +967,7 @@ mod tests {
             &e.cfg,
             &e.params,
             &e.home.join("k.log"),
+            |_| {},
         )
         .unwrap();
         assert!(k.api.alive());
@@ -997,6 +998,7 @@ mod tests {
             &e.cfg,
             &e.params,
             &e.home.join("k.log"),
+            |_| {},
         )
         .unwrap();
         let info = k.proc_ref();
@@ -1051,6 +1053,7 @@ mod tests {
             &cfg,
             &params,
             &home.join("sb.log"),
+            |_| {},
         )
         .unwrap();
         assert!(k.api.alive());
@@ -1327,7 +1330,7 @@ mod tests {
         let cfg = d.path().join("c.conf");
         std::fs::write(&cfg, text).unwrap();
         let log = d.path().join("k.log");
-        let k = Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log).unwrap();
+        let k = Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap();
         assert!(
             wait_port(settings.mixed_port),
             "{flavor:?} 混合端口没开：{}",
