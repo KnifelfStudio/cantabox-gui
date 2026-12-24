@@ -311,9 +311,6 @@ msgstr "Cancel uninstalling the service"
 msgid "确认卸载"
 msgstr "Uninstall"
 
-msgid "内核与关于"
-msgstr "Cores and about"
-
 msgid "实际交给内核的配置（密码与密钥已遮盖）"
 msgstr "The config actually given to the core (passwords and keys masked)"
 
@@ -447,9 +444,6 @@ msgctxt "mode"
 msgid "规则"
 msgstr "Rule"
 
-msgid "脚本"
-msgstr "Scripts"
-
 msgid "全局脚本"
 msgstr "Global script"
 
@@ -506,9 +500,6 @@ msgstr "Checking…"
 
 msgid "检查更新"
 msgstr "Check for updates"
-
-msgid "备份与恢复"
-msgstr "Backup and restore"
 
 msgid "导出备份"
 msgstr "Export backup"
@@ -575,3 +566,9 @@ msgstr "Check"
 
 msgid "检测 {}"
 msgstr "Check {}"
+
+msgid "备份"
+msgstr "Backup"
+
+msgid "更新与关于"
+msgstr "Updates & about"

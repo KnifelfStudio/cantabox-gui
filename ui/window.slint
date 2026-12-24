@@ -28,6 +28,8 @@ export component MainWindow inherits Window {
     property <bool> show-config;
     /// 从最终配置返回：焦点放回“查看”
     property <bool> from-config;
+    /// 设置页停在哪个页签
+    property <int> settings-tab;
     changed page => {
         if (root.show-config) { Bridge.close-config(); }
         root.show-config = false;
@@ -162,7 +164,8 @@ export component MainWindow inherits Window {
             if root.page == 6: TestPage { vertical-stretch: 1; }
             if root.page == 7 && !root.show-config: SettingsPage {
                 vertical-stretch: 1;
-                from-config: root.from-config;
+                from-config <=> root.from-config;
+                tab <=> root.settings-tab;
                 open-config => { root.show-config = true; }
             }
             if root.page == 7 && root.show-config: ConfigPage {
