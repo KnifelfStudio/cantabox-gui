@@ -354,17 +354,21 @@ export component SettingsPage inherits VerticalLayout {
                 Card {
                     VerticalLayout {
                         padding: 1px;
-                        links := SettingRow {
-                            title: @tr("clash:// 链接");
-                            note: @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加");
-                            error: Bridge.links-error;
-                            reveal(y, h) => { root.show(y, h); }
-                            AppButton {
-                                height: 32px;
-                                text: Bridge.links-ours ? @tr("已由 CantaBox 打开") : @tr("用 CantaBox 打开");
-                                enabled: !Bridge.links-ours;
-                                changed focused => { if (self.focused) { links.show-self(); } }
-                                clicked => { Bridge.claim-links(); }
+                        for link[i] in Bridge.links: VerticalLayout {
+                            if i > 0: Divider { }
+                            links := SettingRow {
+                                title: @tr("{}:// 链接", link.scheme);
+                                note: link.scheme == "clash" ? @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加") : @tr("同样的导入链接，只有 CantaBox 认；不和别的客户端抢");
+                                error: link.error;
+                                reveal(y, h) => { root.show(y, h); }
+                                AppButton {
+                                    height: 32px;
+                                    text: link.ours ? @tr("已由 CantaBox 打开") : @tr("用 CantaBox 打开");
+                                    label: link.scheme + ":// " + self.text;
+                                    enabled: !link.ours;
+                                    changed focused => { if (self.focused) { links.show-self(); } }
+                                    clicked => { Bridge.claim-links(link.scheme); }
+                                }
                             }
                         }
                     }
@@ -476,7 +480,7 @@ export component SettingsPage inherits VerticalLayout {
                     VerticalLayout {
                         padding: 1px;
                         SettingRow {
-                            title: @tr("防止被改掉");
+                            title: @tr("锁定系统代理");
                             note: @tr("别的程序改掉系统代理时自动设回来");
                             error: Bridge.proxy-error;
                             focused: keep-proxy.focused;
@@ -484,7 +488,7 @@ export component SettingsPage inherits VerticalLayout {
                             VerticalLayout {
                                 alignment: center;
                                 keep-proxy := Switch {
-                                    label: @tr("防止被改掉");
+                                    label: @tr("锁定系统代理");
                                     checked: Bridge.proxy-guard;
                                     toggled(on) => { Bridge.set-proxy-guard(on); }
                                 }
@@ -663,28 +667,6 @@ export component SettingsPage inherits VerticalLayout {
                                 label: @tr("编辑全局覆写");
                                 changed focused => { if (self.focused) { global-override.show-self(); } }
                                 clicked => { Bridge.edit-override(""); }
-                            }
-                        }
-                        Divider { }
-                        script := SettingRow {
-                            title: @tr("全局脚本");
-                            note: @tr("改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效");
-                            error: Bridge.script-error;
-                            focused: script-on.focused;
-                            reveal(y, h) => { root.show(y, h); }
-                            VerticalLayout {
-                                alignment: center;
-                                script-on := Switch {
-                                    label: @tr("全局脚本");
-                                    checked: Bridge.script;
-                                    toggled(on) => { Bridge.set-script(on); }
-                                }
-                            }
-                            AppButton {
-                                height: 32px;
-                                text: @tr("编辑脚本");
-                                changed focused => { if (self.focused) { script.show-self(); } }
-                                clicked => { Bridge.edit-script(); }
                             }
                         }
                     }

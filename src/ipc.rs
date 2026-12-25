@@ -2,7 +2,8 @@
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
 use crate::backup::File;
 use crate::engine::{
-    Added, ConfigView, Download, Engine, KernelInfo, NewRule, Status, SubEdit, UpdateCheck,
+    Added, ConfigView, Download, Engine, KernelInfo, NewRule, RuleBook, Status, SubEdit,
+    UpdateCheck,
 };
 use crate::store::{PortKind, SubMeta};
 use crate::update::{AppCheck, Stop};
@@ -19,7 +20,7 @@ use std::time::Duration;
 /// 请求行上限：最长的请求也就是一个订阅地址或文件路径
 const LINE_LIMIT: u64 = 1 << 20;
 
-/// 不能跟着 `Req` 的调试输出漏出去的：`clash://` 链接（里面的订阅地址等同密码）、WebDAV 的用户名和密码
+/// 不能跟着 `Req`、`Resp` 的调试输出漏出去的：订阅的完整地址、`clash://` 链接（里面的订阅地址等同密码）、WebDAV 的用户名和密码
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct Secret(pub String);
 
@@ -47,10 +48,18 @@ pub enum Req {
     },
     Activate(String),
     RemoveSub(String),
+    /// 这份订阅的完整地址。只在编辑页点了小眼睛时问
+    SubUrl(String),
     SetMode(String),
     SetSystemProxy(bool),
     SetTun(bool),
-    SetScript(bool),
+    /// 新建一个全局脚本，给的是名称
+    AddScript(String),
+    SetScript {
+        id: String,
+        on: bool,
+    },
+    RemoveScript(String),
     AddRule(NewRule),
     /// 撤销最近一次加的规则，它得还是这一条
     UndoRule(String),
@@ -59,8 +68,15 @@ pub enum Req {
         sub: String,
         line: String,
     },
-    /// 当前订阅的覆写里自己加的规则
-    OwnRules,
+    /// 当前订阅里自己加的、停用的规则，和在用的每一条的原文
+    Rules,
+    /// 停用、启用一条规则，见 `Engine::set_rule`
+    SetRule {
+        sub: String,
+        line: String,
+        on: bool,
+        at: usize,
+    },
     UninstallService,
     /// 用现在的版本重装 TUN 服务，会弹系统授权框
     UpdateService,
@@ -147,7 +163,8 @@ pub enum Resp {
     Err(String),
     Status(Status),
     Subs(Vec<SubMeta>),
-    /// 新加的订阅
+    SubUrl(Secret),
+    /// 新加的订阅、脚本
     Id(String),
     /// 要加的订阅已经有了。只有编号和名称，不带地址
     Exists {
@@ -158,8 +175,7 @@ pub enum Resp {
     About(Vec<KernelInfo>),
     Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
     Backups(Vec<File>),
-    /// 自己加的规则，一条一行
-    Lines(Vec<String>),
+    Rules(RuleBook),
     /// 更新地理数据：换了没有，false = 已是最新
     Changed(bool),
     Progress(Option<Download>),
@@ -193,13 +209,14 @@ fn after(req: &Req) -> After {
     match req {
         Req::Status
         | Req::Subs
+        | Req::SubUrl(_)
         | Req::Config
         | Req::About
         | Req::CheckUpdates
         | Req::Backup(_)
         | Req::Backups
         | Req::RemoteBackups
-        | Req::OwnRules
+        | Req::Rules
         | Req::Progress
         | Req::CancelDownload => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
@@ -252,7 +269,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
     };
     match req {
         Req::Status => Resp::Status(e.status()),
-        // 窗口用不着完整订阅地址，少一处泄漏
+        // 列表用不着完整订阅地址，少一处泄漏；要看的走 `SubUrl`
         Req::Subs => Resp::Subs(
             e.subs()
                 .into_iter()
@@ -276,14 +293,20 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::EditSub { id, edit } => unit(e.edit_sub(&id, edit)),
         Req::Activate(id) => unit(e.activate(&id)),
         Req::RemoveSub(id) => unit(e.remove_sub(&id)),
+        Req::SubUrl(id) => e
+            .sub_url(&id)
+            .map_or_else(Resp::Err, |url| Resp::SubUrl(Secret(url))),
         Req::SetMode(m) => unit(e.set_mode(&m)),
         Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
         Req::SetTun(on) => unit(e.set_tun(on)),
-        Req::SetScript(on) => unit(e.set_script(on)),
+        Req::AddScript(name) => e.add_script(&name).map_or_else(Resp::Err, Resp::Id),
+        Req::SetScript { id, on } => unit(e.set_script(&id, on)),
+        Req::RemoveScript(id) => unit(e.remove_script(&id)),
         Req::AddRule(new) => unit(e.add_rule(&new)),
         Req::UndoRule(line) => unit(e.undo_rule(&line)),
         Req::RemoveRule { sub, line } => unit(e.remove_rule(&sub, &line)),
-        Req::OwnRules => Resp::Lines(e.own_rules()),
+        Req::Rules => Resp::Rules(e.rule_book()),
+        Req::SetRule { sub, line, on, at } => unit(e.set_rule(&sub, &line, on, at)),
         Req::UninstallService => unit(e.uninstall_service()),
         Req::UpdateService => unit(e.update_service()),
         Req::SetPort(kind, p) => unit(e.set_port(kind, p)),
@@ -569,7 +592,7 @@ mod tests {
             (Req::RestoreBackup("../x".into()), After::Hotkeys),
             (Req::RestoreRemote("../x".into()), After::Hotkeys),
             (Req::RemoteBackups, After::Nothing),
-            (Req::OwnRules, After::Nothing),
+            (Req::Rules, After::Nothing),
             (Req::Progress, After::Nothing),
             (Req::CancelDownload, After::Nothing),
             (Req::UndoRule("MATCH,DIRECT".into()), After::Changed),
@@ -736,8 +759,8 @@ mod tests {
         let text = "prepend-rules:\n  - DOMAIN,a.example,DIRECT\n";
         store.write_override(Some("a1"), Some(text)).unwrap();
         let ask = |req: Req| call(d.path(), &token, &req).unwrap();
-        match ask(Req::OwnRules) {
-            Resp::Lines(lines) => assert_eq!(lines, ["DOMAIN,a.example,DIRECT"]),
+        match ask(Req::Rules) {
+            Resp::Rules(book) => assert_eq!(book.own, ["DOMAIN,a.example,DIRECT"]),
             other => panic!("{other:?}"),
         }
         for (line, want) in [
@@ -805,6 +828,22 @@ mod tests {
         let text = serde_json::to_string(&r).unwrap();
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("h.example.com"));
+    }
+
+    /// 完整地址只在点了小眼睛时给一次，调试输出里也不带
+    #[test]
+    fn a_full_url_comes_only_when_asked_for() {
+        let (d, store, _e, token) = setup();
+        let url = "https://h.example.com/s?token=SECRET";
+        let m = serde_json::json!({"id": "a1", "name": "n", "url": url});
+        let m: SubMeta = serde_json::from_value(m).unwrap();
+        store.save_sub(&m, Some("proxies: []")).unwrap();
+        let ask = |id: &str| call(d.path(), &token, &Req::SubUrl(id.into())).unwrap();
+        let resp = ask("a1");
+        assert!(!format!("{resp:?}").contains("SECRET"), "{resp:?}");
+        assert!(matches!(resp, Resp::SubUrl(got) if got.0 == url));
+        assert!(matches!(ask("nope"), Resp::Err(e) if e.contains("不存在")));
+        assert_eq!(after(&Req::SubUrl("a1".into())), After::Nothing);
     }
 
     #[test]

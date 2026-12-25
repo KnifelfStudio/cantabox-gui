@@ -1,8 +1,10 @@
 //! 规则页：内核 `/rules` → 表格行。纯函数。
+use crate::config::{can_turn_off, has_fallback};
+use crate::store::RuleOff;
 use serde_json::Value;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rule {
     pub kind: String,
     pub payload: String,
@@ -10,6 +12,10 @@ pub struct Rule {
     pub target: String,
     /// 规则集、geosite 里的条数；其他规则为空
     pub count: String,
+    /// 配置里的原文，开关按它认。空 = 不给开关
+    pub line: String,
+    /// 停用着：内核那里没有这一条
+    pub off: bool,
 }
 
 impl Rule {
@@ -51,9 +57,75 @@ pub fn parse(v: &Value, providers: &Value) -> Vec<Rule> {
                 kind,
                 payload,
                 target,
+                ..Default::default()
             }
         })
         .collect()
+}
+
+/// 规则页的表：内核给的，加上停用的插回停用时的位置。`lines` 是在用的配置里的规则，和内核的一条对一条。
+/// 正好在换配置时两边会对不上，那样关掉的就不是看着的那条，所以条数、去向都一样才给开关
+pub fn merge(mut rules: Vec<Rule>, lines: Vec<String>, mut off: Vec<RuleOff>) -> Vec<Rule> {
+    let fallback = has_fallback(lines.iter().map(String::as_str));
+    // 没生效的停用记录（见 `config::without`）不显示：那条规则在上面，正开着
+    off.retain(|o| can_turn_off(&o.line) && (fallback || lines.is_empty()));
+    if fallback && rules.len() == lines.len() {
+        for (rule, line) in rules.iter_mut().zip(lines) {
+            if can_turn_off(&line) && split(&line).is_some_and(|(_, _, to)| to == rule.target) {
+                rule.line = line;
+            }
+        }
+    }
+    off.sort_by_key(|o| o.at);
+    // ponytail: 订阅里已经没有的也照样列着，打开开关就没了
+    for o in off {
+        let at = o.at.min(rules.len());
+        rules.insert(at, from_line(&o.line));
+    }
+    rules
+}
+
+/// 停用的一条，照内核的写法拼出来
+fn from_line(line: &str) -> Rule {
+    let (kind, payload, target) = split(line).unwrap_or((line.trim().into(), "", ""));
+    Rule {
+        kind,
+        payload: payload.into(),
+        target: target.into(),
+        line: line.into(),
+        off: true,
+        ..Default::default()
+    }
+}
+
+/// 配置里的一行 → 内核的类型名、内容、去向。后面 `no-resolve` 这样的参数不要
+fn split(line: &str) -> Option<(String, &str, &str)> {
+    let (kind, rest) = line.split_once(',')?;
+    let kind = kind.trim().to_uppercase();
+    let (payload, target) = match kind.as_str() {
+        // 没有内容这一段
+        "MATCH" => ("", rest.split(',').next()?),
+        // 内容里可以有逗号，没有参数：最后一段是去向（和内核的拆法一样）
+        "AND" | "OR" | "NOT" | "SUB-RULE" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX"
+        | "PROCESS-PATH-REGEX" => rest.rsplit_once(',')?,
+        _ => {
+            let (payload, rest) = rest.split_once(',')?;
+            (payload, rest.split(',').next()?)
+        }
+    };
+    let word = |w: &str| match w {
+        "IP" | "ASN" | "CIDR" | "AND" | "OR" | "NOT" | "DSCP" => w.to_string(),
+        "CIDR6" => "CIDR".into(),
+        "GEOIP" => "GeoIP".into(),
+        "GEOSITE" => "GeoSite".into(),
+        w => {
+            let mut chars = w.chars();
+            let first = chars.next().into_iter();
+            first.chain(chars.flat_map(char::to_lowercase)).collect()
+        }
+    };
+    let kind = kind.split('-').map(word).collect();
+    Some((kind, payload.trim(), target.trim()))
 }
 
 /// 自己加的规则各是哪一行：行号 → 覆写里的写法。每条最多对上一行，从上往下第一个还没被对上的；
@@ -69,20 +141,10 @@ pub fn own_rows(rules: &[Rule], own: Vec<String>) -> HashMap<usize, String> {
     rows
 }
 
-/// 写法是 `line` 的规则在内核里可能是哪几行。内核给的类型没有连字符、IPv6 的也叫 `IPCIDR`，
-/// 内容转成了小写，`no-resolve` 这样的参数不给
+/// 写法是 `line` 的规则可能是哪几行。内核把内容转成了小写；`MATCH` 那一格是我们写的说明，不比
 fn matching<'a>(line: &'a str, rules: &'a [Rule]) -> Option<impl Iterator<Item = usize> + 'a> {
-    let mut parts = line.split(',').map(str::trim);
-    let mut kind = parts.next()?.replace('-', "").to_lowercase();
-    if kind == "ipcidr6" {
-        kind = "ipcidr".into();
-    }
-    // `MATCH` 没有内容这一段，表里那一格是我们写的说明
-    let payload = match kind.as_str() {
-        "match" => None,
-        _ => Some(parts.next()?.to_lowercase()),
-    };
-    let target = parts.next()?;
+    let (kind, payload, target) = split(line)?;
+    let payload = (kind != "Match").then(|| payload.to_lowercase());
     let same = move |r: &Rule| {
         r.target == target
             && r.kind.eq_ignore_ascii_case(&kind)
@@ -251,13 +313,141 @@ mod tests {
         }
     }
 
+    /// 停用的插回停用时的位置，写法和内核的一样；每行对应配置里哪一行，对得上的才给开关
+    #[test]
+    fn merge_cases() {
+        let kernel = |rows: &[(&str, &str, &str)]| {
+            let rules = rows.iter().map(|(kind, payload, proxy)| {
+                serde_json::json!({"type": kind, "payload": payload, "proxy": proxy})
+            });
+            let rules: Vec<_> = rules.collect();
+            parse(&serde_json::json!({ "rules": rules }), &Value::Null)
+        };
+        let two = kernel(&[("Domain", "a.example", "P"), ("Match", "", "P")]);
+        let (a, m) = ("DOMAIN,A.example,P", "MATCH,P");
+        let off = |list: &[(&str, usize)]| {
+            let one = |(line, at): &(&str, usize)| RuleOff {
+                line: line.to_string(),
+                at: *at,
+            };
+            list.iter().map(one).collect::<Vec<_>>()
+        };
+        for (what, lines, off, want) in [
+            // 兜底的没有开关
+            (
+                "都开着",
+                vec![a, m],
+                off(&[]),
+                vec![("a.example", a, false), ("其余全部", "", false)],
+            ),
+            (
+                "插回原位，记下的先后不论",
+                vec![a, m],
+                off(&[("DOMAIN,c.example,P", 2), ("DOMAIN,b.example,P", 0)]),
+                vec![
+                    ("b.example", "DOMAIN,b.example,P", true),
+                    ("a.example", a, false),
+                    ("c.example", "DOMAIN,c.example,P", true),
+                    ("其余全部", "", false),
+                ],
+            ),
+            (
+                "订阅变短了",
+                vec![a, m],
+                off(&[("DOMAIN,b.example,P", 9)]),
+                vec![
+                    ("a.example", a, false),
+                    ("其余全部", "", false),
+                    ("b.example", "DOMAIN,b.example,P", true),
+                ],
+            ),
+            (
+                "条数对不上：开着的不给开关，关着的还能打开",
+                vec![m],
+                off(&[("DOMAIN,b.example,P", 0)]),
+                vec![
+                    ("b.example", "DOMAIN,b.example,P", true),
+                    ("a.example", "", false),
+                    ("其余全部", "", false),
+                ],
+            ),
+            (
+                "没有兜底的：不知道关掉的是不是正在兜底的那条，都不给；停用着的没生效，不显示",
+                vec![a, "DOMAIN-SUFFIX,x,P"],
+                off(&[(a, 0)]),
+                vec![("a.example", "", false), ("其余全部", "", false)],
+            ),
+            (
+                "手改记录里写了兜底的：没生效，不能显示成停用",
+                vec![a, m],
+                off(&[(m, 0)]),
+                vec![("a.example", a, false), ("其余全部", "", false)],
+            ),
+            (
+                "去向对不上：正好在换配置，不敢给",
+                vec!["DOMAIN,a.example,Q", m],
+                off(&[]),
+                vec![("a.example", "", false), ("其余全部", "", false)],
+            ),
+        ] {
+            let lines = lines.into_iter().map(String::from).collect();
+            let got = merge(two.clone(), lines, off);
+            let got: Vec<_> = got.iter().map(|r| (&*r.payload, &*r.line, r.off)).collect();
+            assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// 停用的那几行照内核的写法来（类型名是实测的，mihomo 1.19.35）
+    #[test]
+    fn off_rows_look_like_the_kernels() {
+        for (line, kind, payload, target) in [
+            ("domain , WWW.x.com , P", "Domain", "WWW.x.com", "P"),
+            (
+                "DOMAIN-SUFFIX,a.example,节点 选择",
+                "DomainSuffix",
+                "a.example",
+                "节点 选择",
+            ),
+            (
+                "IP-CIDR,1.2.3.4/32,P,no-resolve",
+                "IPCIDR",
+                "1.2.3.4/32",
+                "P",
+            ),
+            ("IP-CIDR6,::1/128,P", "IPCIDR", "::1/128", "P"),
+            ("SRC-IP-CIDR,10.0.0.0/8,P", "SrcIPCIDR", "10.0.0.0/8", "P"),
+            ("GEOIP,CN,DIRECT", "GeoIP", "CN", "DIRECT"),
+            ("GEOSITE,cn,DIRECT", "GeoSite", "cn", "DIRECT"),
+            ("IP-ASN,1,P", "IPASN", "1", "P"),
+            ("DSCP,4,P", "DSCP", "4", "P"),
+            ("RULE-SET,x,P", "RuleSet", "x", "P"),
+            // 内容里有逗号，去向是最后一段
+            ("DOMAIN-REGEX,^a{1,3}b,P", "DomainRegex", "^a{1,3}b", "P"),
+            (
+                "AND,((DOMAIN,a),(NETWORK,UDP)),香港 (HK)",
+                "AND",
+                "((DOMAIN,a),(NETWORK,UDP))",
+                "香港 (HK)",
+            ),
+            // 手改坏的也要看得见、关得掉
+            ("乱写", "乱写", "", ""),
+        ] {
+            let r = from_line(line);
+            assert_eq!(
+                (&*r.kind, &*r.payload, &*r.target),
+                (kind, payload, target),
+                "{line}"
+            );
+        }
+    }
+
     #[test]
     fn filter_matches_any_column() {
         let r = Rule {
             kind: "DomainSuffix".into(),
             payload: "Google.com".into(),
             target: "流媒体".into(),
-            count: String::new(),
+            ..Default::default()
         };
         for (needle, want) in [
             ("", true),

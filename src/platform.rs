@@ -171,19 +171,19 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     return own_exe().and_then(|exe| imp::set_autostart(&exe, on));
 }
 
-// ---- `clash://` 链接交给谁打开（第七阶段设计 §3.3）：安装包只声明能处理，用户点了按钮才设为默认 ----
+// ---- `clash://`、`cantabox://` 链接交给谁打开（第七阶段设计 §3.3）：安装包只声明能处理，用户点了按钮才设为默认 ----
 
-/// 现在是不是交给我们。Linux 上要起外部命令，别在 UI 线程上调
-pub fn links_ours() -> bool {
-    own_exe().is_ok_and(|exe| imp::links_ours(&exe))
+/// 这种链接（`deeplink::SCHEMES` 里的）现在是不是交给我们。Linux 上要起外部命令，别在 UI 线程上调
+pub fn links_ours(scheme: &str) -> bool {
+    own_exe().is_ok_and(|exe| imp::links_ours(&exe, scheme))
 }
 
 /// 设为默认。改的是整个用户账户共用的东西，开发实例里不许真改
-pub fn claim_links() -> Result<(), String> {
-    claim_links_in(dev_instance())
+pub fn claim_links(scheme: &str) -> Result<(), String> {
+    claim_links_in(dev_instance(), scheme)
 }
 
-fn claim_links_in(dev: bool) -> Result<(), String> {
+fn claim_links_in(dev: bool, scheme: &str) -> Result<(), String> {
     if dev {
         return Err(tr!(
             "开发实例，没有改默认程序",
@@ -199,7 +199,7 @@ fn claim_links_in(dev: bool) -> Result<(), String> {
         )
         .into());
     }
-    imp::claim_links(&exe)
+    imp::claim_links(&exe, scheme)
 }
 
 /// 应用商店装的程序缺省连不上本机的代理，要单独放行。只有 Windows 这样
@@ -230,8 +230,25 @@ fn editor(os: &str) -> (&'static str, &'static [&'static str]) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EDITED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 这个线程上到现在打开过哪些文件
+#[cfg(test)]
+pub fn take_edited() -> Vec<PathBuf> {
+    EDITED.take()
+}
+
 /// 用系统的文本编辑器打开文件
 pub fn edit_file(path: &Path) -> Result<(), String> {
+    // 跑测试时别真的弹出编辑器，只记下来
+    #[cfg(test)]
+    if true {
+        EDITED.with_borrow_mut(|v| v.push(path.into()));
+        return Ok(());
+    }
     let (program, args) = editor(std::env::consts::OS);
     launch(program.as_ref(), args, path.as_os_str())
 }
@@ -786,7 +803,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dev_instance_never_claims_links() {
-        let e = claim_links_in(true).unwrap_err();
+        let e = claim_links_in(true, "clash").unwrap_err();
         assert!(e.contains("开发实例"), "{e}");
     }
 

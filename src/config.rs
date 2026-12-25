@@ -1,10 +1,10 @@
 //! 订阅内容 + 客户端设置 → 内核配置（设计 §4）。纯函数。
 //! 监听面（端口、控制接口、密钥）在订阅内容之后写入，订阅改不了。
 use crate::kernel::Flavor;
-use crate::store::Settings;
+use crate::store::{RuleOff, Settings};
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Default)]
@@ -138,7 +138,8 @@ pub enum Part {
     Global,
     /// 订阅自己的覆写
     Own,
-    Script,
+    /// 第几个脚本，从 0 起
+    Script(usize),
 }
 
 /// 用户自己的改动，按顺序作用于解析后的订阅：全局覆写 → 订阅自己的覆写 → 全局脚本。
@@ -147,7 +148,7 @@ pub fn customize(
     sub_yaml: &str,
     global: Option<&str>,
     own: Option<&str>,
-    script: Option<&crate::script::Script>,
+    scripts: &[crate::script::Script],
     cantabox: bool,
 ) -> Result<String, (Part, String)> {
     let mut v = parse(sub_yaml).map_err(|e| (Part::Sub, e))?;
@@ -161,10 +162,7 @@ pub fn customize(
             crate::overlay::apply(v.as_mapping_mut().expect("parse 已确认是映射"), o);
         }
     }
-    let v = match script {
-        Some(script) => crate::script::run(script, &v).map_err(|e| (Part::Script, e))?,
-        None => v,
-    };
+    let v = crate::script::run_all(scripts, v).map_err(|(i, e)| (Part::Script(i), e))?;
     serde_yaml_ng::to_string(&v).map_err(|e| (Part::Sub, e.to_string()))
 }
 
@@ -209,6 +207,60 @@ pub(crate) fn entries(f: Flavor, config: &str) -> Vec<Entry> {
     }
 }
 
+/// 兼容模式开着 TUN 时我们自己插在最前面的，见 `build_cantabox`
+pub fn relay_rule() -> String {
+    format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe())
+}
+
+/// 逗号两边的空格内核不管
+fn tidy(rule: &str) -> String {
+    let parts: Vec<_> = rule.split(',').map(str::trim).collect();
+    parts.join(",")
+}
+
+pub fn same_rule(a: &str, b: &str) -> bool {
+    tidy(a) == tidy(b)
+}
+
+fn is_match(rule: &str) -> bool {
+    let kind = rule.split(',').next().unwrap_or_default().trim();
+    kind.eq_ignore_ascii_case("MATCH")
+}
+
+/// 有没有兜底的 `MATCH`。没有的话一条都不给停用：正在兜底的可能就是要停用的那条
+/// （`IP-CIDR,0.0.0.0/0`、`NETWORK`、逻辑规则、`SUB-RULE` 都能兜底），停了就直连（实测）
+pub fn has_fallback<'a>(rules: impl IntoIterator<Item = &'a str>) -> bool {
+    rules.into_iter().any(is_match)
+}
+
+/// 能不能停用。没有兜底的 `MATCH`，没匹配上的流量会直连；`relay_rule` 防的是中转绕回 TUN
+pub fn can_turn_off(rule: &str) -> bool {
+    !is_match(rule) && !same_rule(rule, &relay_rule())
+}
+
+/// 去掉停用的规则。不用内核的 `PATCH /rules/disable`：它只管到下次重载（实测）。
+/// 不能停用的在这里再挡一次：记录在文件里，可能是手改的
+pub fn without(yaml: String, off: &[RuleOff]) -> Result<String, String> {
+    let off = off.iter().map(|r| &r.line).filter(|l| can_turn_off(l));
+    let off: HashSet<String> = off.map(|l| tidy(l)).collect();
+    if off.is_empty() {
+        return Ok(yaml);
+    }
+    let mut v = parse(&yaml)?;
+    let Some(rules) = v.get_mut("rules").and_then(Value::as_sequence_mut) else {
+        return Ok(yaml);
+    };
+    if !has_fallback(rules.iter().filter_map(Value::as_str)) {
+        return Ok(yaml);
+    }
+    let before = rules.len();
+    rules.retain(|r| r.as_str().is_none_or(|r| !off.contains(&tidy(r))));
+    if rules.len() == before {
+        return Ok(yaml);
+    }
+    serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
+}
+
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
     let mut v = parse(sub_yaml)?;
     apply_settings(v.as_mapping_mut().expect("parse 已确认是映射"), s, r)?;
@@ -240,8 +292,7 @@ pub fn build_cantabox(
             .entry("rules".into())
             .or_insert_with(|| Value::Sequence(vec![]));
         if let Some(r) = rules.as_sequence_mut() {
-            let rule = format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe());
-            r.insert(0, rule.into());
+            r.insert(0, relay_rule().into());
         }
     }
     Ok(Built {
@@ -762,6 +813,55 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 停用的规则去掉，空格不论；兜底的 `MATCH` 和我们自己插的那条，写在里面也不去
+    #[test]
+    fn without_cases() {
+        let ours = relay_rule();
+        let body = format!(
+            "x: 1\nrules:\n  - DOMAIN,a.example,P\n  - '{ours}'\n  - 'DOMAIN , a.example , P'\n  - DOMAIN,a.example,Q\n  - MATCH,P\n"
+        );
+        let all = [
+            "DOMAIN,a.example,P",
+            &ours,
+            "DOMAIN , a.example , P",
+            "DOMAIN,a.example,Q",
+            "MATCH,P",
+        ];
+        for (off, left) in [
+            (vec![], &[0, 1, 2, 3, 4][..]),
+            // 写了两遍的要都去掉，不然关了等于没关
+            (vec!["DOMAIN,a.example,P"], &[1, 3, 4]),
+            (vec!["DOMAIN,a.example,Q", "没有这条"], &[0, 1, 2, 4]),
+            (vec!["MATCH,P", "match , P", &ours], &[0, 1, 2, 3, 4]),
+        ] {
+            let off: Vec<_> = off
+                .into_iter()
+                .map(|line| RuleOff {
+                    line: line.into(),
+                    at: 0,
+                })
+                .collect();
+            let out = without(body.clone(), &off).unwrap();
+            let v: Value = serde_yaml_ng::from_str(&out).unwrap();
+            let want: Vec<_> = left.iter().map(|i| Value::from(all[*i])).collect();
+            assert_eq!(v["rules"], Value::Sequence(want), "{off:?}");
+            assert_eq!(v["x"], 1);
+        }
+        let off = ["DOMAIN,a.example,P", "NETWORK,TCP,P"].map(|line| RuleOff {
+            line: line.into(),
+            at: 0,
+        });
+        for none in [
+            "proxies: []\n",
+            "rules: null\n",
+            "rules: []\n",
+            // 没有兜底的 `MATCH`：兜底的可能就是要停用的这条，一条都不去
+            "rules: [\"DOMAIN,a.example,P\", \"NETWORK,TCP,P\"]\n",
+        ] {
+            assert_eq!(without(none.into(), &off).unwrap(), none);
+        }
+    }
     use crate::store::Settings;
     use serde_yaml_ng::Value;
 
@@ -1203,7 +1303,7 @@ mod tests {
             source: source.into(),
             profile: "s".into(),
         };
-        customize(input, None, None, Some(&script), cantabox).map_err(|(_, e)| e)
+        customize(input, None, None, &[script], cantabox).map_err(|(_, e)| e)
     }
 
     #[test]
@@ -1243,12 +1343,12 @@ mod tests {
     /// 全局 → 订阅自己的 → 脚本，后面的看得到前面的结果
     #[test]
     fn overrides_run_before_the_script() {
-        let script = crate::script::Script {
+        let good = [crate::script::Script {
             source: "function main(c) { c.rules.unshift('S' + c.rules.length); return c }".into(),
             profile: "s".into(),
-        };
-        let run = |sub: &str, global, own, script, cantabox| {
-            customize(sub, global, own, script, cantabox).map(|text| {
+        }];
+        let run = |sub: &str, global, own, scripts, cantabox| {
+            customize(sub, global, own, scripts, cantabox).map(|text| {
                 serde_yaml_ng::from_str::<Value>(&text).unwrap()["rules"]
                     .as_sequence()
                     .unwrap()
@@ -1262,25 +1362,25 @@ mod tests {
         let global = Some("prepend-rules: [g]\nappend-rules: [gz, 'MATCH,G']\n");
         let own = Some("prepend-rules: [o]\nappend-rules: [oz]\n");
         for (g, o, s, want) in [
-            (None, None, None, "r MATCH,X"),
-            (global, None, None, "g r gz MATCH,G MATCH,X"),
-            (global, own, None, "o g r gz oz MATCH,G MATCH,X"),
-            (global, own, Some(&script), "S7 o g r gz oz MATCH,G MATCH,X"),
+            (None, None, &[][..], "r MATCH,X"),
+            (global, None, &[], "g r gz MATCH,G MATCH,X"),
+            (global, own, &[], "o g r gz oz MATCH,G MATCH,X"),
+            (global, own, &good, "S7 o g r gz oz MATCH,G MATCH,X"),
         ] {
             assert_eq!(run(sub, g, o, s, true).unwrap(), want);
         }
         let bad = Some("rules: []");
-        let broken = crate::script::Script {
+        let broken = [crate::script::Script {
             source: "nonsense(".into(),
             profile: "s".into(),
-        };
+        }];
         for (sub, g, o, s, part) in [
-            ("rules: {", global, own, None, Part::Sub),
+            ("rules: {", global, own, &[][..], Part::Sub),
             // 版本认不得时先说这个，不能让后面的步骤抹掉版本号
-            ("cantabox: 99", bad, bad, Some(&broken), Part::Sub),
-            (sub, bad, bad, Some(&broken), Part::Global),
-            (sub, global, bad, Some(&broken), Part::Own),
-            (sub, global, own, Some(&broken), Part::Script),
+            ("cantabox: 99", bad, bad, &broken, Part::Sub),
+            (sub, bad, bad, &broken, Part::Global),
+            (sub, global, bad, &broken, Part::Own),
+            (sub, global, own, &broken, Part::Script(0)),
         ] {
             assert_eq!(run(sub, g, o, s, true).unwrap_err().0, part);
         }
@@ -1290,7 +1390,7 @@ mod tests {
     #[test]
     fn overrides_cannot_touch_client_settings() {
         let own = "dns: {enable: true, listen: '0.0.0.0:53', nameserver: [1.1.1.1]}\ntun: {enable: true, stack: gvisor, device: evil0, file-descriptor: 3, mtu: 1400}\n";
-        let custom = |own: &str, sub: &str| customize(sub, None, Some(own), None, true).unwrap();
+        let custom = |own: &str, sub: &str| customize(sub, None, Some(own), &[], true).unwrap();
         let sub = "cantabox: 1\nproxies: []\n";
         let off = built(&custom(own, sub), &Settings::default());
         assert_eq!(off["tun"]["enable"], false);

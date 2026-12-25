@@ -16,6 +16,9 @@ SetCompressor /SOLID lzma
 
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowPlace
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE LeavePlace
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -24,6 +27,13 @@ SetCompressor /SOLID lzma
 
 LangString Running ${LANG_ENGLISH} "CantaBox is running. Quit it from the tray icon, then try again."
 LangString Running ${LANG_SIMPCHINESE} "CantaBox 正在运行。请先从托盘图标退出，再重试。"
+LangString Installed ${LANG_ENGLISH} "CantaBox is already installed here and will be updated in place. To move it, uninstall it first, then install again."
+LangString Installed ${LANG_SIMPCHINESE} "CantaBox 已经装在这里，会在原处更新。要换地方，先卸载再装。"
+LangString BadPlace ${LANG_ENGLISH} "CantaBox cannot be installed here: ${SERVICE_DIR} belongs to its TUN service and is deleted along with it. Choose another folder."
+LangString BadPlace ${LANG_SIMPCHINESE} "不能装在这里：${SERVICE_DIR} 是 TUN 服务的目录，卸载服务时会整个删掉。请换一个文件夹。"
+
+; 以前装在哪；空 = 没装过
+Var Installed
 
 ; 在跑的程序打不开写。不代为强杀：那样内核会留下，系统代理也不会还原
 !macro RefuseIfOpen File
@@ -45,7 +55,56 @@ LangString Running ${LANG_SIMPCHINESE} "CantaBox 正在运行。请先从托盘�
   !insertmacro RefuseIfOpen "sing-box.exe"
 !macroend
 
+; 拦下服务目录、它里面、外面包着它的目录。退出码不能是 2：升级脚本见了 2 会当成程序还没退完，一直重试
+; ponytail: 不认 8.3 短名（C:\PROGRA~1\…），要手敲才会有；真有人碰到再加 GetLongPathName
+Function CheckPlace
+  ${If} $Installed != ""
+    Return
+  ${EndIf}
+  ; 去掉 `..`、重复的反斜杠；两边都以一个反斜杠结尾，“CantaBox GUI”才不会算在“CantaBox”里
+  System::Call 'kernel32::GetFullPathName(t "$INSTDIR\", i ${NSIS_MAX_STRLEN}, t .r0, p 0)'
+  StrCpy $1 "${SERVICE_DIR}\"
+  StrLen $2 $1
+  StrCpy $3 $0 $2
+  StrLen $2 $0
+  StrCpy $4 $1 $2
+  ; 比较不分大小写
+  ${If} $3 == $1
+  ${OrIf} $4 == $0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(BadPlace)" /SD IDOK
+    SetErrorLevel 3
+    Abort
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
+  ; 装过的装回原处：应用内升级是静默安装，不看这个的话会在缺省位置又装一份
+  SetRegView 64
+  ReadRegStr $0 HKLM "${UNINSTALL}" "InstallLocation"
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\cantabox-gui.exe"
+    StrCpy $Installed $0
+    StrCpy $INSTDIR $0
+  ${EndIf}
+  ; 静默安装没有选位置那一页
+  ${If} ${Silent}
+    Call CheckPlace
+  ${EndIf}
+  !insertmacro RefuseIfRunning
+FunctionEnd
+
+Function ShowPlace
+  ; 挪地方要连开机启动、链接登记一起改，不给改
+  ${If} $Installed != ""
+    SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:$(Installed)"
+    EnableWindow $mui.DirectoryPage.Directory 0
+    EnableWindow $mui.DirectoryPage.BrowseButton 0
+  ${EndIf}
+FunctionEnd
+
+Function LeavePlace
+  Call CheckPlace
+  ; `.onInit` 里查的是缺省位置，选的这个里面也可能有一份在跑
   !insertmacro RefuseIfRunning
 FunctionEnd
 
@@ -69,6 +128,8 @@ Section
   WriteRegStr HKLM "${UNINSTALL}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL}" "NoRepair" 1
+  ; 前面拦过又改对了的，别带着那时的退出码。只能放最后：装到一半失败的不能报成功
+  SetErrorLevel 0
 SectionEnd
 
 Section "Uninstall"
@@ -80,10 +141,14 @@ Section "Uninstall"
   RMDir /r "${SERVICE_DIR}"
   ; 开机启动项（提权的是当前用户时才删得到；换了管理员账户提权的话留着，指向的程序已经没了）
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CantaBox"
-  ; clash:// 还指着我们才删：用户后来可能把它交给了别的客户端
+  ; 链接还指着我们才删：用户后来可能把它交给了别的客户端
   ReadRegStr $0 HKCU "Software\Classes\clash\shell\open\command" ""
   ${If} $0 == '"$INSTDIR\cantabox-gui.exe" "%1"'
     DeleteRegKey HKCU "Software\Classes\clash"
+  ${EndIf}
+  ReadRegStr $0 HKCU "Software\Classes\cantabox\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\cantabox-gui.exe" "%1"'
+    DeleteRegKey HKCU "Software\Classes\cantabox"
   ${EndIf}
   Delete "$SMPROGRAMS\CantaBox.lnk"
   DeleteRegKey HKLM "${UNINSTALL}"

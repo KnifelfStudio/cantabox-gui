@@ -311,8 +311,8 @@ msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
 msgid "允许局域网连接"
 msgstr "Allow LAN connections"
 
-msgid "防止被改掉"
-msgstr "Keep it in place"
+msgid "锁定系统代理"
+msgstr "Lock system proxy"
 
 msgid "别的程序改掉系统代理时自动设回来"
 msgstr "Set the system proxy again when another program changes it"
@@ -425,17 +425,11 @@ msgstr "Current"
 msgid "删除后本地保存的订阅内容和节点选择一并清除"
 msgstr "The saved subscription and node choices are removed too"
 
-msgid "设为当前"
-msgstr "Use"
-
 msgid "把 {} 设为当前"
 msgstr "Use {}"
 
 msgid "更新中…"
 msgstr "Updating…"
-
-msgid "编辑"
-msgstr "Edit"
 
 msgid "编辑 {}"
 msgstr "Edit {}"
@@ -508,13 +502,22 @@ msgid "规则"
 msgstr "Rule"
 
 msgid "全局脚本"
-msgstr "Global script"
+msgstr "Global scripts"
 
-msgid "改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效"
-msgstr "Rewrites mihomo and CantaBox configs; applies when saved"
+msgid "依次改写订阅的配置，保存后自动生效"
+msgstr "Run in order, applied when saved"
 
-msgid "编辑脚本"
-msgstr "Edit script"
+msgid "对 sing-box 订阅不起作用"
+msgstr "No effect on sing-box subscriptions"
+
+msgid "脚本名称"
+msgstr "Script name"
+
+msgid "新建"
+msgstr "New"
+
+msgid "新建全局脚本"
+msgstr "New global script"
 
 msgid "节点"
 msgstr "Nodes"
@@ -756,12 +759,6 @@ msgstr "Adding…"
 msgid "添加这个订阅"
 msgstr "Add this subscription"
 
-msgid "这份订阅的覆写"
-msgstr "Override for this subscription"
-
-msgid "加规则、节点、策略组，改 DNS；保存后自动生效"
-msgstr "Add rules, nodes and groups, or change DNS. Applied when saved"
-
 msgid "编辑覆写"
 msgstr "Edit override"
 
@@ -774,8 +771,11 @@ msgstr "Global override"
 msgid "给所有 mihomo 与 CantaBox 订阅加规则、节点、策略组，改 DNS；保存后自动生效"
 msgstr "Add rules, nodes and groups to every mihomo and CantaBox subscription, or change DNS. Applied when saved"
 
-msgid "clash:// 链接"
-msgstr "clash:// links"
+msgid "{}:// 链接"
+msgstr "{}:// links"
+
+msgid "同样的导入链接，只有 CantaBox 认；不和别的客户端抢"
+msgstr "The same import links, but only CantaBox handles them"
 
 msgid "网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加"
 msgstr "Buttons such as “Import to Clash” on web pages. CantaBox asks before adding anything"
@@ -942,8 +942,11 @@ msgstr "Choose one"
 msgid "还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”"
 msgstr "No subscriptions yet. Paste the address from your provider above, or choose a local config file, then click “Add”"
 
-msgid "全局模式现在走直连；点“切换节点”换一个"
-msgstr "Global mode is going direct; click “Change node”"
+msgid "全局模式现在走直连"
+msgstr "Global mode is going direct"
+
+msgid "本次总流量"
+msgstr "Session total"
 
 msgid "点一下单独测速"
 msgstr "Click to test this node"
@@ -1001,3 +1004,30 @@ msgstr "Deleting…"
 
 msgid "取消下载"
 msgstr "Cancel the download"
+
+msgid "有新版本"
+msgstr "Update available"
+
+msgid "显示现在的地址"
+msgstr "Show the current address"
+
+msgid "收起现在的地址"
+msgstr "Hide the current address"
+
+msgid "已经是当前订阅"
+msgstr "Already in use"
+
+msgid "当前订阅不能删除"
+msgstr "The subscription in use cannot be deleted"
+
+msgid "sing-box 订阅不过覆写"
+msgstr "Overrides do not apply to sing-box subscriptions"
+
+msgid "覆写 {}"
+msgstr "Override for {}"
+
+msgid "启用 {}"
+msgstr "Enable {}"
+
+msgid "已停用"
+msgstr "Off"

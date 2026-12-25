@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, FormItem, Icon, IconButton, Label, Muted, Input, Select } from "widgets.slint";
+import { AppButton, Card, FormItem, Icon, IconButton, Icons, Label, Muted, Input, Select } from "widgets.slint";
 import { Bridge, SubRow } from "bridge.slint";
 import { SubEditor } from "subedit.slint";
 
@@ -23,6 +23,8 @@ component SubItem inherits Rectangle {
     callback moved();
     /// 取消删除之后焦点放回“删除”
     property <bool> back;
+    property <string> state: Bridge.activating == root.sub.id ? @tr("切换中…")
+        : root.sub.busy ? @tr("更新中…") : root.sub.updated;
     public function show-self() { root.reveal(self.absolute-position.y, self.height); }
 
     VerticalLayout {
@@ -60,10 +62,12 @@ component SubItem inherits Rectangle {
                         }
                     }
                 }
-                Muted {
-                    text: root.confirming ? @tr("删除后本地保存的订阅内容和节点选择一并清除")
-                        : root.sub.kind + " · " + root.sub.host + (root.sub.updated != "" ? " · " + root.sub.updated : "");
-                    overflow: elide;
+                if root.confirming: Muted { text: @tr("删除后本地保存的订阅内容和节点选择一并清除"); overflow: elide; }
+                if !root.confirming: HorizontalLayout {
+                    alignment: start;
+                    Muted { text: root.sub.kind + " · " + root.sub.host; overflow: elide; }
+                    // 图标上写不下，进行中的样子在这里说；域名太长也不能把它挤掉
+                    if root.state != "": Muted { text: " · " + root.state; }
                 }
                 if root.sub.ratio >= 0 || root.sub.usage != "": HorizontalLayout {
                     spacing: 10px;
@@ -95,43 +99,59 @@ component SubItem inherits Rectangle {
             }
             VerticalLayout {
                 alignment: center;
+                // 五个一直都在，用不了的变灰：每行上下对齐，换了当前订阅也不跳位置
                 if !root.confirming: HorizontalLayout {
-                    spacing: 8px;
-                    // 不禁用：禁用会丢键盘焦点，重复点击（点别的行也算）由 Rust 挡
-                    if !root.sub.active: AppButton {
-                        text: Bridge.activating == root.sub.id ? @tr("切换中…") : @tr("设为当前");
+                    spacing: 4px;
+                    IconButton {
+                        icon: "M12 3A9 9 0 1 0 12 21A9 9 0 1 0 12 3M8 12L11 15L16 9";
+                        icon-size: 16px;
                         label: @tr("把 {} 设为当前", root.sub.name);
+                        // 切换中不禁用：禁用会丢键盘焦点，重复点击（点别的行也算）由 Rust 挡
+                        enabled: !root.sub.active;
+                        reason: @tr("已经是当前订阅");
                         property <string> owner: root.sub.id;
                         changed owner => { if (self.focused) { root.moved(); } }
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { Bridge.activate-sub(root.sub.id); }
                     }
-                    AppButton {
-                        text: root.sub.busy ? @tr("更新中…") : @tr("更新");
+                    IconButton {
+                        icon: "M20 11A8 8 0 0 0 5.5 7.5L4 9M4 5V9H8M4 13A8 8 0 0 0 18.5 16.5L20 15M20 19V15H16";
+                        icon-size: 16px;
                         label: @tr("更新 {}", root.sub.name);
                         enabled: !root.sub.busy && !root.locked;
+                        reason: @tr("更新中…");
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { Bridge.update-sub(root.sub.id); }
                     }
-                    AppButton {
-                        text: @tr("编辑");
+                    IconButton {
+                        icon: Icons.pencil;
+                        icon-size: 16px;
                         label: @tr("编辑 {}", root.sub.name);
                         init => { if (root.refocus) { root.refocused(); self.focus(); } }
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { root.edit(); }
                     }
-                    // 当前订阅不能删（引擎会拒绝），按钮也不给
-                    if !root.sub.active: HorizontalLayout {
-                        padding-left: 8px;
-                        AppButton {
-                            text: @tr("删除");
-                            label: @tr("删除 {}", root.sub.name);
-                            danger: true;
-                            plain: true;
-                            init => { if (root.back) { root.back = false; self.focus(); } }
-                            changed focused => { if (self.focused) { root.show-self(); } }
-                            clicked => { root.ask-remove(); }
-                        }
+                    IconButton {
+                        icon: "M9 4C6.5 4 6.5 5.5 6.5 8S6 11.5 4 12C6 12.5 6.5 13.5 6.5 16S6.5 20 9 20M15 4C17.5 4 17.5 5.5 17.5 8S18 11.5 20 12C18 12.5 17.5 13.5 17.5 16S17.5 20 15 20";
+                        icon-size: 16px;
+                        label: @tr("覆写 {}", root.sub.name);
+                        // 它的配置结构不同，不过覆写
+                        enabled: root.sub.kind != "sing-box";
+                        reason: @tr("sing-box 订阅不过覆写");
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { Bridge.edit-override(root.sub.id); }
+                    }
+                    IconButton {
+                        icon: Icons.trash;
+                        icon-size: 16px;
+                        label: @tr("删除 {}", root.sub.name);
+                        danger: true;
+                        // 引擎也会拒绝
+                        enabled: !root.sub.active;
+                        reason: @tr("当前订阅不能删除");
+                        init => { if (root.back) { root.back = false; self.focus(); } }
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { root.ask-remove(); }
                     }
                 }
                 if root.confirming: HorizontalLayout {
@@ -189,7 +209,7 @@ component SubList inherits Card {
             for s[i] in Bridge.subs: SubItem {
                 sub: s;
                 divider: i > 0;
-                confirming: root.confirming == s.id;
+                confirming: root.confirming == s.id && !s.active;
                 refocus: root.edited == s.id;
                 locked: Bridge.updating-all;
                 refocused => { root.edited = ""; }
@@ -350,11 +370,11 @@ export component SubsPage inherits VerticalLayout {
     if Bridge.editing.id == "": HorizontalLayout {
         vertical-stretch: 0;
         Label { text: @tr("订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; horizontal-stretch: 1; }
-        if Bridge.subs.length > 0: VerticalLayout {
+        VerticalLayout {
             alignment: center;
             AppButton {
                 text: Bridge.updating-all ? @tr("更新中…") : @tr("全部更新");
-                enabled: !Bridge.updating-all;
+                enabled: Bridge.subs.length > 0 && !Bridge.updating-all;
                 clicked => { Bridge.update-all(); }
             }
         }

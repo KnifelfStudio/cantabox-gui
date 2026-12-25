@@ -77,18 +77,30 @@ pub fn desktop_entry(exe: &str) -> String {
 }
 
 /// 装在 `/usr` 里（deb）的有自己的 `.desktop`，直接用；AppImage 没有，要写一个指着它的
+/// （叫什么, 写什么）。每种链接各写一个：合成一个的话，已经登记过 `clash` 的，升级后内容对不上，变成“没登记”
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
-pub fn link_entry(exe: &str) -> Option<String> {
+pub fn link_entry(exe: &str, scheme: &str) -> Option<(String, String)> {
     if exe.starts_with("/usr/") {
         return None;
     }
     let exec = exec_quote(exe);
-    Some(format!(
-        "[Desktop Entry]\nType=Application\nName=CantaBox\nExec={exec} %u\nMimeType={LINK_TYPE};\nNoDisplay=true\nTerminal=false\n"
+    // `clash` 的名字是只有它一种的时候起的
+    let name = match scheme {
+        "clash" => "cantabox-gui-url.desktop".into(),
+        _ => format!("cantabox-gui-url-{scheme}.desktop"),
+    };
+    let kind = link_type(scheme);
+    Some((
+        name,
+        format!(
+            "[Desktop Entry]\nType=Application\nName=CantaBox\nExec={exec} %u\nMimeType={kind};\nNoDisplay=true\nTerminal=false\n"
+        ),
     ))
 }
 
-const LINK_TYPE: &str = "x-scheme-handler/clash";
+fn link_type(scheme: &str) -> String {
+    format!("x-scheme-handler/{scheme}")
+}
 
 /// 要自己写的 `.desktop`：（写到哪, 写什么）
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -96,22 +108,22 @@ type OwnEntry = (std::path::PathBuf, String);
 
 /// 要设成默认的 `.desktop` 叫什么；deb 自带，AppImage 要自己写一个
 #[cfg(all(unix, not(target_os = "macos")))]
-fn link_app(exe: &str) -> Result<(&'static str, Option<OwnEntry>), String> {
-    let Some(text) = link_entry(exe) else {
-        return Ok(("cantabox-gui.desktop", None));
+fn link_app(exe: &str, scheme: &str) -> Result<(String, Option<OwnEntry>), String> {
+    let Some((name, text)) = link_entry(exe, scheme) else {
+        return Ok(("cantabox-gui.desktop".into(), None));
     };
-    const NAME: &str = "cantabox-gui-url.desktop";
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
         .ok_or_else(|| tr!("读不到 HOME", "HOME is not set").to_string())?;
-    Ok((NAME, Some((data.join("applications").join(NAME), text))))
+    let path = data.join("applications").join(&name);
+    Ok((name, Some((path, text))))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn links_ours(exe: &str) -> bool {
-    let Ok((name, file)) = link_app(exe) else {
+pub fn links_ours(exe: &str, scheme: &str) -> bool {
+    let Ok((name, file)) = link_app(exe, scheme) else {
         return false;
     };
     // AppImage 挪了位置，写过的那个就指着旧的
@@ -119,15 +131,15 @@ pub fn links_ours(exe: &str) -> bool {
         return false;
     }
     let out = std::process::Command::new("xdg-mime")
-        .args(["query", "default", LINK_TYPE])
+        .args(["query", "default", &link_type(scheme)])
         .output();
     out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == name)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn claim_links(exe: &str) -> Result<(), String> {
+pub fn claim_links(exe: &str, scheme: &str) -> Result<(), String> {
     let fail = |e: String| trf!("设为默认失败：{e}", "Cannot make it the default: {e}");
-    let (name, file) = link_app(exe)?;
+    let (name, file) = link_app(exe, scheme)?;
     if let Some((path, text)) = file {
         crate::platform::set_entry(&path, Some(&text)).map_err(|e| fail(e.to_string()))?;
         // 有的桌面靠这份缓存认；没有这个命令也不要紧
@@ -138,7 +150,7 @@ pub fn claim_links(exe: &str) -> Result<(), String> {
         }
     }
     let out = std::process::Command::new("xdg-mime")
-        .args(["default", name, LINK_TYPE])
+        .args(["default", &name, &link_type(scheme)])
         .output()
         .map_err(|e| fail(format!("xdg-mime: {e}")))?;
     if out.status.success() {
@@ -557,21 +569,28 @@ mod tests {
 
     #[test]
     fn link_entry_cases() {
-        assert_eq!(link_entry("/usr/lib/cantabox-gui/cantabox-gui"), None);
-        let text = link_entry("/home/张 三/50% \"$x\"/CantaBox.AppImage").unwrap();
-        for line in [
-            // 转义同开机启动项
-            r#"Exec="/home/张 三/50%% \\"\\$x\\"/CantaBox.AppImage" %u"#,
-            "MimeType=x-scheme-handler/clash;",
-            // 应用菜单里不多出一个
-            "NoDisplay=true",
-        ] {
-            assert!(text.lines().any(|l| l == line), "缺 {line}: {text}");
-        }
+        assert_eq!(
+            link_entry("/usr/lib/cantabox-gui/cantabox-gui", "clash"),
+            None
+        );
+        let exe = "/home/张 三/50% \"$x\"/CantaBox.AppImage";
+        // 每种链接各写一个文件：合成一个的话，0.2.1 登记过 `clash` 的，升级后内容对不上，变成“没登记”
+        let old = "[Desktop Entry]\nType=Application\nName=CantaBox\nExec=\"/home/张 三/50%% \\\\\"\\\\$x\\\\\"/CantaBox.AppImage\" %u\nMimeType=x-scheme-handler/clash;\nNoDisplay=true\nTerminal=false\n";
+        let (name, text) = link_entry(exe, "clash").unwrap();
+        assert_eq!(
+            (name.as_str(), text.as_str()),
+            ("cantabox-gui-url.desktop", old)
+        );
+        let (name, text) = link_entry(exe, "cantabox").unwrap();
+        assert_eq!(name, "cantabox-gui-url-cantabox.desktop");
+        assert_eq!(text, old.replace("handler/clash", "handler/cantabox"));
         assert!(!desktop_entry("/x").contains("%u"), "开机启动项不带参数");
 
         let packaged = include_str!("../packaging/linux/cantabox-gui.desktop");
-        for line in ["Exec=cantabox-gui %u", "MimeType=x-scheme-handler/clash;"] {
+        for line in [
+            "Exec=cantabox-gui %u",
+            "MimeType=x-scheme-handler/clash;x-scheme-handler/cantabox;",
+        ] {
             assert!(packaged.lines().any(|l| l == line), "缺: {line}");
         }
     }

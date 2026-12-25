@@ -47,7 +47,7 @@ mod windows;
 
 #[derive(Debug)]
 enum Mode {
-    /// 可以带一个 `clash://` 链接：浏览器就是这样起它的（Windows、Linux）
+    /// 可以带一个 `clash://`、`cantabox://` 链接：浏览器就是这样起它的（Windows、Linux）
     Tray(Option<String>),
     Ui,
     /// 应用内升级的收尾进程，由托盘起，任务从标准输入来（7e 设计 §5.5）
@@ -86,7 +86,7 @@ fn parse_mode(args: &[String]) -> Result<Mode, String> {
         _ => {
             // 链接里的订阅地址等同密码，不能进报错
             let shown = args.iter().map(|a| match deeplink::is_link(a) {
-                true => "clash://…",
+                true => "<链接>",
                 false => a,
             });
             Err(format!(
@@ -160,6 +160,7 @@ mod tests {
             &["clash://secret", "x"],
             &["x", "CLASH://secret"],
             &["ui", "clash://secret"],
+            &["cantabox://secret", "x"],
         ] {
             let e = super::parse_mode(&s(bad)).unwrap_err();
             // 订阅地址等同密码，不能进报错
@@ -168,6 +169,10 @@ mod tests {
         assert!(matches!(
             super::parse_mode(&s(&["clash://install-config?url=x"])),
             Ok(super::Mode::Tray(Some(link))) if link == "clash://install-config?url=x"
+        ));
+        assert!(matches!(
+            super::parse_mode(&s(&["cantabox://install-config?url=x"])),
+            Ok(super::Mode::Tray(Some(_)))
         ));
     }
 }

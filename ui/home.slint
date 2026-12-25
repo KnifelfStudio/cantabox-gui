@@ -52,6 +52,21 @@ component Speed inherits HorizontalLayout {
     Muted { text: root.unit; vertical-alignment: center; }
 }
 
+component Total inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> value;
+    in property <string> arrow;
+    in property <color> tint;
+    spacing: 6px;
+    accessible-role: text;
+    accessible-label: root.title + " " + root.value;
+    VerticalLayout {
+        alignment: center;
+        Icon { commands: root.arrow; tint: root.tint; width: 14px; height: 14px; }
+    }
+    Label { accessible-role: none; text: root.value; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+}
+
 component Curve inherits Path {
     viewbox-width: 600;
     viewbox-height: 150;
@@ -182,7 +197,7 @@ export component HomePage inherits VerticalLayout {
             VerticalLayout {
                 padding: 8px;
                 padding-left: 20px;
-                padding-right: 20px;
+                padding-right: 12px;
                 // 卡片高度定死，多出一行就挤紧些
                 spacing: Bridge.global-direct ? 2px : 6px;
                 alignment: center;
@@ -190,17 +205,17 @@ export component HomePage inherits VerticalLayout {
                 preferred-width: 300px;
                 Muted { text: Bridge.current-group == "" ? @tr("当前节点") : @tr("当前节点 · {}", Bridge.current-group); overflow: elide; }
                 HorizontalLayout {
-                    spacing: 12px;
+                    spacing: 8px;
                     alignment: start;
-                    Label { text: Bridge.current-node; font-size: 24px; font-weight: 700; overflow: elide; max-width: 240px; }
-                    // 小字号贴底时基线偏低，垫 3px 对齐节点名
+                    Label { text: Bridge.current-node; font-size: 20px; font-weight: 700; overflow: elide; max-width: 240px; }
+                    // 小字号贴底时基线偏低，垫 2px 对齐节点名
                     VerticalLayout {
                         alignment: end;
-                        padding-bottom: 3px;
+                        padding-bottom: 2px;
                         Text { text: Bridge.current-delay; color: Theme.level(Bridge.current-level); }
                     }
                 }
-                if Bridge.global-direct: Muted { text: @tr("全局模式现在走直连；点“切换节点”换一个"); color: Theme.warn; overflow: elide; }
+                if Bridge.global-direct: Muted { text: @tr("全局模式现在走直连"); color: Theme.warn; overflow: elide; }
                 HorizontalLayout {
                     alignment: start;
                     // 抵消链接内边距，文字和节点名左对齐
@@ -216,8 +231,20 @@ export component HomePage inherits VerticalLayout {
             }
             Rectangle { width: 1px; background: Theme.line; }
             VerticalLayout {
+                width: 120px;
+                padding-left: 16px;
+                padding-right: 8px;
+                spacing: 6px;
+                alignment: center;
+                Muted { text: @tr("本次总流量"); overflow: elide; }
+                Total { title: @tr("上传"); value: Bridge.total-up; arrow: "M12 19V5M6 11L12 5L18 11"; tint: Theme.up; }
+                Total { title: @tr("下载"); value: Bridge.total-down; arrow: "M12 5V19M6 13L12 19L18 13"; tint: Theme.primary; }
+            }
+            Rectangle { width: 1px; background: Theme.line; }
+            VerticalLayout {
                 horizontal-stretch: 2;
-                preferred-width: 220px;
+                // 再窄就看不全 127.0.0.1 后面的端口了
+                min-width: 192px;
                 SwitchRow {
                     vertical-stretch: 1;
                     title: @tr("系统代理");

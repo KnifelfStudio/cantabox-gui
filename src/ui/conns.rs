@@ -88,6 +88,11 @@ pub fn parse(v: &Value) -> Vec<Conn> {
         .collect()
 }
 
+/// `/connections` 里内核启动以来的总量（上传、下载），包含直连
+pub fn totals(v: &Value) -> Option<(u64, u64)> {
+    Some((v["uploadTotal"].as_u64()?, v["downloadTotal"].as_u64()?))
+}
+
 /// 按域名连过来的不给 IP：那个地址是后面的规则解析出来的，放在最前面的 IP 规则匹配不到（实测）
 fn rule_key(metadata: &Value) -> Key {
     let text = |key: &str| metadata[key].as_str().unwrap_or("");
@@ -377,6 +382,20 @@ mod tests {
         // 没有连接：mihomo 给 null，sing-box 给空数组
         for empty in [r#"{"connections":null}"#, r#"{"connections":[]}"#, "{}"] {
             assert!(list(empty).is_empty(), "{empty}");
+        }
+    }
+
+    /// 两个内核都是这两个字段。认不出就当不知道，不能说成 0
+    #[test]
+    fn totals_cases() {
+        for (json, want) in [
+            (r#"{"downloadTotal":7,"uploadTotal":3}"#, Some((3, 7))),
+            (r#"{"downloadTotal":0,"uploadTotal":0}"#, Some((0, 0))),
+            (r#"{"downloadTotal":7}"#, None),
+            (r#"{"downloadTotal":-1,"uploadTotal":3}"#, None),
+            ("{}", None),
+        ] {
+            assert_eq!(totals(&serde_json::from_str(json).unwrap()), want, "{json}");
         }
     }
 

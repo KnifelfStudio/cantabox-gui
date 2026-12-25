@@ -2,6 +2,7 @@
 //! 判断在 `rules.rs` 等纯函数模块里。
 use super::notice::{self, Shown};
 use super::{Link, STATE, act_then, conns, logs, rules, sets, sync};
+use crate::engine::RuleBook;
 use crate::follow::Follow;
 use crate::ipc::{Req, Resp};
 use crate::kernel::Api;
@@ -30,6 +31,8 @@ struct Shared {
     relay: Mutex<Option<Api>>,
     /// 连接记录和它的版本号
     conns: Mutex<(conns::Book, u64)>,
+    /// 内核启动以来的上传、下载，内核没在跑为 None
+    totals: Mutex<Option<(u64, u64)>>,
     logs: Mutex<logs::Book>,
     /// 日志读取线程的代号：换级别时加一，旧线程读到下一行就退出
     log_readers: AtomicU64,
@@ -86,6 +89,8 @@ struct View {
     link: Option<Link>,
     /// 每次发起读取或丢弃结果加一，过期的应答不用
     rules_gen: u64,
+    /// 上次看到的 `Status.applied`
+    applied: u64,
     /// 首页的内核内存：首页看得见才连着
     memory: Follow,
     used: Option<u64>,
@@ -109,7 +114,7 @@ fn home_seen(page: i32, minimized: Option<bool>, visible: Option<bool>) -> bool 
     page == HOME_PAGE && minimized != Some(true) && visible != Some(false)
 }
 
-/// 首页标题旁的内核内存与连接数。连接数用连接页本来就在记的那份，不另外问
+/// 首页标题旁的内核内存与连接数，和本次总流量。后两样用连接页本来就在读的那份，不另外问
 fn show_core(w: &crate::MainWindow, v: &mut View) {
     use slint::winit_030::WinitWindowAccessor;
     let ask = |f: fn(&slint::winit_030::winit::window::Window) -> Option<bool>| {
@@ -140,8 +145,12 @@ fn show_core(w: &crate::MainWindow, v: &mut View) {
     let running = v.shared.main.lock().unwrap().is_some();
     let conns = v.shared.conns.lock().unwrap().0.active.len();
     let info = running.then(|| core_info(v.used, conns));
-    w.global::<crate::Bridge>()
-        .set_core_info(info.unwrap_or_default().into());
+    let b = w.global::<crate::Bridge>();
+    b.set_core_info(info.unwrap_or_default().into());
+    let totals = *v.shared.totals.lock().unwrap();
+    let size = |b: Option<u64>| b.map_or("—".into(), |b| conns::size(b).into());
+    b.set_total_up(size(totals.map(|t| t.0)));
+    b.set_total_down(size(totals.map(|t| t.1)));
 }
 
 pub(super) fn wire(w: &crate::MainWindow, l: &Link) {
@@ -211,8 +220,10 @@ pub(super) fn wire(w: &crate::MainWindow, l: &Link) {
             VIEW.with_borrow(|v| render_rules(&b, v));
         }
     });
+    let (wk, link) = (w.as_weak(), l.clone());
+    b.on_remove_rule(move |index| remove_rule(&wk, &link, index));
     let (wk, l) = (w.as_weak(), l.clone());
-    b.on_remove_rule(move |index| remove_rule(&wk, &l, index));
+    b.on_set_rule(move |index, on| set_rule(&wk, &l, index, on));
 }
 
 /// 每次取到状态快照时调用：内核换了控制接口（起来了、重启了、换了种类）就按需重读
@@ -234,6 +245,14 @@ pub fn status(w: &crate::MainWindow, main: Option<Api>, relay: Option<Api>) {
     }
 }
 
+/// 每次取到状态快照时调用：脚本、覆写存了盘是托盘自己应用的，控制接口没变，规则可能变了
+pub fn applied(w: &crate::MainWindow, times: u64) {
+    let seen = VIEW.with_borrow_mut(|v| std::mem::replace(&mut v.applied, times));
+    if seen != times {
+        reload_rules(w);
+    }
+}
+
 /// 规则或规则集改过了，正看着规则就重读。新的回来之前旧的留着，滚动位置和焦点才不会丢
 pub fn reload_rules(w: &crate::MainWindow) {
     if w.get_page() == RULES_PAGE {
@@ -252,7 +271,8 @@ fn remove_rule(w: &slint::Weak<crate::MainWindow>, l: &Link, index: i32) {
             line: line.clone(),
         })
     });
-    let Some(req) = req.filter(|_| b.get_rules_removing() == 0) else {
+    let idle = b.get_rules_removing() == 0 && b.get_rules_switching() == 0;
+    let Some(req) = req.filter(|_| idle) else {
         return;
     };
     b.set_rules_removing(index);
@@ -263,6 +283,35 @@ fn remove_rule(w: &slint::Weak<crate::MainWindow>, l: &Link, index: i32) {
         b.set_rules_removing(0);
         if let Some(w) = wk.upgrade() {
             reload_rules(&w);
+        }
+    });
+}
+
+/// 停用、启用一条。`rules-switching` 在新的列表回来之后才清：开关先是拨过去的样子，不能闪回来
+fn set_rule(w: &slint::Weak<crate::MainWindow>, l: &Link, index: i32, on: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    let req = VIEW.with_borrow(|v| {
+        let at = usize::try_from(index - 1).ok()?;
+        let rule = v.all_rules.get(at).filter(|r| !r.line.is_empty())?;
+        Some(Req::SetRule {
+            sub: v.rules_sub.clone(),
+            line: rule.line.clone(),
+            on,
+            at,
+        })
+    });
+    let idle = b.get_rules_removing() == 0 && b.get_rules_switching() == 0;
+    let Some(req) = req.filter(|_| idle) else {
+        return;
+    };
+    b.set_rules_switching(index);
+    let wk = w.clone();
+    let busy = tr!("正在应用规则…", "Applying the rules…");
+    act_then(w, l, req, busy, "", move |b| {
+        match wk.upgrade().filter(|w| w.get_page() == RULES_PAGE) {
+            Some(w) => read_rules(&w),
+            None => b.set_rules_switching(0),
         }
     });
 }
@@ -292,6 +341,7 @@ fn read_rules(w: &crate::MainWindow) {
     });
     // 内核没在跑时页面只写“内核未运行”，跑起来后 `status` 会再来
     let (Some(api), Some(link)) = (api, link) else {
+        w.global::<crate::Bridge>().set_rules_switching(0);
         return;
     };
     let w = w.as_weak();
@@ -300,11 +350,13 @@ fn read_rules(w: &crate::MainWindow) {
         let providers = api.rule_providers().unwrap_or_default();
         let result = api.rules().map(|v| {
             let list = rules::parse(&v, &providers);
-            // 问不到就都不给删，规则照样看
-            let own = match link.call(Req::OwnRules) {
-                Ok(Resp::Lines(own)) => rules::own_rows(&list, own),
-                _ => HashMap::new(),
+            // 问不到就都不给删、不给关，规则照样看
+            let book = match link.call(Req::Rules) {
+                Ok(Resp::Rules(book)) => book,
+                _ => RuleBook::default(),
             };
+            let list = rules::merge(list, book.lines, book.off);
+            let own = rules::own_rows(&list, book.own);
             (list, own)
         });
         let rule_sets = sets::parse(&providers["providers"], sets::now());
@@ -316,6 +368,7 @@ fn read_rules(w: &crate::MainWindow) {
                     return;
                 }
                 sets::show(sets::RULES, rule_sets);
+                b.set_rules_switching(0);
                 match result {
                     Ok((list, own)) => {
                         v.all_rules = list;
@@ -351,6 +404,8 @@ fn render_rules(b: &crate::Bridge<'_>, v: &View) {
             count: r.count.as_str().into(),
             target: r.target.as_str().into(),
             own: v.own_rules.contains_key(&i),
+            switchable: !r.line.is_empty(),
+            off: r.off,
         })
         .collect();
     let total = rules::grouped(v.all_rules.len() as u64);
@@ -364,7 +419,8 @@ fn render_rules(b: &crate::Bridge<'_>, v: &View) {
         )
         .into()
     });
-    v.rules.set_vec(rows);
+    // 没变的行不重建：刚拨过的开关还要留着焦点
+    sync(&v.rules, rows);
 }
 
 fn now_secs() -> u64 {
@@ -378,13 +434,15 @@ fn poll_connections(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         loop {
             let api = shared.main.lock().unwrap().clone();
-            let list = match api {
-                // 取失败不改列表
-                Some(api) => api.connections().ok().map(|v| conns::parse(&v)),
-                // 内核停了，连接自然都断了
-                None => Some(Vec::new()),
+            let read = match api {
+                // 取失败不改
+                Some(api) => api.connections().ok(),
+                // 内核停了，连接自然都断了，总量也归零
+                None => Some(Default::default()),
             };
-            if let Some(list) = list {
+            if let Some(v) = read {
+                *shared.totals.lock().unwrap() = conns::totals(&v);
+                let list = conns::parse(&v);
                 let mut c = shared.conns.lock().unwrap();
                 c.0.update(list, Instant::now(), now_secs());
                 c.1 += 1;
@@ -779,7 +837,12 @@ mod tests {
                 };
                 let row = |[kind, payload, proxy]: [&str; 3]| serde_json::json!({"type": kind, "payload": payload, "proxy": proxy});
                 let list: Vec<_> = list.into_iter().map(row).collect();
-                let body = serde_json::json!({ "rules": list }).to_string();
+                let body = serde_json::json!({
+                    "rules": list,
+                    "uploadTotal": 3 << 20,
+                    "downloadTotal": 5u64 << 30,
+                });
+                let body = body.to_string();
                 let head = "HTTP/1.1 200 OK\r\nConnection: close";
                 let _ = write!(c, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             }
@@ -811,7 +874,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (kernel_rules, log) = (rules.clone(), sent.clone());
             crate::ipc::fake(dir.path(), move |req| match req {
-                Req::OwnRules => Resp::Lines(own.lock().unwrap().clone()),
+                Req::Rules => Resp::Rules(RuleBook {
+                    own: own.lock().unwrap().clone(),
+                    ..Default::default()
+                }),
                 Req::RemoveRule { sub, line } => {
                     log.lock().unwrap().push(format!("{sub} {line}"));
                     let mut own = own.lock().unwrap();
@@ -835,6 +901,7 @@ mod tests {
             STATE.with_borrow_mut(|s| s.active = Some("甲".into()));
             status(&s.w, Some(kernel(rules)), None);
             b.set_running(true);
+            b.set_can_add_rules(true);
             s.open(RULES_PAGE);
             let rows = || {
                 let rows = b.get_rules();
@@ -845,9 +912,9 @@ mod tests {
             let own = [(1, true), (2, true), (3, true), (4, false), (5, false)];
             assert_eq!(rows(), own);
 
-            // 最后一个能聚焦的是第 3 行的“删除”，往前是第 2 行的
+            // 列表后面还有脚本的名称框和“新建”；再往前是第 3 行的“删除”，然后是第 2 行的
             s.settle();
-            s.back_and_enter(1);
+            s.back_and_enter(3);
             assert_eq!(b.get_rules_asked(), 3);
             s.enter();
             assert_eq!(b.get_rules_asked(), 0, "焦点先落在“取消”上");
@@ -879,7 +946,7 @@ mod tests {
             b.invoke_rules_filtered();
             assert_eq!(b.get_rules_asked(), 0);
             s.settle();
-            s.back_and_enter(1);
+            s.back_and_enter(3);
             s.back_and_enter(1);
             s.until(|| b.get_rules_removing() == 0 && b.get_rules().row_count() == 0);
             assert_eq!(sent(), ["甲 DOMAIN-SUFFIX,b.example,DIRECT"]);
@@ -889,7 +956,7 @@ mod tests {
             b.set_rules_filter("".into());
             b.invoke_rules_filtered();
             s.settle();
-            s.back_and_enter(1);
+            s.back_and_enter(3);
             assert_eq!(b.get_rules_asked(), 1);
             s.open(CONNS_PAGE);
             s.open(RULES_PAGE);
@@ -900,6 +967,152 @@ mod tests {
             b.invoke_remove_rule(1);
             s.until(|| b.get_rules_removing() == 0);
             assert_eq!(sent(), ["甲 DOMAIN,a.example,PROXY"]);
+        });
+    }
+
+    /// 规则页的开关：拨了马上是新的样子，焦点留在原处；没成就拨回来，说明原因
+    #[test]
+    fn a_rule_can_be_switched_off_and_on() {
+        on_screen(|s| {
+            let rows = vec![
+                ["Domain", "a.example", "PROXY"],
+                ["DomainSuffix", "b.example", "DIRECT"],
+                ["Match", "", "PROXY"],
+            ];
+            let line = "DOMAIN-SUFFIX,b.example,DIRECT";
+            let rules = Arc::new(Mutex::new(rows));
+            let book = Arc::new(Mutex::new(RuleBook {
+                own: vec!["DOMAIN,a.example,PROXY".into()],
+                off: vec![],
+                lines: ["DOMAIN,a.example,PROXY", line, "MATCH,PROXY"]
+                    .map(String::from)
+                    .into(),
+            }));
+            let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+            let dir = tempfile::tempdir().unwrap();
+            let (kernel_rules, log, tray) = (rules.clone(), sent.clone(), book.clone());
+            let kernel_side = rules.clone();
+            crate::ipc::fake(dir.path(), move |req| {
+                let mut book = tray.lock().unwrap();
+                match req {
+                    Req::Rules => Resp::Rules(RuleBook {
+                        own: book.own.clone(),
+                        off: book.off.clone(),
+                        lines: book.lines.clone(),
+                    }),
+                    Req::SetRule { sub, line, on, at } => {
+                        log.lock().unwrap().push(format!("{sub} {line} {on} {at}"));
+                        let mut rules = kernel_rules.lock().unwrap();
+                        if line.contains("a.example") {
+                            return Resp::Err("没有这个组".into());
+                        }
+                        if on {
+                            book.off.clear();
+                            book.lines.insert(at, line);
+                            rules.insert(at, ["DomainSuffix", "b.example", "DIRECT"]);
+                        } else {
+                            book.lines.remove(at);
+                            rules.remove(at);
+                            book.off.push(crate::store::RuleOff { line, at });
+                        }
+                        Resp::Ok
+                    }
+                    _ => Resp::Err("假的".into()),
+                }
+            });
+            let link = Link {
+                dir: dir.path().into(),
+                token: String::new(),
+            };
+            let sent = || std::mem::take(&mut *sent.lock().unwrap());
+            let b = s.w.global::<crate::Bridge>();
+            notice::wire(&s.w, &link);
+            wire(&s.w, &link);
+            STATE.with_borrow_mut(|s| s.active = Some("甲".into()));
+            status(&s.w, Some(kernel(rules)), None);
+            b.set_running(true);
+            b.set_can_add_rules(true);
+            s.open(RULES_PAGE);
+            let shown = || {
+                let rows = b.get_rules();
+                let row = |r: crate::RuleRow| (r.payload.into(), r.switchable, r.off);
+                rows.iter().map(row).collect::<Vec<(String, bool, bool)>>()
+            };
+            let row = |payload: &str, switchable, off| (payload.to_string(), switchable, off);
+            let wait = || s.until(|| b.get_rules_switching() == 0 && b.get_notice_kind() != 1);
+            s.until(|| b.get_rules_state() == 1);
+            let all_on = [
+                row("a.example", true, false),
+                row("b.example", true, false),
+                row("其余全部", false, false),
+            ];
+            assert_eq!(shown(), all_on);
+
+            // 兜底的没有开关：从最后往回，脚本的名称框和“新建”之前是第 2 行的
+            s.settle();
+            s.back_and_enter(3);
+            assert_eq!(b.get_rules_switching(), 2);
+            // 还没做完，再按不再发
+            s.enter();
+            wait();
+            assert_eq!(sent(), [format!("甲 {line} false 1")]);
+            assert_eq!(shown()[1], row("b.example", true, true), "留在原来的位置");
+            s.settle();
+            s.enter();
+            wait();
+            assert_eq!(sent(), [format!("甲 {line} true 1")], "焦点还在这个开关上");
+            assert_eq!(shown(), all_on);
+
+            // 没成：还是开着，说原因
+            s.settle();
+            s.back_and_enter(1);
+            assert_eq!(b.get_rules_switching(), 1);
+            wait();
+            assert_eq!((b.get_notice_kind(), &*b.get_notice()), (4, "没有这个组"));
+            assert_eq!(shown(), all_on);
+            assert_eq!(sent(), ["甲 DOMAIN,a.example,PROXY false 0"]);
+
+            // 托盘自己应用过（脚本存了盘）：重读，期间旧的留着
+            let shorter = kernel_side.lock().unwrap().remove(0);
+            applied(&s.w, 1);
+            assert_eq!((b.get_rules_state(), shown().len()), (1, 3));
+            s.until(|| shown().len() == 2);
+            kernel_side.lock().unwrap().insert(0, shorter);
+            applied(&s.w, 1);
+            assert_eq!(shown().len(), 2, "没应用过不重读");
+            applied(&s.w, 2);
+            s.until(|| shown() == all_on);
+
+            // 筛过之后拨的还是看着的那条
+            b.set_rules_filter("suffix".into());
+            b.invoke_rules_filtered();
+            assert_eq!(shown().len(), 1);
+            b.invoke_set_rule(2, false);
+            wait();
+            assert_eq!(sent(), [format!("甲 {line} false 1")]);
+            assert_eq!(shown(), [row("b.example", true, true)], "停用的也筛得到");
+            // 兜底的没有开关，硬来也不发
+            b.invoke_set_rule(3, false);
+            assert_eq!((b.get_rules_switching(), sent()), (0, vec![]));
+        });
+    }
+
+    /// 首页的本次总流量：读到了才写数，内核没跑是“—”，不是 0
+    #[test]
+    fn home_shows_what_passed_since_the_core_started() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let shown = || {
+                s.pass(Duration::from_millis(500));
+                (b.get_total_up().to_string(), b.get_total_down().to_string())
+            };
+            let none = || ("—".into(), "—".into());
+            wire(&s.w, &crate::ui::tests::nobody());
+            assert_eq!(shown(), none());
+            status(&s.w, Some(kernel(Default::default())), None);
+            s.until(|| shown() == ("3.0 MB".into(), "5.0 GB".into()));
+            status(&s.w, None, None);
+            s.until(|| shown() == none());
         });
     }
 

@@ -46,8 +46,10 @@ export component MainWindow inherits Window {
         root.from-config = false;
         root.show-sets = false;
         root.from-sets = false;
+        // 地址只是看了一眼的，草稿留着也不留它；改过的留着改的，原来那个不留
+        if (Bridge.edit-url-dirty) { Bridge.edit-shown = ""; } else { Bridge.hide-url(); }
         // 没改过的编辑页不留：之后恢复了备份，它里面还是旧的样子
-        if (!Bridge.edit-dirty && !Bridge.edit-busy) { Bridge.editing = { }; }
+        if (!Bridge.edit-dirty && !Bridge.edit-busy) { Bridge.close-edit(); }
         Bridge.close-rule();
         Bridge.rule-conn = "";
         Bridge.page-changed(root.page);
@@ -65,21 +67,20 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 12px;
                 spacing: 4px;
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-bottom: 12px;
-                    spacing: 8px;
-                    alignment: start;
-                    VerticalLayout {
+                VerticalLayout {
+                    padding-top: 4px;
+                    padding-bottom: 8px;
+                    spacing: 4px;
+                    HorizontalLayout {
                         alignment: center;
                         // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
                         Image {
                             source: @image-url("../assets/icon.svg");
-                            width: 20px;
-                            height: 20px;
+                            width: 48px;
+                            height: 48px;
                         }
                     }
-                    Label { text: "CantaBox"; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                    Label { text: "CantaBox"; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
                 }
                 NavItem {
                     text: @tr("首页");

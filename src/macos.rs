@@ -14,37 +14,76 @@ pub fn set_accessory() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_accessory() {}
 
-/// 菜单栏上的网速用等宽字体：系统字体里 `1` 和空格比别的数字窄，每秒变一次宽度就跳一次。
-/// Slint 不给状态栏按钮，从自己的窗口里找；找不到就还用系统字体
+/// 菜单栏上我们的那个按钮。Slint 不给，从自己的窗口里找；托盘进程只有这一个
 #[cfg(target_os = "macos")]
-pub fn mono_title() {
-    use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_app_kit::{NSApplication, NSFont, NSFontWeightRegular, NSStatusBarButton, NSView};
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    // SAFETY: AppKit 导出的常量
-    let font = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular });
-    fn each(view: Retained<NSView>, font: &NSFont, depth: u32) {
+fn status_button(
+    mtm: objc2::MainThreadMarker,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSStatusBarButton>> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSApplication, NSStatusBarButton, NSView};
+    fn find(view: Retained<NSView>, depth: u32) -> Option<Retained<NSStatusBarButton>> {
         match view.downcast::<NSStatusBarButton>() {
-            Ok(button) => button.setFont(Some(font)),
-            Err(view) if depth < 8 => {
-                for sub in view.subviews() {
-                    each(sub, font, depth + 1);
-                }
-            }
-            Err(_) => {}
+            Ok(button) => Some(button),
+            Err(view) if depth < 8 => view.subviews().iter().find_map(|v| find(v, depth + 1)),
+            Err(_) => None,
         }
     }
-    for window in NSApplication::sharedApplication(mtm).windows() {
-        if let Some(view) = window.contentView() {
-            each(view, &font, 0);
-        }
-    }
+    let windows = NSApplication::sharedApplication(mtm).windows();
+    windows.iter().find_map(|w| find(w.contentView()?, 0))
 }
 
+/// 菜单栏图标旁的网速，上下两行；空串 = 不显示。Slint 的 `title` 只会 `setTitle`：换行时上面一行被裁掉，
+/// 系统字体里 `1` 和空格又比别的数字窄，宽度每秒跳一次。所以自己设带行高的等宽富文本
+#[cfg(target_os = "macos")]
+pub fn show_speed(text: &str) {
+    use objc2::{AnyThread, MainThreadMarker, runtime::AnyObject};
+    use objc2_app_kit::{
+        NSBaselineOffsetAttributeName, NSColor, NSFont, NSFontAttributeName, NSFontWeightRegular,
+        NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+    };
+    use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber, NSString};
+    let Some(button) = MainThreadMarker::new().and_then(status_button) else {
+        return;
+    };
+    if text.is_empty() {
+        return button.setTitle(&NSString::new());
+    }
+    let style = NSMutableParagraphStyle::new();
+    style.setMinimumLineHeight(LINE);
+    style.setMaximumLineHeight(LINE);
+    // 按钮按整段文字居中，行高压过之后字偏上，往下挪一点
+    let offset = NSNumber::new_f64(BASELINE);
+    // 不写颜色就是黑的，深色菜单栏上看不见
+    let color = NSColor::labelColor();
+    // SAFETY: AppKit 导出的常量；每个键配的都是它要的类型
+    let title = unsafe {
+        let font = NSFont::monospacedSystemFontOfSize_weight(9.0, NSFontWeightRegular);
+        let attributes = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[
+                NSFontAttributeName,
+                NSParagraphStyleAttributeName,
+                NSForegroundColorAttributeName,
+                NSBaselineOffsetAttributeName,
+            ],
+            &[&font, &style, &color, &offset],
+        );
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str(text),
+            Some(&attributes),
+        )
+    };
+    button.setAttributedTitle(&title);
+}
+
+/// 两行 9 号字的行高和基线，照着菜单栏上看定的
+#[cfg(target_os = "macos")]
+const LINE: f64 = 10.0;
+#[cfg(target_os = "macos")]
+const BASELINE: f64 = -4.0;
+
 #[cfg(not(target_os = "macos"))]
-pub fn mono_title() {}
+pub fn show_speed(_text: &str) {}
 
 /// 收系统发来的事件（Apple Event、通知）。应用代理被 winit 占着不能换，所以都绕开它单独装。
 /// 只能在主线程上调用
@@ -145,7 +184,7 @@ pub fn on_reopen(f: impl Fn() + 'static) {
 #[cfg(not(target_os = "macos"))]
 pub fn on_reopen(_f: impl Fn() + 'static) {}
 
-/// 系统要我们打开 `clash://` 链接（第七阶段设计 §3.3）。须在事件循环启动**前**、主线程上调用：
+/// 系统要我们打开 `clash://`、`cantabox://` 链接（第七阶段设计 §3.3）。须在事件循环启动**前**、主线程上调用：
 /// 应用没在跑时点链接，这个事件跟着启动一起来，`willFinishLaunching` 里就得装好，晚了会丢
 #[cfg(target_os = "macos")]
 pub fn on_open_url(f: impl Fn(String) + 'static) {
@@ -173,19 +212,19 @@ pub fn bundle_of(exe: &std::path::Path) -> Option<&std::path::Path> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn links_ours(exe: &str) -> bool {
+pub fn links_ours(exe: &str, scheme: &str) -> bool {
     use objc2_foundation::{NSString, NSURL};
     let Some(app) = bundle_of(exe.as_ref()) else {
         return false;
     };
-    let now = NSURL::URLWithString(&NSString::from_str("clash://x"))
+    let now = NSURL::URLWithString(&NSString::from_str(&format!("{scheme}://x")))
         .and_then(|u| objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&u))
         .and_then(|app| app.path());
     now.is_some_and(|p| std::path::Path::new(&p.to_string()) == app)
 }
 
 #[cfg(target_os = "macos")]
-pub fn claim_links(exe: &str) -> Result<(), String> {
+pub fn claim_links(exe: &str, scheme: &str) -> Result<(), String> {
     use objc2_foundation::{NSString, NSURL};
     let app = bundle_of(exe.as_ref()).and_then(std::path::Path::to_str);
     let app = app.ok_or(tr!(
@@ -195,13 +234,13 @@ pub fn claim_links(exe: &str) -> Result<(), String> {
     objc2_app_kit::NSWorkspace::sharedWorkspace()
         .setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(
             &NSURL::fileURLWithPath(&NSString::from_str(app)),
-            &NSString::from_str("clash"),
+            &NSString::from_str(scheme),
             None,
         );
     // 系统是异步改的。不接完成回调：它给的错误也只有一句“没成”，看结果更实在
     let done = (0..30).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        links_ours(exe)
+        links_ours(exe, scheme)
     });
     done.then_some(()).ok_or(
         tr!(
@@ -505,17 +544,19 @@ mod tests {
         }
     }
 
-    /// 只声明能打开，不抢别的客户端已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面
+    /// `clash://` 只声明能打开，不抢别的客户端已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面。
+    /// `cantabox://` 是我们自己的
     #[test]
     fn info_plist_declares_links_without_taking_over() {
         let plist = include_str!("../packaging/Info.plist");
         let compact: String = plist.split_whitespace().collect();
-        for part in [
-            "<key>CFBundleURLSchemes</key><array><string>clash</string></array>",
-            "<key>LSHandlerRank</key><string>Alternate</string>",
-        ] {
-            assert!(compact.contains(part), "缺: {part}");
+        for (scheme, rank) in [("clash", "Alternate"), ("cantabox", "Owner")] {
+            let part = format!(
+                "<key>CFBundleURLSchemes</key><array><string>{scheme}</string></array><key>LSHandlerRank</key><string>{rank}</string>"
+            );
+            assert!(compact.contains(&part), "缺: {part}");
         }
+        assert_eq!(compact.matches("CFBundleURLSchemes").count(), 2);
     }
 
     #[test]
