@@ -5,6 +5,7 @@
 //! 每个平台模块对外只需提供：`SERVICE_SOCKET`、`install(&InstallArgs)`、`uninstall()`、`registered()`。
 //! 其余（找安装者、起服务、把内核绑在服务生命期上）Unix 两个平台共用，写在这里。
 use std::ffi::{OsStr, OsString};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -27,6 +28,14 @@ pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "DejaVu Sans Mono"
 };
 
+/// 网速写在托盘图标旁边（菜单栏放得下文字）。别的平台的托盘只有图标，写进悬停提示
+pub const SPEED_IN_TITLE: bool = cfg!(target_os = "macos");
+
+/// 开发实例：不碰整台机器共用的东西（见 `engine::host`）。设了就算，写成 `=true` 之类也不能漏
+pub fn dev_instance() -> bool {
+    std::env::var_os("CANTABOX_DEV").is_some_and(|v| !v.is_empty())
+}
+
 /// 安装要复制进服务目录的东西，都由托盘（用户态）找好再传进来
 pub struct InstallArgs {
     pub exe: PathBuf,
@@ -42,7 +51,7 @@ pub struct InstallArgs {
 // ---- 开机启动（5b 设计 §1）：当前用户级，不需要管理员 ----
 
 /// 启动项指向的就是当前这个可执行文件
-fn own_exe() -> Result<String, String> {
+pub(crate) fn own_exe() -> Result<String, String> {
     let exe = std::env::current_exe()
         .map_err(|e| trf!("找不到自己的路径：{e}", "Cannot find my own path: {e}"))?;
     let (appdir, appimage) = (std::env::var_os("APPDIR"), std::env::var_os("APPIMAGE"));
@@ -53,7 +62,11 @@ fn own_exe() -> Result<String, String> {
 
 /// AppImage 里 `current_exe` 在临时挂载点上（`$APPDIR` 里），下次就没了，要指向 `$APPIMAGE` 那个文件。
 /// 两个变量会被子进程继承，程序不在 `$APPDIR` 里时不能信
-fn launch_path(exe: PathBuf, appdir: Option<OsString>, appimage: Option<OsString>) -> PathBuf {
+pub(crate) fn launch_path(
+    exe: PathBuf,
+    appdir: Option<OsString>,
+    appimage: Option<OsString>,
+) -> PathBuf {
     match appimage {
         Some(file) if !file.is_empty() && in_appimage(&exe, appdir.as_deref()) => file.into(),
         _ => exe,
@@ -92,7 +105,7 @@ fn autostart_entry() -> Result<(PathBuf, String), String> {
 
 /// `content` 为 None = 删掉启动项（本来就没有也算成功）
 #[cfg_attr(windows, allow(dead_code))]
-fn set_entry(path: &Path, content: Option<&str>) -> std::io::Result<()> {
+pub(crate) fn set_entry(path: &Path, content: Option<&str>) -> std::io::Result<()> {
     let Some(content) = content else {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -109,12 +122,12 @@ fn set_entry(path: &Path, content: Option<&str>) -> std::io::Result<()> {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn entry_matches(path: &Path, content: &str) -> bool {
+pub(crate) fn entry_matches(path: &Path, content: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|s| s == content)
 }
 
 /// 可执行文件是不是在系统给未安装应用临时挂的路径上
-fn translocated(exe: &str) -> bool {
+pub(crate) fn translocated(exe: &str) -> bool {
     exe.contains("/AppTranslocation/")
 }
 
@@ -145,6 +158,56 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     });
     #[cfg(windows)]
     return own_exe().and_then(|exe| imp::set_autostart(&exe, on));
+}
+
+// ---- `clash://` 链接交给谁打开（第七阶段设计 §3.3）：安装包只声明能处理，用户点了按钮才设为默认 ----
+
+/// 现在是不是交给我们。Linux 上要起外部命令，别在 UI 线程上调
+pub fn links_ours() -> bool {
+    own_exe().is_ok_and(|exe| imp::links_ours(&exe))
+}
+
+/// 设为默认。改的是整个用户账户共用的东西，开发实例里不许真改
+pub fn claim_links() -> Result<(), String> {
+    claim_links_in(dev_instance())
+}
+
+fn claim_links_in(dev: bool) -> Result<(), String> {
+    if dev {
+        return Err(tr!(
+            "开发实例，没有改默认程序",
+            "Development instance; the default app was not changed"
+        )
+        .into());
+    }
+    let exe = own_exe()?;
+    if translocated(&exe) {
+        return Err(tr!(
+            "请先把 CantaBox 拖到“应用程序”",
+            "Move CantaBox to Applications first"
+        )
+        .into());
+    }
+    imp::claim_links(&exe)
+}
+
+/// 应用商店装的程序缺省连不上本机的代理，要单独放行。只有 Windows 这样
+pub const STORE_APPS: bool = cfg!(windows);
+
+/// 放行，或撤销放行。改的是整台机器的设置，开发实例里不许真改。会弹授权框，放后台线程
+pub fn store_apps(allow: bool) -> Result<(), String> {
+    store_apps_in(dev_instance(), allow)
+}
+
+fn store_apps_in(dev: bool, allow: bool) -> Result<(), String> {
+    if dev {
+        return Err(tr!(
+            "开发实例，没有改系统设置",
+            "Development instance; system settings were not changed"
+        )
+        .into());
+    }
+    crate::windows::store_apps(allow)
 }
 
 /// 打开脚本用的程序与参数。Windows 不能走默认关联：`.js` 默认交给脚本宿主**执行**
@@ -195,6 +258,60 @@ fn browser(os: &str) -> (PathBuf, &'static [&'static str]) {
 pub fn open_url(url: &str) -> Result<(), String> {
     let (program, args) = browser(std::env::consts::OS);
     launch(&program, args, url.as_ref())
+}
+
+/// 从标准输入收文字、放进剪贴板的程序，依次试。Linux 上装了哪个、是 Wayland 还是 X11 都不一定
+fn clipboard(os: &str) -> Vec<(PathBuf, Vec<String>)> {
+    let programs: &[(&str, &[&str])] = match os {
+        "macos" => &[("/usr/bin/pbcopy", &[])],
+        "windows" => return vec![(crate::windows::system32("clip.exe"), vec![])],
+        _ => &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ],
+    };
+    let owned = |args: &[&str]| args.iter().map(|a| a.to_string()).collect();
+    programs.iter().map(|(p, a)| (p.into(), owned(a))).collect()
+}
+
+/// 放进剪贴板
+pub fn copy_text(text: &str) -> Result<(), String> {
+    copy_with(&clipboard(std::env::consts::OS), text)
+}
+
+fn copy_with(programs: &[(PathBuf, Vec<String>)], text: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    for (program, args) in programs {
+        // Linux 的那几个会留一个进程在后台一直占着剪贴板：输出不接到空设备的话，它会一直拿着托盘的标准输出
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(mut child) = crate::kernel::quiet(&mut cmd).spawn() else {
+            continue;
+        };
+        // 写完要关掉它才知道收完了；临时值在这一句末尾就丢掉
+        let sent = std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.as_bytes());
+        // 连不上显示服务器的会马上报错退出；一秒还没退出就是留在前台占着剪贴板，也算成了
+        let ended = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            child.try_wait().ok().flatten()
+        });
+        if ended.is_none() {
+            std::thread::spawn(move || child.wait());
+        }
+        if sent.is_ok() && ended.is_none_or(|s| s.success()) {
+            return Ok(());
+        }
+    }
+    let tried: Vec<_> = programs.iter().map(|(p, _)| p.to_string_lossy()).collect();
+    Err(trf!(
+        "写剪贴板失败，试过 {}",
+        "Cannot write to the clipboard; tried {}",
+        tried.join(" ")
+    ))
 }
 
 /// 本地时间 `时:分:秒`，日志页用。标准库只给 UTC，时区问系统
@@ -377,9 +494,156 @@ pub fn bind_to_service(_: &std::process::Child) -> Result<(), String> {
     Ok(())
 }
 
+// ---- 本机的局域网地址（7b 设计 §2.2）：显示给用户抄到别的设备上，mihomo 对局域网也只听这几个 ----
+
+/// 别的设备连得到吗。TUN 与虚拟机、容器的网段它们到不了，显示出来会误导，也不监听
+fn is_lan(name: &str, ip: Ipv4Addr) -> bool {
+    const VIRTUAL: [&str; 6] = ["bridge", "br-", "docker", "veth", "virbr", "vmnet"];
+    // 198.18.0.0/15 是 mihomo 给 TUN 用的
+    let tun = ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18;
+    !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || tun)
+        && !VIRTUAL.iter().any(|v| name.starts_with(v))
+}
+
+#[cfg(unix)]
+pub fn lan_addrs() -> Vec<Ipv4Addr> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: 成功时 `list` 指向系统分配的链表，读完用 `freeifaddrs` 还掉，中途不留引用
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return found;
+        }
+        let mut at = list;
+        while let Some(i) = at.as_ref() {
+            at = i.ifa_next;
+            // 点对点的是隧道
+            let skip = i.ifa_flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 != 0;
+            if skip
+                || i.ifa_addr.is_null()
+                || (*i.ifa_addr).sa_family != libc::AF_INET as libc::sa_family_t
+            {
+                continue;
+            }
+            let addr = i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy();
+            if is_lan(&name, ip) {
+                found.push(ip);
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    found
+}
+
+// ponytail: 按计算机名解析，拿不到网卡名，虚拟机网卡（Hyper-V、WSL）和 sing-box 的 TUN 会混进来，多显示、多监听几个
+// 别的设备连不上的地址；有人被误导、或者有地址查漏了，再换成 `GetAdaptersAddresses`
+#[cfg(windows)]
+pub fn lan_addrs() -> Vec<Ipv4Addr> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let all = (name.as_str(), 0).to_socket_addrs();
+    all.into_iter()
+        .flatten()
+        .filter_map(|a| match a.ip() {
+            IpAddr::V4(ip) if is_lan("", ip) => Some(ip),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不碰真剪贴板：用脚本扮演那几个程序。`xclip` 之类会留在后台占着剪贴板，不能等它，
+    /// 也不能让它拿着我们的标准输出（谁在等那条管道读完，谁就一直卡着）
+    #[cfg(unix)]
+    #[test]
+    fn copy_tries_each_program() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("got");
+        let save = format!(
+            "cat > '{0}'; [ /dev/stdout -ef /dev/null ] && [ /dev/stderr -ef /dev/null ] || echo 泄漏 > '{0}'",
+            out.display()
+        );
+        let stay = format!("{save}; sleep 30 &");
+        let hang = format!("{save}; exec sleep 30");
+        let sh = |script: &str| {
+            (
+                PathBuf::from("/bin/sh"),
+                vec!["-c".into(), script.to_string()],
+            )
+        };
+        let none = (PathBuf::from("/没有这个程序"), vec![]);
+        for (name, programs, ok) in [
+            ("头一个就行", vec![sh(&save)], true),
+            ("头一个没装", vec![none.clone(), sh(&save)], true),
+            (
+                "头一个连不上显示服务器",
+                vec![sh("exit 1"), sh(&save)],
+                true,
+            ),
+            ("留在后台", vec![sh(&stay)], true),
+            ("一直不退出", vec![sh(&hang)], true),
+            ("都不行", vec![none, sh("exit 1")], false),
+        ] {
+            let _ = std::fs::remove_file(&out);
+            let start = std::time::Instant::now();
+            assert_eq!(copy_with(&programs, "代理 a\nb").is_ok(), ok, "{name}");
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "{name}：等了 {:?}",
+                start.elapsed()
+            );
+            let got = std::fs::read_to_string(&out).ok();
+            assert_eq!(got.as_deref(), ok.then_some("代理 a\nb"), "{name}");
+        }
+        assert!(copy_with(&[], "x").is_err());
+    }
+
+    #[test]
+    fn dev_instance_never_claims_links() {
+        let e = claim_links_in(true).unwrap_err();
+        assert!(e.contains("开发实例"), "{e}");
+    }
+
+    #[test]
+    fn dev_instance_never_touches_store_apps() {
+        for allow in [true, false] {
+            let e = store_apps_in(true, allow).unwrap_err();
+            assert!(e.contains("开发实例"), "{e}");
+        }
+    }
+
+    /// 只显示别的设备真的连得到的地址：TUN、容器和虚拟机的网段它们到不了
+    #[test]
+    fn lan_addrs_skip_tunnels_and_bridges() {
+        for (name, ip, want) in [
+            ("en0", "192.168.1.5", true),
+            ("wlan0", "10.0.0.2", true),
+            ("以太网", "172.16.3.4", true),
+            // 有的办公网直接发公网地址
+            ("eth0", "203.0.113.7", true),
+            ("lo", "127.0.0.1", false),
+            ("en1", "169.254.3.3", false),
+            // mihomo 的 TUN（Windows 上看不出是隧道）
+            ("Meta", "198.18.0.1", false),
+            ("Meta", "198.19.255.1", false),
+            ("docker0", "172.17.0.1", false),
+            ("br-1a2b", "172.18.0.1", false),
+            ("veth12", "172.17.0.2", false),
+            ("virbr0", "192.168.122.1", false),
+            ("bridge100", "192.168.64.1", false),
+            ("vmnet8", "192.168.150.1", false),
+            ("en2", "0.0.0.0", false),
+        ] {
+            assert_eq!(is_lan(name, ip.parse().unwrap()), want, "{name} {ip}");
+        }
+        // 真的读一遍本机：不出错，也不混进回环地址
+        assert!(lan_addrs().iter().all(|ip| !ip.is_loopback()));
+    }
 
     /// AppImage 里的当前程序在临时挂载点上，启动项要指向那个文件本身。
     /// 两个变量会被子进程继承（从别的 AppImage 里的终端启动我们），所以要核对程序确实在挂载点里

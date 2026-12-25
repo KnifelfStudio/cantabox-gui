@@ -2,7 +2,7 @@
 use crate::config::RunParams;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{ProcRef, Store};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -205,9 +205,10 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
 
 /// 取一个 TCP、UDP 都空闲的本机端口。mihomo 的混合端口两个都要占，UDP 被别的程序占着时整个不监听
 /// （macOS 实测约 1/450 的 TCP 空闲端口 UDP 被占）
-/// ponytail: 先绑 0 端口再释放，到真正监听之间可能被别的程序（或本次 apply 里另一个 free_port）占走；
+/// ponytail: 先绑 0 端口再释放，到真正监听之间可能一时绑不上：别的线程这时正好在起子进程，
+/// 子进程换成新程序之前拿着我们开着的全部套接字（macOS 实测 1 到 59 毫秒，刚复制出来的程序最久）。
 /// 后果只是这次 apply 报错、60 秒后重试。要根治就让内核自己选端口并回读，或失败时换端口重试一次。
-pub fn free_port() -> u16 {
+fn os_port() -> u16 {
     // 次数给足：Windows 的 UDP 保留端口成段出现，连着几百个都不能用
     (0..1000)
         .find_map(|_| {
@@ -219,19 +220,57 @@ pub fn free_port() -> u16 {
         .unwrap_or(19090)
 }
 
-/// 端口哪一样绑不上：`Some("TCP")`、`Some("UDP")`，都空着给 None。
-/// mihomo 的混合端口两样都要，缺一样就整个不监听；sing-box 只要 TCP
-pub(crate) fn port_taken(port: u16, udp: bool) -> Option<&'static str> {
-    if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+#[cfg(not(test))]
+pub fn free_port() -> u16 {
+    os_port()
+}
+
+/// 测试里几十个线程同时在起子进程，`os_port` 说的那种“一时绑不上”隔几遍就碰上一次。
+/// 所以按顺序发系统临时端口段（Linux 从 32768、macOS 和 Windows 从 49152 起）之外的号，
+/// 一个号只发一次，也不在它上面开套接字：没开过就漏不出去
+#[cfg(test)]
+pub fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        // 从哪开始看进程号，免得同时跑的两份测试用同一段
+        let n = std::process::id()
+            .wrapping_mul(1000)
+            .wrapping_add(NEXT.fetch_add(1, Relaxed));
+        let port = 20000 + (n % 12000) as u16;
+        let free = if cfg!(windows) {
+            // 有成段的保留端口，得绑了才知道；Windows 上套接字本来就不传给子进程
+            port_taken(port, true, false).is_none()
+        } else {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+        };
+        if free {
+            return port;
+        }
+    }
+}
+
+/// 端口哪一样用不了：`Some("TCP")`、`Some("UDP")`，都空着给 None。
+/// mihomo 的混合、SOCKS 端口两样都要，缺一样就整个不监听；别的入口只要 TCP。
+/// `lan`：还要对局域网监听。两个内核都只听 IPv4，`::1` 上有没有人不用管
+// ponytail: 别的程序只占着局域网地址上的同一个端口时查不出来，mihomo 只记一行日志：本机照常用，局域网连不上。
+// 真有人碰到再逐个地址试连
+pub(crate) fn port_taken(port: u16, udp: bool, lan: bool) -> Option<&'static str> {
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    // 别的程序听着 `0.0.0.0` 时 macOS 照样让我们绑 127.0.0.1（实测），只听本机不冲突，对局域网监听就会抢。
+    // 连一下就知道；不去绑 `0.0.0.0` 试：系统防火墙会替托盘弹框
+    let answered = || lan && TcpStream::connect_timeout(&at, Duration::from_millis(200)).is_ok();
+    if TcpListener::bind(at).is_err() || answered() {
         return Some("TCP");
     }
-    (udp && std::net::UdpSocket::bind(("127.0.0.1", port)).is_err()).then_some("UDP")
+    (udp && UdpSocket::bind(at).is_err()).then_some("UDP")
 }
 
 pub(crate) fn busy_error(port: u16, proto: &str) -> String {
     trf!(
-        "端口 {port}（{proto}）用不了：被别的程序占用，或被系统保留。退出占用它的程序，或到设置页换一个混合端口",
-        "Port {port} ({proto}) is unavailable: another program uses it, or the system reserves it. Quit that program, or pick another mixed port in Settings"
+        "端口 {port}（{proto}）用不了：被别的程序占用，或被系统保留。退出占用它的程序，或到设置页换一个端口",
+        "Port {port} ({proto}) is unavailable: another program uses it, or the system reserves it. Quit that program, or pick another port in Settings"
     )
 }
 
@@ -240,24 +279,79 @@ pub(crate) fn busy_error(port: u16, proto: &str) -> String {
 fn wait_entry_free(f: Flavor, config: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(config)
         .map_err(|e| trf!("读取配置失败：{e}", "Cannot read the config: {e}"))?;
-    let Some(port) = crate::config::entry_port(f, &text) else {
-        return Ok(());
-    };
     let deadline = Instant::now() + Duration::from_secs(1);
-    while let Some(proto) = port_taken(port, f == Flavor::Mihomo) {
-        if Instant::now() >= deadline {
-            return Err(busy_error(port, proto));
+    for e in crate::config::entries(f, &text) {
+        while let Some(proto) = port_taken(e.port, e.udp, e.lan) {
+            if Instant::now() >= deadline {
+                return Err(busy_error(e.port, proto));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }
+
+/// 等上一次重载下载完节点集、规则集：mihomo 一次下载最多等 20 秒
+const RELOAD_WAIT: Duration = Duration::from_secs(25);
+/// mihomo 自带的节点。以后多出别的只是认不出、多等一会
+const BUILTIN: [&str; 7] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "COMPATIBLE",
+    "PASS",
+    "PASS-RULE",
+    "GLOBAL",
+];
 
 /// Clash API 客户端。只连 127.0.0.1，不走任何代理（含环境变量里的）。
 #[derive(Clone)]
 pub struct Api {
     pub port: u16,
     pub secret: String,
+}
+
+/// 测速的缺省地址与超时（4a 设计 §4）
+const TEST_URL: &str = "https://www.gstatic.com/generate_204";
+pub const TEST_TIMEOUT_MS: u32 = 5000;
+
+/// 测速访问哪里：设置里填的，空 = 缺省
+pub fn test_url(set: &str) -> String {
+    if set.is_empty() { TEST_URL } else { set }.into()
+}
+
+pub struct Nodes {
+    /// 形状同 `/proxies`；节点集里的节点带 `provider-name`
+    pub proxies: serde_json::Value,
+    /// 集名 → 内核给的那一项，只有真的节点集
+    pub sets: serde_json::Value,
+}
+
+/// 挑出真的节点集。mihomo 给每个写了 `proxies` 的组和 `default` 也各列一份完整的节点（`Compatible`），
+/// 组多时有好几兆，先看一眼类型，不是就不解析
+fn real_sets(text: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    use serde_json::value::RawValue;
+    #[derive(serde::Deserialize)]
+    struct All<'a> {
+        #[serde(borrow)]
+        providers: std::collections::BTreeMap<String, &'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Kind {
+        #[serde(default)]
+        vehicle_type: String,
+    }
+    let parse = || -> serde_json::Result<_> {
+        let mut sets = serde_json::Map::new();
+        for (name, raw) in serde_json::from_str::<All>(text)?.providers {
+            if serde_json::from_str::<Kind>(raw.get())?.vehicle_type != "Compatible" {
+                sets.insert(name, serde_json::from_str(raw.get())?);
+            }
+        }
+        Ok(sets)
+    };
+    parse().map_err(|e| e.to_string())
 }
 
 impl Api {
@@ -301,13 +395,60 @@ impl Api {
     }
 
     /// `PUT /configs?force=true`。失败时旧配置继续生效。
+    ///
+    /// 应答要等节点集、规则集第一次下载完（实测：连不上的 3 秒多，不应答的 20 秒），配置却一开始就换上了；
+    /// 上一次还没下载完时这一次要排队。所以等不到应答不算失败，改看内核里是不是这一份
     pub fn reload(&self, path: &Path) -> Result<(), String> {
         // 不能 canonicalize：mihomo 按 -d 原样的路径比对“是否在家目录下”，macOS 的 /var 会被解析成 /private/var 而被拒
         let abs = std::path::absolute(path)
             .map_err(|e| trf!("配置路径无效：{e}", "Invalid config path: {e}"))?;
         let body = serde_json::json!({ "path": abs.to_string_lossy() }).to_string();
-        self.send(self.agent().put(&self.url("/configs?force=true")), &body)
-            .map_err(|e| trf!("重载失败：{e}", "Reload failed: {e}"))
+        let failed = |e: String| trf!("重载失败：{e}", "Reload failed: {e}");
+        let req = self.agent().put(&self.url("/configs?force=true"));
+        let req = req.header("Authorization", self.auth());
+        match req.header("Content-Type", "application/json").send(&body) {
+            Ok(_) => return Ok(()),
+            Err(ureq::Error::Timeout(_)) => {}
+            Err(e) => return Err(failed(e.to_string())),
+        }
+        let want = std::fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
+        let deadline = Instant::now() + RELOAD_WAIT;
+        while !self.holds(&want) {
+            if Instant::now() >= deadline {
+                return Err(failed(tr!("内核没有应答", "the core did not reply").into()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
+    /// 内核里现在是不是这份配置：节点和策略组的名字全对得上。
+    /// ponytail: 名字一样、只是规则不同的两份分不出来。那时后一份也已经在内核里排着队，早几秒说成了不碍事
+    fn holds(&self, config: &str) -> bool {
+        let Ok(config) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(config) else {
+            return false;
+        };
+        let Ok(now) = self.proxies() else {
+            return false;
+        };
+        let mut now: HashSet<&str> = match now["proxies"].as_object() {
+            Some(all) => all.keys().map(String::as_str).collect(),
+            None => return false,
+        };
+        let names: Vec<String> = ["proxies", "proxy-groups"]
+            .iter()
+            .filter_map(|key| config[*key].as_sequence())
+            .flatten()
+            .filter_map(|p| match &p["name"] {
+                serde_yaml_ng::Value::String(s) => Some(s.clone()),
+                serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect();
+        names
+            .iter()
+            .all(|n| now.remove(n.as_str()) || BUILTIN.contains(&n.as_str()))
+            && now.iter().all(|n| BUILTIN.contains(n))
     }
 
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
@@ -317,7 +458,7 @@ impl Api {
         )
     }
 
-    fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+    fn get_text(&self, path: &str) -> Result<String, String> {
         let mut r = self
             .agent()
             .get(&self.url(path))
@@ -326,21 +467,75 @@ impl Api {
             .map_err(|e| e.to_string())?;
         // 缺省只读 10 MiB，几万条规则就超了。应答来自自己起的内核
         // ponytail: 上限 64 MiB（约三十万条规则）；再大要改成边读边解析
-        let body = r
-            .body_mut()
+        r.body_mut()
             .with_config()
             .limit(64 << 20)
             .read_to_string()
-            .map_err(|e| e.to_string())?;
-        serde_json::from_str(&body).map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        serde_json::from_str(&self.get_text(path)?).map_err(|e| e.to_string())
     }
 
     pub fn proxies(&self) -> Result<serde_json::Value, String> {
         self.get_json("/proxies")
     }
 
+    /// 全部节点：`/proxies` 并进节点集里的节点（mihomo 只在 `/providers/proxies` 里给它们，延迟历史也在那里）
+    /// ponytail: 窗口每 5 秒读一次。30 个组各 400 个节点时后一份有 2.6 MB，内核约占 2% CPU；嫌多就只在代理页读
+    pub fn nodes(&self) -> Result<Nodes, String> {
+        let mut proxies = self.proxies()?;
+        // 拿不到节点集不该让整页空掉
+        let sets = self
+            .get_text("/providers/proxies")
+            .and_then(|t| real_sets(&t))
+            .unwrap_or_default();
+        if let Some(all) = proxies["proxies"].as_object_mut() {
+            for node in sets
+                .values()
+                .filter_map(|s| s["proxies"].as_array())
+                .flatten()
+            {
+                if let Some(name) = node["name"].as_str()
+                    && !all.contains_key(name)
+                {
+                    all.insert(name.into(), node.clone());
+                }
+            }
+        }
+        Ok(Nodes {
+            proxies,
+            sets: sets.into(),
+        })
+    }
+
     pub fn configs(&self) -> Result<serde_json::Value, String> {
         self.get_json("/configs")
+    }
+
+    /// 让内核测速。None = 没测通
+    fn delay(
+        &self,
+        path: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let wait = Duration::from_millis(timeout_ms.into()) + Duration::from_secs(3);
+        let path = format!("{path}?url={}&timeout={timeout_ms}", escape(url));
+        let req = self
+            .agent_with(Some(wait))
+            .get(&self.url(&path))
+            .header("Authorization", self.auth());
+        match req.call() {
+            Ok(mut r) => {
+                let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                serde_json::from_str(&body).map_err(|e| e.to_string())
+            }
+            // 503 = 连不上，504 = 超时
+            Err(ureq::Error::StatusCode(503 | 504)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// 整组测速：返回测通的节点和毫秒数，没出现的成员就是超时。
@@ -351,24 +546,54 @@ impl Api {
         url: &str,
         timeout_ms: u32,
     ) -> Result<HashMap<String, u32>, String> {
-        let wait = Duration::from_millis(timeout_ms.into()) + Duration::from_secs(3);
-        let path = format!(
-            "/group/{}/delay?url={}&timeout={timeout_ms}",
-            escape(group),
-            escape(url)
-        );
-        let req = self
-            .agent_with(Some(wait))
-            .get(&self.url(&path))
-            .header("Authorization", self.auth());
-        match req.call() {
-            Ok(mut r) => {
-                let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
-                serde_json::from_str(&body).map_err(|e| e.to_string())
-            }
-            Err(ureq::Error::StatusCode(504)) => Ok(HashMap::new()),
-            Err(e) => Err(e.to_string()),
+        let path = format!("/group/{}/delay", escape(group));
+        let v = self.delay(&path, url, timeout_ms)?;
+        v.map_or_else(
+            || Ok(HashMap::new()),
+            |v| serde_json::from_value(v).map_err(|e| e.to_string()),
+        )
+    }
+
+    /// 测一个节点，结果同时进内核的延迟历史。`set` 是它所在的节点集：那里的节点 `/proxies/{名}/delay` 回 404
+    pub fn node_delay(
+        &self,
+        set: Option<&str>,
+        name: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<Option<u32>, String> {
+        let path = match set {
+            Some(set) => format!(
+                "/providers/proxies/{}/{}/healthcheck",
+                escape(set),
+                escape(name)
+            ),
+            None => format!("/proxies/{}/delay", escape(name)),
+        };
+        let v = self.delay(&path, url, timeout_ms)?;
+        Ok(v.and_then(|v| v["delay"].as_u64()?.try_into().ok()))
+    }
+
+    /// 让内核重新下载一个节点集（`kind` = `proxies`）或规则集（`rules`），等它下完。失败时旧内容继续用
+    pub fn update_provider(&self, kind: &str, name: &str) -> Result<(), String> {
+        // 内核自己的下载时限是 20 秒，等够它，才拿得到它给的原因
+        let mut r = self
+            .agent_with(Some(Duration::from_secs(30)))
+            .put(&self.url(&format!("/providers/{kind}/{}", escape(name))))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Authorization", self.auth())
+            .send_empty()
+            .map_err(|e| e.to_string())?;
+        if r.status().is_success() {
+            return Ok(());
         }
+        let body = r.body_mut().read_to_string().unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        Err(v["message"]
+            .as_str()
+            .map_or_else(|| r.status().to_string(), str::to_string))
     }
 
     /// 当前连接的快照。没有连接时 mihomo 给 `null`、sing-box 给 `[]`
@@ -408,6 +633,12 @@ impl Api {
     /// `/traffic`：内核每秒写一行 `{"up":..,"down":..}`
     pub fn traffic(&self) -> Result<impl std::io::BufRead + use<>, String> {
         self.stream("/traffic")
+    }
+
+    /// `/memory`：内核每秒写一行 `{"inuse":字节,..}`，第一行恒为 0。
+    /// `/connections` 里也有个 `memory`，mihomo 给的恒为 0，用不了
+    pub fn memory(&self) -> Result<impl std::io::BufRead + use<>, String> {
+        self.stream("/memory")
     }
 
     /// `/logs`：每行 `{"type":级别,"payload":正文}`。级别只决定这条流给多细，不改内核配置。
@@ -773,7 +1004,7 @@ impl Kernel {
 }
 
 /// 请进程退出：Unix 发 SIGTERM，Windows 只有 `taskkill /F`
-fn terminate(pid: u32) {
+pub(crate) fn terminate(pid: u32) {
     #[cfg(test)]
     tests::SIGNALLED.with(|s| s.borrow_mut().push(pid));
     #[cfg(windows)]
@@ -803,12 +1034,12 @@ pub(crate) fn wait_port(port: u16) -> bool {
     }
 }
 
-/// 测试用。并行的测试在起子进程时，别的线程刚关掉的套接字在 fork 到 exec 之间还活着，`free_port` 刚给的端口
-/// 可能一时绑不上；等到 TCP、UDP 都能绑。真被别的程序占着的端口等多久都绑不上，返回 false
+/// 测试用。并行的测试在起子进程时，别的线程刚关掉的套接字在 fork 到 exec 之间还活着，刚探测过的端口
+/// 可能一时绑不上（见 `os_port`）；等到 TCP、UDP 都能绑。真被别的程序占着的端口等多久都绑不上，返回 false
 #[cfg(test)]
 pub(crate) fn wait_bindable(port: u16) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
-    while port_taken(port, true).is_some() {
+    while port_taken(port, true, false).is_some() {
         if Instant::now() >= deadline {
             return false;
         }
@@ -890,6 +1121,7 @@ mod tests {
         let params = RunParams {
             controller_port: free_port(),
             secret: "sek".into(),
+            ..Default::default()
         };
         let settings = Settings {
             mixed_port: free_port(),
@@ -977,6 +1209,50 @@ mod tests {
         }
     }
 
+    /// 节点集、规则集第一次下载完之前重载不应答（连不上的 3 秒多，不应答的 20 秒），配置却一开始就换上了：
+    /// 当成失败的话，界面说还是旧订阅，内核跑着新的。前一次还没完时后一次要排队，更不能说成了
+    #[test]
+    fn reload_with_unreachable_providers_succeeds() {
+        let Some(b) = bin() else { return };
+        let e = env();
+        let log = e.home.join("k.log");
+        let k = Kernel::spawn(Flavor::Mihomo, &b, &e.home, &e.cfg, &e.params, &log, |_| {});
+        let k = Stopped(k.unwrap());
+        let nowhere = free_port();
+        let cfg = |group: &str, provider: bool| {
+            let mut sub = format!(
+                "proxies: [{{name: a, type: direct}}]\n\
+                 proxy-groups: [{{name: {group}, type: select, proxies: [a]}}]\nrules: ['MATCH,{group}']\n"
+            );
+            if provider {
+                sub += &format!(
+                    "rule-providers: {{r{group}: {{type: http, behavior: domain, interval: 86400, url: 'http://127.0.0.1:{nowhere}/'}}}}\n"
+                );
+            }
+            let path = e.home.join(format!("{group}.yaml"));
+            std::fs::write(&path, build(&sub, &e.settings, &e.params).unwrap()).unwrap();
+            path
+        };
+        let has = |group: &str| k.api.proxies().unwrap()["proxies"][group].is_object();
+        k.api.reload(&cfg("G1", true)).unwrap();
+        assert!(has("G1"));
+
+        let (api, slow) = (k.api.clone(), cfg("G2", true));
+        let first = std::thread::spawn(move || {
+            let body = serde_json::json!({ "path": slow.to_string_lossy() }).to_string();
+            let put = api.agent_with(None).put(&api.url("/configs?force=true"));
+            api.send(put, &body)
+        });
+        assert!((0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            has("G2")
+        }));
+        k.api.reload(&cfg("G3", false)).unwrap();
+        assert!(has("G3") && !has("G2"));
+        first.join().unwrap().unwrap();
+        assert!(has("G3") && !has("G2"));
+    }
+
     #[test]
     fn spawn_reload_stop() {
         let Some(b) = bin() else { return };
@@ -1059,6 +1335,7 @@ mod tests {
         let params = RunParams {
             controller_port: free_port(),
             secret: "sek".into(),
+            ..Default::default()
         };
         let cfg = home.join("sb.json");
         let good = format!(
@@ -1299,6 +1576,83 @@ mod tests {
     }
 
     #[test]
+    fn node_delay_cases() {
+        let (api, rx) = fake_api(vec![
+            (200, r#"{"delay":12}"#),
+            (200, r#"{"delay":34}"#),
+            (503, r#"{"message":"An error occurred in the delay test"}"#),
+            (504, r#"{"message":"Timeout"}"#),
+            (404, r#"{"message":"Resource not found"}"#),
+        ]);
+        let test = |set, name| api.node_delay(set, name, "http://x/204", 5000);
+        assert_eq!(test(None, "港/1"), Ok(Some(12)));
+        assert_eq!(test(Some("集 a"), "港/1"), Ok(Some(34)));
+        for path in [
+            "/proxies/%E6%B8%AF%2F1/delay",
+            "/providers/proxies/%E9%9B%86%20a/%E6%B8%AF%2F1/healthcheck",
+        ] {
+            let line = rx.recv().unwrap();
+            let want = format!("GET {path}?url=http%3A%2F%2Fx%2F204&timeout=5000 ");
+            assert!(line.starts_with(&want), "{line}");
+        }
+        // 连不上 503、超时 504，都是“没测通”；别的是真出错
+        assert_eq!(test(None, "a"), Ok(None));
+        assert_eq!(test(None, "a"), Ok(None));
+        assert!(test(None, "a").is_err());
+    }
+
+    /// 更新失败时内核把原因写在正文里，要能给用户看到
+    #[test]
+    fn update_provider_cases() {
+        let (api, rx) = fake_api(vec![
+            (204, ""),
+            (503, r#"{"message":"404 File not found"}"#),
+            (404, "x"),
+        ]);
+        let update = |kind| api.update_provider(kind, "集/a");
+        assert_eq!(update("rules"), Ok(()));
+        assert!(
+            rx.recv()
+                .unwrap()
+                .starts_with("PUT /providers/rules/%E9%9B%86%2Fa ")
+        );
+        assert_eq!(update("proxies"), Err("404 File not found".into()));
+        assert!(update("proxies").unwrap_err().contains("404"));
+    }
+
+    /// 节点集里的节点不在 `/proxies` 里，要从 `/providers/proxies` 并进来；
+    /// 那里还混着每个策略组各一份的 `Compatible`，不是真的集（7a 计划的实测）
+    #[test]
+    fn set_nodes_are_merged_from_real_mihomo() {
+        let Some(bin) = bin() else { return };
+        let (_d, mut k, _) = real_mihomo(
+            &bin,
+            "proxies: [{name: a, type: direct}]\n\
+             proxy-providers: {S: {type: inline, payload: [{name: 集内, type: direct}]}}\n\
+             proxy-groups: [{name: G, type: select, proxies: [a], use: [S]}]\n\
+             rules: ['MATCH,G']\n",
+        );
+        let nodes = k.api.nodes().unwrap();
+        let of = |v: &serde_json::Value, name: &str| v["proxies"][name].clone();
+        assert_eq!(of(&nodes.proxies, "集内")["provider-name"], "S");
+        assert_eq!(of(&nodes.proxies, "a")["type"], "Direct");
+        assert_eq!(of(&nodes.proxies, "G")["now"], "a", "原来的不能被盖掉");
+        let sets: Vec<&String> = nodes.sets.as_object().unwrap().keys().collect();
+        assert_eq!(sets, ["S"]);
+
+        let url = no_content();
+        assert!(matches!(
+            k.api.node_delay(Some("S"), "集内", &url, 2000),
+            Ok(Some(_))
+        ));
+        let history = of(&k.api.nodes().unwrap().proxies, "集内")["history"].clone();
+        assert_eq!(history.as_array().unwrap().len(), 1, "{history}");
+        assert_eq!(k.api.update_provider("proxies", "S"), Ok(()));
+        assert!(k.api.update_provider("proxies", "没有").is_err());
+        k.stop();
+    }
+
+    #[test]
     fn traffic_streams_lines() {
         use std::io::BufRead;
         let (api, rx) = fake_api(vec![(
@@ -1310,28 +1664,51 @@ mod tests {
         assert!(rx.recv().unwrap().starts_with("GET /traffic "));
     }
 
-    /// 起一个真内核：组 `G` 里是直连和一个连不上的 socks5，规则兜底走 `G`
-    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Stopped, u16) {
+    /// 起一个真内核，配置由 `text` 给
+    fn real_with(
+        flavor: Flavor,
+        bin: &Path,
+        text: impl FnOnce(&Settings, &RunParams) -> String,
+    ) -> (tempfile::TempDir, Stopped, u16) {
         let d = tempfile::tempdir().unwrap();
         let params = RunParams {
             controller_port: free_port(),
             secret: "sek".into(),
+            ..Default::default()
         };
         let settings = Settings {
             mixed_port: free_port(),
             ..Default::default()
         };
-        let text = match flavor {
-            Flavor::Mihomo => build(
+        let cfg = d.path().join("c.conf");
+        std::fs::write(&cfg, text(&settings, &params)).unwrap();
+        let log = d.path().join("k.log");
+        let k = Stopped(Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap());
+        assert!(
+            wait_port(settings.mixed_port),
+            "{flavor:?} 混合端口没开：{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        (d, k, settings.mixed_port)
+    }
+
+    fn real_mihomo(bin: &Path, sub: &str) -> (tempfile::TempDir, Stopped, u16) {
+        real_with(Flavor::Mihomo, bin, |s, p| build(sub, s, p).unwrap())
+    }
+
+    /// 组 `G` 里是直连和一个连不上的 socks5，规则兜底走 `G`
+    fn real(flavor: Flavor, bin: &Path) -> (tempfile::TempDir, Stopped, u16) {
+        if flavor == Flavor::Mihomo {
+            return real_mihomo(
+                bin,
                 "proxies: [{name: dead, type: socks5, server: 127.0.0.1, port: 1}]\n\
                  proxy-groups: [{name: G, type: select, proxies: [DIRECT, dead]}]\n\
                  rule-providers: {p: {type: inline, behavior: domain, payload: [a.invalid]}}\n\
                  rules: ['RULE-SET,p,DIRECT', 'MATCH,G']\n",
-                &settings,
-                &params,
-            )
-            .unwrap(),
-            Flavor::SingBox => serde_json::json!({
+            );
+        }
+        real_with(flavor, bin, |settings, params| {
+            serde_json::json!({
                 "log": {"level": "warn"},
                 "experimental": {"clash_api": {
                     "external_controller": format!("127.0.0.1:{}", params.controller_port),
@@ -1346,18 +1723,22 @@ mod tests {
                 ],
                 "route": {"rules": [{"domain": ["a.invalid"], "outbound": "G"}]},
             })
-            .to_string(),
-        };
-        let cfg = d.path().join("c.conf");
-        std::fs::write(&cfg, text).unwrap();
-        let log = d.path().join("k.log");
-        let k = Stopped(Kernel::spawn(flavor, bin, d.path(), &cfg, &params, &log, |_| {}).unwrap());
-        assert!(
-            wait_port(settings.mixed_port),
-            "{flavor:?} 混合端口没开：{}",
-            std::fs::read_to_string(&log).unwrap_or_default()
-        );
-        (d, k, settings.mixed_port)
+            .to_string()
+        })
+    }
+
+    /// 只回 204 的本机网站，当测速目标，不访问外网
+    fn no_content() -> String {
+        use std::io::{Read, Write};
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/", web.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut c in web.incoming().flatten() {
+                let _ = c.read(&mut [0u8; 1024]);
+                let _ = c.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            }
+        });
+        url
     }
 
     fn real_kernels() -> impl Iterator<Item = (Flavor, PathBuf, &'static str)> {
@@ -1369,26 +1750,33 @@ mod tests {
         .filter_map(|(f, b, direct)| Some((f, b?, direct)))
     }
 
-    /// 两个内核“整组测速”和“流量”的应答形状（4a 设计 §4）。测速目标是本机假服务，不访问外网
+    /// 两个内核测速和“流量”的应答形状（4a 设计 §4）
     #[test]
-    fn group_delay_and_traffic_against_real_kernels() {
-        use std::io::{BufRead, Read, Write};
-        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}/", web.local_addr().unwrap().port());
-        std::thread::spawn(move || {
-            for mut c in web.incoming().flatten() {
-                let _ = c.read(&mut [0u8; 1024]);
-                let _ = c.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
-            }
-        });
+    fn delays_and_traffic_against_real_kernels() {
+        use std::io::BufRead;
+        let url = no_content();
         for (flavor, bin, direct) in real_kernels() {
             let (_d, mut k, _) = real(flavor, &bin);
             let delays = k.api.group_delay("G", &url, 2000).unwrap();
             assert!(delays.contains_key(direct), "{delays:?}");
             assert!(!delays.contains_key("dead"), "{delays:?}");
+            let one = |name| k.api.node_delay(None, name, &url, 2000);
+            assert!(matches!(one(direct), Ok(Some(_))), "{flavor:?}");
+            assert_eq!(one("dead"), Ok(None), "{flavor:?}");
+            assert!(one("没有").is_err(), "{flavor:?}");
+            let nodes = k.api.nodes().unwrap();
+            assert!(nodes.proxies["proxies"][direct].is_object());
+            assert_eq!(nodes.sets, serde_json::json!({}), "{flavor:?}");
             let line = k.api.traffic().unwrap().lines().next().unwrap().unwrap();
             let v: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert!(v["up"].is_u64() && v["down"].is_u64(), "{line}");
+            // 第一行恒为 0
+            let mut lines = k.api.memory().unwrap().lines();
+            let used = lines.nth(1).unwrap().unwrap();
+            assert!(
+                crate::ui::live::memory(&used).is_some(),
+                "{flavor:?} {used}"
+            );
             k.stop();
         }
     }
@@ -1441,14 +1829,121 @@ mod tests {
         assert!(api.logs("info").is_err());
     }
 
+    /// 收到什么就原样发回，记下都收到过什么。只能听 `::1`：内核往外发 UDP 用的是同时管两族的通配套接字，
+    /// 系统随机给它的端口号不避开 IPv4 上已经有人占着的（macOS 实测）。应答方在 127.0.0.1 的话，
+    /// 回包会被别的测试占着的同一个号收走，等多久都等不到
+    fn udp_echo() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let s = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let port = s.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 1024];
+            while let Ok((n, from)) = s.recv_from(&mut b) {
+                let text = String::from_utf8_lossy(&b[..n]).into_owned();
+                seen.lock().unwrap().push(text);
+                let _ = s.send_to(&b[..n], from);
+            }
+        });
+        (port, got)
+    }
+
+    /// 从 `host` 直接往 SOCKS 端口发一个 UDP 包（不经 UDP ASSOCIATE），要它转给 `[::1]:to`。返回 `wait` 之内有没有回包
+    fn socks_udp(host: &str, port: u16, to: u16, text: &str, wait: Duration) -> bool {
+        let Ok(s) = std::net::UdpSocket::bind((host, 0)) else {
+            return false; // 这台机器没有这个地址
+        };
+        s.set_read_timeout(Some(wait)).unwrap();
+        let mut m = vec![0, 0, 0, 4];
+        m.extend(std::net::Ipv6Addr::LOCALHOST.octets());
+        m.extend(to.to_be_bytes());
+        m.extend(text.as_bytes());
+        let _ = s.send_to(&m, (host, port));
+        let mut b = [0; 1024];
+        s.recv(&mut b)
+            .is_ok_and(|n| b[..n].ends_with(text.as_bytes()))
+    }
+
+    /// 代理端口有没有理会这个 TCP 连接
+    fn answers(host: &str, port: u16, hello: &[u8]) -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut s) = std::net::TcpStream::connect((host, port)) else {
+            return false;
+        };
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(hello).is_ok() && s.read(&mut [0; 64]).is_ok_and(|n| n > 0)
+    }
+
+    /// 对局域网开着时，公网 IPv6 来源的 TCP、UDP 都不转发，本机和局域网的 IPv4 照常。全局、直连模式不看规则，
+    /// 三种模式都要试。`::1` 扮演公网来源；万一又监听通配地址，换成只听 `::1` 并且不放行它，测试也不会真的
+    /// 对外开代理。127.0.0.2 扮演局域网地址，macOS 上绑不上，只看它不连累别的
     #[test]
-    fn free_port_is_free_for_udp_too() {
+    fn lan_forwards_nothing_from_ipv6() {
+        let Some(bin) = bin() else { return };
+        const SOCKS: &[u8] = &[5, 1, 0];
+        const HTTP: &[u8] = b"GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: x\r\n\r\n";
+        let mut inside = vec!["127.0.0.1"];
+        if std::net::TcpListener::bind("127.0.0.2:0").is_ok() {
+            inside.push("127.0.0.2");
+        }
+        let (to, got) = udp_echo();
+        for mode in ["rule", "global", "direct"] {
+            let mut e = env();
+            e.params.lan = vec!["127.0.0.2".parse().unwrap()];
+            let s = Settings {
+                allow_lan: true,
+                mode: mode.into(),
+                http_port: free_port(),
+                socks_port: free_port(),
+                ..e.settings
+            };
+            let text = build("proxies: []\nrules: ['MATCH,DIRECT']\n", &s, &e.params)
+                .unwrap()
+                .replace("bind-address: '*'", "bind-address: '[::1]'")
+                .replace("::1/128", "::2/128");
+            std::fs::write(&e.cfg, text).unwrap();
+            let log = e.home.join("k.log");
+            let k = Kernel::spawn(
+                Flavor::Mihomo,
+                &bin,
+                &e.home,
+                &e.cfg,
+                &e.params,
+                &log,
+                |_| {},
+            );
+            let _k = Stopped(k.unwrap());
+            for port in s.ports() {
+                wait_port(port); // 没开的话由下面的断言说清是哪一样
+            }
+            for port in [s.mixed_port, s.socks_port] {
+                assert!(!answers("::1", port, SOCKS), "{mode} TCP");
+                socks_udp("::1", port, to, "outside", Duration::from_millis(500));
+                assert!(
+                    !got.lock().unwrap().contains(&"outside".into()),
+                    "{mode} {port}：公网来源的 UDP 被转发了"
+                );
+                for ip in &inside {
+                    assert!(answers(ip, port, SOCKS), "{mode} {ip} TCP");
+                    let long = Duration::from_secs(5);
+                    assert!(socks_udp(ip, port, to, "inside", long), "{mode} {ip} UDP");
+                }
+            }
+            assert!(!answers("::1", s.http_port, HTTP), "{mode} HTTP");
+            for ip in &inside {
+                assert!(answers(ip, s.http_port, HTTP), "{mode} {ip} HTTP");
+            }
+        }
+    }
+
+    #[test]
+    fn os_port_is_free_for_udp_too() {
         // 先占一批 UDP 端口把撞上的机会抬高：只查 TCP 的话五千次里约二十次撞上
         let _busy: Vec<_> = (0..64)
             .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
             .collect();
         // 一时绑不上的等一下就好（见 `wait_bindable`）；仍不要求一个都没有：并行的测试可能正好把它占住了
-        let bad = (0..5000).filter(|_| !wait_bindable(free_port())).count();
+        let bad = (0..5000).filter(|_| !wait_bindable(os_port())).count();
         assert!(bad < 5, "{bad}");
     }
 
@@ -1500,11 +1995,13 @@ mod tests {
                     .cloned()
                     .unwrap_or_default()
             };
-            // 读到日志不代表连接都登记上了，等齐
+            // 第一行日志可能是加载时打的：mihomo 加载完规则集、节点集之前，进来的请求一律回 502，
+            // 不会挂着（实测）。所以不够就接着发，要两个：断开一个时看得出另一个没跟着断
             for _ in 0..50 {
-                if list().len() >= held.len() {
+                if list().len() >= 2 {
                     break;
                 }
+                held.push(request());
                 std::thread::sleep(Duration::from_millis(100));
             }
             let c = list()
@@ -1521,10 +2018,16 @@ mod tests {
                 web_port.to_string(),
                 "{c}"
             );
-            let before = list().len();
+            let ids = || -> Vec<_> { list().iter().map(|c| c["id"].clone()).collect() };
+            let mut rest = ids();
+            rest.retain(|id| *id != c["id"]);
+            assert!(!rest.is_empty());
             k.api.close_connection(c["id"].as_str().unwrap()).unwrap();
             std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(list().len(), before - 1);
+            // 按编号比，不比个数：刚发的请求可能这时才登记上
+            let now = ids();
+            assert!(!now.contains(&c["id"]), "没断开");
+            assert!(rest.iter().all(|id| now.contains(id)), "别的也断了");
 
             let rules = k.api.rules().unwrap();
             let r = &rules["rules"][0];
@@ -1699,6 +2202,7 @@ mod tests {
         let p2 = RunParams {
             controller_port: free_port(),
             secret: "sek2".into(),
+            ..Default::default()
         };
         let cfg2 = build("proxies: []\nrules: []\n", &e.settings, &p2).unwrap();
         let new = Kernel::spawn_in_service(Flavor::Mihomo, &o.socket, &cfg2, &p2).unwrap();

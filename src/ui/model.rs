@@ -1,16 +1,18 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
+use crate::backup::File;
 use crate::engine::{KernelInfo, Status, UpdateCheck};
 use crate::service::ServiceState;
 use crate::update::AppCheck;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
 }
 
 /// 秒 → `YYYY-MM-DD`（UTC）。不为一个日期格式引入日期库。
-fn ymd(secs: u64) -> String {
+pub fn ymd(secs: u64) -> String {
     let z = (secs / 86400) as i64 + 719468;
     let era = z.div_euclid(146097);
     let doe = z.rem_euclid(146097);
@@ -80,6 +82,17 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
         .collect();
     out.extend(group("GLOBAL").filter(|g| g.manual));
     out
+}
+
+/// 加规则时能选的去向：各策略组，再加直连和拒绝
+pub fn rule_targets(v: &Value) -> Vec<String> {
+    proxy_groups(v)
+        .into_iter()
+        .map(|g| g.name)
+        // GLOBAL 是全局模式用的
+        .filter(|n| n != "GLOBAL" && crate::overlay::usable_target(n))
+        .chain(["DIRECT", "REJECT"].map(String::from))
+        .collect()
 }
 
 /// 设置页的热键行：每个动作一行
@@ -181,7 +194,12 @@ pub fn banner(st: Result<&Status, &str>) -> Option<(&'static str, String, bool)>
         }
         Ok(st) => st,
     };
-    let e = st.error.as_ref()?;
+    let Some(e) = &st.error else {
+        // 开关看着是开的，其实已经被别的程序改掉
+        let e = st.proxy_error.as_ref()?;
+        let title = tr!("系统代理没有生效", "The system proxy is not in effect");
+        return Some((title, headline(e), false));
+    };
     let title = if st.running {
         tr!("上次应用失败", "Last apply failed")
     } else {
@@ -205,6 +223,9 @@ pub enum Delay {
     Timeout,
     Ms(u32),
 }
+
+/// 这次打开窗口后测过的结果和测完的时刻，按节点名记
+pub type Tested = HashMap<String, (Delay, Instant)>;
 
 /// 页面初次加载时看内核历史：mihomo 失败记 0；sing-box 失败清空，只能显示“未测”
 pub fn delay_from_history(proxy: &Value) -> Delay {
@@ -240,6 +261,43 @@ pub fn node_detail(proxy: &Value, delay: Delay) -> (String, i32) {
     }
 }
 
+/// 能单独测速的节点，也就是 `node_detail` 显示延迟的那些
+pub fn testable(proxy: &Value) -> bool {
+    proxy["now"].as_str().is_none_or(str::is_empty)
+        && !matches!(
+            proxy["type"].as_str(),
+            None | Some("Direct" | "Reject" | "RejectDrop")
+        )
+}
+
+/// 代理页的搜索与排序（取值见 `store::NODE_SORTS`）。没有延迟可比的排最后，其余一样的保持配置里的先后
+/// ponytail: 名称按字符编码比，中文不是拼音顺序、“2”排在“10”后面；要讲究就得引排序库
+pub fn arrange_nodes(nodes: &mut Vec<(String, Delay)>, filter: &str, sort: &str) {
+    let needle = filter.trim().to_lowercase();
+    nodes.retain(|(name, _)| name.to_lowercase().contains(&needle));
+    match sort {
+        "delay" => nodes.sort_by_key(|(_, d)| match d {
+            Delay::Ms(ms) => *ms,
+            Delay::Timeout | Delay::Unknown => u32::MAX,
+        }),
+        "name" => nodes.sort_by_cached_key(|(name, _)| name.to_lowercase()),
+        _ => {}
+    }
+}
+
+/// 内核历史里已经有的结果不用再记：之后以历史为准，托盘定时测出来的才显示得出来。
+/// 读历史（`read_at`）之后才测完的留到下次；sing-box 失败时清空历史，“超时”只有这里记着，也留着
+pub fn settle(tested: &mut Tested, proxies: &Value, read_at: Instant) {
+    tested.retain(|name, (_, at)| {
+        *at > read_at || delay_from_history(&proxies["proxies"][name.as_str()]) == Delay::Unknown
+    });
+}
+
+/// 节点所在的节点集；不在集里的为 None
+pub fn set_of(proxy: &Value) -> Option<&str> {
+    proxy["provider-name"].as_str().filter(|s| !s.is_empty())
+}
+
 /// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 .slint 里
 pub const KINDS: [(&str, &str); 3] = [
     ("mihomo", "mihomo"),
@@ -259,17 +317,35 @@ pub fn kind_id(label: &str) -> &'static str {
         .map_or("mihomo", |x| x.0)
 }
 
+pub fn backup_row(f: &File, now: u64) -> crate::BackupRow {
+    let detail = match f.size {
+        Some(size) => format!("{} · {}", f.name, super::conns::size(size)),
+        None => f.name.clone(),
+    };
+    crate::BackupRow {
+        name: f.name.as_str().into(),
+        when: ago(f.at, now).into(),
+        detail: detail.into(),
+    }
+}
+
+/// 别的机器写的时间可能比本机的钟快一点，也算刚刚
+fn ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        0..60 => tr!("刚刚", "just now").into(),
+        d @ 60..3600 => trf!("{} 分钟前", "{} min ago", d / 60),
+        d @ 3600..86400 => trf!("{} 小时前", "{} h ago", d / 3600),
+        d => trf!("{} 天前", "{} d ago", d / 86400),
+    }
+}
+
 /// 订阅上次更新时间的说法；0 = 没更新过
 pub fn relative_time(updated_at: u64, now: u64) -> String {
     if updated_at == 0 {
         return String::new();
     }
-    match now.saturating_sub(updated_at) {
-        0..60 => tr!("刚刚更新", "Updated just now").into(),
-        d @ 60..3600 => trf!("{} 分钟前更新", "Updated {} min ago", d / 60),
-        d @ 3600..86400 => trf!("{} 小时前更新", "Updated {} h ago", d / 3600),
-        d => trf!("{} 天前更新", "Updated {} d ago", d / 86400),
-    }
+    let ago = ago(updated_at, now);
+    trf!("{ago}更新", "Updated {ago}")
 }
 
 /// 用量条长度（0–1）；没有总量时 -1，界面不画条
@@ -363,26 +439,116 @@ pub fn kernel_row(k: &KernelInfo, check: Option<&UpdateCheck>, busy: bool) -> cr
     }
 }
 
-/// 设置页 CantaBox 那一行：（状态文字, 可下载的版本, 错误），空串 = 不显示
-pub fn app_row(check: Option<&Result<AppCheck, String>>) -> (String, String, String) {
-    let status = |s: String| (s, String::new(), String::new());
-    match check {
-        None => Default::default(),
-        Some(Ok(AppCheck::Newer(v))) => (
-            trf!("有新版本 {v}", "Version {v} is available"),
-            v.clone(),
-            String::new(),
-        ),
-        Some(Ok(AppCheck::Latest)) => status(tr!("已是最新", "Up to date").into()),
-        Some(Ok(AppCheck::NoRelease)) => {
-            status(tr!("还没有发布版本", "No release published yet").into())
-        }
-        Some(Err(e)) => (String::new(), String::new(), headline(e)),
+/// 设置页 CantaBox 那一行。空串 = 不显示
+#[derive(Debug, PartialEq, Default)]
+pub struct AppRow {
+    pub status: String,
+    /// 可以下载的版本
+    pub newer: String,
+    pub error: String,
+}
+
+/// `failed`：上次升级没成的原因
+pub fn app_row(
+    check: Option<&Result<AppCheck, String>>,
+    upgrading: bool,
+    failed: Option<&str>,
+) -> AppRow {
+    let status = |s: &str| AppRow {
+        status: s.into(),
+        ..Default::default()
+    };
+    if upgrading {
+        return status(tr!("正在下载并安装…", "Downloading and installing…"));
+    }
+    let row = match check {
+        None => AppRow::default(),
+        Some(Ok(AppCheck::Newer(v))) => AppRow {
+            newer: v.clone(),
+            ..status(&trf!("有新版本 {v}", "Version {v} is available"))
+        },
+        Some(Ok(AppCheck::Latest)) => status(tr!("已是最新", "Up to date")),
+        Some(Ok(AppCheck::NoRelease)) => status(tr!("还没有发布版本", "No release published yet")),
+        Some(Err(e)) => AppRow {
+            error: headline(e),
+            ..Default::default()
+        },
+    };
+    match failed {
+        Some(e) if row.error.is_empty() => AppRow {
+            error: headline(e),
+            ..row
+        },
+        _ => row,
     }
 }
 
-/// 混合端口输入框。和引擎用同一个范围，当场就能说清
-pub fn parse_port(s: &str) -> Result<u16, String> {
+/// 点“下载并安装”之后的说明。说的要和实际一样：托盘退出、内核停掉的几秒里流量不走代理
+pub fn upgrade_note(os: &str, version: &str) -> String {
+    let what = trf!(
+        "下载 {version} 后 CantaBox 会退出再自动打开，中间几秒流量不走代理",
+        "After downloading {version}, CantaBox quits and reopens by itself; traffic bypasses the proxy for a few seconds"
+    );
+    let ask = match os {
+        "macos" => "",
+        "windows" => tr!("；系统会弹出授权框", "; Windows asks for permission"),
+        _ => tr!(
+            "；用 deb 安装的会弹出授权框",
+            "; a deb installation asks for authorization"
+        ),
+    };
+    format!("{what}{ask}")
+}
+
+/// 地理数据那一行的说明。`service`：装着 TUN 服务，那边的一份也要换
+pub fn geo_note(at: Option<u64>, now: u64, service: ServiceState) -> String {
+    let have = match at {
+        Some(at) => {
+            let ago = ago(at, now);
+            trf!("本机这份是{ago}更新的", "local copy updated {ago}")
+        }
+        None => tr!("本机还没有", "no local copy yet").into(),
+    };
+    // 和引擎重装服务的条件一样
+    let ask = match service {
+        ServiceState::NotInstalled | ServiceState::OtherUser => "",
+        _ => tr!(
+            "；TUN 服务里的也要换，会弹出授权框",
+            "; the TUN service's copy is replaced too, which asks for authorization"
+        ),
+    };
+    trf!(
+        "按国家、网站分类的规则用它；{have}{ask}",
+        "Used by rules that match countries and site categories; {have}{ask}"
+    )
+}
+
+/// 绕过名单输入框：逗号、分号（含中文的）、空白都算分隔，从别的程序复制来的能直接用
+pub fn split_bypass(s: &str) -> Vec<String> {
+    s.split(|c: char| c.is_whitespace() || ",;，；、".contains(c))
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// 局域网里的设备该填的地址。有线、无线都连着时哪个都行
+pub fn lan_text(addrs: &[std::net::Ipv4Addr], port: u16) -> String {
+    if addrs.is_empty() {
+        return tr!("没有连上局域网", "Not connected to a local network").into();
+    }
+    let all: Vec<String> = addrs.iter().map(|ip| format!("{ip}:{port}")).collect();
+    trf!(
+        "其他设备填 {}",
+        "On other devices use {}",
+        all.join(tr!(" 或 ", " or "))
+    )
+}
+
+/// 端口输入框。和引擎用同一个范围，当场就能说清。`can_close`：空着或填 0 是关掉
+pub fn parse_port(s: &str, can_close: bool) -> Result<u16, String> {
+    if can_close && matches!(s.trim(), "" | "0") {
+        return Ok(0);
+    }
     s.trim().parse().ok().filter(|p| *p >= 1024).ok_or_else(|| {
         tr!(
             "端口要在 1024–65535 之间",
@@ -436,6 +602,21 @@ mod tests {
 
     fn v(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn rule_targets_skip_what_a_rule_cannot_name() {
+        let v = serde_json::json!({"proxies": {
+            "GLOBAL": {"type": "Selector", "now": "PROXY", "all": ["DIRECT", "PROXY", "a,b", " x", "自动 选择", "hk"]},
+            "PROXY": {"type": "Selector", "now": "hk", "all": ["hk"]},
+            "a,b": {"type": "Selector", "now": "hk", "all": ["hk"]},
+            " x": {"type": "Selector", "now": "hk", "all": ["hk"]},
+            "自动 选择": {"type": "URLTest", "now": "hk", "all": ["hk"]},
+            "hk": {"type": "Shadowsocks"},
+        }});
+        // GLOBAL 是全局模式用的，规则里写它不对
+        assert_eq!(rule_targets(&v), ["PROXY", "自动 选择", "DIRECT", "REJECT"]);
+        assert_eq!(rule_targets(&Value::Null), ["DIRECT", "REJECT"]);
     }
 
     #[test]
@@ -493,6 +674,72 @@ mod tests {
         ] {
             let (text, level) = node_detail(&v(json), delay);
             assert_eq!((text.as_str(), level), want, "{json} {delay:?}");
+        }
+    }
+
+    #[test]
+    fn testable_cases() {
+        for (json, want) in [
+            (r#"{"type":"Socks5"}"#, true),
+            (r#"{"type":"Socks5","now":""}"#, true),
+            // 卡片上显示的不是延迟：测了也没地方看
+            (r#"{"type":"URLTest","now":"hk"}"#, false),
+            (r#"{"type":"Direct"}"#, false),
+            (r#"{"type":"RejectDrop"}"#, false),
+            // 组里有、内核没给的（比如节点集刚换过）
+            ("null", false),
+        ] {
+            assert_eq!(testable(&v(json)), want, "{json}");
+        }
+    }
+
+    /// 窗口自己测的结果只管到内核历史跟上为止，不然托盘定时测出来的一直显示不出来
+    #[test]
+    fn settle_prefers_newer_kernel_history() {
+        let read_at = Instant::now();
+        let (before, after) = (
+            read_at - std::time::Duration::from_secs(1),
+            read_at + std::time::Duration::from_secs(1),
+        );
+        let proxies = v(r#"{"proxies":{
+          "历史有了":{"history":[{"delay":9}]},
+          "读完才测的":{"history":[{"delay":9}]},
+          "sing-box 失败清空历史":{"history":[]}}}"#);
+        let mut tested = Tested::from([
+            ("历史有了".into(), (Delay::Ms(1), before)),
+            ("读完才测的".into(), (Delay::Ms(1), after)),
+            ("sing-box 失败清空历史".into(), (Delay::Timeout, before)),
+        ]);
+        settle(&mut tested, &proxies, read_at);
+        let mut left: Vec<&String> = tested.keys().collect();
+        left.sort();
+        assert_eq!(left, ["sing-box 失败清空历史", "读完才测的"]);
+    }
+
+    #[test]
+    fn arrange_nodes_cases() {
+        use Delay::{Ms, Timeout, Unknown};
+        let all = [
+            ("香港 02", Ms(300)),
+            ("自动选择", Unknown),
+            ("HK b", Timeout),
+            ("hk A", Ms(20)),
+            ("日本", Unknown),
+            ("香港 01", Ms(20)),
+        ];
+        for (filter, sort, want) in [
+            ("", "default", "香港 02,自动选择,HK b,hk A,日本,香港 01"),
+            // 没有延迟的都排最后，一样的保持原来的先后
+            ("", "delay", "hk A,香港 01,香港 02,自动选择,HK b,日本"),
+            ("", "name", "hk A,HK b,日本,自动选择,香港 01,香港 02"),
+            ("Hk", "default", "HK b,hk A"),
+            (" 香港 ", "delay", "香港 01,香港 02"),
+            ("没有", "name", ""),
+        ] {
+            let mut nodes: Vec<_> = all.iter().map(|(n, d)| (n.to_string(), *d)).collect();
+            arrange_nodes(&mut nodes, filter, sort);
+            let got: Vec<&str> = nodes.iter().map(|n| n.0.as_str()).collect();
+            assert_eq!(got.join(","), want, "{filter:?} {sort}");
         }
     }
 
@@ -580,6 +827,12 @@ mod tests {
             system_proxy: false,
             active: active.map(Into::into),
             mixed_port: 7890,
+            http_port: 0,
+            socks_port: 0,
+            allow_lan: false,
+            proxy_guard: false,
+            proxy_bypass: Vec::new(),
+            proxy_error: None,
             compat: None,
             relay: None,
             mode_switch: true,
@@ -587,11 +840,28 @@ mod tests {
             service: crate::service::ServiceState::NotInstalled,
             script: false,
             script_error: None,
+            override_error: None,
+            sub_override_error: None,
+            import: None,
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
             test_sites: Vec::new(),
             silent_start: false,
+            close_on_switch: true,
+            tray_speed: false,
+            backup_every_h: 0,
+            backup_error: None,
+            webdav: None,
+            webdav_error: None,
+            auto_check: false,
+            can_upgrade: false,
+            upgrading: false,
+            upgrade_error: None,
+            updates: Vec::new(),
+            geo_at: None,
+            node_sort: "default".into(),
+            auto_test_min: 0,
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
         }
@@ -637,6 +907,15 @@ mod tests {
             banner(Ok(&status(false, Some("自检失败\n第二行"), Some("a")))),
             Some(("内核未运行", "自检失败".into(), true))
         );
+        // 系统代理被别的程序改掉、已经停手：开关看着是开的，要说出来；内核的错误更要紧
+        for (error, want) in [
+            (None, ("系统代理没有生效", "已停手".into(), false)),
+            (Some("出错"), ("上次应用失败", "出错".into(), true)),
+        ] {
+            let mut st = status(true, error, Some("a"));
+            st.proxy_error = Some("已停手".into());
+            assert_eq!(banner(Ok(&st)), Some(want));
+        }
         // 内核在跑但上一次应用失败（如中转起不来）：不能看起来一切正常
         assert_eq!(
             banner(Ok(&status(true, Some("sing-box 启动失败"), Some("a")))),
@@ -663,21 +942,74 @@ mod tests {
 
     #[test]
     fn app_row_cases() {
-        let row = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
-        for (check, want) in [
-            (None, row("", "", "")),
+        let row = |status: &str, newer: &str, error: &str| AppRow {
+            status: status.into(),
+            newer: newer.into(),
+            error: error.into(),
+        };
+        let newer = || Some(Ok(AppCheck::Newer("0.2.0".into())));
+        for (check, upgrading, failed, want) in [
+            (None, false, None, row("", "", "")),
+            (newer(), false, None, row("有新版本 0.2.0", "0.2.0", "")),
+            // 在下的时候没有按钮可点
+            (newer(), true, None, row("正在下载并安装…", "", "")),
+            // 没成：还能再试，也能去下载页
             (
-                Some(Ok(AppCheck::Newer("0.2.0".into()))),
-                row("有新版本 0.2.0", "0.2.0", ""),
+                newer(),
+                false,
+                Some("没空间\n更多"),
+                row("有新版本 0.2.0", "0.2.0", "没空间"),
             ),
-            (Some(Ok(AppCheck::Latest)), row("已是最新", "", "")),
-            (Some(Ok(AppCheck::NoRelease)), row("还没有发布版本", "", "")),
+            // 退回来之后窗口是新开的，还没查过更新
+            (None, false, Some("退回来了"), row("", "", "退回来了")),
+            (
+                Some(Ok(AppCheck::Latest)),
+                false,
+                None,
+                row("已是最新", "", ""),
+            ),
+            (
+                Some(Ok(AppCheck::NoRelease)),
+                false,
+                None,
+                row("还没有发布版本", "", ""),
+            ),
             (
                 Some(Err("拉取 h 失败：x\n更多".into())),
+                false,
+                Some("上次的"),
                 row("", "", "拉取 h 失败：x"),
             ),
         ] {
-            assert_eq!(app_row(check.as_ref()), want, "{check:?}");
+            let got = app_row(check.as_ref(), upgrading, failed);
+            assert_eq!(got, want, "{check:?} {upgrading} {failed:?}");
+        }
+    }
+
+    /// 授权框弹不弹各平台不一样，说错了用户会以为是假的
+    #[test]
+    fn upgrade_note_says_what_will_happen() {
+        for (os, password) in [("macos", false), ("linux", true), ("windows", true)] {
+            let s = upgrade_note(os, "0.2.0");
+            assert!(s.contains("0.2.0") && s.contains("不走代理"), "{s}");
+            assert_eq!(s.contains("授权"), password, "{os}: {s}");
+        }
+    }
+
+    #[test]
+    fn geo_note_cases() {
+        for (at, service, age, password) in [
+            (Some(1000), ServiceState::NotInstalled, "3 天前", false),
+            (Some(1000), ServiceState::Ready, "3 天前", true),
+            (Some(1000), ServiceState::Outdated, "3 天前", true),
+            (Some(1000), ServiceState::Unavailable, "3 天前", true),
+            // 别人的服务我们不去动
+            (Some(1000), ServiceState::OtherUser, "3 天前", false),
+            (None, ServiceState::NotInstalled, "还没有", false),
+        ] {
+            let s = geo_note(at, 1000 + 3 * 86400, service);
+            assert!(s.contains(age), "{s}");
+            assert_eq!(s.contains("授权"), password, "{service:?}: {s}");
         }
     }
 
@@ -746,12 +1078,52 @@ mod tests {
             ("65535", Some(65535)),
             ("1023", None),
             ("65536", None),
-            ("0", None),
-            ("", None),
             ("78a", None),
             ("-1", None),
         ] {
-            assert_eq!(parse_port(input).ok(), want, "{input:?}");
+            for can_close in [true, false] {
+                assert_eq!(parse_port(input, can_close).ok(), want, "{input:?}");
+            }
+        }
+        // 单独的 HTTP、SOCKS 端口可以关，混合端口不行
+        for input in ["", " ", "0"] {
+            assert_eq!(parse_port(input, true), Ok(0), "{input:?}");
+            assert!(parse_port(input, false).is_err(), "{input:?}");
+        }
+    }
+
+    /// 从别处复制来的名单分隔符各不相同（Windows 用分号）
+    #[test]
+    fn split_bypass_cases() {
+        for (input, want) in [
+            ("", &[][..]),
+            (" , ，", &[]),
+            ("a.com", &["a.com"]),
+            (
+                "a.com, *.b.com，10.0.0.0/8",
+                &["a.com", "*.b.com", "10.0.0.0/8"],
+            ),
+            (
+                "a.com;b.com\nc.com d.com",
+                &["a.com", "b.com", "c.com", "d.com"],
+            ),
+        ] {
+            assert_eq!(split_bypass(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn lan_text_cases() {
+        let ip = |s: &str| s.parse().unwrap();
+        for (addrs, want) in [
+            (vec![], "没有连上局域网"),
+            (vec![ip("192.168.1.5")], "其他设备填 192.168.1.5:7890"),
+            (
+                vec![ip("192.168.1.5"), ip("10.0.0.2")],
+                "其他设备填 192.168.1.5:7890 或 10.0.0.2:7890",
+            ),
+        ] {
+            assert_eq!(lan_text(&addrs, 7890), want);
         }
     }
 
@@ -816,6 +1188,25 @@ mod tests {
         ] {
             assert_eq!(relative_time(then, now), want, "{then} {now}");
         }
+    }
+
+    #[test]
+    fn backup_row_cases() {
+        let file = |at, size| File {
+            name: crate::backup::file_name(at),
+            at,
+            size,
+        };
+        let row = backup_row(&file(1_798_191_000, Some(20 << 10)), 1_798_191_000 + 7200);
+        assert_eq!(row.when, "2 小时前");
+        assert_eq!(row.name, "cantabox-20261225T093000Z.json");
+        assert_eq!(row.detail, "cantabox-20261225T093000Z.json · 20 KB");
+        // WebDAV 上的不知道大小；别的机器的时钟可能快一点
+        let row = backup_row(&file(1_798_191_000, None), 1_798_190_990);
+        assert_eq!(
+            (row.when.as_str(), row.detail.as_str()),
+            ("刚刚", "cantabox-20261225T093000Z.json")
+        );
     }
 
     #[test]

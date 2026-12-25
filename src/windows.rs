@@ -11,6 +11,9 @@ use std::path::Path;
 pub const SERVICE_SOCKET: &str = r"\\.\pipe\cantabox-gui.service";
 pub const SERVICE_NAME: &str = "CantaBoxTun";
 
+/// 当前用户的 `clash://` 打开方式（`HKCU` 下）
+#[cfg(any(windows, test))]
+const LINK_KEY: &str = r"Software\Classes\clash";
 /// 开机启动的注册表项（`HKCU` 下），值名 `CantaBox`
 #[cfg(any(windows, test))]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -28,6 +31,40 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(windows)]
 pub fn autostart_enabled(exe: &str) -> bool {
     reg_get_sz(RUN_KEY, "CantaBox").is_some_and(|v| v == run_value(exe))
+}
+
+/// 打开 `clash://` 链接的命令行，`%1` 是链接
+#[cfg_attr(not(windows), allow(dead_code))]
+fn link_command(exe: &str) -> String {
+    format!("\"{exe}\" \"%1\"")
+}
+
+// ponytail: 用户在系统设置里给 `clash` 选过程序的话（UserChoice，带校验值、别的程序写不了），以那个为准，
+// 这里仍会说“已经是我们”。真有人碰到再去读它
+#[cfg(windows)]
+pub fn links_ours(exe: &str) -> bool {
+    reg_get_sz(&format!(r"{LINK_KEY}\shell\open\command"), "")
+        .is_some_and(|v| v == link_command(exe))
+}
+
+#[cfg(windows)]
+pub fn claim_links(exe: &str) -> Result<(), String> {
+    let command = link_command(exe);
+    for (key, name, value) in [
+        (LINK_KEY.to_string(), "", "URL:clash"),
+        // 有这个值系统才当它是网址协议
+        (LINK_KEY.to_string(), "URL Protocol", ""),
+        (format!(r"{LINK_KEY}\shell\open\command"), "", &*command),
+    ] {
+        let code = reg_set(&key, name, Reg::Sz(value));
+        if code != 0 {
+            return Err(trf!(
+                "设为默认失败：错误 {code}",
+                "Cannot make it the default: error {code}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 读 `HKCU\<key>` 下的一个字符串，读不到是 None。
@@ -52,6 +89,39 @@ pub fn reg_get_sz(key: &str, name: &str) -> Option<String> {
     };
     let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
     (code == 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+/// 读 `HKCU\<key>` 下的一个整数，读不到是 None
+#[cfg(windows)]
+pub fn reg_get_dword(key: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let (key, name) = (wide(key), wide(name));
+    let (mut n, mut bytes) = (0u32, 4u32);
+    // SAFETY: 名字都以 0 结尾；`bytes` 是 `n` 的字节长度
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut n).cast(),
+            &mut bytes,
+        )
+    };
+    (code == 0).then_some(n)
+}
+
+/// 告诉正在跑的程序系统代理变了；不通知的话部分程序要重开才生效
+#[cfg(windows)]
+pub fn proxy_changed() {
+    use windows_sys::Win32::Networking::WinInet::{
+        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+    };
+    for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
+        // SAFETY: 这两项都不带数据，句柄为空表示对整个系统
+        unsafe { InternetSetOptionW(std::ptr::null(), option, std::ptr::null(), 0) };
+    }
 }
 
 #[cfg(windows)]
@@ -206,9 +276,9 @@ fn uninstall_steps() -> [&'static str; 2] {
 
 // ---- 纯函数：Base64、PowerShell 脚本、SDDL ----
 
-/// 标准 Base64（带填充）。PowerShell 的 `-EncodedCommand` 与脚本里的字符串都用它，
+/// 标准 Base64（带填充）。PowerShell 的 `-EncodedCommand`、脚本里的字符串、WebDAV 的认证头都用它，
 /// 为这点用处不引依赖（新依赖要有理由，见 CLAUDE.md）
-fn b64(data: &[u8]) -> String {
+pub(crate) fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
@@ -240,7 +310,11 @@ fn ps_str(s: &str) -> String {
 
 /// 脚本公共头：`Dec` 解码嵌入的字符串，`Ck` 在原生命令（icacls、sc、robocopy 之外的）失败时抛错，
 /// `$s` 记当前步骤，失败时把 `100 + $s` 作为退出码传回（提权的 PowerShell 的 stderr 托盘读不到）
-const PS_HEAD: &str = r"$ErrorActionPreference = 'Stop'
+///
+/// 模块只从系统目录装载：应用从 PowerShell 7 的终端里打开时，模块路径会一路传进来，7 的模块排在前面，
+/// 5.1 照它的清单装出来的缺 `Get-FileHash`（CI 实测）；提权的脚本也不该去用户写得了的目录里找模块
+const PS_HEAD: &str = r"$env:PSModulePath = $PSHOME + '\Modules'
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $s = 0
 function Dec($b) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)) }
@@ -351,13 +425,157 @@ pub fn launcher_script(script: &str) -> String {
   $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '{}'
   exit $p.ExitCode
 }} catch {{
-  $e = $_.Exception
-  while ($e.InnerException) {{ $e = $e.InnerException }}
-  if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) {{ exit 1223 }}
-  exit 2
-}}",
+{LAUNCH_FAILED}",
         encoded_command(script)
     )
+}
+
+/// UAC 被取消是 1223，别的启动失败是 2
+const LAUNCH_FAILED: &str = r"  $e = $_.Exception
+  while ($e.InnerException) { $e = $e.InnerException }
+  if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { exit 1223 }
+  exit 2
+}";
+
+/// 提权运行的升级脚本：复制到新目录、核对、等托盘（`tray` 是它的进程号）退出、静默安装。
+/// 新目录建的时候就带着权限，只有 SYSTEM 与 Administrators 写得了。属主不给写（`OW`）：
+/// 沿用 Program Files 的默认权限的话，属主可能是用户自己，没提权的程序也改得了，核对就白做了。
+/// 安装程序在程序还开着时退出码是 2（`RefuseIfOpen`）：窗口和内核比托盘晚一点点才退完，等等再试
+pub fn upgrade_script(setup: &str, sha256: &str, tray: u32) -> String {
+    let setup = ps_str(setup);
+    format!(
+        r#"{PS_HEAD}  $d = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('CantaBox-upgrade-' + [Guid]::NewGuid())
+  try {{
+    $s = 1
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;OW)')
+    [IO.Directory]::CreateDirectory($d, $acl) | Out-Null
+    $f = Join-Path $d 'setup.exe'
+    Copy-Item -LiteralPath {setup} -Destination $f
+    $s = 2
+    if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '{sha256}') {{ throw 'sha256 mismatch' }}
+    $s = 3
+    $t = Get-Process -Id {tray} -ErrorAction SilentlyContinue
+    if ($t -and -not $t.WaitForExit(120000)) {{ throw 'CantaBox did not quit' }}
+    $s = 4
+    for ($i = 0; ; $i++) {{
+      $p = Start-Process -FilePath $f -ArgumentList '/S' -Wait -PassThru
+      if ($p.ExitCode -eq 0) {{ break }}
+      if ($p.ExitCode -ne 2 -or $i -ge 10) {{ throw ('setup exit code ' + $p.ExitCode) }}
+      Start-Sleep -Seconds 1
+    }}
+  }} finally {{
+    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+  }}
+{PS_TAIL}"#
+    )
+}
+
+/// `upgrade_script` 里 `$s` 各值对应的步骤名
+pub fn upgrade_steps() -> [&'static str; 4] {
+    [
+        tr!("复制安装程序", "copying the installer"),
+        tr!("核对安装程序", "checking the installer"),
+        tr!("等待 CantaBox 退出", "waiting for CantaBox to quit"),
+        tr!("运行安装程序", "running the installer"),
+    ]
+}
+
+/// 提权运行：放行（或撤销）`sid` 这个用户装的应用商店程序，让它们连得上本机的代理（7f 计划 §5）。
+/// - 提权的可能是另一个管理员账户，所以列的是传进来的用户的，不是“当前用户”的；按应用容器的 SID 改，
+///   按名字改的话系统会去当前用户那里找。
+/// - 应用商店的包名以 13 位的发布者编号结尾；浏览器自己建的沙箱没有，不碰。
+/// - 每次改的退出码不看（撤销一个没放行过的也会报错），最后以系统列出来的为准：
+///   一个程序都没有退出 3，有 n 个没成退出 2000 + n
+fn store_apps_script(sid: &str, allow: bool) -> String {
+    let sid = ps_str(sid);
+    let (flag, want) = if allow {
+        ("-a", "$true")
+    } else {
+        ("-d", "$false")
+    };
+    format!(
+        r#"{PS_HEAD}  $s = 1
+  $root = 'Registry::HKEY_USERS\' + {sid} + '_Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
+  $apps = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue | Where-Object {{ $_.PSChildName -match '^S-1-15-2-[0-9-]+$' -and $_.GetValue('Moniker') -match '_[a-z0-9]{{13}}$' }} | ForEach-Object {{ $_.PSChildName }})
+  if ($apps.Count -eq 0) {{ exit 3 }}
+  $s = 2
+  $tool = Join-Path ([Environment]::SystemDirectory) 'CheckNetIsolation.exe'
+  foreach ($a in $apps) {{ & $tool LoopbackExempt {flag} ('-p=' + $a) | Out-Null }}
+  $s = 3
+  $now = (& $tool LoopbackExempt -s) -split '\s+'
+  $bad = @($apps | Where-Object {{ ($now -contains $_) -ne {want} }})
+  if ($bad.Count -gt 0) {{ exit (2000 + [Math]::Min($bad.Count, 999)) }}
+{PS_TAIL}"#
+    )
+}
+
+/// `store_apps_script` 的退出码 → 给用户看的文字
+fn store_apps_error(code: i32, allow: bool) -> String {
+    match code {
+        3 => tr!(
+            "没有找到应用商店装的程序",
+            "No Microsoft Store apps were found"
+        )
+        .into(),
+        2001..=2999 if allow => trf!(
+            "有 {} 个程序没有放行成功，其余的可以了",
+            "{} apps could not be allowed; the rest are done",
+            code - 2000
+        ),
+        2001..=2999 => trf!(
+            "有 {} 个程序没有撤销成功，其余的可以了",
+            "{} apps could not be reverted; the rest are done",
+            code - 2000
+        ),
+        _ => exit_error(
+            code,
+            &[
+                tr!("读取应用列表", "listing the apps"),
+                tr!("修改设置", "changing the setting"),
+                tr!("核对结果", "checking the result"),
+            ],
+            if allow {
+                tr!("放行", "Allowing")
+            } else {
+                tr!("撤销", "Reverting")
+            },
+        ),
+    }
+}
+
+/// 同 `launcher_script`，但授权之后先输出一行 `ready`：安装要等托盘退出，托盘又要等到授权了才能退出
+pub fn ready_launcher(script: &str) -> String {
+    format!(
+        r"try {{
+  $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', '{}'
+  $h = $p.Handle
+  [Console]::Out.WriteLine('ready')
+  [Console]::Out.Flush()
+  $p.WaitForExit()
+  exit $p.ExitCode
+}} catch {{
+{LAUNCH_FAILED}",
+        encoded_command(script)
+    )
+}
+
+/// 非提权地跑一段外壳脚本的命令行
+pub fn powershell(launcher: &str) -> Vec<String> {
+    let exe = system32(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut all = vec![exe.to_string_lossy().into_owned()];
+    all.extend(
+        [
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+        ]
+        .map(String::from),
+    );
+    all.push(launcher.into());
+    all
 }
 
 /// 提权脚本的退出码 → 给托盘看的文字（`steps` 是脚本里 `$s` 各值对应的步骤名，从 1 数起）
@@ -425,6 +643,20 @@ pub fn uninstall() -> Result<(), String> {
     )
 }
 
+/// 放行或撤销当前用户装的应用商店程序。弹 UAC，会阻塞到用户操作完
+#[cfg(windows)]
+pub fn store_apps(allow: bool) -> Result<(), String> {
+    match elevate(&store_apps_script(&current_owner()?, allow))? {
+        0 => Ok(()),
+        code => Err(store_apps_error(code, allow)),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn store_apps(_allow: bool) -> Result<(), String> {
+    Err(tr!("只有 Windows 需要这样做", "Only Windows needs this").into())
+}
+
 /// 系统目录里的程序，不从 PATH 或程序目录找
 pub(crate) fn system32(exe: &str) -> std::path::PathBuf {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -437,28 +669,24 @@ fn quiet(c: &mut std::process::Command) -> &mut std::process::Command {
     c
 }
 
-/// 弹 UAC 并以管理员执行脚本；会阻塞到用户操作完，调用方放线程里
 #[cfg(windows)]
 fn run_privileged(script: &str, steps: &[&str], what: &str) -> Result<(), String> {
-    let launcher = launcher_script(script);
-    let out = quiet(&mut std::process::Command::new(system32(
-        r"WindowsPowerShell\v1.0\powershell.exe",
-    )))
-    .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-    ])
-    .arg(&launcher)
-    .output()
-    .map_err(|e| trf!("无法运行 PowerShell：{e}", "Cannot run PowerShell: {e}"))?;
-    match out.status.code() {
-        Some(0) => Ok(()),
-        Some(c) => Err(exit_error(c, steps, what)),
-        None => Err(tr!("PowerShell 异常退出", "PowerShell exited abnormally").into()),
+    match elevate(script)? {
+        0 => Ok(()),
+        code => Err(exit_error(code, steps, what)),
     }
+}
+
+/// 弹 UAC 并以管理员执行脚本，给出退出码；会阻塞到用户操作完，调用方放线程里
+#[cfg(windows)]
+fn elevate(script: &str) -> Result<i32, String> {
+    let argv = powershell(&launcher_script(script));
+    let out = quiet(std::process::Command::new(&argv[0]).args(&argv[1..]))
+        .output()
+        .map_err(|e| trf!("无法运行 PowerShell：{e}", "Cannot run PowerShell: {e}"))?;
+    out.status
+        .code()
+        .ok_or_else(|| tr!("PowerShell 异常退出", "PowerShell exited abnormally").into())
 }
 
 #[cfg(not(windows))]
@@ -733,32 +961,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn registry_values_roundtrip() {
-        use windows_sys::Win32::System::Registry::{
-            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegDeleteTreeW, RegGetValueW,
-        };
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
         const KEY: &str = r"Software\CantaBoxTest";
         assert_eq!(reg_set(KEY, "s", Reg::Sz("127.0.0.1:7890")), 0);
         assert_eq!(reg_set(KEY, "n", Reg::Dword(1)), 0);
-        let (key, name) = (wide(KEY), wide("n"));
-        let (mut n, mut bytes) = (0u32, 4u32);
-        // SAFETY: 名字以 0 结尾；`bytes` 是 `n` 的字节长度
-        let code = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&raw mut n).cast(),
-                &mut bytes,
-            )
-        };
+        let (n, no_n) = (reg_get_dword(KEY, "n"), reg_get_dword(KEY, "s"));
         let (s, missing) = (reg_get_sz(KEY, "s"), reg_get_sz(KEY, "没有"));
+        let key = wide(KEY);
         // SAFETY: 键名以 0 结尾，只删自己的测试键
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
         assert_eq!(s.as_deref(), Some("127.0.0.1:7890"));
         assert_eq!(missing, None);
-        assert_eq!((code, n), (0, 1));
+        assert_eq!((n, no_n), (Some(1), None));
     }
 
     /// 安装程序是静态脚本：卸载应用要删的服务与开机启动项得和这里一致；
@@ -778,6 +992,27 @@ mod tests {
         assert!(uninstall_script().contains("Join-Path $env:ProgramFiles 'CantaBox'"));
     }
 
+    /// 安装程序不抢 `clash://`；卸载时只有还指着我们才删，别的客户端后来设的不能动
+    #[test]
+    fn installer_leaves_links_of_others_alone() {
+        let nsi = include_str!("../packaging/windows/installer.nsi");
+        let (install, uninstall) = nsi.split_once("Section \"Uninstall\"").unwrap();
+        assert!(!install.contains(LINK_KEY), "安装程序不写");
+        let lines: Vec<&str> = uninstall.lines().map(str::trim).collect();
+        let command = link_command(r"$INSTDIR\cantabox-gui.exe");
+        let want = [
+            format!("ReadRegStr $0 HKCU \"{LINK_KEY}\\shell\\open\\command\" \"\""),
+            format!("${{If}} $0 == '{command}'"),
+            format!("DeleteRegKey HKCU \"{LINK_KEY}\""),
+            "${EndIf}".into(),
+        ];
+        assert!(lines.windows(4).any(|w| w == want), "缺: {want:#?}");
+        assert_eq!(
+            link_command(r"C:\a b\cantabox-gui.exe"),
+            r#""C:\a b\cantabox-gui.exe" "%1""#
+        );
+    }
+
     /// Run 项的值是一条命令行：带空格的路径不加引号会被截断
     #[test]
     fn run_value_is_quoted() {
@@ -787,13 +1022,15 @@ mod tests {
         );
     }
 
+    const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1000";
+
     fn args() -> InstallArgs {
         InstallArgs {
             exe: r"C:\Users\张 三\it's ‘fancy’\cantabox-gui.exe".into(),
             mihomo: r"C:\k\mihomo.exe".into(),
             singbox: r"C:\k\sing-box.exe".into(),
             user_mihomo_home: r"C:\Users\张 三\AppData\Roaming\cantabox-gui\mihomo".into(),
-            owner: "S-1-5-21-1004336348-1177238915-682003330-1000".into(),
+            owner: SID.into(),
         }
     }
 
@@ -848,7 +1085,7 @@ mod tests {
             assert!(!s.contains(plain), "{plain} 不该以明文出现\n{s}");
         }
         assert!(s.contains(&ps_str(r"C:\k\mihomo.exe")));
-        assert!(s.contains(&ps_str("S-1-5-21-1004336348-1177238915-682003330-1000")));
+        assert!(s.contains(&ps_str(SID)));
         // 步骤标记递增，且顺序正确
         let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("缺 {needle}\n{s}"));
         for w in 1..=6 {
@@ -908,6 +1145,9 @@ mod tests {
             ("install", install_script(&args())),
             ("uninstall", uninstall_script()),
             ("launcher", launcher_script("exit 0")),
+            ("upgrade", upgrade_script(r"C:\x", &"a".repeat(64), 1)),
+            ("store apps", store_apps_script(SID, true)),
+            ("ready", ready_launcher("exit 0")),
         ] {
             for (o, c) in [('{', '}'), ('(', ')')] {
                 // Base64 与引号里的字符串里没有括号；删掉单引号字符串再数，免得 '(OI)(CI)' 之类的扰乱
@@ -926,6 +1166,59 @@ mod tests {
                 assert!(!in_str, "{name}: 单引号不成对");
             }
         }
+    }
+
+    /// 改模块路径要在第一条命令之前：装载过的不会重来
+    #[test]
+    fn elevated_scripts_load_modules_from_the_system_only() {
+        for s in [
+            install_script(&args()),
+            uninstall_script(),
+            upgrade_script(r"C:\x", &"a".repeat(64), 1),
+            store_apps_script(SID, true),
+        ] {
+            assert!(
+                s.starts_with("$env:PSModulePath = $PSHOME + '\\Modules'\n"),
+                "{s}"
+            );
+        }
+    }
+
+    /// 真的用系统自带的 5.1 跑。假的模块照 PowerShell 7 的清单写
+    #[cfg(windows)]
+    #[test]
+    fn modules_of_powershell_7_do_not_get_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "Microsoft.PowerShell.Utility";
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        std::fs::write(
+            dir.path().join(name).join(format!("{name}.psd1")),
+            "@{ GUID = '1DA87E53-152B-403E-98DC-74D7B4D63D59'; ModuleVersion = '7.0.0.0'; PowerShellVersion = '3.0'; \
+             CompatiblePSEditions = @('Core'); FunctionsToExport = @(); CmdletsToExport = @('Get-FileHash', 'New-Object'); \
+             NestedModules = @('Microsoft.PowerShell.Commands.Utility.dll') }",
+        )
+        .unwrap();
+        let path = format!(
+            r"{};{}",
+            dir.path().display(),
+            system32(r"WindowsPowerShell\v1.0\Modules").display()
+        );
+        let run = |head: &str| {
+            let script = format!(
+                "{head}  New-Object Object | Out-Null\n  Get-FileHash -LiteralPath {} | Out-Null\n  exit 0\n}} catch {{ exit 7 }}",
+                ps_str(&system32("whoami.exe").to_string_lossy())
+            );
+            std::process::Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+                .arg(encoded_command(&script))
+                .env("PSModulePath", &path)
+                .status()
+                .unwrap()
+                .code()
+        };
+        // 后一个去掉了改模块路径的那行：它得真的不行，不然前一个证明不了什么
+        let without = PS_HEAD.split_once('\n').unwrap().1;
+        assert_eq!((run(PS_HEAD), run(without)), (Some(0), Some(7)));
     }
 
     #[test]
@@ -975,6 +1268,9 @@ mod tests {
             ("install", inner.clone()),
             ("uninstall", uninstall_script()),
             ("launcher", launcher_script(&inner)),
+            ("upgrade", upgrade_script(r"C:\x", &"a".repeat(64), 1)),
+            ("store apps", store_apps_script(SID, true)),
+            ("ready", ready_launcher(&inner)),
         ] {
             // 纯 ASCII：脚本文本不依赖任何编码/区域设置（路径都在 Base64 里）
             assert!(script.is_ascii(), "{name} 含非 ASCII 字符");
@@ -983,6 +1279,91 @@ mod tests {
                 Some(errs) => assert!(errs.is_empty(), "{name} 语法错误：\n{errs}"),
             }
         }
+    }
+
+    /// 列出来 → 逐个改 → 用系统自己报的核对。列的是点按钮的那个用户装的，不是提权账户的
+    #[test]
+    fn store_apps_script_shape() {
+        for (allow, flag, not) in [
+            (true, "LoopbackExempt -a ", " -d "),
+            (false, "LoopbackExempt -d ", " -a "),
+        ] {
+            let s = store_apps_script(SID, allow);
+            assert!(!s.contains("S-1-5-21") && !s.contains("HKCU") && !s.contains("CURRENT_USER"));
+            assert!(!s.contains(not), "{s}");
+            let order = [
+                "$s = 1\n",
+                r"HKEY_USERS\",
+                &ps_str(SID),
+                "exit 3",
+                "$s = 2\n",
+                // 不靠 PATH
+                "Join-Path ([Environment]::SystemDirectory) 'CheckNetIsolation.exe'",
+                flag,
+                "$s = 3\n",
+                "LoopbackExempt -s",
+                "exit (2000 + ",
+                "exit 0",
+            ];
+            let at: Vec<_> = order.iter().map(|w| s.find(w).expect(w)).collect();
+            assert!(at.is_sorted(), "{at:?}\n{s}");
+            assert_eq!(s.matches("CheckNetIsolation").count(), 1);
+        }
+    }
+
+    #[test]
+    fn store_apps_errors_are_told_apart() {
+        for (code, allow, want) in [
+            (1223, true, "用户取消了授权"),
+            (3, true, "没有找到"),
+            (2001, true, "有 1 个程序没有放行"),
+            (2012, false, "有 12 个程序没有撤销"),
+            (101, true, "放行失败：读取应用列表"),
+            (103, false, "撤销失败：核对结果"),
+            (2, true, "无法启动提权的 PowerShell"),
+        ] {
+            let e = store_apps_error(code, allow);
+            assert!(e.contains(want), "{code}: {e}");
+        }
+    }
+
+    /// 冒烟脚本用（`scripts/smoke-windows.ps1`）：真的提权放行、撤销，结果由脚本用系统的工具查
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "会改整台机器的设置，由冒烟脚本带着环境变量跑"]
+    fn smoke_store_apps() {
+        store_apps(std::env::var("SMOKE_ALLOW").unwrap() == "1").unwrap();
+    }
+
+    /// 复制到只有管理员能写的地方、核对、等托盘退出、安装：顺序错了就能被换掉，或者被自己拒绝
+    #[test]
+    fn upgrade_script_shape() {
+        let path = r"C:\Users\it's\upgrade\CantaBox-2.0.0-windows-x64-setup.exe";
+        let s = upgrade_script(path, &"a".repeat(64), 4321);
+        assert!(!s.contains("it's") && s.contains(&ps_str(path)));
+        let order = [
+            "GetFolderPath('ProgramFiles')",
+            "Copy-Item",
+            "Get-FileHash",
+            &"a".repeat(64),
+            "4321",
+            "'/S'",
+            "Remove-Item",
+            "exit 0",
+        ];
+        let at: Vec<_> = order.iter().map(|w| s.find(w).expect(w)).collect();
+        assert!(at.is_sorted(), "{at:?}\n{s}");
+        // 装的是复制出来、核对过的那份
+        assert_eq!(s.matches(&ps_str(path)).count(), 1);
+
+        let l = ready_launcher(&s);
+        assert!(l.contains(&encoded_command(&s)) && !l.contains('"'));
+        let at: Vec<_> = ["-Verb RunAs", "ready", "WaitForExit", "1223"]
+            .iter()
+            .map(|w| l.find(w).expect(w))
+            .collect();
+        assert!(at.is_sorted(), "{l}");
+        assert!(!l.contains("-Wait "), "等它跑完就没法说“好了”");
     }
 
     #[test]

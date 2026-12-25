@@ -1,35 +1,37 @@
+mod addrule;
+mod backups;
 mod conns;
-mod live;
+mod exitip;
+pub(crate) mod live;
 mod logs;
 // 托盘节点菜单复用 `proxy_groups`
 pub(crate) mod model;
 mod rules;
+mod sets;
 mod settings;
 mod subs;
 mod testpage;
-mod traffic;
+// 托盘的网速复用 `parse`、`speed`
+pub(crate) mod traffic;
 
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
-use crate::kernel::Api;
+use crate::kernel::{Api, TEST_TIMEOUT_MS, test_url};
 use crate::service::ServiceState;
 use model::{
-    Delay, banner, current_node, delay_from_history, effective_mode, format_usage, headline,
-    keep_group, kind_id, kind_label, node_detail, proxy_groups, relative_time, used_ratio,
+    Delay, Tested, arrange_nodes, banner, current_node, delay_from_history, effective_mode,
+    format_usage, headline, keep_group, kind_id, kind_label, node_detail, proxy_groups,
+    relative_time, set_of, settle, testable, used_ratio,
 };
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// 延迟测试的地址与超时（4a 设计 §4）
-const TEST_URL: &str = "https://www.gstatic.com/generate_204";
-const TEST_TIMEOUT_MS: u32 = 5000;
+use std::time::{Duration, Instant};
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
@@ -42,17 +44,20 @@ struct State {
     groups: Rc<VecModel<crate::GroupRow>>,
     nodes: Rc<VecModel<crate::NodeRow>>,
     hotkeys: Rc<VecModel<crate::HotkeyRow>>,
-    /// 内核 `/proxies` 的原样应答
+    /// 内核的全部节点和组，见 `Api::nodes`
     proxies: Value,
     /// 代理页选中的组
     group: String,
-    /// 这次打开窗口后测过的结果，按节点名记
-    delays: HashMap<String, Delay>,
+    delays: Tested,
     testing: bool,
+    /// 正在单独测速的节点
+    testing_nodes: HashSet<String>,
     /// 正在更新的订阅
     updating: HashSet<SharedString>,
     /// 设置页填的测速地址，空 = 缺省
     test_url: String,
+    /// 等着确认的 `clash://` 链接的编号
+    import: Option<u64>,
     /// 当前订阅，换了就清掉上一份的测速结果和选中组
     active: Option<String>,
     api: Option<Api>,
@@ -62,9 +67,9 @@ struct State {
 }
 
 impl State {
-    /// 这次测过的用测的结果，没测过的看内核历史
+    /// 刚测过的用测的结果，否则看内核历史（见 `model::settle`）
     fn delay_of(&self, name: &str, proxy: &Value) -> Delay {
-        let tested = self.delays.get(name).copied();
+        let tested = self.delays.get(name).map(|(d, _)| *d);
         tested.unwrap_or_else(|| delay_from_history(proxy))
     }
 }
@@ -90,21 +95,34 @@ fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
     let groups = proxy_groups(&s.proxies);
     s.group = keep_group(&s.group, &groups);
     let selected = groups.iter().find(|g| g.name == s.group);
-    let nodes: Vec<crate::Node> = selected.map_or(vec![], |g| {
-        g.all
-            .iter()
-            .map(|name| {
-                let proxy = &s.proxies["proxies"][name.as_str()];
-                let (detail, level) = node_detail(proxy, s.delay_of(name, proxy));
-                crate::Node {
-                    name: name.as_str().into(),
-                    detail: detail.into(),
-                    level,
-                    current: *name == g.now,
-                }
-            })
-            .collect()
-    });
+    let proxy = |name: &str| &s.proxies["proxies"][name];
+    let delay = |name: &str| match proxy(name) {
+        p if testable(p) => s.delay_of(name, p),
+        _ => Delay::Unknown,
+    };
+    let mut names: Vec<_> = selected
+        .into_iter()
+        .flat_map(|g| &g.all)
+        .map(|name| (name.clone(), delay(name)))
+        .collect();
+    arrange_nodes(&mut names, &b.get_nodes_filter(), &b.get_node_sort());
+    let nodes: Vec<crate::Node> = names
+        .into_iter()
+        .map(|(name, delay)| {
+            let (detail, level) = if s.testing_nodes.contains(&name) {
+                ("…".into(), 0)
+            } else {
+                node_detail(proxy(&name), delay)
+            };
+            crate::Node {
+                detail: detail.into(),
+                level,
+                current: selected.is_some_and(|g| g.now == name),
+                testable: testable(proxy(&name)),
+                name: name.into(),
+            }
+        })
+        .collect();
     let rows = nodes
         .chunks(2)
         .map(|c| crate::NodeRow {
@@ -148,11 +166,7 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
             .find(|g| g.name == s.group)?;
         s.testing = true;
         render(&ui.global::<crate::Bridge>(), s);
-        let url = match s.test_url.as_str() {
-            "" => TEST_URL.to_string(),
-            url => url.to_string(),
-        };
-        Some((api, g, s.active.clone(), url))
+        Some((api, g, s.active.clone(), test_url(&s.test_url)))
     });
     let Some((api, group, active, url)) = job else {
         return;
@@ -170,10 +184,50 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
                     Ok(map) if s.active == active => {
                         for name in group.all {
                             let d = map.get(&name).map_or(Delay::Timeout, |ms| Delay::Ms(*ms));
-                            s.delays.insert(name, d);
+                            s.delays.insert(name, (d, Instant::now()));
                         }
                     }
                     Ok(_) => {}
+                    Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
+                }
+                render(&b, s);
+            });
+        });
+    });
+}
+
+/// 只测一个节点，不改选中的
+fn test_node(w: &slint::Weak<crate::MainWindow>, name: String) {
+    let Some(ui) = w.upgrade() else { return };
+    let job = STATE.with_borrow_mut(|s| {
+        let api = s.api.clone()?;
+        if !s.testing_nodes.insert(name.clone()) {
+            return None;
+        }
+        let set = set_of(&s.proxies["proxies"][name.as_str()]).map(str::to_string);
+        render(&ui.global::<crate::Bridge>(), s);
+        Some((api, set, s.active.clone(), test_url(&s.test_url)))
+    });
+    let Some((api, set, active, url)) = job else {
+        return;
+    };
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let result = api.node_delay(set.as_deref(), &name, &url, TEST_TIMEOUT_MS);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = w.upgrade() else { return };
+            let b = w.global::<crate::Bridge>();
+            STATE.with_borrow_mut(|s| {
+                // 测的过程中换了订阅就丢掉：同名节点不是同一个
+                if s.active != active {
+                    return;
+                }
+                s.testing_nodes.remove(&name);
+                match result {
+                    Ok(ms) => {
+                        let d = ms.map_or(Delay::Timeout, Delay::Ms);
+                        s.delays.insert(name, (d, Instant::now()));
+                    }
                     Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
                 }
                 render(&b, s);
@@ -222,6 +276,13 @@ struct Snapshot {
     status: Status,
     subs: Vec<crate::SubRow>,
     proxies: Value,
+    /// 开始读 `proxies` 的时刻
+    read_at: Instant,
+    sets: Vec<crate::SetRow>,
+    /// 局域网里的设备该填的地址，没开是空
+    lan: String,
+    /// 定时存下来的备份
+    backups: Vec<crate::backup::File>,
 }
 
 fn load(l: &Link) -> Result<Snapshot, String> {
@@ -231,12 +292,14 @@ fn load(l: &Link) -> Result<Snapshot, String> {
     let Resp::Subs(subs) = l.call(Req::Subs)? else {
         return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
     };
-    let proxies = api_of(&status)
-        .and_then(|api| api.proxies().ok())
-        .unwrap_or_default();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let Resp::Backups(backups) = l.call(Req::Backups)? else {
+        return Err(tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into());
+    };
+    let read_at = Instant::now();
+    let nodes = api_of(&status).and_then(|api| api.nodes().ok());
+    let (proxies, sets) = nodes.map_or_else(Default::default, |n| (n.proxies, n.sets));
+    let now = sets::now();
+    let sets = sets::parse(&sets, now);
     let subs = subs
         .into_iter()
         .map(|m| crate::SubRow {
@@ -259,10 +322,19 @@ fn load(l: &Link) -> Result<Snapshot, String> {
             id: m.id.into(),
         })
         .collect();
+    // 在后台线程里取：Windows 上要解析计算机名
+    let lan = match status.allow_lan {
+        true => model::lan_text(&crate::platform::lan_addrs(), status.mixed_port),
+        false => String::new(),
+    };
     Ok(Snapshot {
+        backups,
+        lan,
         status,
         subs,
         proxies,
+        read_at,
+        sets,
     })
 }
 
@@ -286,6 +358,19 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_mode_switch(st.mode_switch);
     b.set_system_proxy(st.system_proxy);
     b.set_mixed_port(st.mixed_port.into());
+    b.set_http_port(st.http_port.into());
+    b.set_socks_port(st.socks_port.into());
+    b.set_allow_lan(st.allow_lan);
+    b.set_lan_address(v.lan.into());
+    b.set_proxy_guard(st.proxy_guard);
+    b.set_proxy_bypass(st.proxy_bypass.join(", ").into());
+    b.set_proxy_error(
+        st.proxy_error
+            .as_deref()
+            .map(headline)
+            .unwrap_or_default()
+            .into(),
+    );
     b.set_tun(st.tun);
     b.set_script(st.script);
     b.set_script_error(
@@ -295,12 +380,21 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             .unwrap_or_default()
             .into(),
     );
+    let error = |e: &Option<String>| e.as_deref().map(headline).unwrap_or_default();
+    b.set_override_error(error(&st.override_error).into());
+    b.set_sub_override_error(error(&st.sub_override_error).into());
+    backups::show(&b, &st, &v.backups);
+    settings::show_updates(&b, &st);
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);
     crate::i18n::select_ui();
     b.set_test_url(st.test_url.as_str().into());
     b.set_silent_start(st.silent_start);
+    b.set_close_on_switch(st.close_on_switch);
+    b.set_tray_speed(st.tray_speed);
+    b.set_node_sort(st.node_sort.as_str().into());
+    b.set_auto_test(i32::try_from(st.auto_test_min).unwrap_or(0));
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
     let (title, note, level, removable) = model::service_text(st.service);
@@ -320,19 +414,28 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         if s.active != st.active {
             s.active = st.active.clone();
             s.delays.clear();
+            s.testing_nodes.clear();
+            sets::reset();
             s.group.clear();
         }
         s.api = api_of(&st);
         s.mode = effective_mode(&st).into();
         s.service = Some(st.service);
         s.test_url = st.test_url.clone();
+        exitip::status(w, &st, &s.mode, &v.proxies);
         s.proxies = v.proxies;
+        settle(&mut s.delays, &s.proxies, v.read_at);
+        sets::show(sets::NODES, v.sets);
         for row in &mut v.subs {
             row.busy = s.updating.contains(&row.id);
         }
         sync(&s.subs, v.subs);
         render(&b, s);
     });
+    // sing-box 订阅不过覆写，加不了规则
+    let kind = b.get_active_sub().kind;
+    b.set_can_add_rules(!kind.is_empty() && kind != kind_label("singbox"));
+    subs::show_import(w, st.import.clone());
     testpage::status(w, &st);
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
@@ -468,6 +571,30 @@ fn ask(
     });
 }
 
+/// 窗口已经开着时又要开窗：托盘往标准输入写一行（见 `tray::WindowHandle`），我们到前台并马上刷新
+fn come_forward_when_told(w: slint::Weak<crate::MainWindow>, l: Link) {
+    use slint::winit_030::WinitWindowAccessor;
+    // 从终端直接 `cargo run -- ui` 时不读：在后台读终端会被系统停住
+    if std::io::stdin().is_terminal() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            if line.is_err() {
+                return;
+            }
+            let _ = w.upgrade_in_event_loop(|w| {
+                w.window().with_winit_window(|w| {
+                    // 最小化着的时候 `focus_window` 什么都不做
+                    w.set_minimized(false);
+                    w.focus_window();
+                });
+            });
+            reload(&w, &l, None);
+        }
+    });
+}
+
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
 pub fn run() -> Result<(), Box<dyn Error>> {
     // 软件渲染比 femtovg 省约 70 MB（见 docs/superpowers/phase1/report.md）；SLINT_BACKEND 可覆盖
@@ -489,11 +616,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let w = crate::MainWindow::new()?;
     crate::i18n::select_ui();
     let bridge = w.global::<crate::Bridge>();
+    answer_system_light(&w);
     bridge.set_theme(settings.theme.into());
     bridge.set_lang(settings.lang.into());
+    bridge.set_node_sort(settings.node_sort.into());
     bridge.set_data_dir(link.dir.display().to_string().into());
     bridge.set_app_version(env!("CARGO_PKG_VERSION").into());
     bridge.set_mono_font(crate::platform::MONO_FONT.into());
+    bridge.set_speed_in_title(crate::platform::SPEED_IN_TITLE);
+    bridge.set_store_shown(crate::platform::STORE_APPS);
     STATE.with_borrow(|s| {
         bridge.set_subs(ModelRc::from(s.subs.clone()));
         bridge.set_groups(ModelRc::from(s.groups.clone()));
@@ -581,10 +712,37 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let wk = wk.clone();
         bridge.on_test_group(move || test_group(&wk));
     }
+    {
+        let wk = wk.clone();
+        bridge.on_test_node(move |name| test_node(&wk, name.into()));
+    }
+    {
+        let wk = wk.clone();
+        bridge.on_nodes_filtered(move || {
+            let Some(w) = wk.upgrade() else { return };
+            STATE.with_borrow_mut(|s| render_proxies(&w.global::<crate::Bridge>(), s));
+        });
+    }
+    {
+        // 先在界面上生效，再让托盘记下
+        let (wk, l) = (wk.clone(), link.clone());
+        bridge.on_set_node_sort(move |sort| {
+            if let Some(w) = wk.upgrade() {
+                let b = w.global::<crate::Bridge>();
+                b.set_node_sort(sort.clone());
+                STATE.with_borrow_mut(|s| render_proxies(&b, s));
+            }
+            act(&wk, &l, Req::SetNodeSort(sort.into()), "");
+        });
+    }
     live::wire(&w);
+    addrule::wire(&w, &link);
+    sets::wire(&w, &link);
     settings::wire(&w, &link);
+    backups::wire(&w, &link);
     subs::wire(&w, &link);
     testpage::wire(&w, &link);
+    exitip::wire(&w);
     reload(&wk, &link, None);
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();
@@ -596,13 +754,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             move || reload(&wk, &l, None),
         );
     }
-    bridge.on_theme_applied(crate::macos::set_chrome);
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        come_forward_when_told(wk, l);
+    }
+    // 窗口和托盘是同一个应用的两个进程，系统把链接交给哪个不一定
+    {
+        let l = link.clone();
+        crate::macos::on_open_url(move |url| {
+            let l = l.clone();
+            // 托盘收到后会让我们到前台
+            std::thread::spawn(move || {
+                let _ = l.call(Req::OpenLink(crate::ipc::Secret(url)));
+            });
+        });
+    }
+    bridge.on_theme_applied(|theme| crate::macos::set_chrome(&theme));
     // 启动时的那次要等事件循环起来（winit 之后才认外观设置）
     {
         let wk = wk.clone();
         slint::Timer::single_shot(Duration::ZERO, move || {
             if let Some(w) = wk.upgrade() {
-                crate::macos::set_chrome(w.global::<crate::Bridge>().get_theme() == "light");
+                crate::macos::set_chrome(&w.global::<crate::Bridge>().get_theme());
             }
         });
     }
@@ -610,9 +783,97 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// 界面问“系统是不是亮色”时从 Slint 自己那份读：三个平台都由它跟着系统更新（Linux 走桌面门户，winit 问不到），
+/// 问不出来是 `Unknown`，当暗色。要在选“跟随系统”之前接上：没接上时问过的那次不会再重算
+// ponytail: 公开接口里没有，用的是生成代码用的那套，升 Slint 小版本时可能编译不过（Cargo.toml 里锁着 ~1.19.1）
+fn answer_system_light(w: &crate::MainWindow) {
+    use slint::private_unstable_api::re_exports::{ColorScheme, WindowInner};
+    let slint = WindowInner::from_pub(w.window()).context().clone();
+    w.global::<crate::Bridge>()
+        .on_system_light(move || slint.color_scheme(None) == ColorScheme::Light);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::private_unstable_api::re_exports;
+    use std::cell::Cell;
+
+    /// 把真的界面画到内存里（订阅页：自绘的、自带的控件都有），给出最后一步的样子。每一步是（选的外观，系统报告的外观）。
+    /// 第一步设好就画，不转事件循环，也不等：就是打开窗口的第一帧。后面的是运行中切换，等自带控件的颜色过渡完
+    fn drawn(steps: &[(&'static str, re_exports::ColorScheme)]) -> Vec<u8> {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        struct Screen(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+        impl slint::platform::Platform for Screen {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+            fn duration_since_start(&self) -> Duration {
+                self.1.get()
+            }
+        }
+        let steps = steps.to_vec();
+        // Slint 的平台按线程各有一份，各用各的线程就互不影响
+        std::thread::spawn(move || {
+            let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            let clock = Rc::new(Cell::new(Duration::ZERO));
+            slint::platform::set_platform(Box::new(Screen(screen, clock.clone()))).unwrap();
+            let w = crate::MainWindow::new().unwrap();
+            w.window().set_size(slint::PhysicalSize::new(760, 520));
+            w.set_page(2);
+            answer_system_light(&w);
+            w.show().unwrap();
+            let shot = || w.window().take_snapshot().unwrap().as_bytes().to_vec();
+            let mut last = Vec::new();
+            for (i, (theme, system)) in steps.into_iter().enumerate() {
+                re_exports::WindowInner::from_pub(w.window())
+                    .context()
+                    .set_color_scheme(system);
+                w.global::<crate::Bridge>().set_theme(theme.into());
+                last = shot();
+                if i > 0 {
+                    clock.set(clock.get() + Duration::from_secs(1));
+                    slint::platform::update_timers_and_animations();
+                    last = shot();
+                }
+            }
+            last
+        })
+        .join()
+        .unwrap()
+    }
+
+    /// 自绘的颜色和自带控件的颜色一起跟着选的走：选定了就不受系统影响，选跟随就和系统一样，
+    /// 问不出系统外观时按暗色
+    #[test]
+    fn theme_follows_the_choice_then_the_system() {
+        use re_exports::ColorScheme::{Dark, Light, Unknown};
+        let dark = drawn(&[("dark", Dark)]);
+        let light = drawn(&[("light", Light)]);
+        assert!(dark != light);
+        for (steps, want, what) in [
+            (&[("dark", Light)][..], &dark, "暗"),
+            (&[("dark", Unknown)], &dark, "暗"),
+            (&[("light", Dark)], &light, "亮"),
+            (&[("light", Unknown)], &light, "亮"),
+            (&[("system", Dark)], &dark, "暗"),
+            (&[("system", Light)], &light, "亮"),
+            (&[("system", Unknown)], &dark, "暗"),
+            // 开着窗口时系统切换
+            (&[("system", Dark), ("system", Light)], &light, "亮"),
+            (&[("system", Light), ("system", Dark)], &dark, "暗"),
+            (&[("dark", Dark), ("dark", Light)], &dark, "暗"),
+            (&[("light", Light), ("light", Dark)], &light, "亮"),
+            // 开着窗口时改选择
+            (&[("dark", Light), ("system", Light)], &light, "亮"),
+            (&[("light", Dark), ("system", Dark)], &dark, "暗"),
+            (&[("system", Light), ("dark", Light)], &dark, "暗"),
+        ] {
+            assert!(drawn(steps) == *want, "{steps:?}：应该是{what}的");
+        }
+    }
 
     #[test]
     fn sync_keeps_model_in_step() {

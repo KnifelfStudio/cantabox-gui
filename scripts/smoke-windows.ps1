@@ -4,8 +4,14 @@ $setup = (Get-Item dist\*-setup.exe).FullName
 $app = Join-Path $env:ProgramFiles 'CantaBox GUI'
 $serviceDir = Join-Path $env:ProgramFiles 'CantaBox'
 
-function Check($ok, $what) { if (-not $ok) { throw "冒烟失败: $what" } }
-function Ours { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$app\*" } }
+$env:APPDATA = (New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'smoke\appdata')).FullName
+$upgrade = Join-Path $env:APPDATA 'cantabox-gui\upgrade'
+# 记下来接着跑，最后一起报：跑一轮要半小时，别一次只看到一个
+$failed = @()
+function Check($ok, $what) { if (-not $ok) { Write-Host "冒烟失败: $what"; $script:failed += $what } }
+# 装好的那份和升级留下的旧版副本
+function Ours { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$app\*" -or $_.ExecutablePath -like "$upgrade\*" } }
+function Quit { Ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Seconds 3 }
 
 Write-Host '== 静默安装'
 Check ((Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode -eq 0) '安装程序退出码'
@@ -36,7 +42,6 @@ Check ($LASTEXITCODE -eq 0) 'mihomo 自检'
 Check ($LASTEXITCODE -eq 0) 'sing-box 起不来'
 
 Write-Host '== 起托盘（它顺带开窗）'
-$env:APPDATA = (New-Item -ItemType Directory -Force (Join-Path $tmp 'appdata')).FullName
 Start-Process "$app\cantabox-gui.exe"
 Start-Sleep -Seconds 15
 Get-CimInstance Win32_Process -Filter "Name = 'cantabox-gui.exe'" | ForEach-Object { Write-Host $_.ProcessId $_.CommandLine }
@@ -46,16 +51,102 @@ Check (Test-Path (Join-Path $env:APPDATA 'cantabox-gui\mihomo\geoip.metadb')) '�
 
 Write-Host '== 在跑时拒绝覆盖安装'
 Check ((Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode -ne 0) '应用在跑时装上了'
-Ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-Start-Sleep -Seconds 3
+Quit
 
-Write-Host '== 卸载连 TUN 服务一起移除'
 New-Service -Name CantaBoxTun -BinaryPathName "$env:SystemRoot\System32\cmd.exe" | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $serviceDir 'bin') | Out-Null
+
+Write-Host '== 应用内升级（TUN 服务在跑，它的程序也叫 cantabox-gui.exe）'
+Copy-Item "$env:SystemRoot\System32\ping.exe" "$serviceDir\bin\cantabox-gui.exe"
+$service = Start-Process "$serviceDir\bin\cantabox-gui.exe" -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden -PassThru
+Start-Sleep -Seconds 2
+Check (-not $service.HasExited) '扮演 TUN 服务的程序自己退了'
+# 扮演托盘的是单测里的 smoke_upgrade：正式程序只认 GitHub 上的发布，不留别的入口。
+# 本脚本由 PowerShell 7 跑，它的模块路径会传给提权的 5.1，和从 7 的终端里打开应用一样
+$driver = cargo test --locked --no-run --bin cantabox-gui --message-format=json |
+  ForEach-Object { $_ | ConvertFrom-Json } |
+  Where-Object { $_.executable -and $_.profile.test } |
+  ForEach-Object { $_.executable }
+if (-not $driver) { throw '冒烟失败: 单测程序没编出来' }
+$env:SMOKE_KIND = 'setup'
+$env:SMOKE_TARGET = $app
+function Running($dir) {
+  @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$dir\*" -and $_.CommandLine -match ' ui$' }).Count -ge 1
+}
+# 换上 $file，等 $dir 里的应用打开。没等到就把查得到的都打出来
+function Upgrade($file, $version, $dir) {
+  $env:SMOKE_FILE = $file
+  $env:SMOKE_VERSION = $version
+  & $driver --ignored --exact upgrade::tests::smoke_upgrade --nocapture
+  Check ($LASTEXITCODE -eq 0) '升级没有开始'
+  $why = ''
+  $until = (Get-Date).AddMinutes(2)
+  while ((Get-Date) -lt $until) {
+    # 旧版副本一打开就会读走删掉，要看得勤
+    for ($i = 0; $i -lt 20 -and -not $why; $i++) {
+      $why = Get-Content -Raw -Encoding utf8 "$upgrade\failed" -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 50
+    }
+    if (Running $dir) { break }
+  }
+  if ($why) { Write-Host "收尾进程说: $why" }
+  if (Running $dir) { return }
+  Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'cantabox|setup|powershell' } |
+    ForEach-Object { Write-Host $_.ProcessId $_.ParentProcessId $_.CreationDate ("$($_.CommandLine)" -replace '(.{300}).*', '$1…') }
+  Get-ChildItem $upgrade -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName $_.Length }
+  Events | ForEach-Object { Write-Host '事件日志:' $_ }
+}
+# 提权脚本写的失败原因，新的在前
+function Events {
+  Get-WinEvent -LogName Application -MaxEvents 300 | Where-Object { $_.ProviderName -eq 'CantaBox' } | ForEach-Object { $_.Properties.Value }
+}
+# 新旧是同一个安装程序：改掉一个装好的文件，看它有没有被换回来
+Set-Content "$app\THIRD-PARTY.md" 'old'
+Upgrade $setup ((Get-Content Cargo.toml | Select-String '^version = "(.*)"').Matches[0].Groups[1].Value) $app
+Check (Running $app) '升级之后应用没起来'
+Check ((Get-Item "$app\THIRD-PARTY.md").Length -gt 100) '文件没有换成新版的'
+# 新版起来 10 秒后清掉旧的
+Start-Sleep -Seconds 15
+Check (-not (Test-Path $upgrade)) '旧版副本没有清掉'
+Check (-not $service.HasExited) 'TUN 服务的程序被停掉了'
+Quit
+
+Write-Host '== 新版装不上：打开旧版的副本'
+Upgrade "$env:SystemRoot\System32\hostname.exe" '99.0.0' "$upgrade\old"
+Check (Running "$upgrade\old") '旧版副本没打开'
+Check ("$(Events | Select-Object -First 1)" -like 'step 4: *') '不是倒在运行安装程序那一步'
+Stop-Process -Id $service.Id -Force -ErrorAction SilentlyContinue
+Quit
+
+Write-Host '== 放行、撤销应用商店程序'
+# 全新的机器上未必有应用商店程序：自己建一个应用容器，名字照应用商店的样子
+Add-Type -Namespace Smoke -Name Native -MemberDefinition @'
+[DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+public static extern int CreateAppContainerProfile(string name, string display, string description, IntPtr capabilities, uint count, out IntPtr sid);
+[DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+public static extern int DeleteAppContainerProfile(string name);
+'@
+$container = 'cantabox.smoke_8wekyb3d8bbwe'
+$ptr = [IntPtr]::Zero
+Check ([Smoke.Native]::CreateAppContainerProfile($container, 'smoke', 'smoke', [IntPtr]::Zero, 0, [ref]$ptr) -eq 0) '建不了应用容器'
+$sid = (New-Object Security.Principal.SecurityIdentifier $ptr).Value
+function Allowed { ((CheckNetIsolation.exe LoopbackExempt -s) -split '\s+') -contains $sid }
+Check (-not (Allowed)) '还没放行就已经在名单里'
+foreach ($allow in '1', '0') {
+  $env:SMOKE_ALLOW = $allow
+  & $driver --ignored --exact windows::tests::smoke_store_apps --nocapture
+  Check ($LASTEXITCODE -eq 0) "放行=$allow 没有成功"
+  CheckNetIsolation.exe LoopbackExempt -s
+  Check ((Allowed) -eq ($allow -eq '1')) "放行=$allow 之后名单不对"
+}
+[Smoke.Native]::DeleteAppContainerProfile($container) | Out-Null
+
+Write-Host '== 卸载连 TUN 服务一起移除'
 # NSIS 的卸载程序先把自己拷走再退出，要等目录消失
 Start-Process "$app\uninstall.exe" -ArgumentList '/S' -Wait
 for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) { Start-Sleep -Seconds 1 }
 Check (-not (Test-Path $app)) '应用目录还在'
 Check (-not (Test-Path $serviceDir)) '服务目录还在'
 Check (-not (Get-Service CantaBoxTun -ErrorAction SilentlyContinue)) '服务还在'
+if ($failed) { throw "冒烟失败 $($failed.Count) 处: $($failed -join '；')" }
 Write-Host '冒烟通过'

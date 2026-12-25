@@ -25,6 +25,8 @@ export struct Node {
     detail: string,
     level: int,
     current: bool,
+    /// 能单独测速（`detail` 是延迟）
+    testable: bool,
 }
 /// 节点网格一行两个（两列固定，行才能交给 ListView 虚拟化）
 export struct NodeRow { left: Node, right: Node }
@@ -42,6 +44,8 @@ export struct ConnRow {
     sub: string,
     /// 定住顺序期间关掉的行还留在活动列表里
     closed: bool,
+    /// 写得出能命中它的规则
+    can-rule: bool,
 }
 export struct LogRow {
     time: string,
@@ -65,6 +69,16 @@ export struct KernelRow {
     /// 查询或更新失败的原因
     error: string,
 }
+/// 节点集或规则集
+export struct SetRow {
+    name: string,
+    /// 条数和更新时间
+    detail: string,
+    /// 正在更新
+    busy: bool,
+    /// 上次更新失败的原因
+    error: string,
+}
 export struct RuleRow {
     /// 匹配顺序，从 1 起
     index: int,
@@ -81,6 +95,9 @@ export struct UnlockRow { name: string, result: string, level: int, busy: bool }
 
 /// 设置页的一行热键。`keys` 是给人看的写法，空 = 没绑定
 export struct HotkeyRow { action: string, title: string, keys: string, error: string }
+
+/// 一份备份，本地存的或 WebDAV 上的。`when` 是“2 小时前”这样的说法
+export struct BackupRow { name: string, when: string, detail: string }
 
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
 export global Bridge {
@@ -108,6 +125,14 @@ export global Bridge {
     in property <int> current-level;
     /// name 空 = 没有当前订阅
     in property <SubRow> active-sub;
+    /// 首页标题旁：内核内存与连接数，内核没跑时为空
+    in property <string> core-info;
+    /// 首页的出口 IP：没查到时 `exit-ip` 为空，`exit-note` 是地点与运营商，或现在的情况
+    in property <string> exit-ip;
+    in property <string> exit-note;
+    in property <bool> exit-busy;
+    in property <bool> exit-stale;
+    callback look-up-exit();
     /// 速度数值和单位、纵轴刻度、曲线的 SVG 路径（视框 600×150），都由 Rust 算好
     in property <string> down-value: "0";
     in property <string> down-unit: "B/s";
@@ -143,17 +168,47 @@ export global Bridge {
     in-out property <string> edit-url;
     /// true = 编辑页的地址框
     callback pick-file(bool);
-    /// 主题换了（true = 亮色）：系统标题栏要由 Rust 去改
-    callback theme-applied(bool);
+    /// 选的外观换了：系统标题栏要由 Rust 去改
+    callback theme-applied(string);
+    /// 系统现在是不是亮色。只能问 Rust：`Palette.color-scheme` 被我们设成了自己的结果，读不到系统的。
+    /// 那边读的是 Slint 的属性，系统一变，用到它的绑定会自己重算
+    pure callback system-light() -> bool;
     callback save-sub(string, string, string, string, string, string);
     in property <bool> edit-busy;
     in property <string> edit-error;
     in property <string> interval-error;
+    /// 等着确认的 `clash://` 链接。`import-bad` 非空 = 链接用不了的原因
+    in property <bool> import-open;
+    in property <string> import-host;
+    in property <string> import-bad;
+    in-out property <string> import-name;
+    in-out property <string> import-kind;
+    in property <bool> import-busy;
+    /// 点了“添加”没加成的原因
+    in-out property <string> import-error;
+    callback accept-import();
+    callback drop-import();
     callback update-all();
     in property <bool> updating-all;
     callback pick-group(string);
     callback select-node(string);
     callback test-group();
+    callback test-node(string);
+    /// 换组也留着，窗口关了才清
+    in-out property <string> nodes-filter;
+    callback nodes-filtered();
+    /// "default" | "delay" | "name"
+    in-out property <string> node-sort: "default";
+    callback set-node-sort(string);
+
+    /// 节点集、规则集。`kind` 是内核接口里的名字："proxies" | "rules"
+    in property <[SetRow]> node-sets;
+    in property <[SetRow]> rule-sets;
+    /// 正在全部更新
+    in property <bool> node-sets-busy;
+    in property <bool> rule-sets-busy;
+    callback update-set(kind: string, name: string);
+    callback update-sets(kind: string);
 
     /// 进了哪一页：规则页按需读取，连接页和日志页要立刻画一次
     callback page-changed(int);
@@ -182,6 +237,26 @@ export global Bridge {
     callback conns-cancel();
     callback conns-close(string);
     callback conns-clear();
+    /// 当前订阅能加规则（sing-box 订阅不过覆写）
+    in property <bool> can-add-rules;
+    /// 给一条连接加规则的表单。`rule-conn` 是哪条连接，关了之后那一行拿回焦点再清
+    in property <bool> rule-open;
+    in-out property <string> rule-conn;
+    /// 能匹配的域名和 IP，空 = 不能按它写
+    in property <string> rule-domain;
+    in property <string> rule-ip;
+    /// 0 仅此域名、1 域名及子域名、2 目标 IP
+    in-out property <int> rule-kind;
+    in property <[string]> rule-targets;
+    in-out property <string> rule-target;
+    /// 将写入的那一行
+    in property <string> rule-preview;
+    in property <string> rule-error;
+    in property <bool> rule-busy;
+    callback open-rule(string);
+    callback rule-changed();
+    callback add-rule();
+    callback close-rule();
 
     /// 日志页。新的在前
     in property <[LogRow]> logs;
@@ -225,7 +300,7 @@ export global Bridge {
     /// 行号；-1 = 全部
     callback check-unlock(int);
 
-    /// 设置页。外观与语言："dark"/"light"、"zh"/"en"
+    /// 设置页。外观与语言："dark"/"light"/"system"、"zh"/"en"
     in property <string> theme: "dark";
     in property <string> lang: "zh";
     in property <string> test-url;
@@ -243,11 +318,23 @@ export global Bridge {
     in property <bool> update-checking;
     callback check-updates();
     callback update-kernel(string);
+    in-out property <bool> auto-check;
+    callback set-auto-check(bool);
     /// CantaBox 自己的检查结果：状态文字、可下载的版本（空 = 没有新版本）、错误
     in property <string> app-status;
     in property <string> app-newer;
     in property <string> app-error;
     callback open-download();
+    /// 应用能自己升级；不能就只有“打开下载页”
+    in property <bool> can-upgrade;
+    /// 确认时的说明
+    in property <string> upgrade-note;
+    callback upgrade();
+    /// 地理数据
+    in property <string> geo-note;
+    in property <string> geo-error;
+    in property <bool> geo-busy;
+    callback update-geo();
     /// 备份与恢复。`restore-file` 非空 = 选好了文件、在等确认
     in-out property <string> restore-file;
     in property <string> restore-name;
@@ -255,6 +342,38 @@ export global Bridge {
     callback backup();
     callback pick-restore();
     callback restore();
+    /// 每隔几小时存一份，0 = 关；没存成的原因
+    in-out property <int> backup-every;
+    in property <string> backup-error;
+    callback set-backup-every(int);
+    in property <[BackupRow]> backups;
+    /// 正在恢复或删除的那一份
+    in property <string> backup-busy;
+    callback restore-backup(string);
+    callback remove-backup(string);
+    /// WebDAV。`webdav-set` = 填过了；密码托盘不给，留空就是不改
+    in property <bool> webdav-set;
+    in property <string> webdav-url;
+    in property <string> webdav-user;
+    in-out property <string> webdav-pass;
+    in-out property <bool> webdav-auto;
+    /// 正在试能不能用
+    in property <bool> webdav-saving;
+    /// 填得不对或连不上；后台没传成的原因
+    in property <string> webdav-bad;
+    in property <string> webdav-error;
+    in property <bool> webdav-uploading;
+    callback set-webdav(url: string, user: string);
+    callback set-webdav-auto(bool);
+    callback remove-webdav();
+    callback upload-backup();
+    /// 那边存着的，点了才去取。state：0 没取、1 读取中、2 就绪
+    in property <int> remote-state;
+    in property <[BackupRow]> remote-backups;
+    in property <string> remote-busy;
+    callback load-remote();
+    callback restore-remote(string);
+    callback remove-remote(string);
     in property <string> data-dir;
     in property <string> app-version;
     /// 当前平台的等宽字体
@@ -262,13 +381,29 @@ export global Bridge {
     /// 字段下面的红字，空 = 没有
     in property <string> port-error;
     in property <string> url-error;
-    /// 正在应用混合端口 / 卸载服务：按钮禁用
+    in property <string> bypass-error;
+    /// 上次改的是哪个端口（0 混合、1 HTTP、2 SOCKS）：报错和“应用中”显示在它那一行
+    in property <int> port-row;
+    /// 正在应用端口 / 卸载服务：按钮禁用
     in property <bool> port-busy;
     in property <bool> uninstall-busy;
     callback open-settings();
     callback set-theme(string);
     callback set-lang(string);
-    callback set-mixed-port(string);
+    /// 单独的端口，0 = 关
+    in property <int> http-port;
+    in property <int> socks-port;
+    callback set-port(int, string);
+    /// 局域网里的设备也能用这几个端口；`lan-address` 是它们该填的地址，没开是空
+    in-out property <bool> allow-lan;
+    in property <string> lan-address;
+    callback set-allow-lan(bool);
+    /// 系统代理：防篡改、绕过名单、被改掉又设不回去的原因
+    in-out property <bool> proxy-guard;
+    in property <string> proxy-bypass;
+    in property <string> proxy-error;
+    callback set-proxy-guard(bool);
+    callback set-proxy-bypass(string);
     callback set-test-url(string);
     callback uninstall-service();
     /// 开机启动看系统里的启动项，静默启动在设置文件里
@@ -276,6 +411,16 @@ export global Bridge {
     in-out property <bool> silent-start;
     callback set-autostart(bool);
     callback set-silent-start(bool);
+    /// 托盘上显示网速；`speed-in-title` = 写在图标旁边，否则在悬停提示里
+    in-out property <bool> tray-speed;
+    in property <bool> speed-in-title;
+    callback set-tray-speed(bool);
+    /// 切节点、切模式后断开还走着旧节点的连接
+    in-out property <bool> close-on-switch;
+    callback set-close-on-switch(bool);
+    /// 每隔几分钟给当前节点测速，0 = 关
+    in-out property <int> auto-test;
+    callback set-auto-test(int);
     in property <[HotkeyRow]> hotkeys;
     /// 正在录入哪个动作的组合键，空 = 没有
     in-out property <string> recording;
@@ -288,6 +433,20 @@ export global Bridge {
     in property <string> script-error;
     callback set-script(bool);
     callback edit-script();
+    /// 覆写。空 = 全局那份，否则是订阅的 id
+    callback edit-override(string);
+    in property <string> override-error;
+    /// 当前订阅自己的覆写
+    in property <string> sub-override-error;
+    /// `clash://` 链接已经由我们打开
+    in property <bool> links-ours;
+    in property <string> links-error;
+    callback claim-links();
+    /// 应用商店程序的放行，只有 Windows 有这一行。`store-busy`：1 正在放行、2 正在撤销（多半停在授权框上）
+    in property <bool> store-shown;
+    in property <int> store-busy;
+    in property <string> store-error;
+    callback store-apps(bool);
 
     /// 最终配置页。state：0 读取中、1 就绪、2 内核未运行、3 失败
     in property <int> config-state;

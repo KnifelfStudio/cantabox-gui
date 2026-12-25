@@ -34,6 +34,9 @@ pub enum AppCheck {
     NoRelease,
 }
 
+/// 版本号要显示在菜单和界面上
+const TAG_LIMIT: usize = 32;
+
 /// 应用自己发布在哪（6c 设计 §1）
 const APP_REPO: &str = "KnifelfStudio/cantabox-gui";
 
@@ -51,8 +54,9 @@ fn parse_app_release(json: &str, current: &str) -> Result<AppCheck, String> {
         .as_deref()
         .map(|t| t.strip_prefix('v').unwrap_or(t))
         .filter(|v| {
-            v.split('.')
-                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            v.len() <= TAG_LIMIT
+                && v.split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
         .ok_or_else(|| {
             tr!(
@@ -75,6 +79,31 @@ pub fn latest_app(src: &Source, current: &str, proxy: Option<u16>) -> Result<App
         Err(e) if e.contains(&ureq::Error::StatusCode(404).to_string()) => Ok(AppCheck::NoRelease),
         Err(e) => Err(e),
     }
+}
+
+/// 比 `current` 新的那一版里，`asset(版本)` 这个文件
+pub fn app_release(
+    src: &Source,
+    current: &str,
+    asset: impl Fn(&str) -> Option<String>,
+    proxy: Option<u16>,
+) -> Result<Release, String> {
+    let json = latest_json(src, APP_REPO, proxy)?;
+    let AppCheck::Newer(version) = parse_app_release(&json, current)? else {
+        return Err(tr!("已是最新", "Up to date").into());
+    };
+    let name = asset(&version).ok_or(tr!(
+        "这个平台没有安装包",
+        "There is no package for this platform"
+    ))?;
+    let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    // 上面核对过，标签只有数字和点，最多前面一个 v
+    let tag = v["tag_name"].as_str().unwrap_or_default();
+    Ok(Release {
+        url: format!("{}/{APP_REPO}/releases/download/{tag}/{name}", src.web),
+        sha256: digest_of(&v, &name)?,
+        version,
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -137,7 +166,8 @@ pub fn parse_release(
     let tag = v["tag_name"].as_str().ok_or_else(bad)?;
     let version = tag.strip_prefix('v').unwrap_or(tag);
     // 版本号会拼进地址和文件名
-    if !version.starts_with(|c: char| c.is_ascii_digit())
+    if version.len() > TAG_LIMIT
+        || !version.starts_with(|c: char| c.is_ascii_digit())
         || !version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
@@ -151,27 +181,31 @@ pub fn parse_release(
             f.label()
         )
     })?;
-    let asset = v["assets"]
-        .as_array()
-        .ok_or_else(bad)?
-        .iter()
-        .find(|a| a["name"] == name.as_str())
-        .ok_or_else(|| trf!("这一版没有 {name}", "This release has no {name}"))?;
-    let sha256 = asset["digest"]
-        .as_str()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            trf!(
-                "{name} 没有 sha256 摘要，不安装",
-                "{name} has no sha256 digest; not installing it"
-            )
-        })?
-        .to_ascii_lowercase();
+    v["assets"].as_array().ok_or_else(bad)?;
+    let sha256 = digest_of(&v, &name)?;
     Ok(Release {
         url: format!("{}/{}/releases/download/{tag}/{name}", src.web, repo(f)),
         version: version.into(),
         sha256,
+    })
+}
+
+/// 发布信息里 `name` 这个文件的 sha256。没有就不下：没有别的办法知道下到的对不对
+pub(crate) fn digest_of(release: &serde_json::Value, name: &str) -> Result<String, String> {
+    let assets = release["assets"].as_array().into_iter().flatten();
+    let asset = assets
+        .into_iter()
+        .find(|a| a["name"] == name)
+        .ok_or_else(|| trf!("这一版没有 {name}", "This release has no {name}"))?;
+    let digest = asset["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    digest.map(str::to_ascii_lowercase).ok_or_else(|| {
+        trf!(
+            "{name} 没有 sha256 摘要，不安装",
+            "{name} has no sha256 digest; not installing it"
+        )
     })
 }
 
@@ -185,7 +219,17 @@ fn user_agent() -> String {
 
 /// `releases/latest` 的应答原文
 fn latest_json(src: &Source, repo: &str, proxy: Option<u16>) -> Result<String, String> {
-    let url = format!("{}/repos/{repo}/releases/latest", src.api);
+    release_json(src, repo, "latest", proxy)
+}
+
+/// `which`："latest" 或 "tags/<标签>"
+pub(crate) fn release_json(
+    src: &Source,
+    repo: &str,
+    which: &str,
+    proxy: Option<u16>,
+) -> Result<String, String> {
+    let url = format!("{}/repos/{repo}/releases/{which}", src.api);
     get_retry(&url, &user_agent(), proxy, Duration::from_secs(15))?
         .into_body()
         .read_to_string()
@@ -202,12 +246,20 @@ pub fn latest(src: &Source, f: Flavor, proxy: Option<u16>) -> Result<Release, St
     parse_release(&body, f, std::env::consts::OS, std::env::consts::ARCH, src)
 }
 
-fn io_err(e: std::io::Error) -> String {
-    trf!("写内核文件失败：{e}", "Cannot write the core files: {e}")
+pub(crate) fn io_err(e: std::io::Error) -> String {
+    trf!("写文件失败：{e}", "Cannot write the files: {e}")
+}
+
+fn hex(d: digest::Digest) -> String {
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, bytes))
 }
 
 /// 下到 `to`，边下边算摘要
-fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(), String> {
+pub(crate) fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(), String> {
     // 几十 MB，慢网络也要下得完；卡死的连接靠它结束
     let resp = get_retry(&rel.url, &user_agent(), proxy, Duration::from_secs(600))?;
     let mut body = resp
@@ -228,13 +280,7 @@ fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(), String> 
         hash.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(io_err)?;
     }
-    let got: String = hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if got != rel.sha256 {
+    if hex(hash.finish()) != rel.sha256 {
         return Err(tr!(
             "下载的文件和发布的 sha256 摘要对不上",
             "The download does not match the published sha256 digest"
@@ -360,6 +406,8 @@ pub fn fetch(
 pub struct Swap {
     staging: PathBuf,
     bin: PathBuf,
+    /// 换下来的放哪；None = 原处，改名成 `<名字>.old`
+    keep: Option<PathBuf>,
     /// （文件名, 原来有没有）
     done: Vec<(String, bool)>,
 }
@@ -371,40 +419,54 @@ fn old_of(path: &Path) -> PathBuf {
 }
 
 impl Swap {
+    fn old_of(&self, name: &str) -> PathBuf {
+        match &self.keep {
+            Some(dir) => dir.join(name),
+            None => old_of(&self.bin.join(name)),
+        }
+    }
+
     /// 换回原来的。全是改名：Windows 上正在运行的文件删不掉、盖不掉，但能改名
     pub fn undo(self) {
         for (name, had) in self.done.iter().rev() {
             let dst = self.bin.join(name);
             let _ = std::fs::rename(&dst, self.staging.join(name));
             if *had {
-                let _ = std::fs::rename(old_of(&dst), &dst);
+                let _ = std::fs::rename(self.old_of(name), &dst);
             }
         }
     }
 }
 
-/// 把 `staging` 里的文件放进 `bin`，原有的改名成 `<名字>.old` 留着。半路失败的撤回已换的
-pub fn swap(staging: &Path, bin: &Path, files: &[String]) -> Result<Swap, String> {
+/// 把 `staging` 里的文件放进 `bin`，原有的留在 `keep`（见 `Swap::keep`）。半路失败的撤回已换的
+pub fn swap(
+    staging: &Path,
+    bin: &Path,
+    files: &[String],
+    keep: Option<&Path>,
+) -> Result<Swap, String> {
     std::fs::create_dir_all(bin).map_err(io_err)?;
     let mut s = Swap {
         staging: staging.into(),
         bin: bin.into(),
+        keep: keep.map(Into::into),
         done: Vec::new(),
     };
     for name in files {
         let (from, dst) = (staging.join(name), bin.join(name));
+        let old = s.old_of(name);
         let had = dst.exists();
         let moved = (|| {
             if !from.exists() {
                 return Err(std::io::ErrorKind::NotFound.into());
             }
             if had {
-                let _ = std::fs::remove_file(old_of(&dst));
-                std::fs::rename(&dst, old_of(&dst))?;
+                let _ = std::fs::remove_file(&old);
+                std::fs::rename(&dst, &old)?;
             }
             std::fs::rename(&from, &dst).inspect_err(|_| {
                 if had {
-                    let _ = std::fs::rename(old_of(&dst), &dst);
+                    let _ = std::fs::rename(&old, &dst);
                 }
             })
         })();
@@ -619,6 +681,11 @@ mod tests {
             (r#"{"tag_name":"v0.2.0-beta.1"}"#, "0.1.0", None),
             (r#"{"tag_name":"v1/../2"}"#, "0.1.0", None),
             (r#"{"tag_name":"v1..2"}"#, "0.1.0", None),
+            (
+                r#"{"tag_name":"v111111111111111111111111111111111"}"#,
+                "0.1.0",
+                None,
+            ),
             (r#"{"tag_name":"v"}"#, "0.1.0", None),
             (r#"{"tag_name":""}"#, "0.1.0", None),
             (r#"{}"#, "0.1.0", None),
@@ -715,6 +782,57 @@ mod tests {
     }
 
     #[test]
+    fn app_release_cases() {
+        let sum = "AB".repeat(32);
+        let good = format!(
+            r#"{{"name":"app-0.2.0.dmg","digest":"sha256:{sum}","browser_download_url":"https://evil.example/x"}}"#
+        );
+        let json = |tag: &str, asset: &str| format!(r#"{{"tag_name":"{tag}","assets":[{asset}]}}"#);
+        for (what, body, ok) in [
+            ("好的", json("v0.2.0", &good), true),
+            ("版本一样", json("v0.1.0", &good), false),
+            ("版本更小", json("v0.0.9", &good), false),
+            ("没有这个文件", json("v0.2.0", r#"{"name":"other"}"#), false),
+            (
+                "没有摘要",
+                json("v0.2.0", r#"{"name":"app-0.2.0.dmg"}"#),
+                false,
+            ),
+            (
+                "不是 sha256",
+                json("v0.2.0", r#"{"name":"app-0.2.0.dmg","digest":"md5:00"}"#),
+                false,
+            ),
+            ("版本号带怪字符", json("v0.2.0/../x", &good), false),
+            ("不是发布信息", "junk".into(), false),
+        ] {
+            let path = format!("/repos/{APP_REPO}/releases/latest");
+            let server = crate::webdav::testing::serve(move |r| match r.path == path {
+                true => crate::webdav::testing::Answer(200, vec![], body.clone().into_bytes()),
+                false => 404.into(),
+            });
+            let base = format!("http://127.0.0.1:{}", server.port);
+            let src = Source {
+                api: base.clone(),
+                web: base,
+            };
+            let got = app_release(&src, "0.1.0", |v| Some(format!("app-{v}.dmg")), None);
+            let want = Release {
+                version: "0.2.0".into(),
+                url: format!(
+                    "{}/{APP_REPO}/releases/download/v0.2.0/app-0.2.0.dmg",
+                    src.web
+                ),
+                sha256: sum.to_lowercase(),
+            };
+            match got {
+                Ok(r) => assert!(ok && r == want, "{what}: {r:?}"),
+                Err(e) => assert!(!ok && !e.is_empty(), "{what}: {e}"),
+            }
+        }
+    }
+
+    #[test]
     fn swap_and_undo() {
         let d = tempfile::tempdir().unwrap();
         let (staging, bin) = (d.path().join("s"), d.path().join("bin"));
@@ -724,7 +842,7 @@ mod tests {
         std::fs::write(staging.join("mihomo"), "new").unwrap();
         std::fs::write(staging.join("libx"), "new").unwrap();
         let read = |n: &str| std::fs::read_to_string(bin.join(n)).unwrap_or_default();
-        let done = swap(&staging, &bin, &["mihomo".into(), "libx".into()]).unwrap();
+        let done = swap(&staging, &bin, &["mihomo".into(), "libx".into()], None).unwrap();
         assert_eq!(
             (read("mihomo"), read("mihomo.old"), read("libx")),
             ("new".into(), "old".into(), "new".into())
@@ -734,7 +852,16 @@ mod tests {
         assert!(!bin.join("mihomo.old").exists() && !bin.join("libx").exists());
         // 半路失败（第二个文件不在）：已换的那个要换回去
         std::fs::write(staging.join("mihomo"), "new").unwrap();
-        assert!(swap(&staging, &bin, &["mihomo".into(), "gone".into()]).is_err());
+        assert!(swap(&staging, &bin, &["mihomo".into(), "gone".into()], None).is_err());
+        assert_eq!(read("mihomo"), "old");
+        // 旧的可以放到别处去
+        let keep = d.path().join("keep");
+        std::fs::write(staging.join("mihomo"), "new").unwrap();
+        std::fs::create_dir(&keep).unwrap();
+        let done = swap(&staging, &bin, &["mihomo".into()], Some(&keep)).unwrap();
+        assert_eq!(read("mihomo"), "new");
+        assert!(!bin.join("mihomo.old").exists() && keep.join("mihomo").exists());
+        done.undo();
         assert_eq!(read("mihomo"), "old");
     }
 }

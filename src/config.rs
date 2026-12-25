@@ -4,11 +4,15 @@ use crate::kernel::Flavor;
 use crate::store::Settings;
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RunParams {
     pub controller_port: u16,
     pub secret: String,
+    /// 本机的局域网地址，局域网开着时 mihomo 逐个监听（见 `set_listen`）
+    pub lan: Vec<Ipv4Addr>,
 }
 
 /// 订阅不得带进来的字段：额外监听端口与入站、外部界面目录、Unix 控制套接字、本机代理认证等
@@ -27,6 +31,10 @@ pub(crate) const STRIPPED: &[&str] = &[
     "external-controller-cors",
     "secret",
     "authentication",
+    // 谁能从局域网连进来由客户端定（`set_listen`）
+    "lan-allowed-ips",
+    "lan-disallowed-ips",
+    "skip-auth-prefixes",
     // 通用入站监听：监听地址由订阅自己定，远程订阅方能在用户态开出无认证的 0.0.0.0 监听；
     // 本机入口只有客户端自己的 mixed-port（设计 §4：监听面归客户端，订阅不可信）。
     // 代价：靠订阅自带 listeners 的人会失去它们，桌面客户端可以接受
@@ -122,36 +130,83 @@ fn parse(sub_yaml: &str) -> Result<Value, String> {
     Ok(v)
 }
 
-/// 全局脚本作用于解析后的订阅（5a 设计 §1）。返回值再交给 `build` / `build_cantabox`，
-/// 端口、密钥、TUN 由它们在脚本之后写入。
-pub fn run_script(
-    sub_yaml: &str,
-    script: &crate::script::Script,
-    cantabox: bool,
-) -> Result<String, String> {
-    let v = parse(sub_yaml)?;
-    if cantabox {
-        // 在脚本之前查：脚本删掉版本号就查不出来了
-        crate::subscription::check_version(&v)?;
-    }
-    serde_yaml_ng::to_string(&crate::script::run(script, &v)?).map_err(|e| e.to_string())
+/// 用户自己的改动出错在哪一份上
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Part {
+    Sub,
+    /// 全局覆写
+    Global,
+    /// 订阅自己的覆写
+    Own,
+    Script,
 }
 
-/// 内核配置里的本机入口端口：mihomo 的 `mixed-port`，sing-box 第一个带端口的入站
-pub(crate) fn entry_port(f: Flavor, config: &str) -> Option<u16> {
-    let port = match f {
-        Flavor::Mihomo => serde_yaml_ng::from_str::<Value>(config)
-            .ok()?
-            .get("mixed-port")?
-            .as_u64()?,
-        Flavor::SingBox => serde_json::from_str::<J>(config)
-            .ok()?
-            .get("inbounds")?
-            .as_array()?
-            .iter()
-            .find_map(|i| i.get("listen_port")?.as_u64())?,
+/// 用户自己的改动，按顺序作用于解析后的订阅：全局覆写 → 订阅自己的覆写 → 全局脚本。
+/// 返回值再交给 `build` / `build_cantabox`，端口、密钥、TUN 由它们最后写入，这里改不了。
+pub fn customize(
+    sub_yaml: &str,
+    global: Option<&str>,
+    own: Option<&str>,
+    script: Option<&crate::script::Script>,
+    cantabox: bool,
+) -> Result<String, (Part, String)> {
+    let mut v = parse(sub_yaml).map_err(|e| (Part::Sub, e))?;
+    if cantabox {
+        // 在这里就查：后面哪一步把版本号去掉就查不出来了
+        crate::subscription::check_version(&v).map_err(|e| (Part::Sub, e))?;
+    }
+    for (part, text) in [(Part::Global, global), (Part::Own, own)] {
+        if let Some(text) = text {
+            let o = crate::overlay::parse(text).map_err(|e| (part, e))?;
+            crate::overlay::apply(v.as_mapping_mut().expect("parse 已确认是映射"), o);
+        }
+    }
+    let v = match script {
+        Some(script) => crate::script::run(script, &v).map_err(|e| (Part::Script, e))?,
+        None => v,
     };
-    u16::try_from(port).ok()
+    serde_yaml_ng::to_string(&v).map_err(|e| (Part::Sub, e.to_string()))
+}
+
+/// 本机的一个入口端口
+#[derive(Debug, PartialEq)]
+pub(crate) struct Entry {
+    pub port: u16,
+    /// UDP 也由这个端口收
+    pub udp: bool,
+    /// 对局域网监听
+    pub lan: bool,
+}
+
+/// 内核配置里的本机入口，起内核前逐个查占用。读不懂的不算，留给内核自己报
+pub(crate) fn entries(f: Flavor, config: &str) -> Vec<Entry> {
+    let port = |p: Option<u64>| u16::try_from(p?).ok();
+    match f {
+        Flavor::Mihomo => {
+            let v: Value = serde_yaml_ng::from_str(config).unwrap_or_default();
+            let lan = v.get("allow-lan") == Some(&true.into());
+            [("mixed-port", true), ("port", false), ("socks-port", true)]
+                .into_iter()
+                .filter_map(|(k, udp)| {
+                    let port = port(v.get(k)?.as_u64())?;
+                    Some(Entry { port, udp, lan })
+                })
+                .collect()
+        }
+        Flavor::SingBox => {
+            let v: J = serde_json::from_str(config).unwrap_or_default();
+            let inbounds = v["inbounds"].as_array().into_iter().flatten();
+            inbounds
+                .filter_map(|i| {
+                    Some(Entry {
+                        port: port(i["listen_port"].as_u64())?,
+                        udp: false,
+                        lan: i["listen"] == LAN_V4,
+                    })
+                })
+                .collect()
+        }
+    }
 }
 
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
@@ -367,25 +422,44 @@ pub fn build_singbox(
             .iter()
             .find_map(|t| inbounds?.iter().find(|i| i["type"].as_str() == Some(t))?["tag"].as_str())
     };
-    if s.tun {
-        // 开 TUN 时订阅的 tun 入站只沿用白名单字段，mixed 的 tag 不能再借 tun 的
-        let tun_tag = tag_of(&["tun"]).unwrap_or("tun-in");
-        let mut mixed_tag = tag_of(&["mixed", "http", "socks"])
-            .unwrap_or("mixed-in")
-            .to_string();
-        if mixed_tag == tun_tag {
-            mixed_tag.push_str("-local"); // sing-box 要求 tag 唯一
+    let tun_tag = s.tun.then(|| tag_of(&["tun"]).unwrap_or("tun-in"));
+    // 开 TUN 时混合端口的 tag 不能再借 tun 的
+    let mixed_tag = match tun_tag {
+        Some(_) => tag_of(&["mixed", "http", "socks"]),
+        None => tag_of(&["mixed", "http", "socks", "tun"]),
+    };
+    // sing-box 要求 tag 唯一。端点的也算：和端点同名的入站会被 `reject_endpoint_inbound` 整个挡掉
+    let endpoints = out.get("endpoints").and_then(J::as_array);
+    let mut used: Vec<String> = endpoints
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["tag"].as_str())
+        .chain(tun_tag)
+        .map(String::from)
+        .collect();
+    let listen = if s.allow_lan { LAN_V4 } else { LOOPBACK };
+    let mut list = Vec::new();
+    for (kind, tag, port) in [
+        ("mixed", mixed_tag.unwrap_or("mixed-in"), s.mixed_port),
+        ("http", "http-in", s.http_port),
+        ("socks", "socks-in", s.socks_port),
+    ] {
+        if port == 0 {
+            continue;
         }
+        let mut tag = tag.to_string();
+        while used.contains(&tag) {
+            tag.push_str("-local");
+        }
+        list.push(json!({"type": kind, "tag": tag, "listen": listen, "listen_port": port}));
+        used.push(tag);
+    }
+    if let Some(tag) = tun_tag {
+        // 订阅的 tun 入站只沿用白名单字段
         let sub_tun = inbounds.and_then(|a| a.iter().find(|i| i["type"] == "tun"));
         let mut tun = clean_tun_inbound(sub_tun.unwrap_or(&J::Null));
-        tun["tag"] = tun_tag.into();
-        out.insert(
-            "inbounds".into(),
-            json!([
-                {"type": "mixed", "tag": mixed_tag, "listen": "127.0.0.1", "listen_port": s.mixed_port},
-                tun
-            ]),
-        );
+        tun["tag"] = tag.into();
+        list.push(tun);
         let rules = route_rules(&mut out);
         // 没有劫持规则，进 TUN 的 DNS 查询没人接。按端口匹配：`protocol: dns` 要前面有 sniff 才认得出来，
         // 放在第一条永远不命中（实测）
@@ -394,13 +468,8 @@ pub fn build_singbox(
         }
         // 绑物理网卡出站，sing-box 自己的流量才不会回环进 TUN（phase1 报告）
         out["route"]["auto_detect_interface"] = true.into();
-    } else {
-        let tag = tag_of(&["mixed", "http", "socks", "tun"]).unwrap_or("mixed-in");
-        out.insert(
-            "inbounds".into(),
-            json!([{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": s.mixed_port}]),
-        );
     }
+    out.insert("inbounds".into(), J::Array(list));
     reject_endpoint_inbound(&mut out);
     // log.output 会写任意文件，不沿用；级别见 `apply_settings` 里的 `log-level`
     out.insert("log".into(), json!({"level": "warn", "timestamp": true}));
@@ -555,6 +624,79 @@ pub(crate) fn block_easytier(m: &mut Mapping) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const LOOPBACK: &str = "127.0.0.1";
+/// sing-box 的入站对局域网开着时听这个
+pub(crate) const LAN_V4: &str = "0.0.0.0";
+
+/// 三个入口端口听在哪（7b 设计 §2.2），端口写好之后调。托盘生成配置与服务 `harden` 都调它，
+/// 订阅和调用方写的地址一律不算（`STRIPPED` 先删掉 `listeners`）。
+/// 端口自己永远只听本机，局域网开着时再按 `addrs` 逐个加监听。不能听通配地址：mihomo 会连 IPv6 一起听
+/// （`bind-address` 写 `0.0.0.0` 也一样），家用宽带的 IPv6 多半是公网地址，等于对公网开了个没有密码的代理；
+/// `lan-allowed-ips` 只管 TCP，直接往端口发的 SOCKS UDP 包照样转发（实测 1.19.35）
+pub(crate) fn set_listen(m: &mut Mapping, lan: bool, addrs: &[Ipv4Addr]) {
+    // 听在哪不看它，留着给服务和 `entries` 认“局域网开着”
+    m.insert("allow-lan".into(), lan.into());
+    m.insert("bind-address".into(), LOOPBACK.into());
+    if !lan {
+        return;
+    }
+    let mut list = Vec::new();
+    // 两块网卡可能有同一个地址，而监听的名字不能重
+    for ip in addrs.iter().collect::<BTreeSet<_>>() {
+        for (key, kind) in [
+            ("mixed-port", "mixed"),
+            ("port", "http"),
+            ("socks-port", "socks"),
+        ] {
+            let Some(port) = m.get(key) else { continue };
+            let fields: [(&str, Value); 5] = [
+                ("name", format!("lan-{kind}-{ip}").into()),
+                ("type", kind.into()),
+                ("listen", ip.to_string().into()),
+                ("port", port.clone()),
+                ("udp", (kind != "http").into()),
+            ];
+            let fields = fields.map(|(k, v)| (Value::from(k), v));
+            list.push(Value::Mapping(fields.into_iter().collect()));
+        }
+    }
+    if !list.is_empty() {
+        m.insert("listeners".into(), Value::Sequence(list));
+    }
+}
+
+/// mihomo 配置里听着哪些局域网地址，和现在的一比就知道换没换网络
+pub(crate) fn lan_listens(config: &str) -> BTreeSet<Ipv4Addr> {
+    let v: Value = serde_yaml_ng::from_str(config).unwrap_or_default();
+    let list = v.get("listeners").and_then(Value::as_sequence);
+    list.into_iter()
+        .flatten()
+        .filter_map(|l| l.get("listen")?.as_str()?.parse().ok())
+        .collect()
+}
+
+/// `ip` 是这份配置里内核临时编给域名的假地址：下次就换了，不能拿来写规则
+pub(crate) fn is_fake_ip(config: &str, ip: IpAddr) -> bool {
+    let v: Value = serde_yaml_ng::from_str(config).unwrap_or_default();
+    let bits = |ip: IpAddr| match ip.to_canonical() {
+        // 左对齐，v4、v6 就能用同一种比法
+        IpAddr::V4(ip) => (u128::from(ip.to_bits()) << 96, 32),
+        IpAddr::V6(ip) => (ip.to_bits(), 128),
+    };
+    ["fake-ip-range", "fake-ip-range6"].iter().any(|key| {
+        let range = v.get("dns").and_then(|d| d.get(*key)?.as_str());
+        let Some((net, len)) = range.and_then(|r| r.split_once('/')) else {
+            return false;
+        };
+        let (Ok(net), Ok(len)) = (net.parse::<IpAddr>(), len.parse::<u32>()) else {
+            return false;
+        };
+        let ((net, size), (ip, ip_size)) = (bits(net), bits(ip));
+        // 移 128 位（/0）会溢出，得到 None：什么都算在内
+        size == ip_size && len <= size && (net ^ ip).checked_shr(128 - len).unwrap_or(0) == 0
+    })
+}
+
 /// 监听面在订阅内容之后写入，订阅改不了（设计 §4）。
 fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), String> {
     for k in STRIPPED {
@@ -566,8 +708,15 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
         m.insert(k.into(), val);
     };
     set("mixed-port", s.mixed_port.into());
-    set("allow-lan", false.into());
-    set("bind-address", "127.0.0.1".into());
+    for (k, port) in [("port", s.http_port), ("socks-port", s.socks_port)] {
+        if port != 0 {
+            set(k, port.into());
+        }
+    }
+    set_listen(m, s.allow_lan, &r.lan);
+    let mut set = |k: &str, val: Value| {
+        m.insert(k.into(), val);
+    };
     set(
         "external-controller",
         format!("127.0.0.1:{}", r.controller_port).into(),
@@ -620,6 +769,10 @@ mod tests {
         RunParams {
             controller_port: 12345,
             secret: "sek".into(),
+            // 没排序、还有重的
+            lan: ["192.168.1.5", "10.0.0.2", "192.168.1.5"]
+                .map(|ip| ip.parse().unwrap())
+                .into(),
         }
     }
 
@@ -811,6 +964,170 @@ mod tests {
         }
     }
 
+    fn with(lan: bool, http: u16, socks: u16) -> Settings {
+        Settings {
+            allow_lan: lan,
+            http_port: http,
+            socks_port: socks,
+            ..Default::default()
+        }
+    }
+
+    /// 监听面全由设置决定：局域网开关、三个端口，两种内核都是。订阅自己写的一律不算
+    #[test]
+    fn listeners_follow_settings_only() {
+        let sub = "allow-lan: true\nbind-address: 10.0.0.1\nlan-allowed-ips: ['::/0']\nlan-disallowed-ips: [192.168.0.0/16]\nskip-auth-prefixes: [0.0.0.0/0]\nlisteners: [{name: x, type: mixed, listen: '::', port: 1}]\nport: 1\nsocks-port: 2\nproxies: []\n";
+        let keys = [
+            "allow-lan",
+            "bind-address",
+            "lan-allowed-ips",
+            "lan-disallowed-ips",
+            "skip-auth-prefixes",
+            "listeners",
+            "external-controller",
+            "mixed-port",
+            "port",
+            "socks-port",
+        ];
+        for (s, want) in [
+            (
+                with(false, 0, 0),
+                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890}",
+            ),
+            (
+                with(true, 0, 0),
+                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, listeners: [
+                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 7890, udp: true},
+                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 7890, udp: true}]}",
+            ),
+            (
+                with(true, 7891, 7892),
+                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, port: 7891, socks-port: 7892, listeners: [
+                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 7890, udp: true},
+                    {name: lan-http-10.0.0.2, type: http, listen: 10.0.0.2, port: 7891, udp: false},
+                    {name: lan-socks-10.0.0.2, type: socks, listen: 10.0.0.2, port: 7892, udp: true},
+                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 7890, udp: true},
+                    {name: lan-http-192.168.1.5, type: http, listen: 192.168.1.5, port: 7891, udp: false},
+                    {name: lan-socks-192.168.1.5, type: socks, listen: 192.168.1.5, port: 7892, udp: true}]}",
+            ),
+            (
+                with(false, 7891, 7892),
+                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, port: 7891, socks-port: 7892}",
+            ),
+        ] {
+            let out = built(sub, &s);
+            let got: Mapping = keys
+                .iter()
+                .filter_map(|k| Some(((*k).into(), out.get(*k)?.clone())))
+                .collect();
+            let want: Mapping = serde_yaml_ng::from_str(want).unwrap();
+            assert_eq!(got, want, "{s:?}");
+        }
+
+        for lan in [false, true] {
+            for tun in [false, true] {
+                let mut s = with(lan, 7891, 7892);
+                s.tun = tun;
+                let out = build_singbox(r#"{"outbounds": []}"#, &s, &params(), "c").unwrap();
+                let out: J = serde_json::from_str(&out).unwrap();
+                let listen = if lan { "0.0.0.0" } else { "127.0.0.1" };
+                let mut want = vec![
+                    json!({"type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": 7890}),
+                    json!({"type": "http", "tag": "http-in", "listen": listen, "listen_port": 7891}),
+                    json!({"type": "socks", "tag": "socks-in", "listen": listen, "listen_port": 7892}),
+                ];
+                if tun {
+                    let mut t = clean_tun_inbound(&J::Null);
+                    t["tag"] = "tun-in".into();
+                    want.push(t);
+                }
+                assert_eq!(out["inbounds"], J::Array(want), "lan={lan} tun={tun}");
+                assert_eq!(
+                    out["experimental"]["clash_api"]["external_controller"],
+                    "127.0.0.1:12345"
+                );
+            }
+        }
+    }
+
+    /// 起内核前要逐个查的入口：mihomo 的混合、SOCKS 端口连 UDP 一起要，别的只要 TCP
+    #[test]
+    fn entries_cases() {
+        let built = |f, s: &Settings| match f {
+            Flavor::Mihomo => build("proxies: []", s, &params()).unwrap(),
+            Flavor::SingBox => build_singbox(r#"{"outbounds": []}"#, s, &params(), "c").unwrap(),
+        };
+        let e = |port, udp, lan| Entry { port, udp, lan };
+        for (f, s, want) in [
+            (
+                Flavor::Mihomo,
+                with(false, 0, 0),
+                vec![e(7890, true, false)],
+            ),
+            (
+                Flavor::Mihomo,
+                with(true, 7891, 7892),
+                vec![
+                    e(7890, true, true),
+                    e(7891, false, true),
+                    e(7892, true, true),
+                ],
+            ),
+            (
+                Flavor::SingBox,
+                with(false, 0, 7892),
+                vec![e(7890, false, false), e(7892, false, false)],
+            ),
+            (
+                Flavor::SingBox,
+                Settings {
+                    tun: true,
+                    ..with(true, 7891, 0)
+                },
+                vec![e(7890, false, true), e(7891, false, true)],
+            ),
+        ] {
+            assert_eq!(entries(f, &built(f, &s)), want, "{f:?} {s:?}");
+        }
+        for junk in [
+            "",
+            "[]",
+            "5",
+            "{",
+            "mixed-port: x",
+            r#"{"inbounds": [1, {}]}"#,
+        ] {
+            for f in [Flavor::Mihomo, Flavor::SingBox] {
+                assert_eq!(entries(f, junk), [], "{junk}");
+            }
+        }
+    }
+
+    /// sing-box 要求 tag 唯一；和端点同名的入站还会被“拒绝端点入向”那条规则整个挡掉
+    #[test]
+    fn singbox_inbound_tags_stay_unique() {
+        for body in [
+            r#"{"inbounds": [{"type": "mixed", "tag": "http-in"}], "outbounds": []}"#,
+            r#"{"inbounds": [{"type": "tun", "tag": "socks-in"}, {"type": "mixed", "tag": "socks-in"}], "outbounds": []}"#,
+            r#"{"endpoints": [{"type": "wireguard", "tag": "mixed-in"}, {"type": "wireguard", "tag": "http-in"}, {"type": "wireguard", "tag": "http-in-local"}], "outbounds": []}"#,
+        ] {
+            for tun in [false, true] {
+                let mut s = with(false, 7891, 7892);
+                s.tun = tun;
+                let out = build_singbox(body, &s, &params(), "c").unwrap();
+                let out: J = serde_json::from_str(&out).unwrap();
+                let tags: Vec<&str> = ["inbounds", "endpoints"]
+                    .iter()
+                    .filter_map(|k| out[*k].as_array())
+                    .flatten()
+                    .map(|i| i["tag"].as_str().unwrap())
+                    .collect();
+                let unique: std::collections::BTreeSet<&&str> = tags.iter().collect();
+                assert_eq!(unique.len(), tags.len(), "{body} tun={tun}: {tags:?}");
+            }
+        }
+    }
+
     /// `dns.listen: 0.0.0.0:53` 会让内核在所有网卡上开一个 DNS 服务器（实测真的监听）
     #[test]
     fn dns_listen_is_dropped() {
@@ -886,7 +1203,7 @@ mod tests {
             source: source.into(),
             profile: "s".into(),
         };
-        run_script(input, &script, cantabox)
+        customize(input, None, None, Some(&script), cantabox).map_err(|(_, e)| e)
     }
 
     #[test]
@@ -921,6 +1238,106 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("请升级客户端"), "{e}");
+    }
+
+    /// 全局 → 订阅自己的 → 脚本，后面的看得到前面的结果
+    #[test]
+    fn overrides_run_before_the_script() {
+        let script = crate::script::Script {
+            source: "function main(c) { c.rules.unshift('S' + c.rules.length); return c }".into(),
+            profile: "s".into(),
+        };
+        let run = |sub: &str, global, own, script, cantabox| {
+            customize(sub, global, own, script, cantabox).map(|text| {
+                serde_yaml_ng::from_str::<Value>(&text).unwrap()["rules"]
+                    .as_sequence()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+        let sub = "cantabox: 1\nrules: [r, 'MATCH,X']\n";
+        let global = Some("prepend-rules: [g]\nappend-rules: [gz, 'MATCH,G']\n");
+        let own = Some("prepend-rules: [o]\nappend-rules: [oz]\n");
+        for (g, o, s, want) in [
+            (None, None, None, "r MATCH,X"),
+            (global, None, None, "g r gz MATCH,G MATCH,X"),
+            (global, own, None, "o g r gz oz MATCH,G MATCH,X"),
+            (global, own, Some(&script), "S7 o g r gz oz MATCH,G MATCH,X"),
+        ] {
+            assert_eq!(run(sub, g, o, s, true).unwrap(), want);
+        }
+        let bad = Some("rules: []");
+        let broken = crate::script::Script {
+            source: "nonsense(".into(),
+            profile: "s".into(),
+        };
+        for (sub, g, o, s, part) in [
+            ("rules: {", global, own, None, Part::Sub),
+            // 版本认不得时先说这个，不能让后面的步骤抹掉版本号
+            ("cantabox: 99", bad, bad, Some(&broken), Part::Sub),
+            (sub, bad, bad, Some(&broken), Part::Global),
+            (sub, global, bad, Some(&broken), Part::Own),
+            (sub, global, own, Some(&broken), Part::Script),
+        ] {
+            assert_eq!(run(sub, g, o, s, true).unwrap_err().0, part);
+        }
+    }
+
+    /// 覆写也算配置来源：监听面、TUN 开关、控制接口由设置决定，要拆给中转、要拒绝的节点照旧
+    #[test]
+    fn overrides_cannot_touch_client_settings() {
+        let own = "dns: {enable: true, listen: '0.0.0.0:53', nameserver: [1.1.1.1]}\ntun: {enable: true, stack: gvisor, device: evil0, file-descriptor: 3, mtu: 1400}\n";
+        let custom = |own: &str, sub: &str| customize(sub, None, Some(own), None, true).unwrap();
+        let sub = "cantabox: 1\nproxies: []\n";
+        let off = built(&custom(own, sub), &Settings::default());
+        assert_eq!(off["tun"]["enable"], false);
+        assert_eq!(off["tun"]["mtu"], 1400);
+        let on = built(&custom(own, sub), &tun_on());
+        assert_eq!(on["tun"]["enable"], true);
+        assert_eq!(on["tun"]["stack"], "gvisor");
+        assert!(on["tun"].get("file-descriptor").is_none(), "过白名单");
+        for out in [&off, &on] {
+            assert_eq!(out["dns"]["nameserver"][0], "1.1.1.1", "别的要生效");
+            assert!(out["dns"].get("listen").is_none());
+            assert_eq!(out["mixed-port"], 7890);
+            assert_eq!(out["allow-lan"], false);
+            assert_eq!(out["external-controller"], "127.0.0.1:12345");
+            assert_eq!(out["secret"], "sek");
+        }
+        let relay = "append-proxies:\n  - {name: n, type: naive, server: a, port: 1, username: u, password: p}\n  - {name: s, type: snell, server: a, port: 1, psk: p, version: 5, userkey: k}\n";
+        let b = build_cantabox(&custom(relay, sub), &Settings::default(), &params(), &rp());
+        assert_eq!(b.unwrap().relay.unwrap().summary, "naive ×1、snell ×1");
+        let easytier = "prepend-proxies: [{name: e, type: easytier}]";
+        let e = build(&custom(easytier, sub), &Settings::default(), &params()).unwrap_err();
+        assert!(e.contains("easytier"), "{e}");
+    }
+
+    #[test]
+    fn fake_ip_ranges() {
+        let custom = "dns: {fake-ip-range: 10.9.200.1/20, fake-ip-range6: 'fdfe:dcba:9876::1/64'}";
+        for (config, ip, fake) in [
+            (custom, "10.9.192.0", true),
+            (custom, "10.9.207.255", true),
+            (custom, "10.9.208.0", false),
+            (custom, "fdfe:dcba:9876::ffff", true),
+            (custom, "fdfe:dcba:9876:1::1", false),
+            (custom, "198.18.0.1", false),
+            ("dns: {fake-ip-range: 1.2.3.4/32}", "1.2.3.4", true),
+            ("dns: {fake-ip-range: 1.2.3.4/32}", "1.2.3.5", false),
+            ("dns: {fake-ip-range: 0.0.0.0/0}", "9.9.9.9", true),
+            ("dns: {fake-ip-range: x/99}", "9.9.9.9", false),
+            ("dns: {fake-ip-range: 1.2.3.4/99}", "1.2.3.4", false),
+            ("{}", "1.2.3.4", false),
+        ] {
+            assert_eq!(
+                is_fake_ip(config, ip.parse().unwrap()),
+                fake,
+                "{config} {ip}"
+            );
+        }
     }
 
     fn sb(body: &str) -> serde_json::Value {

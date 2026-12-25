@@ -92,6 +92,16 @@ export component SubEditor inherits VerticalLayout {
                 }
                 if Bridge.interval-error != "": Text { text: Bridge.interval-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
             }
+            // sing-box 订阅的配置结构不同，不过覆写
+            if Bridge.editing.kind != "sing-box": FormItem {
+                title: @tr("这份订阅的覆写");
+                HorizontalLayout {
+                    spacing: 8px;
+                    Label { text: @tr("加规则、节点、策略组，改 DNS；保存后自动生效"); vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                    AppButton { height: 32px; text: @tr("编辑覆写"); clicked => { Bridge.edit-override(Bridge.editing.id); } }
+                }
+                if Bridge.editing.active && Bridge.sub-override-error != "": Text { text: Bridge.sub-override-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+            }
         }
     }
 

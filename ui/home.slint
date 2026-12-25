@@ -104,6 +104,8 @@ component TrafficCard inherits Card {
 }
 
 export component HomePage inherits VerticalLayout {
+    /// 窗口矮，全放会超出去
+    in property <bool> short;
     callback open-proxies();
     callback open-subs();
     property <bool> empty: Bridge.loaded && Bridge.subs.length == 0;
@@ -113,7 +115,8 @@ export component HomePage inherits VerticalLayout {
         spacing: 12px;
         height: 36px;
         vertical-stretch: 0;
-        Label { text: @tr("首页"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        Label { text: @tr("首页"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0; }
+        Muted { text: Bridge.core-info; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
         if Bridge.loaded && Bridge.mode-switch: VerticalLayout {
             alignment: center;
             Segmented {
@@ -222,6 +225,39 @@ export component HomePage inherits VerticalLayout {
                     busy: Bridge.tun-pending != "";
                     checked: Bridge.tun;
                     toggled(on) => { Bridge.set-tun(on); }
+                }
+            }
+        }
+    }
+
+    // 窗口最矮时放不下它和横幅：出了错先看错误
+    if !root.empty && !(root.short && Bridge.banner-title != ""): Card {
+        vertical-stretch: 0;
+        // 定死：查到之后多一行，不能让下面的卡片跟着动
+        height: 54px;
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 16px;
+            Label { text: @tr("出口 IP"); font-weight: 700; vertical-alignment: center; }
+            // 上下两行：IPv6 很长，放一行的话最小宽度下看不到地点
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                if Bridge.exit-ip != "": Label { text: Bridge.exit-ip; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    if Bridge.exit-stale: Muted { text: @tr("可能已变"); color: Theme.warn; horizontal-stretch: 0; }
+                    Muted { text: Bridge.exit-note; overflow: elide; horizontal-stretch: 1; }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("查询");
+                    label: @tr("查询出口 IP");
+                    enabled: Bridge.running && !Bridge.exit-busy;
+                    clicked => { Bridge.look-up-exit(); }
                 }
             }
         }

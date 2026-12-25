@@ -116,6 +116,18 @@ msgstr "Upload"
 msgid "最近 60 秒的速度曲线：下载 {} {}，上传 {} {}"
 msgstr "Speed over the last 60 seconds: download {} {}, upload {} {}"
 
+msgid "出口 IP"
+msgstr "Exit IP"
+
+msgid "可能已变"
+msgstr "May have changed"
+
+msgid "查询"
+msgstr "Look up"
+
+msgid "查询出口 IP"
+msgstr "Look up the exit IP"
+
 msgid "60 秒前"
 msgstr "60 s ago"
 
@@ -260,6 +272,9 @@ msgstr "Dark"
 msgid "亮色"
 msgstr "Light"
 
+msgid "跟随系统"
+msgstr "System"
+
 msgid "语言 / Language"
 msgstr "Language / 语言"
 
@@ -278,14 +293,53 @@ msgstr "Applying…"
 msgid "应用"
 msgstr "Apply"
 
-msgid "应用混合端口"
-msgstr "Apply mixed port"
+msgid "应用{}"
+msgstr "Apply {}"
+
+msgid "HTTP 端口"
+msgstr "HTTP port"
+
+msgid "另开一个只收 HTTP 代理的端口；留空不开"
+msgstr "An extra port that only takes HTTP proxy traffic; leave empty for none"
+
+msgid "SOCKS 端口"
+msgstr "SOCKS port"
+
+msgid "另开一个只收 SOCKS 代理的端口；留空不开"
+msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
+
+msgid "允许局域网连接"
+msgstr "Allow LAN connections"
+
+msgid "同一网络里的设备都能用你的代理，没有密码"
+msgstr "Any device on the same network can use your proxy, without a password"
+
+msgid "防止被改掉"
+msgstr "Keep it in place"
+
+msgid "别的程序改掉系统代理时自动设回来"
+msgstr "Set the system proxy again when another program changes it"
+
+msgid "绕过名单"
+msgstr "Bypass list"
+
+msgid "本机和内网一直不走代理；另外的域名、IP、网段填在这里，用逗号隔开"
+msgstr "This computer and private networks always bypass the proxy; add more domains, IPs or subnets, separated by commas"
+
+msgid "例如 *.example.com"
+msgstr "e.g. *.example.com"
+
+msgid "应用绕过名单"
+msgstr "Apply bypass list"
+
+msgid "测速与连接"
+msgstr "Delay tests and connections"
 
 msgid "测速地址"
 msgstr "Test URL"
 
-msgid "代理页“全部测速”访问它；留空用默认"
-msgstr "“Test all” on the Proxies page fetches it; empty uses the default"
+msgid "测速时访问它；留空用默认"
+msgstr "Delay tests fetch it; empty uses the default"
 
 msgid "应用测速地址"
 msgstr "Apply test URL"
@@ -310,9 +364,6 @@ msgstr "Cancel uninstalling the service"
 
 msgid "确认卸载"
 msgstr "Uninstall"
-
-msgid "内核与关于"
-msgstr "Cores and about"
 
 msgid "实际交给内核的配置（密码与密钥已遮盖）"
 msgstr "The config actually given to the core (passwords and keys masked)"
@@ -434,6 +485,18 @@ msgstr "Open window"
 msgid "模式"
 msgstr "Mode"
 
+msgid "断开全部连接"
+msgstr "Close all connections"
+
+msgid "复制代理环境变量"
+msgstr "Copy proxy environment variables"
+
+msgid "复制代理环境变量（PowerShell）"
+msgstr "Copy proxy environment variables (PowerShell)"
+
+msgid "复制代理环境变量（CMD）"
+msgstr "Copy proxy environment variables (CMD)"
+
 msgid "更新当前订阅"
 msgstr "Update current subscription"
 
@@ -446,9 +509,6 @@ msgstr "Quit"
 msgctxt "mode"
 msgid "规则"
 msgstr "Rule"
-
-msgid "脚本"
-msgstr "Scripts"
 
 msgid "全局脚本"
 msgstr "Global script"
@@ -474,6 +534,15 @@ msgstr "Silent start"
 msgid "启动时只显示托盘图标，不打开窗口"
 msgstr "Show only the tray icon on launch"
 
+msgid "托盘显示网速"
+msgstr "Speed in the tray"
+
+msgid "在菜单栏图标旁边显示下载和上传速度"
+msgstr "Show download and upload speed next to the menu bar icon"
+
+msgid "鼠标停在托盘图标上时显示下载和上传速度"
+msgstr "Show download and upload speed when you point at the tray icon"
+
 msgid "热键"
 msgstr "Hotkeys"
 
@@ -495,8 +564,20 @@ msgstr "Clear the hotkey for {}"
 msgid "软件更新"
 msgstr "Updates"
 
-msgid "内核从 GitHub 官方发布下载、校验后替换；CantaBox 本身只提示新版本"
-msgstr "Cores are downloaded from their official GitHub releases and verified; for CantaBox itself you are only told about a new version"
+msgid "都从 GitHub 官方发布下载，核对摘要后替换"
+msgstr "Everything is downloaded from official GitHub releases and checked against the published digest"
+
+msgid "地理数据"
+msgstr "Geo data"
+
+msgid "下载并安装"
+msgstr "Download and install"
+
+msgid "取消安装新版本"
+msgstr "Cancel installing the new version"
+
+msgid "确认安装"
+msgstr "Install"
 
 msgid "打开下载页"
 msgstr "Open download page"
@@ -507,14 +588,11 @@ msgstr "Checking…"
 msgid "检查更新"
 msgstr "Check for updates"
 
-msgid "备份与恢复"
-msgstr "Backup and restore"
-
 msgid "导出备份"
 msgstr "Export backup"
 
-msgid "设置、订阅和脚本存成一个文件；订阅地址和节点密码是明文，注意保管"
-msgstr "Saves settings, subscriptions and the script to one file. Subscription URLs and node passwords are stored in plain text"
+msgid "设置、订阅、覆写和脚本存成一个文件；订阅地址和节点密码是明文，注意保管"
+msgstr "Saves settings, subscriptions, overrides and the script to one file. Subscription URLs and node passwords are stored in plain text"
 
 msgid "导出…"
 msgstr "Export…"
@@ -522,11 +600,11 @@ msgstr "Export…"
 msgid "从备份恢复"
 msgstr "Restore from backup"
 
-msgid "会用 {} 覆盖本机全部订阅、设置和脚本"
-msgstr "{} will replace every subscription, setting and the script"
+msgid "会用 {} 覆盖本机全部订阅、覆写、设置和脚本"
+msgstr "{} will replace every subscription, override, setting and the script"
 
-msgid "覆盖本机全部订阅、设置和脚本；系统代理和 TUN 开关保持现状"
-msgstr "Replaces every subscription, setting and the script; system proxy and TUN stay as they are"
+msgid "覆盖本机全部订阅、覆写、设置和脚本；系统代理和 TUN 开关保持现状"
+msgstr "Replaces every subscription, override, setting and the script; system proxy and TUN stay as they are"
 
 msgid "恢复中…"
 msgstr "Restoring…"
@@ -575,3 +653,276 @@ msgstr "Check"
 
 msgid "检测 {}"
 msgstr "Check {}"
+
+msgid "备份"
+msgstr "Backup"
+
+msgid "更新与关于"
+msgstr "Updates & about"
+
+msgid "切换后断开旧连接"
+msgstr "Close old connections after switching"
+
+msgid "换节点或模式后，断开还走着旧节点的连接"
+msgstr "After changing node or mode, close connections still using the old one"
+
+msgid "测速 {}"
+msgstr "Test {}"
+
+msgid "默认"
+msgstr "Default"
+
+msgid "延迟"
+msgstr "Delay"
+
+msgid "搜索节点"
+msgstr "Search nodes"
+
+msgid "没有匹配的节点"
+msgstr "No matching nodes"
+
+msgid "自动测速"
+msgstr "Automatic delay test"
+
+msgid "每隔几分钟测一次正在用的节点"
+msgstr "Tests the node in use every few minutes"
+
+msgid "关"
+msgstr "Off"
+
+msgid "{} 分钟"
+msgstr "{} min"
+
+msgid "节点集"
+msgstr "Node sets"
+
+msgid "规则集"
+msgstr "Rule sets"
+
+msgid "节点集 {}"
+msgstr "Node sets {}"
+
+msgid "规则集 {}"
+msgstr "Rule sets {}"
+
+msgid "返回代理"
+msgstr "Back to proxies"
+
+msgid "返回规则"
+msgstr "Back to rules"
+
+msgid "更新失败：{}"
+msgstr "Update failed: {}"
+
+msgid "当前订阅没有这种集"
+msgstr "The current subscription has none"
+
+msgid "给 {} 加规则"
+msgstr "Add a rule for {}"
+
+msgid "匹配"
+msgstr "Match"
+
+msgid "目标 IP"
+msgstr "Destination IP"
+
+msgid "仅此域名"
+msgstr "This domain"
+
+msgid "域名及子域名"
+msgstr "With subdomains"
+
+msgid "去向"
+msgstr "Send to"
+
+msgid "写进这份订阅的覆写，排在所有规则最前面"
+msgstr "Saved in this subscription's override, ahead of all other rules"
+
+msgid "现在不是规则模式，切回规则模式才生效"
+msgstr "Not in rule mode; the rule takes effect in rule mode"
+
+msgid "这个链接用不了"
+msgstr "This link cannot be used"
+
+msgid "从 {} 导入订阅？"
+msgstr "Import a subscription from {}?"
+
+msgid "这是网页或别的程序要求的。点“添加”之后才会联网下载，不认识的不要加"
+msgstr "A web page or another app asked for this. Nothing is downloaded until you choose Add. Do not add it if you do not recognize it"
+
+msgid "知道了"
+msgstr "OK"
+
+msgid "添加中…"
+msgstr "Adding…"
+
+msgid "添加这个订阅"
+msgstr "Add this subscription"
+
+msgid "这份订阅的覆写"
+msgstr "Override for this subscription"
+
+msgid "加规则、节点、策略组，改 DNS；保存后自动生效"
+msgstr "Add rules, nodes and groups, or change DNS. Applied when saved"
+
+msgid "编辑覆写"
+msgstr "Edit override"
+
+msgid "编辑全局覆写"
+msgstr "Edit the global override"
+
+msgid "全局覆写"
+msgstr "Global override"
+
+msgid "给所有 mihomo 与 CantaBox 订阅加规则、节点、策略组，改 DNS；保存后自动生效"
+msgstr "Add rules, nodes and groups to every mihomo and CantaBox subscription, or change DNS. Applied when saved"
+
+msgid "clash:// 链接"
+msgstr "clash:// links"
+
+msgid "网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加"
+msgstr "Buttons such as “Import to Clash” on web pages. CantaBox asks before adding anything"
+
+msgid "已由 CantaBox 打开"
+msgstr "Opened by CantaBox"
+
+msgid "用 CantaBox 打开"
+msgstr "Open with CantaBox"
+
+msgid "定时备份"
+msgstr "Scheduled backups"
+
+msgid "隔多久存一份"
+msgstr "Back up every"
+
+msgid "存在数据目录里，留最近 10 份；和上一份一样就不存"
+msgstr "Kept in the data folder, newest 10. Skipped when nothing has changed"
+
+msgid "每天"
+msgstr "Day"
+
+msgid "每周"
+msgstr "Week"
+
+msgid "{} 天"
+msgstr "{} days"
+
+msgid "{} 小时"
+msgstr "{} h"
+
+msgid "恢复"
+msgstr "Restore"
+
+msgid "恢复{}的备份"
+msgstr "Restore the backup from {}"
+
+msgid "删除{}的备份"
+msgstr "Delete the backup from {}"
+
+msgid "取消删除备份"
+msgstr "Cancel deleting the backup"
+
+msgid "删掉就找不回来了"
+msgstr "This cannot be undone"
+
+msgid "会覆盖本机全部订阅、覆写、设置和脚本"
+msgstr "Replaces all subscriptions, overrides, settings and the script on this computer"
+
+msgid "处理中…"
+msgstr "Working…"
+
+msgid "地址"
+msgstr "Address"
+
+msgid "只收 https；备份放在它下面的 CantaBox 目录里，没有加密"
+msgstr "https only. Backups go into a CantaBox folder below it, unencrypted"
+
+msgid "WebDAV 地址"
+msgstr "WebDAV address"
+
+msgid "用户名"
+msgstr "User name"
+
+msgid "WebDAV 用户名"
+msgstr "WebDAV user name"
+
+msgid "密码"
+msgstr "Password"
+
+msgid "明文存在数据目录里，只有你能读；网盘有应用密码的，用应用密码"
+msgstr "Stored in plain text in the data folder, readable only by you. Use an app password if your provider has them"
+
+msgid "WebDAV 密码"
+msgstr "WebDAV password"
+
+msgid "已保存，不改就留空"
+msgstr "Saved; leave empty to keep it"
+
+msgid "连接中…"
+msgstr "Connecting…"
+
+msgid "保存 WebDAV 设置"
+msgstr "Save WebDAV settings"
+
+msgid "移除"
+msgstr "Remove"
+
+msgid "移除 WebDAV 设置"
+msgstr "Remove WebDAV settings"
+
+msgid "定时备份时同时上传"
+msgstr "Upload scheduled backups"
+
+msgid "现在没有开定时备份"
+msgstr "Scheduled backups are off"
+
+msgid "那边存着的备份"
+msgstr "Backups on the server"
+
+msgid "还没有备份"
+msgstr "No backups yet"
+
+msgid "不会自动删旧的：别的电脑可能也存在这里"
+msgstr "Old ones are never deleted automatically: other computers may use the same folder"
+
+msgid "刷新"
+msgstr "Refresh"
+
+msgid "列出"
+msgstr "List"
+
+msgid "列出 WebDAV 上的备份"
+msgstr "List the backups on WebDAV"
+
+msgid "上传中…"
+msgstr "Uploading…"
+
+msgid "立即上传"
+msgstr "Upload now"
+
+msgid "每天自动检查"
+msgstr "Check every day"
+
+msgid "只提示，不下载；关着时不会自己联网去查"
+msgstr "Only tells you, never downloads. When off, nothing is checked on its own"
+
+msgid "应用商店程序"
+msgstr "Microsoft Store apps"
+
+msgid "让应用商店装的程序能连上本机代理；代价是它们从此也能访问这台电脑上的其他服务。新装了程序要再点一次"
+msgstr "Lets apps from the Microsoft Store reach the local proxy. The cost: they can then reach every other service on this computer too. Click again after installing new apps"
+
+msgid "等待授权…"
+msgstr "Waiting for authorization…"
+
+msgid "放行"
+msgstr "Allow"
+
+msgid "撤销"
+msgstr "Undo"
+
+msgid "放行应用商店程序"
+msgstr "Allow Microsoft Store apps"
+
+msgid "撤销应用商店程序的放行"
+msgstr "Undo for Microsoft Store apps"

@@ -14,64 +14,209 @@ pub fn set_accessory() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_accessory() {}
 
-/// 应用已在运行时又被打开（双击、点 Dock、`open`）：LaunchServices 不起第二个进程，只给在跑的这个发
-/// reopen 事件（6a 设计 §3.3）。应用代理被 winit 占着不能换，所以走 `NSAppleEventManager`。
-/// 须在事件循环启动后、主线程上调用：AppKit 启动时会装自己的处理器，早了会被它盖掉
+/// 菜单栏上的网速用等宽字体：系统字体里 `1` 和空格比别的数字窄，每秒变一次宽度就跳一次。
+/// Slint 不给状态栏按钮，从自己的窗口里找；找不到就还用系统字体
 #[cfg(target_os = "macos")]
-pub fn on_reopen(f: impl Fn() + 'static) {
+pub fn mono_title() {
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_app_kit::{NSApplication, NSFont, NSFontWeightRegular, NSStatusBarButton, NSView};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: AppKit 导出的常量
+    let font = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular });
+    fn each(view: Retained<NSView>, font: &NSFont, depth: u32) {
+        match view.downcast::<NSStatusBarButton>() {
+            Ok(button) => button.setFont(Some(font)),
+            Err(view) if depth < 8 => {
+                for sub in view.subviews() {
+                    each(sub, font, depth + 1);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    for window in NSApplication::sharedApplication(mtm).windows() {
+        if let Some(view) = window.contentView() {
+            each(view, &font, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn mono_title() {}
+
+/// 收系统发来的事件（Apple Event、通知）。应用代理被 winit 占着不能换，所以都绕开它单独装。
+/// 只能在主线程上调用
+#[cfg(target_os = "macos")]
+mod events {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};
-    use objc2::{ClassType, class, define_class, msg_send, sel};
+    use objc2::{AnyThread, DefinedClass, class, define_class, msg_send, sel};
+    use objc2_foundation::NSString;
     use std::cell::RefCell;
 
     define_class!(
         // SAFETY: NSObject 对子类没有额外要求，本类型没有实现 Drop
         #[unsafe(super(NSObject))]
-        struct Reopen;
+        #[ivars = Box<dyn Fn(&AnyObject)>]
+        struct Handler;
 
-        impl Reopen {
-            #[unsafe(method(handle:reply:))]
-            fn handle(&self, _event: &AnyObject, _reply: &AnyObject) {
-                CALLBACK.with_borrow(|c| {
-                    if let Some((_, f)) = c {
-                        f();
-                    }
-                });
+        impl Handler {
+            #[unsafe(method(event:reply:))]
+            fn event(&self, event: &AnyObject, _reply: &AnyObject) {
+                (self.ivars())(event);
+            }
+
+            #[unsafe(method(notice:))]
+            fn notice(&self, notice: &AnyObject) {
+                (self.ivars())(notice);
             }
         }
     );
 
-    type Callback = (Retained<Reopen>, Box<dyn Fn()>);
     thread_local! {
-        // 事件管理器不持有处理器对象，要自己留着
-        static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
+        // 事件管理器、通知中心都不持有处理器对象，要自己留着
+        static KEEP: RefCell<Vec<Retained<Handler>>> = const { RefCell::new(Vec::new()) };
     }
 
-    // SAFETY: `new` 返回一个自己持有的新对象
-    let handler: Retained<Reopen> = unsafe { msg_send![Reopen::class(), new] };
-    // SAFETY: `sharedAppleEventManager` 返回进程级单例
-    let manager: Retained<AnyObject> =
-        unsafe { msg_send![class!(NSAppleEventManager), sharedAppleEventManager] };
-    // SAFETY: 选择子与上面声明的方法一致（两个对象参数），两个事件码是 FourCharCode
-    let _: () = unsafe {
-        msg_send![
-            &manager,
-            setEventHandler: &*handler,
-            andSelector: sel!(handle:reply:),
-            forEventClass: u32::from_be_bytes(*b"aevt"),
-            andEventID: u32::from_be_bytes(*b"rapp"),
-        ]
-    };
-    CALLBACK.set(Some((handler, Box::new(f))));
+    fn handler(f: impl Fn(&AnyObject) + 'static) -> Retained<Handler> {
+        let this = Handler::alloc().set_ivars(Box::new(f));
+        // SAFETY: NSObject 的 `init` 没有参数，返回自己
+        let h: Retained<Handler> = unsafe { msg_send![super(this), init] };
+        KEEP.with_borrow_mut(|k| k.push(h.clone()));
+        h
+    }
+
+    pub fn on_event(class: &[u8; 4], id: &[u8; 4], f: impl Fn(&AnyObject) + 'static) {
+        let h = handler(f);
+        // SAFETY: `sharedAppleEventManager` 返回进程级单例；选择子与上面声明的方法一致（两个对象参数），
+        // 两个事件码是 FourCharCode
+        unsafe {
+            let manager: Retained<AnyObject> =
+                msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+            let _: () = msg_send![
+                &manager,
+                setEventHandler: &*h,
+                andSelector: sel!(event:reply:),
+                forEventClass: u32::from_be_bytes(*class),
+                andEventID: u32::from_be_bytes(*id),
+            ];
+        }
+    }
+
+    pub fn on_notice(name: &NSString, f: impl Fn(&AnyObject) + 'static) {
+        let h = handler(f);
+        // SAFETY: `defaultCenter` 返回进程级单例；选择子与上面声明的方法一致（一个对象参数）
+        unsafe {
+            let center: Retained<AnyObject> =
+                msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![
+                &center,
+                addObserver: &*h,
+                selector: sel!(notice:),
+                name: name,
+                object: None::<&AnyObject>,
+            ];
+        }
+    }
+
+    /// 事件的直接参数，当文字读
+    pub fn direct_text(event: &AnyObject) -> Option<String> {
+        let key = u32::from_be_bytes(*b"----");
+        // SAFETY: 事件是 NSAppleEventDescriptor，这两个方法都可能返回 nil
+        let text: Option<Retained<NSString>> = unsafe {
+            let param: Option<Retained<AnyObject>> =
+                msg_send![event, paramDescriptorForKeyword: key];
+            msg_send![&*param?, stringValue]
+        };
+        Some(text?.to_string())
+    }
+}
+
+/// 应用已在运行时又被打开（双击、点 Dock、`open`）：LaunchServices 不起第二个进程，只给在跑的这个发
+/// reopen 事件（6a 设计 §3.3）。
+/// 须在事件循环启动后、主线程上调用：AppKit 启动时会装自己的处理器，早了会被它盖掉
+#[cfg(target_os = "macos")]
+pub fn on_reopen(f: impl Fn() + 'static) {
+    events::on_event(b"aevt", b"rapp", move |_| f());
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn on_reopen(_f: impl Fn() + 'static) {}
 
-/// 标题栏跟着界面主题走：原生标题栏默认跟系统，会和界面撞色。须在事件循环启动后调用。
+/// 系统要我们打开 `clash://` 链接（第七阶段设计 §3.3）。须在事件循环启动**前**、主线程上调用：
+/// 应用没在跑时点链接，这个事件跟着启动一起来，`willFinishLaunching` 里就得装好，晚了会丢
+#[cfg(target_os = "macos")]
+pub fn on_open_url(f: impl Fn(String) + 'static) {
+    let f = std::rc::Rc::new(f);
+    // SAFETY: AppKit 导出的常量字符串
+    let launching = unsafe { objc2_app_kit::NSApplicationWillFinishLaunchingNotification };
+    events::on_notice(launching, move |_| {
+        let f = f.clone();
+        events::on_event(b"GURL", b"GURL", move |event| {
+            if let Some(link) = events::direct_text(event) {
+                f(link);
+            }
+        });
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn on_open_url(_f: impl Fn(String) + 'static) {}
+
+/// 可执行文件所在的 `.app`；不在安装包里（直接 `cargo run`）是 None
+pub fn bundle_of(exe: &std::path::Path) -> Option<&std::path::Path> {
+    let app = exe.parent()?.parent()?.parent()?;
+    let inside = exe.strip_prefix(app).ok()?.parent()?;
+    (inside == std::path::Path::new("Contents/MacOS") && app.extension()? == "app").then_some(app)
+}
+
+#[cfg(target_os = "macos")]
+pub fn links_ours(exe: &str) -> bool {
+    use objc2_foundation::{NSString, NSURL};
+    let Some(app) = bundle_of(exe.as_ref()) else {
+        return false;
+    };
+    let now = NSURL::URLWithString(&NSString::from_str("clash://x"))
+        .and_then(|u| objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&u))
+        .and_then(|app| app.path());
+    now.is_some_and(|p| std::path::Path::new(&p.to_string()) == app)
+}
+
+#[cfg(target_os = "macos")]
+pub fn claim_links(exe: &str) -> Result<(), String> {
+    use objc2_foundation::{NSString, NSURL};
+    let app = bundle_of(exe.as_ref()).and_then(std::path::Path::to_str);
+    let app = app.ok_or(tr!(
+        "只有安装好的 CantaBox 才能设为默认",
+        "Only an installed CantaBox can be made the default"
+    ))?;
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(
+            &NSURL::fileURLWithPath(&NSString::from_str(app)),
+            &NSString::from_str("clash"),
+            None,
+        );
+    // 系统是异步改的。不接完成回调：它给的错误也只有一句“没成”，看结果更实在
+    let done = (0..30).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        links_ours(exe)
+    });
+    done.then_some(()).ok_or(
+        tr!(
+            "系统还没有换过来。要是弹了确认框，请在里面同意",
+            "The system has not switched yet. If it asked you to confirm, please accept"
+        )
+        .into(),
+    )
+}
+
+/// 标题栏跟着选的外观走：原生标题栏默认跟系统，会和界面撞色。选了跟随就还给系统，
+/// 不还的话系统切换时我们也收不到通知（报来的一直是上次定的那个）。须在事件循环启动后调用。
 // ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证
 #[cfg(target_os = "macos")]
-pub fn set_chrome(light: bool) {
+pub fn set_chrome(theme: &str) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
         NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
@@ -81,18 +226,18 @@ pub fn set_chrome(light: bool) {
     };
     // SAFETY: AppKit 导出的常量字符串
     let name = unsafe {
-        if light {
-            NSAppearanceNameAqua
-        } else {
-            NSAppearanceNameDarkAqua
+        match theme {
+            "light" => Some(NSAppearanceNameAqua),
+            "system" => None,
+            _ => Some(NSAppearanceNameDarkAqua),
         }
     };
-    let look = NSAppearance::appearanceNamed(name);
+    let look = name.and_then(NSAppearance::appearanceNamed);
     NSApplication::sharedApplication(mtm).setAppearance(look.as_deref());
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn set_chrome(_light: bool) {}
+pub fn set_chrome(_theme: &str) {}
 
 // ---- TUN 服务的安装与卸载（设计 §4.1）----
 //
@@ -335,6 +480,35 @@ pub fn registered() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_of_cases() {
+        use std::path::Path;
+        for (exe, app) in [
+            (
+                "/Applications/CantaBox.app/Contents/MacOS/cantabox-gui",
+                Some("/Applications/CantaBox.app"),
+            ),
+            ("/x/target/release/cantabox-gui", None),
+            ("/x/Contents/MacOS/cantabox-gui", None),
+            ("/x.app/cantabox-gui", None),
+        ] {
+            assert_eq!(bundle_of(Path::new(exe)), app.map(Path::new), "{exe}");
+        }
+    }
+
+    /// 只声明能打开，不抢别的客户端已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面
+    #[test]
+    fn info_plist_declares_links_without_taking_over() {
+        let plist = include_str!("../packaging/Info.plist");
+        let compact: String = plist.split_whitespace().collect();
+        for part in [
+            "<key>CFBundleURLSchemes</key><array><string>clash</string></array>",
+            "<key>LSHandlerRank</key><string>Alternate</string>",
+        ] {
+            assert!(compact.contains(part), "缺: {part}");
+        }
+    }
 
     #[test]
     fn launch_agent_fields() {

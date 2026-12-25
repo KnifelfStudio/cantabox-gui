@@ -1,60 +1,81 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Icon, Label, Muted, Pressable } from "widgets.slint";
+import { AppButton, Card, Icon, Label, Muted, Placeholder, Pressable, SearchBox, Segment, Segmented } from "widgets.slint";
 import { Bridge, Node } from "bridge.slint";
 
 component NodeCard inherits Rectangle {
     in property <Node> node;
     in property <bool> selectable;
-    callback picked(string);
     height: 44px;
     // 两列起点相同，否则按名称长短分宽度
     preferred-width: 100px;
     horizontal-stretch: 1;
-    accessible-role: radio-button;
-    accessible-label: root.node.name + " " + root.node.detail;
-    accessible-checkable: true;
-    accessible-checked: root.node.current;
-    accessible-enabled: root.selectable;
-    accessible-action-default => { if (root.selectable) { root.picked(root.node.name); } }
-    forward-focus: press;
 
-    press := Pressable {
-        enabled: root.selectable;
-        activated => { root.picked(root.node.name); }
-        border-radius: Theme.radius;
-        border-width: 1px;
-        border-color: root.node.current ? Theme.primary : Theme.line;
-        background: root.node.current || self.hovered ? Theme.raised : Theme.card;
-        HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 12px;
-            spacing: 8px;
-            if root.node.current: VerticalLayout {
-                alignment: center;
-                Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 16px; height: 16px; stroke-width: 2.5px; }
+    card := Rectangle {
+        accessible-role: radio-button;
+        accessible-label: root.node.name + " " + root.node.detail;
+        accessible-checkable: true;
+        accessible-checked: root.node.current;
+        accessible-enabled: root.selectable;
+        accessible-action-default => { if (root.selectable) { Bridge.select-node(root.node.name); } }
+        forward-focus: press;
+
+        press := Pressable {
+            enabled: root.selectable;
+            activated => { Bridge.select-node(root.node.name); }
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: root.node.current ? Theme.primary : Theme.line;
+            background: root.node.current || self.hovered ? Theme.raised : Theme.card;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                if root.node.current: VerticalLayout {
+                    alignment: center;
+                    Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 16px; height: 16px; stroke-width: 2.5px; }
+                }
+                Label {
+                    accessible-role: none;
+                    text: root.node.name;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    font-weight: root.node.current ? 700 : 400;
+                }
+                detail := Muted {
+                    accessible-role: none;
+                    text: root.node.detail;
+                    color: Theme.level(root.node.level);
+                    max-width: 100px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
             }
-            Label {
-                accessible-role: none;
-                text: root.node.name;
-                horizontal-stretch: 1;
-                overflow: elide;
-                vertical-alignment: center;
-                font-weight: root.node.current ? 700 : 400;
-            }
-            Muted {
-                accessible-role: none;
-                text: root.node.detail;
-                color: Theme.level(root.node.level);
-                max-width: 100px;
-                overflow: elide;
-                vertical-alignment: center;
-            }
+        }
+    }
+    // 盖在延迟文字上的测速按钮。自动组选不了节点，但照样能测；
+    // 测速中不禁用：禁用会丢掉键盘焦点，重复点由 Rust 挡
+    if root.node.testable: Rectangle {
+        x: root.width - self.width - 4px;
+        width: max(detail.width + 16px, 44px);
+        height: 32px;
+        accessible-role: button;
+        accessible-label: @tr("测速 {}", root.node.name);
+        accessible-action-default => { Bridge.test-node(root.node.name); }
+        forward-focus: test;
+        test := Pressable {
+            activated => { Bridge.test-node(root.node.name); }
+            border-radius: 6px;
+            background: self.hovered ? Theme.primary.with-alpha(0.14) : transparent;
         }
     }
 }
 
 export component ProxiesPage inherits VerticalLayout {
+    callback open-sets();
+    /// 从节点集返回：焦点放回入口，用过即清
+    in-out property <bool> from-sets;
     spacing: 12px;
 
     HorizontalLayout {
@@ -62,6 +83,22 @@ export component ProxiesPage inherits VerticalLayout {
         height: 36px;
         vertical-stretch: 0;
         Label { text: @tr("代理"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+        if Bridge.running: VerticalLayout {
+            alignment: center;
+            Segmented {
+                Segment { compact: true; text: @tr("默认"); current: Bridge.node-sort == "default"; picked => { Bridge.set-node-sort("default"); } }
+                Segment { compact: true; text: @tr("延迟"); current: Bridge.node-sort == "delay"; picked => { Bridge.set-node-sort("delay"); } }
+                Segment { compact: true; text: @tr("名称"); current: Bridge.node-sort == "name"; picked => { Bridge.set-node-sort("name"); } }
+            }
+        }
+        if Bridge.node-sets.length > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("节点集 {}", Bridge.node-sets.length);
+                init => { if (root.from-sets) { root.from-sets = false; self.focus(); } }
+                clicked => { root.open-sets(); }
+            }
+        }
         VerticalLayout {
             alignment: center;
             AppButton {
@@ -75,6 +112,14 @@ export component ProxiesPage inherits VerticalLayout {
     if !Bridge.running: VerticalLayout {
         alignment: start;
         Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
+    }
+
+    if Bridge.running: SearchBox {
+        vertical-stretch: 0;
+        placeholder: @tr("搜索节点");
+        label: @tr("搜索节点");
+        text <=> Bridge.nodes-filter;
+        edited => { Bridge.nodes-filtered(); }
     }
 
     if Bridge.running: HorizontalLayout {
@@ -113,7 +158,11 @@ export component ProxiesPage inherits VerticalLayout {
                 }
             }
         }
-        ListView {
+        if Bridge.nodes.length == 0 && Bridge.nodes-filter != "": Placeholder {
+            horizontal-stretch: 1;
+            text: @tr("没有匹配的节点");
+        }
+        if Bridge.nodes.length > 0 || Bridge.nodes-filter == "": ListView {
             horizontal-stretch: 1;
             for row in Bridge.nodes: Rectangle {
                 height: 52px;
@@ -123,12 +172,10 @@ export component ProxiesPage inherits VerticalLayout {
                     NodeCard {
                         node: row.left;
                         selectable: Bridge.group-manual;
-                        picked(name) => { Bridge.select-node(name); }
                     }
                     if row.right.name != "": NodeCard {
                         node: row.right;
                         selectable: Bridge.group-manual;
-                        picked(name) => { Bridge.select-node(name); }
                     }
                     // 奇数个时只占位：建一张空卡片会被读屏读成没有名字的单选按钮
                     if row.right.name == "": Rectangle { preferred-width: 100px; horizontal-stretch: 1; }

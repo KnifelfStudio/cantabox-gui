@@ -14,7 +14,8 @@ interprocess = "2.4.11"
 rfd = "0.18"
 rquickjs = "0.15"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# raw_value：节点集的应答先看类型再决定要不要解析（见 kernel::real_sets）
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_yaml_ng = "0.10.0"
 # raw-window-handle：让系统文件对话框挂在主窗口上
 # unstable-winit-030：录热键要物理键位（Slint 只给逻辑字符）。它可能随小版本变，所以用 ~
@@ -33,12 +34,13 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSAppearance"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSAppearance", "NSButton", "NSControl", "NSFont", "NSFontDescriptor", "NSResponder", "NSStatusBarButton", "NSView", "NSWindow"] }
+objc2-foundation = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1.2.1"
 windows-service = "0.8.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Security", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Security", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Networking_WinInet"] }
 
 [profile.release]
 opt-level = "s"

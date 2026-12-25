@@ -1,9 +1,9 @@
 //! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
 use super::{Link, act, ask, model, reload, sync};
-use crate::engine::{ConfigView, KernelInfo, UpdateCheck};
+use crate::engine::{ConfigView, KernelInfo, Status, UpdateCheck, now};
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
-use crate::store::Store;
+use crate::store::{PortKind, Store};
 use crate::update::AppCheck;
 use model::headline;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -20,6 +20,9 @@ struct Kernels {
     checks: Vec<UpdateCheck>,
     /// CantaBox 自己的
     app: Option<Result<AppCheck, String>>,
+    upgrading: bool,
+    /// 上次升级没成的原因
+    upgrade_error: Option<String>,
     /// 正在更新的那个
     busy: Option<String>,
     /// 原地更新：整个换掉会让键盘焦点丢失
@@ -43,10 +46,13 @@ fn render_kernels(b: &crate::Bridge<'_>) {
     });
     b.set_kernels(ModelRc::from(rows));
     // 换语言也走这里，状态文字跟着换
-    let (status, newer, error) = KERNELS.with_borrow(|k| model::app_row(k.app.as_ref()));
-    b.set_app_status(status.into());
-    b.set_app_newer(newer.into());
-    b.set_app_error(error.into());
+    let row = KERNELS
+        .with_borrow(|k| model::app_row(k.app.as_ref(), k.upgrading, k.upgrade_error.as_deref()));
+    let note = model::upgrade_note(std::env::consts::OS, &row.newer);
+    b.set_upgrade_note(note.into());
+    b.set_app_status(row.status.into());
+    b.set_app_newer(row.newer.into());
+    b.set_app_error(row.error.into());
 }
 
 fn load_kernels(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -83,7 +89,77 @@ fn check_updates(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-/// 浏览器从窗口进程拉起，理由同 `edit_script`
+/// 状态里和更新有关的。自动检查查到的，没手动查过就先照它显示
+pub(super) fn show_updates(b: &crate::Bridge<'_>, st: &Status) {
+    b.set_auto_check(st.auto_check);
+    b.set_can_upgrade(st.can_upgrade);
+    b.set_geo_note(model::geo_note(st.geo_at, now(), st.service).into());
+    KERNELS.with_borrow_mut(|k| {
+        k.upgrading = st.upgrading;
+        k.upgrade_error = st.upgrade_error.clone();
+        for (name, version) in &st.updates {
+            if k.info.iter().any(|i| i.name == *name) {
+                if !k.checks.iter().any(|c| c.name == *name) {
+                    k.checks.push(UpdateCheck {
+                        name: name.clone(),
+                        newer: Some(version.clone()),
+                        error: None,
+                    });
+                }
+            } else if k.app.is_none() && name == "CantaBox" {
+                k.app = Some(Ok(AppCheck::Newer(version.clone())));
+            }
+        }
+    });
+    render_kernels(b);
+}
+
+/// 成了的话托盘会退出，窗口跟着被关掉，等不到应答
+fn upgrade(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let started = KERNELS.with_borrow_mut(|k| !std::mem::replace(&mut k.upgrading, true));
+    if !started {
+        return;
+    }
+    render_kernels(&ui.global::<crate::Bridge>());
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, Req::Upgrade, move |w, resp| {
+        let Err(e) = resp else { return };
+        KERNELS.with_borrow_mut(|k| {
+            k.upgrading = false;
+            k.upgrade_error = Some(e.clone());
+        });
+        render_kernels(&w.global::<crate::Bridge>());
+        reload(&wk, &link, Some(headline(&e)));
+    });
+}
+
+fn update_geo(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_geo_busy() {
+        return;
+    }
+    b.set_geo_busy(true);
+    b.set_geo_error("".into());
+    let (wk, link) = (w.clone(), l.clone());
+    // 装了 TUN 服务的话可能一直停在系统授权框上
+    ask(w, l, Req::UpdateGeo, move |w, resp| {
+        let b = w.global::<crate::Bridge>();
+        b.set_geo_busy(false);
+        let message = match resp {
+            Ok(Resp::Changed(false)) => tr!("地理数据已是最新", "Geo data is up to date").into(),
+            Ok(_) => tr!("地理数据已更新", "Geo data updated").into(),
+            Err(e) => {
+                b.set_geo_error(headline(&e).into());
+                headline(&e)
+            }
+        };
+        reload(&wk, &link, Some(message));
+    });
+}
+
+/// 浏览器从窗口进程拉起，理由同 `edit`
 fn open_download(w: &slint::Weak<crate::MainWindow>) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
@@ -177,14 +253,19 @@ fn open_config(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+pub(super) fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
     b.set_port_error("".into());
     b.set_url_error("".into());
+    b.set_bypass_error("".into());
     b.set_recording("".into());
     b.set_restore_file("".into());
+    b.set_webdav_pass("".into());
+    b.set_webdav_bad("".into());
     b.set_autostart(crate::platform::autostart_enabled());
+    b.set_links_error("".into());
+    load_links(w);
     load_kernels(w, l);
 }
 
@@ -251,29 +332,53 @@ fn restore(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     });
 }
 
-fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
+/// `row`：哪个端口，按 `PortKind` 排
+fn set_port(w: &slint::Weak<crate::MainWindow>, l: &Link, row: i32, text: &str) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
     if b.get_port_busy() {
         return;
     }
-    let port = match model::parse_port(text) {
+    b.set_port_row(row);
+    let kind = match row {
+        0 => PortKind::Mixed,
+        1 => PortKind::Http,
+        _ => PortKind::Socks,
+    };
+    let port = match model::parse_port(text, kind != PortKind::Mixed) {
         Ok(p) => p,
         Err(e) => return b.set_port_error(e.into()),
     };
     b.set_port_error("".into());
+    b.set_message("".into()); // 上一个端口的“已改为”
     b.set_port_busy(true);
     let (wk, link) = (w.clone(), l.clone());
-    ask(w, l, Req::SetMixedPort(port), move |w, resp| {
+    ask(w, l, Req::SetPort(kind, port), move |w, resp| {
         let b = w.global::<crate::Bridge>();
         b.set_port_busy(false);
         let message = match resp {
-            Ok(_) => Some(trf!(
-                "混合端口已改为 {port}",
-                "Mixed port changed to {port}"
-            )),
+            Ok(_) if port == 0 => Some(tr!("端口已关闭", "Port closed").into()),
+            Ok(_) => Some(trf!("端口已改为 {port}", "Port changed to {port}")),
             Err(e) => {
                 b.set_port_error(headline(&e).into());
+                None
+            }
+        };
+        reload(&wk, &link, message);
+    });
+}
+
+fn set_bypass(w: &slint::Weak<crate::MainWindow>, l: &Link, text: &str) {
+    let Some(ui) = w.upgrade() else { return };
+    ui.global::<crate::Bridge>().set_bypass_error("".into());
+    let (wk, link) = (w.clone(), l.clone());
+    let list = model::split_bypass(text);
+    ask(w, l, Req::SetProxyBypass(list), move |w, resp| {
+        let message = match resp {
+            Ok(_) => Some(tr!("已保存绕过名单", "Bypass list saved").into()),
+            Err(e) => {
+                w.global::<crate::Bridge>()
+                    .set_bypass_error(headline(&e).into());
                 None
             }
         };
@@ -298,16 +403,67 @@ fn set_url(w: &slint::Weak<crate::MainWindow>, l: &Link, url: String) {
     });
 }
 
+/// 用系统的编辑器打开脚本或覆写，`ensure` 在没有时写一份模板。
 /// 编辑器从窗口进程拉起：有界面的进程拉起的才会到前台
-fn edit_script(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+fn edit(
+    w: &slint::Weak<crate::MainWindow>,
+    l: &Link,
+    ensure: impl FnOnce(&Store) -> std::io::Result<std::path::PathBuf>,
+) {
     let opened = Store::new(l.dir.clone())
-        .and_then(|s| s.ensure_script())
+        .and_then(|s| ensure(&s))
         .map_err(|e| e.to_string())
         .and_then(|path| crate::platform::edit_file(&path));
     if let (Err(e), Some(w)) = (opened, w.upgrade()) {
         w.global::<crate::Bridge>()
-            .set_message(trf!("打开脚本失败：{e}", "Cannot open the script: {e}").into());
+            .set_message(trf!("打开编辑器失败：{e}", "Cannot open the editor: {e}").into());
     }
+}
+
+/// `clash://` 链接归不归我们。Linux 上要起外部命令，放后台线程
+fn load_links(w: &slint::Weak<crate::MainWindow>) {
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let ours = crate::platform::links_ours();
+        let _ = w.upgrade_in_event_loop(move |w| w.global::<crate::Bridge>().set_links_ours(ours));
+    });
+}
+
+fn claim_links(w: &slint::Weak<crate::MainWindow>) {
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let error = crate::platform::claim_links().err().unwrap_or_default();
+        let shown = w.clone();
+        let _ = shown.upgrade_in_event_loop(move |w| {
+            w.global::<crate::Bridge>().set_links_error(error.into());
+        });
+        load_links(&w);
+    });
+}
+
+/// 放行（撤销）应用商店程序。只碰系统设置，不经托盘
+fn store_apps(w: &slint::Weak<crate::MainWindow>, allow: bool) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_store_busy() != 0 {
+        return;
+    }
+    b.set_store_busy(if allow { 1 } else { 2 });
+    b.set_store_error("".into());
+    let w = w.clone();
+    std::thread::spawn(move || {
+        // 可能一直停在系统授权框上
+        let result = crate::platform::store_apps(allow);
+        let _ = w.upgrade_in_event_loop(move |w| {
+            let b = w.global::<crate::Bridge>();
+            b.set_store_busy(0);
+            match result {
+                Ok(()) if allow => b.set_message(tr!("已放行", "Allowed").into()),
+                Ok(()) => b.set_message(tr!("已撤销", "Reverted").into()),
+                Err(e) => b.set_store_error(e.into()),
+            }
+        });
+    });
 }
 
 fn uninstall(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -439,6 +595,8 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     }
     hook!(on_open_settings, |wk, l| open_settings(&wk, &l));
     hook!(on_check_updates, |wk, l| check_updates(&wk, &l));
+    hook!(on_upgrade, |wk, l| upgrade(&wk, &l));
+    hook!(on_update_geo, |wk, l| update_geo(&wk, &l));
     hook!(on_open_download, |wk, _l| open_download(&wk));
     hook!(on_update_kernel, |wk, l, name| update_kernel(
         &wk,
@@ -465,7 +623,24 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         // 内核与关于那几行是进页面时拼好的文字，重取一遍
         open_settings(&wk, &l);
     });
-    hook!(on_set_mixed_port, |wk, l, text| set_port(&wk, &l, &text));
+    hook!(on_set_port, |wk, l, row, text| set_port(
+        &wk, &l, row, &text
+    ));
+    hook!(on_set_allow_lan, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_allow_lan(on);
+        }
+        act(&wk, &l, Req::SetAllowLan(on), "");
+    });
+    hook!(on_set_proxy_guard, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_proxy_guard(on);
+        }
+        act(&wk, &l, Req::SetProxyGuard(on), "");
+    });
+    hook!(on_set_proxy_bypass, |wk, l, text| set_bypass(
+        &wk, &l, &text
+    ));
     hook!(on_set_test_url, |wk, l, url| set_url(&wk, &l, url.into()));
     hook!(on_uninstall_service, |wk, l| uninstall(&wk, &l));
     hook!(on_update_service, |wk, l| update_service(&wk, &l));
@@ -475,13 +650,43 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }
         act(&wk, &l, Req::SetScript(on), "");
     });
-    hook!(on_edit_script, |wk, l| edit_script(&wk, &l));
+    hook!(on_edit_script, |wk, l| edit(&wk, &l, Store::ensure_script));
+    hook!(on_edit_override, |wk, l, id| edit(&wk, &l, |s| s
+        .ensure_override(
+            Some(id.as_str()).filter(|id| !id.is_empty())
+        )));
+    hook!(on_claim_links, |wk, _l| claim_links(&wk));
+    hook!(on_store_apps, |wk, _l, allow| store_apps(&wk, allow));
     hook!(on_set_autostart, |wk, _l, on| set_autostart(&wk, on));
     hook!(on_set_silent_start, |wk, l, on| {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_silent_start(on);
         }
         act(&wk, &l, Req::SetSilentStart(on), "");
+    });
+    hook!(on_set_tray_speed, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_tray_speed(on);
+        }
+        act(&wk, &l, Req::SetTraySpeed(on), "");
+    });
+    hook!(on_set_auto_check, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_auto_check(on);
+        }
+        act(&wk, &l, Req::SetAutoCheck(on), "");
+    });
+    hook!(on_set_close_on_switch, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_close_on_switch(on);
+        }
+        act(&wk, &l, Req::SetCloseOnSwitch(on), "");
+    });
+    hook!(on_set_auto_test, |wk, l, minutes| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_auto_test(minutes);
+        }
+        act(&wk, &l, Req::SetAutoTest(minutes.unsigned_abs()), "");
     });
     hook!(on_record_hotkey, |wk, _l, action| {
         if let Some(w) = wk.upgrade() {

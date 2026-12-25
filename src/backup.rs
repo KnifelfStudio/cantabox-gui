@@ -1,11 +1,127 @@
 //! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
 use crate::hotkey;
-use crate::store::{Settings, Store, SubMeta, check_sites, valid_test_url, write_private};
+use crate::store::{
+    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, Settings, Store, SubMeta, THEMES, check_bypass,
+    check_ports, check_sites, valid_test_url, write_private,
+};
+use crate::ui::model::ymd;
+use crate::update::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::Path;
 
-const FORMAT: u32 = 1;
+/// 2 = 带覆写文件。1 的照常能读
+const FORMAT: u32 = 2;
 pub const LIMIT: u64 = 64 << 20;
+/// 定时备份留几份
+pub const KEEP: usize = 10;
+
+/// 一份存下来的备份，本地的或 WebDAV 上的
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct File {
+    pub name: String,
+    /// 从名字里读出来的，Unix 秒
+    pub at: u64,
+    /// WebDAV 上的不知道
+    pub size: Option<u64>,
+}
+
+/// `cantabox-20261225T093000Z.json`。用 UTC：按名字排就是按时间排，夏令时往回拨也不乱
+pub fn file_name(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    let day = ymd(secs).replace('-', "");
+    format!("cantabox-{day}T{h:02}{m:02}{s:02}Z.json")
+}
+
+/// 不是我们的写法就是 None。名字会从窗口、WebDAV 的应答里来，之后要拼进路径和地址，所以一个字符都不能放松
+pub fn time_of(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("cantabox-")?.strip_suffix("Z.json")?;
+    let (day, time) = digits.split_once('T')?;
+    if day.len() != 8 || time.len() != 6 {
+        return None;
+    }
+    let n = |s: &str| s.parse::<u64>().ok();
+    let (y, mo, d) = (n(day.get(..4)?)?, n(day.get(4..6)?)?, n(day.get(6..)?)?);
+    let (h, mi, s) = (n(time.get(..2)?)?, n(time.get(2..4)?)?, n(time.get(4..)?)?);
+    // 一年从三月数起，闰日就在年末
+    let (y, mo) = if mo > 2 {
+        (y, mo - 3)
+    } else {
+        (y.checked_sub(1)?, mo + 9)
+    };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * mo + 2) / 5 + d;
+    let secs = days.checked_sub(719_469)? * 86400 + h * 3600 + mi * 60 + s;
+    // 13 月、2 月 30 日、`+2` 之类都在这里挡掉
+    (file_name(secs) == name).then_some(secs)
+}
+
+/// 目录里我们存的那些，新的在前
+pub fn list(dir: &Path) -> Vec<File> {
+    let mut found: Vec<File> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let at = time_of(&name)?;
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            let size = Some(meta.len());
+            Some(File { name, at, size })
+        })
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.at));
+    found
+}
+
+/// 存一份，返回文件名；存好了才清理旧的
+pub fn save(dir: &Path, at: u64, bytes: &[u8]) -> std::io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let name = file_name(at);
+    write_private(&dir.join(&name), bytes)?;
+    // 刚存的不算在里面：系统时间往回调过的话它反而排在最后
+    let others = list(dir).into_iter().filter(|f| f.name != name);
+    for old in others.skip(KEEP - 1) {
+        let _ = std::fs::remove_file(dir.join(&old.name));
+    }
+    Ok(name)
+}
+
+impl Backup {
+    /// 定时备份据此判断“和上一份相同”（7e 设计 §5.1）：只看丢了找不回来的。
+    /// 每次更新订阅都会变的、能重新拉取的、恢复时不会用的都不算，不然 10 份很快全是一样的
+    pub fn fingerprint(&self) -> String {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        let drop = |v: &mut serde_json::Value, keys: &[&str]| {
+            if let Some(o) = v.as_object_mut() {
+                o.retain(|k, _| !keys.contains(&k.as_str()));
+            }
+        };
+        drop(&mut v["settings"], &["tun", "system_proxy", "allow_lan"]);
+        for (sub, v) in self
+            .subs
+            .iter()
+            .zip(v["subs"].as_array_mut().into_iter().flatten())
+        {
+            drop(
+                &mut v["meta"],
+                &[
+                    "updated_at",
+                    "interval_h",
+                    "error",
+                    "used",
+                    "total",
+                    "expire",
+                ],
+            );
+            if sub.meta.url.starts_with("http://") || sub.meta.url.starts_with("https://") {
+                drop(v, &["body"]);
+            }
+        }
+        sha256(v.to_string().as_bytes())
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Backup {
@@ -13,12 +129,17 @@ pub struct Backup {
     settings: Settings,
     subs: Vec<Sub>,
     script: Option<String>,
+    /// 全局覆写
+    #[serde(rename = "override", default)]
+    overlay: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 struct Sub {
     meta: SubMeta,
     body: String,
+    #[serde(rename = "override", default)]
+    overlay: Option<String>,
 }
 
 fn read_err(e: std::io::Error) -> String {
@@ -35,7 +156,12 @@ pub fn export(store: &Store) -> Result<Vec<u8>, String> {
         .into_iter()
         .map(|meta| {
             let body = store.read_body(&meta.id).map_err(read_err)?;
-            Ok(Sub { meta, body })
+            let overlay = store.read_override(Some(&meta.id)).map_err(read_err)?;
+            Ok(Sub {
+                meta,
+                body,
+                overlay,
+            })
         })
         .collect::<Result<_, String>>()?;
     let script = match std::fs::read_to_string(store.script_path()) {
@@ -48,36 +174,41 @@ pub fn export(store: &Store) -> Result<Vec<u8>, String> {
         settings: store.load_settings(),
         subs,
         script,
+        overlay: store.read_override(None).map_err(read_err)?,
     };
     serde_json::to_vec_pretty(&b).map_err(|e| read_err(e.into()))
 }
 
 /// 文件是外来内容：整份校验过了才交给 `write`
 pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
-    let bad = |what: &str| {
+    check(bytes).map_err(|what| {
         trf!(
             "备份文件有问题：{what}",
             "The backup file is invalid: {what}"
         )
-    };
+    })
+}
+
+/// 出错时只说哪里不对。自己导出的也用它查一遍
+pub fn check(bytes: &[u8]) -> Result<Backup, String> {
     if bytes.len() as u64 > LIMIT {
-        return Err(bad(tr!("超过 64 MiB", "larger than 64 MiB")));
+        return Err(tr!("超过 64 MiB", "larger than 64 MiB").into());
     }
     let v: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| bad(tr!("不是 CantaBox 备份", "not a CantaBox backup")))?;
+        .map_err(|_| tr!("不是 CantaBox 备份", "not a CantaBox backup"))?;
     match v["cantabox_backup"].as_u64() {
-        Some(n) if n == u64::from(FORMAT) => {}
+        Some(n) if (1..=u64::from(FORMAT)).contains(&n) => {}
         Some(n) => {
             return Err(trf!(
                 "不认识备份版本 {n}，请升级应用",
                 "Unknown backup version {n}; upgrade the app"
             ));
         }
-        None => return Err(bad(tr!("不是 CantaBox 备份", "not a CantaBox backup"))),
+        None => return Err(tr!("不是 CantaBox 备份", "not a CantaBox backup").into()),
     }
     // 报错里不带 serde 的原文：它可能引用订阅地址或节点口令
     let mut b: Backup =
-        serde_json::from_value(v).map_err(|_| bad(tr!("内容不全", "incomplete content")))?;
+        serde_json::from_value(v).map_err(|_| tr!("内容不全", "incomplete content"))?;
     let mut ids = BTreeSet::new();
     for s in &b.subs {
         let id = &s.meta.id;
@@ -87,10 +218,20 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
         if !ok || !ids.insert(id.clone()) {
-            return Err(bad(tr!("订阅编号", "subscription id")));
+            return Err(tr!("订阅编号", "subscription id").into());
         }
         if !["mihomo", "singbox", "cantabox"].contains(&s.meta.kind.as_str()) {
-            return Err(bad(tr!("订阅类型", "subscription type")));
+            return Err(tr!("订阅类型", "subscription type").into());
+        }
+    }
+    let overlays = b.subs.iter().map(|s| (&s.overlay, s.meta.name.as_str()));
+    for (text, name) in overlays.chain([(&b.overlay, "")]) {
+        if let Some(Err(e)) = text.as_deref().map(crate::overlay::parse) {
+            let what = match name {
+                "" => trf!("全局覆写：{e}", "global override: {e}"),
+                _ => trf!("“{name}”的覆写：{e}", "override of “{name}”: {e}"),
+            };
+            return Err(what);
         }
     }
     let s = &mut b.settings;
@@ -99,15 +240,19 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
         hotkey::ACTIONS.contains(&action.as_str())
             && hotkey::parse(keys).is_ok_and(|k| combos.insert(k.id()))
     });
-    if s.mixed_port < 1024
+    if check_ports(s.ports()).is_err()
         || !["rule", "global", "direct"].contains(&s.mode.as_str())
-        || !["dark", "light"].contains(&s.theme.as_str())
+        || !THEMES.contains(&s.theme.as_str())
         || !["zh", "en"].contains(&s.lang.as_str())
+        || !NODE_SORTS.contains(&s.node_sort.as_str())
+        || !AUTO_TESTS.contains(&s.auto_test_min)
+        || !BACKUP_EVERY.contains(&s.backup_every_h)
         || !valid_test_url(&s.test_url)
         || !hotkeys_ok
         || check_sites(&s.test_sites).is_err()
+        || check_bypass(&s.proxy_bypass).is_err()
     {
-        return Err(bad(tr!("设置", "settings")));
+        return Err(tr!("设置", "settings").into());
     }
     if s.active.as_ref().is_some_and(|a| !ids.contains(a)) {
         s.active = None;
@@ -115,16 +260,23 @@ pub fn parse(bytes: &[u8]) -> Result<Backup, String> {
     Ok(b)
 }
 
-/// 整个覆盖数据目录里的订阅、设置、脚本。系统代理与 TUN 改的是整台机器，保持本机现状
+/// 整个覆盖数据目录里的订阅、覆写、设置、脚本。系统代理与 TUN 改的是整台机器，局域网访问没有密码：
+/// 保持本机现状，别人给的备份不能替用户打开
 pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
     for s in &b.subs {
         store.save_sub(&s.meta, Some(&s.body)).map_err(write_err)?;
+        store
+            .write_override(Some(&s.meta.id), s.overlay.as_deref())
+            .map_err(write_err)?;
     }
     for old in store.list_subs() {
         if !b.subs.iter().any(|s| s.meta.id == old.id) {
             store.remove_sub(&old.id);
         }
     }
+    store
+        .write_override(None, b.overlay.as_deref())
+        .map_err(write_err)?;
     match &b.script {
         Some(script) => {
             write_private(&store.script_path(), script.as_bytes()).map_err(write_err)?
@@ -139,6 +291,7 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
         .save_settings(&Settings {
             tun: local.tun,
             system_proxy: local.system_proxy,
+            allow_lan: local.allow_lan,
             ..b.settings.clone()
         })
         .map_err(write_err)
@@ -163,17 +316,59 @@ mod tests {
         .unwrap()
     }
 
+    /// 覆写跟着备份走；目标机器上同名订阅、全局的残留都清掉，不然恢复出来的配置里混着本机的规则
+    #[test]
+    fn overrides_are_backed_up_and_leftovers_cleared() {
+        let (_a, from) = filled();
+        from.write_override(None, Some("dns: {}\n")).unwrap();
+        from.write_override(Some("a1"), Some("# 注释\nhosts: {}\n"))
+            .unwrap();
+        let read = |s: &Store| {
+            [None, Some("a1"), Some("b2")]
+                .map(|id| s.read_override(id).unwrap().unwrap_or_default())
+        };
+        let bytes = export(&from).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["cantabox_backup"], 2);
+        let dirty = || {
+            let (d, to) = store();
+            for id in [None, Some("a1"), Some("b2")] {
+                to.write_override(id, Some("tun: {}")).unwrap();
+            }
+            (d, to)
+        };
+        let (_b, to) = dirty();
+        write(&to, &parse(&bytes).unwrap()).unwrap();
+        assert_eq!(read(&to), ["dns: {}\n", "# 注释\nhosts: {}\n", ""]);
+
+        // 上一版的备份没有覆写
+        let mut old = v;
+        old["cantabox_backup"] = json!(1);
+        old.as_object_mut().unwrap().remove("override");
+        for sub in old["subs"].as_array_mut().unwrap() {
+            sub.as_object_mut().unwrap().remove("override");
+        }
+        let (_c, to) = dirty();
+        write(&to, &parse(&serde_json::to_vec(&old).unwrap()).unwrap()).unwrap();
+        assert_eq!(read(&to), ["", "", ""]);
+        assert_eq!(to.read_body("b2").unwrap(), "body b");
+    }
+
     fn filled() -> (tempfile::TempDir, Store) {
         let (d, s) = store();
         s.save_settings(&Settings {
             mixed_port: 7001,
             mode: "global".into(),
-            theme: "light".into(),
+            theme: "system".into(),
             active: Some("a1".into()),
             tun: true,
             system_proxy: true,
             script: true,
             hotkeys: [("window".into(), "control+alt+KeyP".into())].into(),
+            allow_lan: true,
+            http_port: 7002,
+            tray_speed: true,
+            proxy_bypass: vec!["*.corp.example".into()],
             ..Default::default()
         })
         .unwrap();
@@ -200,17 +395,167 @@ mod tests {
         let s = to.load_settings();
         assert_eq!(
             (s.mixed_port, s.mode.as_str(), s.theme.as_str(), s.script),
-            (7001, "global", "light", true)
+            (7001, "global", "system", true)
         );
         assert_eq!(s.active.as_deref(), Some("a1"));
         assert_eq!(s.hotkeys["window"], "control+alt+KeyP");
-        // 这两个改的是整台机器，保持本机现状
-        assert!(!s.tun && !s.system_proxy);
+        assert_eq!(s.ports(), [7001, 7002, 0]);
+        assert!(s.tray_speed);
+        assert_eq!(s.proxy_bypass, ["*.corp.example"]);
+        // 改的是整台机器的保持本机现状；别人给的备份也不能替用户打开局域网访问
+        assert!(!s.tun && !s.system_proxy && !s.allow_lan);
 
         // 备份里没有脚本：本机的删掉
         std::fs::remove_file(from.script_path()).unwrap();
         write(&to, &parse(&export(&from).unwrap()).unwrap()).unwrap();
         assert!(!to.script_path().exists());
+    }
+
+    #[test]
+    fn file_names_round_trip() {
+        let mut last = String::new();
+        for (secs, name) in [
+            (0, "cantabox-19700101T000000Z.json"),
+            (951_782_400, "cantabox-20000229T000000Z.json"),
+            (1_798_191_000, "cantabox-20261225T093000Z.json"),
+            (1_798_761_599, "cantabox-20261231T235959Z.json"),
+            // 32 位装不下的秒数
+            (4_102_444_800, "cantabox-21000101T000000Z.json"),
+        ] {
+            assert_eq!(file_name(secs), name);
+            assert_eq!(time_of(name), Some(secs), "{name}");
+            assert!(last.as_str() < name, "按名字排就是按时间排");
+            last = name.into();
+        }
+        // 名字会从窗口、WebDAV 的应答里来，又要拼进路径和地址
+        for bad in [
+            "",
+            "cantabox-.json",
+            "../cantabox-20261225T093000Z.json",
+            "cantabox-20261225T093000Z.json/..",
+            "/etc/cantabox-20261225T093000Z.json",
+            "cantabox-20261225T093000Z.json ",
+            "cantabox-20261225T093000Z.json.tmp",
+            "cantabox-20261225T093000z.json",
+            "CantaBox-20261225T093000Z.json",
+            "cantabox-20261332T093000Z.json",
+            "cantabox-20260229T093000Z.json",
+            "cantabox-20261225T243000Z.json",
+            "cantabox-20261225T093060Z.json",
+            "cantabox-2026+225T093000Z.json",
+            "cantabox-２０261225T093000Z.json",
+            "cantabox-19691231T235959Z.json",
+            "before-restore.json",
+        ] {
+            assert_eq!(time_of(bad), None, "{bad:?}");
+        }
+    }
+
+    /// 定时备份靠它判断要不要存。订阅每次自动更新都会改一堆东西，算进去的话 10 份很快全是一样的
+    #[test]
+    fn fingerprint_ignores_what_updates_change() {
+        let (_d, s) = filled();
+        s.write_override(None, Some("dns: {}\n")).unwrap();
+        s.write_override(Some("a1"), Some("hosts: {}\n")).unwrap();
+        let mut local = sub("c3");
+        local.url = "/home/u/x.yaml".into();
+        s.save_sub(&local, Some("body c")).unwrap();
+        local.id = "d4".into();
+        local.url = String::new();
+        s.save_sub(&local, Some("body d")).unwrap();
+        let good: Value = serde_json::from_slice(&export(&s).unwrap()).unwrap();
+        let print = |v: &Value| {
+            parse(&serde_json::to_vec(v).unwrap())
+                .unwrap()
+                .fingerprint()
+        };
+        let base = print(&good);
+        assert_eq!(base, print(&good));
+        for (pointer, v, same) in [
+            ("/subs/0/meta/updated_at", json!(9), true),
+            ("/subs/0/meta/interval_h", json!(9), true),
+            ("/subs/0/meta/error", json!("x"), true),
+            ("/subs/0/meta/used", json!(9), true),
+            ("/subs/0/meta/total", json!(9), true),
+            ("/subs/0/meta/expire", json!(9), true),
+            // 机场常把剩余流量写成一个节点：能重新拉的正文不算
+            ("/subs/0/body", json!("x"), true),
+            // 恢复时保持本机现状的
+            ("/settings/tun", json!(false), true),
+            ("/settings/system_proxy", json!(false), true),
+            ("/settings/allow_lan", json!(false), true),
+            // 从文件导入的没处重新拉
+            ("/subs/2/body", json!("x"), false),
+            ("/subs/3/body", json!("x"), false),
+            ("/subs/0/meta/name", json!("x"), false),
+            ("/subs/0/meta/url", json!("https://b.example.com/"), false),
+            ("/subs/0/meta/interval_set", json!(0), false),
+            ("/subs/0/meta/selected", json!({}), false),
+            ("/subs/0/override", Value::Null, false),
+            ("/override", json!("dns: {ipv6: true}"), false),
+            ("/script", json!("Y"), false),
+            ("/settings/theme", json!("dark"), false),
+            ("/settings/active", json!("b2"), false),
+            ("/subs", json!([]), false),
+        ] {
+            let mut doc = good.clone();
+            *doc.pointer_mut(pointer).unwrap() = v;
+            assert_eq!(print(&doc) == base, same, "{pointer}");
+        }
+    }
+
+    #[test]
+    fn save_keeps_the_newest_ten() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("backups");
+        let names = |dir: &std::path::Path| -> Vec<String> {
+            list(dir).into_iter().map(|f| f.name).collect()
+        };
+        assert!(names(&dir).is_empty(), "还没有这个目录");
+        save(&dir, 1000, b"0").unwrap();
+        // 别的文件、别人的文件、我们写到一半的都不归它管
+        let others = [
+            "notes.txt",
+            "before-restore.json",
+            "cantabox-x.json",
+            "cantabox-19700101T000000Z.json.tmp",
+        ];
+        for f in others {
+            std::fs::write(dir.join(f), "mine").unwrap();
+        }
+        // 名字对、但是个目录
+        let folder = file_name(1);
+        std::fs::create_dir(dir.join(&folder)).unwrap();
+        for i in 1..=11u64 {
+            save(&dir, 1000 + i, &vec![b'x'; i as usize]).unwrap();
+        }
+        let left = list(&dir);
+        assert_eq!(left.len(), KEEP);
+        assert_eq!((left[0].at, left[0].size), (1011, Some(11)), "新的在前");
+        assert_eq!(left[KEEP - 1].at, 1002);
+        for f in others.iter().chain([&folder.as_str()]) {
+            assert!(dir.join(f).exists(), "{f}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&dir.join(&left[0].name)), 0o600);
+        }
+
+        // 存不成（这里让改名失败）：旧的一份不少，也不留写了一半的：磁盘满时每次重试都会再堆一个
+        let before = names(&dir);
+        let blocked = dir.join(file_name(2000));
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(save(&dir, 2000, b"x").is_err());
+        assert_eq!(names(&dir), before);
+        assert!(!dir.join(file_name(2000) + ".tmp").exists());
+
+        // 系统时间往回调过，目录里全是“将来”的：刚存的这份不能马上被当成最旧的删掉
+        save(&dir, 500, b"x").unwrap();
+        let left = list(&dir);
+        assert_eq!((left.len(), left[KEEP - 1].at), (KEEP, 500));
     }
 
     #[test]
@@ -226,7 +571,10 @@ mod tests {
         for (case, bytes) in [
             ("不是 JSON", b"proxies: []".to_vec()),
             ("别的 JSON", b"{}".to_vec()),
-            ("新版本", with("/cantabox_backup", json!(2))),
+            ("新版本", with("/cantabox_backup", json!(3))),
+            ("版本 0", with("/cantabox_backup", json!(0))),
+            ("全局覆写", with("/override", json!("rules: []"))),
+            ("订阅覆写", with("/subs/1/override", json!("dns: {"))),
             // id 会拼进文件名
             ("路径穿越", with("/subs/0/meta/id", json!("../x"))),
             ("大写 id", with("/subs/0/meta/id", json!("A1"))),
@@ -234,9 +582,15 @@ mod tests {
             ("重复 id", with("/subs/0/meta/id", json!("b2"))),
             ("类型", with("/subs/0/meta/kind", json!("clash"))),
             ("端口", with("/settings/mixed_port", json!(80))),
+            ("HTTP 端口", with("/settings/http_port", json!(80))),
+            ("端口相同", with("/settings/socks_port", json!(7002))),
+            ("绕过名单", with("/settings/proxy_bypass", json!(["a;b"]))),
             ("模式", with("/settings/mode", json!("x"))),
             ("主题", with("/settings/theme", json!("blue"))),
             ("语言", with("/settings/lang", json!("fr"))),
+            ("排序", with("/settings/node_sort", json!("x"))),
+            ("自动测速", with("/settings/auto_test_min", json!(1))),
+            ("备份间隔", with("/settings/backup_every_h", json!(1))),
             ("测速地址", with("/settings/test_url", json!("ftp://x"))),
             (
                 "测试网站",
@@ -264,6 +618,8 @@ mod tests {
         ] {
             assert!(parse(&bytes).is_err(), "{case}");
         }
+        let e = parse(&with("/cantabox_backup", json!(3))).unwrap_err();
+        assert!(e.contains("请升级应用"), "{e}");
         // 指向不存在订阅的 active 当作没有，不拒绝整份备份
         let b = parse(&with("/settings/active", json!("zz"))).unwrap();
         assert_eq!(b.settings.active, None);

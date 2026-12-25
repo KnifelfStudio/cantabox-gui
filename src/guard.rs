@@ -42,11 +42,16 @@ fn allowed(method: &str, target: &str, body: &[u8]) -> Option<Vec<u8>> {
     match (method, parts.as_slice()) {
         (
             "GET",
-            ["version" | "configs" | "proxies" | "rules" | "connections" | "traffic" | "logs"]
-            | ["providers", "rules"]
-            | ["group", _, "delay"],
+            [
+                "version" | "configs" | "proxies" | "rules" | "connections" | "traffic" | "memory"
+                | "logs",
+            ]
+            | ["providers", "rules" | "proxies"]
+            | ["group" | "proxies", _, "delay"]
+            | ["providers", "proxies", _, _, "healthcheck"],
         )
-        | ("DELETE", ["connections", _]) => body.is_empty().then(Vec::new),
+        | ("DELETE", ["connections", _])
+        | ("PUT", ["providers", "rules" | "proxies", _]) => body.is_empty().then(Vec::new),
         ("PUT", ["proxies", _]) => only_field(body, "name", |_| true),
         ("PATCH", ["configs"]) => {
             only_field(body, "mode", |m| matches!(m, "rule" | "global" | "direct"))
@@ -345,6 +350,7 @@ mod tests {
             ("GET", "/providers/rules", "", ""),
             ("GET", "/connections", "", ""),
             ("GET", "/traffic", "", ""),
+            ("GET", "/memory", "", ""),
             ("GET", "/logs?level=debug", "", ""),
             (
                 "GET",
@@ -352,6 +358,17 @@ mod tests {
                 "",
                 "",
             ),
+            // 单节点测速；节点集里的节点只能走 healthcheck（7a 设计 §1.5、§1.6）
+            (
+                "GET",
+                "/proxies/%E6%B8%AF%2F1/delay?url=x&timeout=1",
+                "",
+                "",
+            ),
+            ("GET", "/providers/proxies", "", ""),
+            ("GET", "/providers/proxies/s/n/healthcheck?url=x", "", ""),
+            ("PUT", "/providers/proxies/s", "", ""),
+            ("PUT", "/providers/rules/s", "", ""),
             ("DELETE", "/connections/6f1a-22", "", ""),
             (
                 "PUT",
@@ -393,6 +410,8 @@ mod tests {
             ("POST", "/restart", ""),
             ("POST", "/upgrade", ""),
             ("GET", "/debug/pprof", ""),
+            ("PUT", "/memory", ""),
+            ("GET", "/memory/x", ""),
             ("DELETE", "/configs", ""),
             ("DELETE", "/connections", ""),
             // PATCH 只许改 mode；Go 按不区分大小写匹配键名，多一个键都不行
@@ -411,6 +430,16 @@ mod tests {
             ("PUT", "/proxies/P", r#"{"name":"a","x":1}"#),
             ("PUT", "/proxies/P", "{"),
             ("PUT", "/proxies", r#"{"name":"a"}"#),
+            // 更新节点集、规则集不带任何参数，别的写法都不认
+            ("PUT", "/providers/proxies/s", "{}"),
+            ("PUT", "/providers/rules/s?x=1", ""),
+            ("PUT", "/providers/proxies", ""),
+            ("PUT", "/providers/other/s", ""),
+            ("PUT", "/providers/proxies/s/n", ""),
+            ("GET", "/providers/proxies/s", ""),
+            ("GET", "/providers/proxies/s/healthcheck", ""),
+            ("GET", "/providers/rules/s/n/healthcheck", ""),
+            ("GET", "/proxies/P/delay", "x"),
             // 路径花样
             ("GET", "//configs", ""),
             ("GET", "/configs/", ""),

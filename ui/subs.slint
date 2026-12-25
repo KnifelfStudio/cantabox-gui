@@ -195,10 +195,56 @@ component SubList inherits Card {
     }
 }
 
+/// 等着确认的 `clash://` 链接。来自任意网页：说清去哪拉，焦点先落在“取消”上
+component ImportCard inherits Card {
+    init => { cancel.focus(); }
+    border-color: Theme.primary;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        if Bridge.import-bad != "": Label { text: @tr("这个链接用不了"); font-weight: 700; }
+        if Bridge.import-bad != "": Text { text: Bridge.import-bad; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+        if Bridge.import-bad == "": Label { text: @tr("从 {} 导入订阅？", Bridge.import-host); font-weight: 700; wrap: word-wrap; }
+        if Bridge.import-bad == "": Muted { text: @tr("这是网页或别的程序要求的。点“添加”之后才会联网下载，不认识的不要加"); wrap: word-wrap; }
+        if Bridge.import-bad == "": HorizontalLayout {
+            spacing: 8px;
+            FormItem {
+                title: @tr("名称");
+                horizontal-stretch: 1;
+                Input { label: @tr("订阅名称"); placeholder: @tr("可不填"); text <=> Bridge.import-name; }
+            }
+            FormItem {
+                title: @tr("类型");
+                Select { width: 124px; label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value <=> Bridge.import-kind; }
+            }
+        }
+        if Bridge.import-error != "": Text { text: Bridge.import-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            cancel := AppButton {
+                text: Bridge.import-bad != "" ? @tr("知道了") : @tr("取消");
+                enabled: !Bridge.import-busy;
+                clicked => { Bridge.drop-import(); }
+            }
+            if Bridge.import-bad == "": AppButton {
+                text: Bridge.import-busy ? @tr("添加中…") : @tr("添加");
+                label: @tr("添加这个订阅");
+                primary: true;
+                enabled: !Bridge.import-busy;
+                clicked => { Bridge.accept-import(); }
+            }
+        }
+    }
+}
+
 export component SubsPage inherits VerticalLayout {
     property <string> confirming;
     property <string> edited;
     spacing: 12px;
+
+    // 编辑页开着时也显示在上面，不冲掉没保存的改动
+    if Bridge.import-open: ImportCard { vertical-stretch: 0; }
 
     if Bridge.editing.id != "": SubEditor {
         vertical-stretch: 1;

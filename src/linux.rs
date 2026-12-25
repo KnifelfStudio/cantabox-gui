@@ -33,9 +33,9 @@ WantedBy=multi-user.target
     )
 }
 
-/// XDG 开机启动项（5b 设计 §1）。桌面项规范：Exec 的参数先按引号规则转义（`" \` $ \\` 前加反斜杠，`%` 写两个），
+/// 桌面项规范：Exec 的参数先按引号规则转义（`" \` $ \\` 前加反斜杠，`%` 写两个），
 /// 整个值再按字符串规则解读一遍，所以反斜杠要再翻一倍
-pub fn desktop_entry(exe: &str) -> String {
+fn exec_quote(exe: &str) -> String {
     let mut quoted = String::new();
     for c in exe.chars() {
         match c {
@@ -47,9 +47,93 @@ pub fn desktop_entry(exe: &str) -> String {
             c => quoted.push(c),
         }
     }
-    let quoted = quoted.replace('\\', r"\\");
-    format!("[Desktop Entry]\nType=Application\nName=CantaBox\nExec=\"{quoted}\"\nTerminal=false\n")
+    format!("\"{}\"", quoted.replace('\\', r"\\"))
 }
+
+/// XDG 开机启动项（5b 设计 §1）
+pub fn desktop_entry(exe: &str) -> String {
+    let exec = exec_quote(exe);
+    format!("[Desktop Entry]\nType=Application\nName=CantaBox\nExec={exec}\nTerminal=false\n")
+}
+
+/// 装在 `/usr` 里（deb）的有自己的 `.desktop`，直接用；AppImage 没有，要写一个指着它的
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub fn link_entry(exe: &str) -> Option<String> {
+    if exe.starts_with("/usr/") {
+        return None;
+    }
+    let exec = exec_quote(exe);
+    Some(format!(
+        "[Desktop Entry]\nType=Application\nName=CantaBox\nExec={exec} %u\nMimeType={LINK_TYPE};\nNoDisplay=true\nTerminal=false\n"
+    ))
+}
+
+const LINK_TYPE: &str = "x-scheme-handler/clash";
+
+/// 要自己写的 `.desktop`：（写到哪, 写什么）
+#[cfg(all(unix, not(target_os = "macos")))]
+type OwnEntry = (std::path::PathBuf, String);
+
+/// 要设成默认的 `.desktop` 叫什么；deb 自带，AppImage 要自己写一个
+#[cfg(all(unix, not(target_os = "macos")))]
+fn link_app(exe: &str) -> Result<(&'static str, Option<OwnEntry>), String> {
+    let Some(text) = link_entry(exe) else {
+        return Ok(("cantabox-gui.desktop", None));
+    };
+    const NAME: &str = "cantabox-gui-url.desktop";
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+        .ok_or_else(|| tr!("读不到 HOME", "HOME is not set").to_string())?;
+    Ok((NAME, Some((data.join("applications").join(NAME), text))))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn links_ours(exe: &str) -> bool {
+    let Ok((name, file)) = link_app(exe) else {
+        return false;
+    };
+    // AppImage 挪了位置，写过的那个就指着旧的
+    if file.is_some_and(|(path, text)| !crate::platform::entry_matches(&path, &text)) {
+        return false;
+    }
+    let out = std::process::Command::new("xdg-mime")
+        .args(["query", "default", LINK_TYPE])
+        .output();
+    out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == name)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn claim_links(exe: &str) -> Result<(), String> {
+    let fail = |e: String| trf!("设为默认失败：{e}", "Cannot make it the default: {e}");
+    let (name, file) = link_app(exe)?;
+    if let Some((path, text)) = file {
+        crate::platform::set_entry(&path, Some(&text)).map_err(|e| fail(e.to_string()))?;
+        // 有的桌面靠这份缓存认；没有这个命令也不要紧
+        if let Some(dir) = path.parent() {
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(dir)
+                .output();
+        }
+    }
+    let out = std::process::Command::new("xdg-mime")
+        .args(["default", name, LINK_TYPE])
+        .output()
+        .map_err(|e| fail(format!("xdg-mime: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(fail(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// deb 把程序装在这里（`scripts/package-linux.sh`）
+pub const PACKAGE_DIR: &str = "/usr/lib/cantabox-gui";
+/// dpkg 装过才有。别的发行版可能把同样的目录重新打成自己的包，那就不能用 apt 去换
+pub const DPKG_LIST: &str = "/var/lib/dpkg/info/cantabox-gui.list";
 
 /// 把用户 mihomo 家目录里的地理数据与 provider 缓存复制进服务的家目录（参数都已过 `sh_quote`）。
 /// 排除清单与 macOS 的 rsync 一致；`find -type f` 只取普通文件，不跟符号链接
@@ -157,7 +241,7 @@ pub fn pkexec_error(code: Option<i32>, stderr: &str) -> String {
     }
 }
 
-/// 弹 polkit 授权框并以 root 执行脚本；会阻塞到用户操作完，调用方放线程里。
+/// 弹 polkit 授权框并以 root 执行 TUN 服务的脚本；会阻塞到用户操作完，调用方放线程里。
 /// 脚本经命令行内联、不落临时文件：落盘的话，授权到执行之间同用户进程可以替换它（3a 设计 §4.1）
 #[cfg(target_os = "linux")]
 fn run_privileged(script: &str) -> Result<(), String> {
@@ -169,6 +253,11 @@ fn run_privileged(script: &str) -> Result<(), String> {
         )
         .into());
     }
+    pkexec(script)
+}
+
+/// 这里不查 systemd：升级 deb 用不着它
+fn pkexec(script: &str) -> Result<(), String> {
     let out = std::process::Command::new("pkexec")
         .args(["/bin/sh", "-c", script])
         .output()
@@ -197,6 +286,32 @@ fn run_privileged(_script: &str) -> Result<(), String> {
         "The Linux TUN service can only be installed on Linux"
     )
     .into())
+}
+
+/// 以 root 执行的升级脚本：先复制到别人写不了的新目录再核对，装的就是核对过的那份——
+/// 授权框开着的时候，用户目录里那份还能被同一个用户的别的程序换掉
+pub fn upgrade_script(deb: &Path, sha256: &str, version: &str) -> String {
+    let (deb, version) = (sh_quote(&deb.to_string_lossy()), sh_quote(version));
+    // 目录是 0755：apt 用另一个用户去读它。只有 root 写得了就够了
+    format!(
+        r#"set -e
+umask 022
+d=$(mktemp -d /var/tmp/cantabox-upgrade.XXXXXX)
+trap 'rm -rf "$d"' EXIT
+chmod 755 "$d"
+f="$d/cantabox-gui.deb"
+cp -- {deb} "$f"
+echo {sha256}"  $f" | sha256sum -c - >/dev/null 2>&1 || {{ echo 'sha256 mismatch' >&2; exit 3; }}
+[ "$(dpkg-deb -f "$f" Package)" = cantabox-gui ] || {{ echo 'not a cantabox-gui package' >&2; exit 3; }}
+[ "$(dpkg-deb -f "$f" Version)" = {version} ] || {{ echo 'unexpected version' >&2; exit 3; }}
+DEBIAN_FRONTEND=noninteractive apt-get install -y "$f" >&2
+"#
+    )
+}
+
+/// 弹 polkit 授权框装下载好的 deb
+pub fn upgrade(deb: &Path, sha256: &str, version: &str) -> Result<(), String> {
+    pkexec(&upgrade_script(deb, sha256, version))
 }
 
 pub fn install(a: &InstallArgs) -> Result<(), String> {
@@ -418,6 +533,27 @@ mod tests {
         );
         assert_eq!(pkexec_error(Some(2), ""), "pkexec 失败（退出码 2）");
         assert_eq!(pkexec_error(None, ""), "pkexec 被信号终止");
+    }
+
+    #[test]
+    fn link_entry_cases() {
+        assert_eq!(link_entry("/usr/lib/cantabox-gui/cantabox-gui"), None);
+        let text = link_entry("/home/张 三/50% \"$x\"/CantaBox.AppImage").unwrap();
+        for line in [
+            // 转义同开机启动项
+            r#"Exec="/home/张 三/50%% \\"\\$x\\"/CantaBox.AppImage" %u"#,
+            "MimeType=x-scheme-handler/clash;",
+            // 应用菜单里不多出一个
+            "NoDisplay=true",
+        ] {
+            assert!(text.lines().any(|l| l == line), "缺 {line}: {text}");
+        }
+        assert!(!desktop_entry("/x").contains("%u"), "开机启动项不带参数");
+
+        let packaged = include_str!("../packaging/linux/cantabox-gui.desktop");
+        for line in ["Exec=cantabox-gui %u", "MimeType=x-scheme-handler/clash;"] {
+            assert!(packaged.lines().any(|l| l == line), "缺: {line}");
+        }
     }
 
     /// 卸载 deb 时跑的是静态脚本，不能和设置页的卸载各说各话
@@ -642,5 +778,71 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success(), "set -e 下空目录也要过");
+    }
+
+    /// 真的用 sh 跑，桩掉 `apt-get`、`dpkg-deb`。核对的必须是 root 自己那份：授权框开着的时候原来那份还能被换
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_script_installs_only_what_was_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let stubs = d.path().join("bin");
+        std::fs::create_dir(&stubs).unwrap();
+        let log = d.path().join("log");
+        let stub = |name: &str, body: &str| {
+            let f = stubs.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        let l = sh_quote(&log.to_string_lossy());
+        stub(
+            "apt-get",
+            &format!(
+                r#"for f; do :; done; {{ echo "$f"; ls -ld "$(dirname "$f")"; cat "$f"; }} >> {l}; exit ${{APT:-0}}"#
+            ),
+        );
+        stub(
+            "dpkg-deb",
+            r#"case "$3" in Package) echo "${PKG:-cantabox-gui}";; Version) echo 2.0.0;; esac"#,
+        );
+        if cfg!(target_os = "macos") {
+            stub("sha256sum", r#"exec shasum -a 256 "$@""#);
+        }
+        let deb = d.path().join("it's a $(touch x) file.deb");
+        std::fs::write(&deb, "package").unwrap();
+        let sum = crate::update::sha256(b"package");
+        let run = |sum: &str, version: &str, env: &[(&str, &str)]| {
+            let _ = std::fs::remove_file(&log);
+            let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(upgrade_script(&deb, sum, version))
+                .current_dir(d.path())
+                .env("PATH", path)
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+            )
+        };
+        let (ok, installed) = run(&sum, "2.0.0", &[]);
+        assert!(ok && installed.ends_with("package"), "{installed}");
+        let used = Path::new(installed.lines().next().unwrap());
+        assert_ne!(used.parent(), deb.parent());
+        assert!(installed.contains("drwxr-xr-x"), "别人写不了：{installed}");
+        assert!(!used.parent().unwrap().exists(), "用完要删");
+        assert!(!d.path().join("x").exists());
+
+        for (what, sum, version, env) in [
+            ("摘要不对", "0".repeat(64), "2.0.0", &[][..]),
+            ("版本不对", sum.clone(), "3.0.0", &[]),
+            ("不是我们的包", sum.clone(), "2.0.0", &[("PKG", "evil")]),
+        ] {
+            let (ok, installed) = run(&sum, version, env);
+            assert!(!ok && installed.is_empty(), "{what}");
+        }
+        assert!(!run(&sum, "2.0.0", &[("APT", "100")]).0, "装不上要报错");
     }
 }

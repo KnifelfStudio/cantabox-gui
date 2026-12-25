@@ -25,7 +25,9 @@ use std::time::Duration;
 /// 3：开 TUN 时服务改系统 DNS（不升级的话旧服务照样起内核，域名全是污染结果）
 /// 4：订阅里会下载的 provider 不许自己定存哪（能盖掉服务已检查过的配置）；起内核前查混合端口
 /// 5：禁 easytier 节点、拒绝从 wireguard 端点进来的连接（订阅方能反向连进来）；订阅不能换地理数据
-pub const PROTO: u32 = 5;
+/// 6：过滤代理多放行单节点测速、节点集与规则集（7a）、内核内存（7d）；`harden` 放行局域网开关与单独的 HTTP、SOCKS 端口（7b）。
+/// 第七阶段的改动都算在这一版，不再加一
+pub const PROTO: u32 = 6;
 /// 请求行上限（设计 §4.2）：root 进程不能被同用户程序灌爆内存
 const LINE_LIMIT: u64 = 64 << 20;
 /// 单份配置上限：`harden` 解析 YAML 时别名展开会放大内存，先挡住大块输入
@@ -277,7 +279,8 @@ impl Server {
         if config.len() > CONFIG_LIMIT {
             return Err(tr!("配置超过 16 MiB", "The config is larger than 16 MiB").into());
         }
-        let mut body = harden(f, config, port, secret)?;
+        // 局域网地址自己查，不用调用方给的
+        let mut body = harden(f, config, port, secret, &crate::platform::lan_addrs())?;
         if self.o.no_tun {
             body = strip_tun(f, &body)?;
         }
@@ -320,6 +323,7 @@ impl Server {
         let p = RunParams {
             controller_port: kernel::free_port(),
             secret: private_secret()?,
+            ..Default::default()
         };
         let (bin, home, cand) = self.prepare(f, config, p.controller_port, &p.secret)?;
         // 自检过了才停旧的：新配置不合格时旧内核照常跑；新的起不来就什么都不跑
@@ -758,6 +762,7 @@ mod tests {
         let p = RunParams {
             controller_port: port,
             secret: secret.into(),
+            ..Default::default()
         };
         config::build("proxies: []\nrules: []\n", &s, &p).unwrap()
     }
@@ -1061,6 +1066,7 @@ mod tests {
             &RunParams {
                 controller_port: sp,
                 secret: SECRET.into(),
+                ..Default::default()
             },
             "t",
         )
@@ -1182,6 +1188,10 @@ mod tests {
     fn oversize_request_is_dropped() {
         let (_d, o) = bare();
         let mut s = UnixStream::connect(&o.socket).unwrap();
+        // 服务读到上限就该立即断开，而不是等 30 秒空闲超时。
+        // 要赶在写之前设：macOS 上对端断开后再设会报 EINVAL
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         let chunk = vec![b'a'; 1 << 20];
         for _ in 0..64 {
             if s.write_all(&chunk).is_err() {
@@ -1189,9 +1199,6 @@ mod tests {
             }
         }
         let _ = s.write_all(b"a");
-        // 服务读到上限就该立即断开，而不是等 30 秒空闲超时
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
         let mut out = Vec::new();
         // ponytail: 等 EOF，同 hello_reports_proto：继承了这条连接的子进程会让它等到超时，可能偶发失败（已接受）
         let r = s.read_to_end(&mut out);

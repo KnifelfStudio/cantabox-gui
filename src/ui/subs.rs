@@ -1,6 +1,6 @@
 //! 订阅页的接线：更新、全部更新、编辑（4c 设计 §4）。判断在 `model.rs` 里。
 use super::{Link, STATE, ask, model, reload};
-use crate::engine::SubEdit;
+use crate::engine::{PendingImport, SubEdit};
 use crate::ipc::{Req, Resp};
 use model::headline;
 use slint::{ComponentHandle, Model, SharedString};
@@ -132,8 +132,84 @@ fn pick_file(w: &slint::Weak<crate::MainWindow>, edit: bool) {
     });
 }
 
+/// 有新的 `clash://` 链接等着确认就跳到订阅页；处理掉了就收起来
+pub(super) fn show_import(w: &crate::MainWindow, import: Option<PendingImport>) {
+    let id = import.as_ref().map(|i| i.id);
+    // 同一个不重填：定时刷新不能把用户改过的名称、类型冲掉
+    if STATE.with_borrow_mut(|s| std::mem::replace(&mut s.import, id) == id) {
+        return;
+    }
+    let b = w.global::<crate::Bridge>();
+    // 订阅加上了、只是没能启动：卡片收起来了，原因挪到页脚
+    let error = b.get_import_error();
+    if id.is_none() && !error.is_empty() {
+        b.set_message(error);
+    }
+    b.set_import_open(id.is_some());
+    b.set_import_busy(false);
+    b.set_import_error("".into());
+    let Some(i) = import else { return };
+    b.set_import_host(i.host.into());
+    b.set_import_name(i.name.into());
+    b.set_import_kind(model::kind_label("mihomo").into());
+    b.set_import_bad(i.error.unwrap_or_default().into());
+    w.set_page(2);
+}
+
+fn accept_import(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    let Some(id) = STATE
+        .with_borrow(|s| s.import)
+        .filter(|_| !b.get_import_busy())
+    else {
+        return;
+    };
+    b.set_import_busy(true);
+    b.set_import_error("".into());
+    let req = Req::AddImport {
+        id,
+        name: b.get_import_name().into(),
+        kind: model::kind_id(&b.get_import_kind()).into(),
+    };
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, req, move |w, resp| {
+        let b = w.global::<crate::Bridge>();
+        // 等的时候可能又来了一个新的，别动它
+        let here = STATE.with_borrow(|s| s.import == Some(id));
+        if here {
+            b.set_import_busy(false);
+        }
+        let message = match resp {
+            Ok(_) => Some(tr!("已添加订阅", "Subscription added").into()),
+            // 没加成的话卡片还留着，可以改了类型再试
+            Err(e) if here => {
+                b.set_import_error(headline(&e).into());
+                None
+            }
+            Err(e) => Some(headline(&e)),
+        };
+        reload(&wk, &link, message);
+    });
+}
+
 pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     let b = w.global::<crate::Bridge>();
+    {
+        let (wk, l) = (w.as_weak(), link.clone());
+        b.on_accept_import(move || accept_import(&wk, &l));
+    }
+    {
+        let (wk, l) = (w.as_weak(), link.clone());
+        b.on_drop_import(move || {
+            if let Some(w) = wk.upgrade() {
+                w.global::<crate::Bridge>().set_import_error("".into());
+            }
+            if let Some(id) = STATE.with_borrow(|s| s.import) {
+                super::act(&wk, &l, Req::DropImport(id), "");
+            }
+        });
+    }
     {
         let wk = w.as_weak();
         b.on_pick_file(move |edit| pick_file(&wk, edit));

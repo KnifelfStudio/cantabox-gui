@@ -1,4 +1,5 @@
 //! 连接页：`/connections` 快照 → 活动与已关闭两张表。纯函数。
+use crate::overlay::{Match, rule_line};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -19,6 +20,14 @@ pub struct Conn {
     pub down: u64,
     /// Unix 秒
     pub start: Option<u64>,
+    pub key: Key,
+}
+
+/// 给一条连接加规则时能匹配什么；空 = 写不出能命中它的规则
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Key {
+    pub domain: String,
+    pub ip: String,
 }
 
 impl Conn {
@@ -73,9 +82,34 @@ pub fn parse(v: &Value) -> Vec<Conn> {
                 up: c["upload"].as_u64().unwrap_or(0),
                 down: c["download"].as_u64().unwrap_or(0),
                 start: c["start"].as_str().and_then(unix_secs),
+                key: rule_key(m),
             })
         })
         .collect()
+}
+
+/// 按域名连过来的不给 IP：那个地址是后面的规则解析出来的，放在最前面的 IP 规则匹配不到（实测）
+fn rule_key(metadata: &Value) -> Key {
+    let text = |key: &str| metadata[key].as_str().unwrap_or("");
+    let (host, sniffed) = (text("host"), text("sniffHost"));
+    // 有的入站把 IP 也写在 host 里
+    let (name, ip) = match host.parse::<std::net::IpAddr>() {
+        Ok(_) => ("", host),
+        Err(_) if host.is_empty() => ("", text("destinationIP")),
+        Err(_) => (host, ""),
+    };
+    let usable = |kind, value: &str| match rule_line(kind, value, "DIRECT") {
+        Ok(_) => value.to_string(),
+        Err(_) => String::new(),
+    };
+    Key {
+        // 有嗅探结果时规则按它匹配
+        domain: usable(
+            Match::Domain,
+            if sniffed.is_empty() { name } else { sniffed },
+        ),
+        ip: usable(Match::Ip, ip),
+    }
 }
 
 /// RFC 3339 → Unix 秒。内核的连接开始时间只有这一种写法，不为它引日期库
@@ -313,6 +347,10 @@ mod tests {
                 up: 1,
                 down: 2,
                 start: Some(1797994397),
+                key: Key {
+                    domain: "www.youtube.com".into(),
+                    ip: String::new(),
+                },
             }]
         );
         // 目标是 IP 时 host 为空；IPv6 要加方括号；sing-box 的规则带动作，和线路重复，去掉
@@ -342,6 +380,57 @@ mod tests {
         }
     }
 
+    /// 实测（mihomo 1.19.35）：嗅探出来的域名在 `sniffHost`，规则按它匹配，这时原来的 IP 也匹配得到；
+    /// 按域名连的，`destinationIP` 是后面的规则解析出来的，最前面的 IP 规则匹配不到，不给
+    #[test]
+    fn rule_key_cases() {
+        for (meta, domain, ip) in [
+            (
+                r#""host":"a.example","destinationIP":"1.2.3.4""#,
+                "a.example",
+                "",
+            ),
+            (
+                r#""host":"","sniffHost":"s.example","destinationIP":"1.2.3.4""#,
+                "s.example",
+                "1.2.3.4",
+            ),
+            (
+                r#""host":"a.example","sniffHost":"s.example","destinationIP":"1.2.3.4""#,
+                "s.example",
+                "",
+            ),
+            (
+                r#""host":"a.example","sniffHost":"","destinationIP":"198.18.0.9""#,
+                "a.example",
+                "",
+            ),
+            (r#""host":"","destinationIP":"1.2.3.4""#, "", "1.2.3.4"),
+            (
+                r#""host":"","destinationIP":"2001:db8::1""#,
+                "",
+                "2001:db8::1",
+            ),
+            // 有的入站把 IP 也写在 host 里
+            (r#""host":"1.2.3.4","destinationIP":"""#, "", "1.2.3.4"),
+            // 临时编的地址、写不进规则的域名：不给
+            (
+                r#""host":"","sniffHost":"s.example","destinationIP":"198.18.0.9""#,
+                "s.example",
+                "",
+            ),
+            (r#""host":"","destinationIP":"198.18.0.9""#, "", ""),
+            (r#""host":"a,b","destinationIP":"1.2.3.4""#, "", ""),
+            (r#""host":"""#, "", ""),
+        ] {
+            let c = list(&format!(
+                r#"{{"connections":[{{"id":"x","metadata":{{{meta}}}}}]}}"#
+            ));
+            let key = &c[0].key;
+            assert_eq!((&*key.domain, &*key.ip), (domain, ip), "{meta}");
+        }
+    }
+
     #[test]
     fn unix_secs_cases() {
         for (s, want) in [
@@ -350,6 +439,7 @@ mod tests {
             ("2026-12-23T10:53:17.962235+08:00", Some(1797994397)),
             ("2026-12-22T21:23:17-05:30", Some(1797994397)),
             ("2028-02-29T00:00:00Z", Some(1835395200)), // 闰日
+            ("0001-01-01T00:00:00Z", None),             // 集从没更新成功过时给的
             ("", None),
             ("2026-12-23", None),
             ("2026-12-23T02:53:17", None), // 没有时区
@@ -369,6 +459,7 @@ mod tests {
             up,
             down,
             start: Some(start),
+            key: Key::default(),
         }
     }
 

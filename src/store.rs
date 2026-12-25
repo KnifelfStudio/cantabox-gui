@@ -37,7 +37,7 @@ pub struct Settings {
     pub tun: bool,
     /// 全局脚本开关（5a 设计 §3）。脚本本身在 `Store::script_path`
     pub script: bool,
-    /// 界面外观："dark" | "light"
+    /// 界面外观，见 `THEMES`
     pub theme: String,
     /// 界面语言："zh" | "en"
     pub lang: String,
@@ -49,7 +49,97 @@ pub struct Settings {
     pub hotkeys: BTreeMap<String, String>,
     /// 测试页量延迟的网站（5d 设计 §3）。旧设置文件没有这个键，给缺省四项；删光了存的是空表
     pub test_sites: Vec<Site>,
+    /// 切节点、切模式后断开还走着旧节点的连接（7a 设计 §1.3）
+    pub close_on_switch: bool,
+    /// 代理页的节点排序，取值见 `NODE_SORTS`
+    pub node_sort: String,
+    /// 每隔几分钟给当前节点测一次速，0 = 关，取值见 `AUTO_TESTS`
+    pub auto_test_min: u32,
+    /// 局域网里的设备也能连三个入口端口（7b 设计 §2.2），没有密码
+    pub allow_lan: bool,
+    /// 单独的 HTTP、SOCKS 端口，0 = 关（7b 设计 §2.3）
+    pub http_port: u16,
+    pub socks_port: u16,
+    /// 系统代理被别的程序改掉就重设（7b 设计 §2.1）
+    pub proxy_guard: bool,
+    /// 不走系统代理的地址，接在缺省名单后面
+    pub proxy_bypass: Vec<String>,
+    /// 托盘上显示网速（7d 设计 §4）。关着时托盘一个 `/traffic` 连接都没有
+    pub tray_speed: bool,
+    /// 每隔几小时存一份备份（7e 设计 §5.1），0 = 关，取值见 `BACKUP_EVERY`
+    pub backup_every_h: u32,
+    /// 每天查一次有没有新版本。关着时应用不主动联网
+    pub auto_check: bool,
 }
+
+impl Settings {
+    /// 三个入口端口：混合、HTTP、SOCKS
+    pub fn ports(&self) -> [u16; 3] {
+        [self.mixed_port, self.http_port, self.socks_port]
+    }
+
+    pub fn set_ports(&mut self, ports: [u16; 3]) {
+        [self.mixed_port, self.http_port, self.socks_port] = ports;
+    }
+}
+
+/// 本机的三个入口。数值是 `Settings::ports` 里的下标
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum PortKind {
+    Mixed,
+    Http,
+    Socks,
+}
+
+/// 三个入口端口（按 `Settings::ports` 的顺序）的规则，改端口和恢复备份都走它。混合端口不能关：系统代理指着它
+pub fn check_ports(ports: [u16; 3]) -> Result<(), String> {
+    if ports[0] == 0 || ports.iter().any(|p| (1..1024).contains(p)) {
+        return Err(tr!(
+            "端口要在 1024–65535 之间",
+            "The port must be between 1024 and 65535"
+        )
+        .into());
+    }
+    let same = |a: usize, b: usize| ports[a] != 0 && ports[a] == ports[b];
+    if same(0, 1) || same(0, 2) || same(1, 2) {
+        return Err(tr!(
+            "混合、HTTP、SOCKS 三个端口不能相同",
+            "The mixed, HTTP and SOCKS ports must all differ"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub const MAX_BYPASS: usize = 100;
+
+/// 绕过名单会拼进三个平台各自的格式里，备份里的又是外来内容：只认域名、地址、网段用得着的字符。
+/// 至少要有一个字母或数字：单写 `*` 等于全都不走代理
+pub fn check_bypass(list: &[String]) -> Result<(), String> {
+    if list.len() > MAX_BYPASS {
+        return Err(trf!(
+            "绕过名单最多 {MAX_BYPASS} 条",
+            "At most {MAX_BYPASS} bypass entries"
+        ));
+    }
+    let ok = |c: char| c.is_alphanumeric() || "*.-_:/[]".contains(c);
+    let bad = list
+        .iter()
+        .find(|t| t.len() > 253 || !t.chars().all(ok) || !t.chars().any(char::is_alphanumeric));
+    match bad {
+        Some(t) => Err(trf!(
+            "绕过名单里的“{t}”不是域名、IP 地址或网段",
+            "“{t}” in the bypass list is not a domain, an IP address or a subnet"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// 界面外观。`system` = 跟随系统，问不出系统的就是暗色
+pub const THEMES: [&str; 3] = ["dark", "light", "system"];
+pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
+pub const AUTO_TESTS: [u32; 5] = [0, 5, 15, 30, 60];
+pub const BACKUP_EVERY: [u32; 6] = [0, 6, 12, 24, 72, 168];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -66,6 +156,17 @@ impl Default for Settings {
             silent_start: false,
             hotkeys: BTreeMap::new(),
             test_sites: default_sites(),
+            close_on_switch: true,
+            node_sort: "default".into(),
+            auto_test_min: 0,
+            allow_lan: false,
+            http_port: 0,
+            socks_port: 0,
+            proxy_guard: false,
+            proxy_bypass: Vec::new(),
+            tray_speed: false,
+            backup_every_h: 0,
+            auto_check: false,
         }
     }
 }
@@ -227,12 +328,15 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let mut f = o.open(&tmp)?;
-    io::Write::write_all(&mut f, data)?;
+    let written = io::Write::write_all(&mut f, data);
     // 改名可能比内容先落盘，此时断电就剩一个空的或截断的文件。
     // 不看结果：导出备份可能写到不支持它的网络盘上，那里照旧
     let _ = f.sync_all();
     drop(f);
-    std::fs::rename(tmp, path)
+    // 磁盘满时别留半截的占着地方：定时备份每次重试的文件名都不一样，会越堆越多
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
 }
 
 impl Store {
@@ -277,6 +381,7 @@ impl Store {
         write_private(&self.settings_path(), &serde_json::to_vec_pretty(s)?)
     }
 
+    /// 读订阅只有这一个出口。名称在这里清掉换行和看不见的字符：以前存下的、备份带来的、自己填的都经过它
     pub fn list_subs(&self) -> Vec<SubMeta> {
         let mut v: Vec<SubMeta> = std::fs::read_dir(self.dir.join("subs"))
             .into_iter()
@@ -285,6 +390,12 @@ impl Store {
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
             .collect();
+        for m in &mut v {
+            m.name = crate::deeplink::clean(&m.name, usize::MAX);
+            if m.name.is_empty() {
+                m.name = crate::subscription::host_of(&m.url);
+            }
+        }
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
     }
@@ -306,6 +417,7 @@ impl Store {
         for e in ["json", "yaml"] {
             let _ = std::fs::remove_file(self.dir.join("subs").join(id).with_extension(e));
         }
+        let _ = self.write_override(Some(id), None);
     }
 
     pub fn script_path(&self) -> PathBuf {
@@ -322,6 +434,48 @@ impl Store {
             );
             // 脚本里可能写着节点口令
             write_private(&path, template.as_bytes())?;
+        }
+        Ok(path)
+    }
+
+    /// 覆写文件（第七阶段设计 §3.1）；`sub` 为 None 是全局那份
+    pub fn override_path(&self, sub: Option<&str>) -> PathBuf {
+        match sub {
+            Some(id) => self.dir.join("subs").join(format!("{id}.override.yaml")),
+            None => self.dir.join("override.yaml"),
+        }
+    }
+
+    /// 没有这个文件是 None
+    pub fn read_override(&self, sub: Option<&str>) -> io::Result<Option<String>> {
+        match std::fs::read_to_string(self.override_path(sub)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            r => r.map(Some),
+        }
+    }
+
+    /// `text` 为 None = 删掉
+    pub fn write_override(&self, sub: Option<&str>, text: Option<&str>) -> io::Result<()> {
+        let path = self.override_path(sub);
+        match text {
+            Some(text) => write_private(&path, text.as_bytes()),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// 覆写文件不存在时写一份全是注释的模板。已有的不动
+    pub fn ensure_override(&self, sub: Option<&str>) -> io::Result<PathBuf> {
+        let path = self.override_path(sub);
+        if !path.exists() {
+            let template = if crate::i18n::en() {
+                include_str!("override.en.yaml")
+            } else {
+                include_str!("override.zh.yaml")
+            };
+            self.write_override(sub, Some(template))?;
         }
         Ok(path)
     }
@@ -430,6 +584,10 @@ mod tests {
         let old = s.load_settings();
         assert_eq!((old.mixed_port, old.tun), (7001, false));
         assert_eq!((old.theme.as_str(), old.lang.as_str()), ("dark", "zh"));
+        assert!(old.close_on_switch, "缺省是开的，不能跟着 bool 的缺省值");
+        assert!(!old.allow_lan && !old.proxy_guard && old.proxy_bypass.is_empty());
+        assert!(!old.tray_speed);
+        assert_eq!(old.ports(), [7001, 0, 0]);
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 7890);
     }
@@ -492,6 +650,120 @@ mod tests {
     }
 
     #[test]
+    fn override_files() {
+        let (d, s) = store();
+        s.save_sub(&sub("a1"), Some("body")).unwrap();
+        for (id, file) in [
+            (None, "override.yaml"),
+            (Some("a1"), "subs/a1.override.yaml"),
+        ] {
+            assert_eq!(s.override_path(id), d.path().join(file));
+            assert_eq!(s.read_override(id).unwrap(), None);
+            s.write_override(id, None).unwrap(); // 本来就没有，不算错
+            // 第一次编辑给一份全是注释的模板，等于没有覆写
+            let path = s.ensure_override(id).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("prepend-rules") && text.contains("tun"));
+            assert!(text.lines().all(|l| l.is_empty() || l.starts_with('#')));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // 里面会写节点口令
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            s.write_override(id, Some("dns: {}\n")).unwrap();
+            s.ensure_override(id).unwrap();
+            assert_eq!(
+                s.read_override(id).unwrap().unwrap(),
+                "dns: {}\n",
+                "已有的不动"
+            );
+        }
+        // 覆写不是一份订阅，也不是订阅正文
+        assert_eq!(s.list_subs().len(), 1);
+        assert_eq!(s.read_body("a1").unwrap(), "body");
+        s.remove_sub("a1");
+        assert_eq!(s.read_override(Some("a1")).unwrap(), None, "跟着订阅删掉");
+        assert!(s.read_override(None).unwrap().is_some(), "全局的留着");
+    }
+
+    /// 模板里的例子去掉注释后要真的能用
+    #[test]
+    fn override_template_examples_are_valid() {
+        let (_d, s) = store();
+        let text = std::fs::read_to_string(s.ensure_override(None).unwrap()).unwrap();
+        for text in [
+            text.as_str(),
+            include_str!("override.zh.yaml"),
+            include_str!("override.en.yaml"),
+        ] {
+            // “## ”是说明，“# ”是例子
+            let examples: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# ")).collect();
+            assert!(examples.len() >= 9, "{text}");
+            crate::overlay::parse(&examples.join("\n")).unwrap();
+            crate::overlay::parse(text).unwrap();
+        }
+    }
+
+    #[test]
+    fn port_rules() {
+        for (ports, ok) in [
+            ([7890, 0, 0], true),
+            ([1024, 1025, 65535], true),
+            // 混合端口不能关：系统代理指着它
+            ([0, 7891, 7892], false),
+            ([1023, 0, 0], false),
+            ([7890, 80, 0], false),
+            ([7890, 0, 1023], false),
+            ([7890, 7890, 0], false),
+            ([7890, 0, 7890], false),
+            ([7890, 7891, 7891], false),
+        ] {
+            assert_eq!(check_ports(ports).is_ok(), ok, "{ports:?}");
+        }
+    }
+
+    /// 名单会拼进三个平台各自的格式里（分号、逗号、带引号的列表）
+    #[test]
+    fn bypass_rules() {
+        let long = "a".repeat(253);
+        for ok in [
+            "example.com",
+            "*.corp.example",
+            ".corp.example",
+            "10.8.0.0/16",
+            "[fd00::1]",
+            "host_1:8080",
+            "例子.中国",
+            long.as_str(),
+        ] {
+            assert!(check_bypass(&[ok.into()]).is_ok(), "{ok}");
+        }
+        let too_long = "a".repeat(254);
+        for bad in [
+            "",
+            "a;b",
+            "a,b",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "a b",
+            "a\nb",
+            "a\u{7}b",
+            // Windows 上的意思是“访问本机也走代理”，会顶掉缺省的名单
+            "<-loopback>",
+            // 等于全都不走代理，开了也白开
+            "*",
+            "*.*",
+            &too_long,
+        ] {
+            assert!(check_bypass(&[bad.into()]).is_err(), "{bad:?}");
+        }
+        assert!(check_bypass(&vec!["a".into(); MAX_BYPASS]).is_ok());
+        assert!(check_bypass(&vec!["a".into(); MAX_BYPASS + 1]).is_err());
+    }
+
+    #[test]
     fn ensure_script_writes_template_once() {
         let (_d, s) = store();
         let path = s.ensure_script().unwrap();
@@ -522,6 +794,24 @@ mod tests {
         assert_eq!(s.list_subs()[0].kind, "mihomo");
         s.remove_sub("a1");
         assert_eq!(s.list_subs().len(), 1);
+    }
+
+    /// 以前存下的、备份带来的、自己填的名字都从这里读出来，界面和菜单不用各自再清
+    #[test]
+    fn listed_names_have_no_odd_characters() {
+        let (_d, s) = store();
+        for (name, want) in [
+            ("机场 A", "机场 A"),
+            ("机场\nA", "机场A"),
+            ("a\u{202e}b\u{200b}", "ab"),
+            ("\u{202e}\n", "a.example.com"),
+            ("", "a.example.com"),
+        ] {
+            let mut m = sub("a1");
+            m.name = name.into();
+            s.save_sub(&m, None).unwrap();
+            assert_eq!(s.list_subs()[0].name, want, "{name:?}");
+        }
     }
 
     #[test]

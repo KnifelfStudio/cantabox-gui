@@ -44,6 +44,9 @@ component Columns inherits HorizontalLayout {
 }
 
 export component RulesPage inherits VerticalLayout {
+    callback open-sets();
+    /// 从规则集返回：焦点放回入口，用过即清
+    in-out property <bool> from-sets;
     spacing: 12px;
 
     HorizontalLayout {
@@ -52,6 +55,14 @@ export component RulesPage inherits VerticalLayout {
         spacing: 12px;
         Label { text: @tr("规则"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
         if Bridge.running && Bridge.rules-state == 1: Muted { text: Bridge.rules-summary; vertical-alignment: center; }
+        if Bridge.running && Bridge.rule-sets.length > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("规则集 {}", Bridge.rule-sets.length);
+                init => { if (root.from-sets) { root.from-sets = false; self.focus(); } }
+                clicked => { root.open-sets(); }
+            }
+        }
     }
 
     if !Bridge.running: VerticalLayout {

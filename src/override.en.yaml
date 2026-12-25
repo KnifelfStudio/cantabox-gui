@@ -1,0 +1,24 @@
+## CantaBox overrides: merged into mihomo and CantaBox subscriptions. Applied when saved; if something is wrong, the last working config stays in use.
+## Only the keys below are allowed. Remove the leading "# " to use one. Ports, the TUN switch and the controller always follow the settings.
+
+## Rules: prepend goes first, append goes before the final MATCH
+# prepend-rules:
+#   - DOMAIN-SUFFIX,example.com,DIRECT
+# append-rules:
+#   - DOMAIN-SUFFIX,example.org,My group
+
+## Nodes and proxy groups: one with the same name as in the subscription replaces it in place
+# prepend-proxies: []
+# append-proxies:
+#   - {name: My node, type: socks5, server: 192.168.1.2, port: 1080}
+# prepend-proxy-groups: []
+# append-proxy-groups:
+#   - {name: My group, type: select, proxies: [My node, DIRECT]}
+
+## These three are merged level by level; lists inside them are replaced. If the subscription has no dns section, add enable: true yourself
+# dns:
+#   nameserver: [223.5.5.5]
+# hosts:
+#   nas.example.com: 192.168.1.2
+# tun:
+#   mtu: 1400

@@ -29,7 +29,7 @@
 
 - 移动端。
 - mihomo 与 sing-box 之间的规则、策略组互转。
-- PAC、DNS 覆写、定时备份、按订阅的规则/节点/策略组可视化覆写。前三项在用户的 Verge 里没开，最后一项看着是空模板；以后需要再加。
+- PAC。（DNS 覆写、定时备份、按订阅的规则/节点/策略组覆写原来也不做，2026-12-24 用户决定在第七阶段补上，见 `specs/2026-12-24-phase7-verge-parity-design.md`；覆写用文件，不做可视化编辑。）
 
 **做成这样就算失败**
 
@@ -73,12 +73,13 @@ B 的短板这样补 **[提]**：
 **处理流程**（每次更新、切换订阅、改设置都走同一条）：
 
 ```
-拉取 → 解析 → 全局脚本 → 写入客户端设置 → 拆出中转节点 → 内核自检 → 启动/重载
-                                                              └ 失败：保留或换回上一份能用的配置，提示原因
+拉取 → 解析 → 覆写 → 全局脚本 → 写入客户端设置 → 拆出中转节点 → 内核自检 → 启动/重载
+                                                                     └ 失败：保留或换回上一份能用的配置，提示原因
 ```
 
+- **覆写**（7c）：全局一份、每个订阅一份 YAML 文件，加规则、节点、策略组，改 DNS、hosts、TUN 参数，先全局后订阅，都在脚本之前。只认固定的九个键，作用范围同脚本；端口、TUN 开关、控制接口改不了。细节见 `specs/2026-12-24-phase7-verge-parity-design.md` §3.1。
 - **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存（5 秒、64 MiB；细节见 `specs/2026-12-23-phase5a-script-design.md`）。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]**
-- **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本和订阅都改不了它们。日志级别也固定（mihomo `warning`、sing-box `warn`）：日志文件不轮转，`info` 每个连接记一行；日志页读控制接口，不受影响（两个内核都实测过）。`dns.listen` 一律去掉，不然订阅能在所有网卡上开一个 DNS 服务器。
+- **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本、覆写和订阅都改不了它们。日志级别也固定（mihomo `warning`、sing-box `warn`）：日志文件不轮转，`info` 每个连接记一行；日志页读控制接口，不受影响（两个内核都实测过）。`dns.listen` 一律去掉，不然订阅能在所有网卡上开一个 DNS 服务器。
 - **provider 的存储路径**：`proxy-providers`、`rule-providers` 里只有 `type: file` 能写 `path`，会下载的由内核按网址哈希自己存。实测 `path: ./good.yaml` 会把远程内容写到可用配置上，`./candidate.yaml` 能在自检与重载之间换掉配置（2026-12-24）。
 - **地理数据**：订阅里的 `geox-url`、`geo-auto-update`、`geo-update-interval` 一律去掉。内核会把下载内容写到所有订阅共用的 `GeoSite.dat` 等文件上，实测试用一个订阅后换回原订阅，`GEOSITE` 规则仍按它的内容走，原本拒绝的域名变成直连（2026-12-24）。
 - **EasyTier 节点**：mihomo 的 `easytier` 是组网，对端能经它反向连进本机回环和局域网（实测），`proxies` 里有就拒绝整份订阅。provider 的正文客户端看不到，给每个 `proxy-providers` 并入 `exclude-type: easytier`；内核先筛类型、再执行 `override`，`override-expr` 能在筛过之后把类型改回来（实测），所以用了它的 provider 也拒绝。`tailscale`、`zerotier` 没有入向通道（看过 1.19.35 源码），照常放行（2026-12-24）。
@@ -87,8 +88,8 @@ B 的短板这样补 **[提]**：
 - **延迟缺省值**：mihomo 配置没写 `unified-delay` 时补 `true`（订阅写了按订阅），测速与自动测速组量的是已建连接上的一个往返。内核缺省关时建连和握手也算进去，同一节点的数值是 Clash Verge Rev 的两倍以上（2026-12-23 实测：模拟 100 ms 往返、http 测速地址，关约 204 ms，开约 102 ms）。sing-box 订阅不受影响。**[定]**
 - **系统 DNS**（macOS）：开 TUN 时，服务把所有启用的网络服务的 DNS 换成 `223.5.5.5`，内核停掉时还原（期间被别人改过的不覆盖）；原值记在服务目录的 `dns.json`，服务启动时补还原。原因：系统 DNS 是路由器这类局域网地址时，查询按直连路由走物理网卡，`dns-hijack` 收不到，应用拿到污染结果（2026-12-23 实测：发给路由器的 `www.google.com` AAAA 返回 `2001::1`，发给公网 DNS 的返回假 IP）。代价：TUN 开着时解析不了路由器提供的局域网域名（`.local` 不受影响）；期间新增的网络服务不会换。Linux、Windows 没做，也没验证过是否需要。**[提]**
 - **自检**：`mihomo -t` 或 `sing-box check`，兼容模式两份都检查。自检通过但启动后控制接口迟迟不响应，也算失败，换回上一份。
-- **本机端口**：起内核之前先查混合端口（mihomo 要 TCP 和 UDP，sing-box 只要 TCP），绑不上就报错、不启动。不能靠内核自己报：mihomo 绑不上只记一行日志、照常运行，看起来像启动成功，系统代理会指向占着端口的那个程序；sing-box 才会退出（2026-12-24）。
-- **重载**：mihomo 走 `PUT /configs`；sing-box 1.14.10 的同名接口是空操作，只能重启进程（自检通过才停旧起新，内容没变不重启）。兼容模式下先启动新的 sing-box，再重载 mihomo，最后停掉旧的 sing-box，中间不会有指向空端口的节点。
+- **本机端口**：混合端口之外可以另开单独的 HTTP、SOCKS 端口（7b，缺省关），三个互不相同、都 ≥ 1024。起内核之前逐个查（mihomo 的混合、SOCKS 端口要 TCP 和 UDP，别的只要 TCP；对局域网开着时连 IPv6 一起查），用不了就报错、不启动。不能靠内核自己报：mihomo 绑不上只记一行日志、照常运行，看起来像启动成功，系统代理会指向占着端口的那个程序；sing-box 才会退出（2026-12-24）。
+- **重载**：mihomo 走 `PUT /configs`；入口端口或局域网开关变了的除外，停旧起新（热重载时端口绑不上它照样回 204，两个端口对调还会互相挡住，2026-12-24 实测 1.19.35）。sing-box 1.14.10 的同名接口是空操作，只能重启进程（自检通过才停旧起新，内容没变不重启）。兼容模式下先启动新的 sing-box，再重载 mihomo，最后停掉旧的 sing-box，中间不会有指向空端口的节点。
 
 ## 5. 超集格式 v1（草案）
 
@@ -200,27 +201,31 @@ proxies:
 - 服务只接受安装它的那个用户：Unix 套接字检查对端 UID，Windows 命名管道用 ACL 限制。
 - 服务只运行自己目录里的内核，目录仅管理员可写；配置以内容传入，写进服务自己的目录。
 - 服务端再次强制覆盖会写文件或对外监听的字段（日志输出路径、缓存路径、外部界面目录、控制接口地址等），不信任调用方已经处理过。sing-box 配置要按 §4 的同一套规则复查（含字段名大小写）。
+- **局域网访问**（7b）：缺省关，用户在设置里打开才对局域网监听，没有密码。服务只认 mihomo 的布尔值 `allow-lan: true` 和 sing-box 入站恰好写成 `listen: "0.0.0.0"`，别的写法都按只听本机处理；`bind-address`、`listeners` 由服务按自己查到的局域网地址写，`lan-allowed-ips`、`lan-disallowed-ips`、`skip-auth-prefixes` 一律删掉。入口端口至多三个（混合、HTTP、SOCKS），都要 ≥ 1024。mihomo 听通配地址时连 IPv6 一起听，`bind-address` 写 `0.0.0.0` 也一样，而家用宽带的 IPv6 多半是公网地址；`lan-allowed-ips` 又只管 TCP、不管 SOCKS 的 UDP（2026-12-24 实测 1.19.35）。所以不听通配地址，端口自己只听本机，再按局域网 IPv4 地址逐个加监听，换了网络由托盘热重载跟上。订阅和备份都打不开局域网访问。
 - 控制接口只监听 127.0.0.1，密钥每次启动随机。开 TUN 时重载也交给服务做，配置同样先过上一条的检查。
-- 控制接口过滤代理（4c）：3a 实测 mihomo 1.19.35 的 `PUT /configs` 能用 `payload` 塞进整份新配置、绕过上面的检查（额外监听任意地址、让 `ntp.write-to-system` 生效）。所以服务让内核在自己挑的端口上用自己生成的密钥听，托盘给的端口上是服务的代理，只认托盘给的密钥，只放行：`GET` `/version` `/configs` `/proxies` `/rules` `/providers/rules` `/connections` `/traffic` `/logs` `/group/{组}/delay`；`PUT /proxies/{组}`（体只有 `name`）；`DELETE /connections/{id}`；`PATCH /configs`（体只有 `mode`，值是 `rule`、`global`、`direct`）。其余一律 403。实现与解析限制见 `specs/2026-12-23-phase4c-settings-subs-design.md` §2 和 `src/guard.rs`。2026-12-23 用户在本机开 TUN 确认可用（macOS）。
+- 控制接口过滤代理（4c）：3a 实测 mihomo 1.19.35 的 `PUT /configs` 能用 `payload` 塞进整份新配置、绕过上面的检查（额外监听任意地址、让 `ntp.write-to-system` 生效）。所以服务让内核在自己挑的端口上用自己生成的密钥听，托盘给的端口上是服务的代理，只认托盘给的密钥，只放行：`GET` `/version` `/configs` `/proxies` `/rules` `/providers/rules` `/connections` `/traffic` `/logs` `/group/{组}/delay`，7a 起加 `/proxies/{名}/delay` `/providers/proxies` `/providers/proxies/{集}/{名}/healthcheck`，7d 起加 `/memory`（只读，首页的内核内存）；`PUT /proxies/{组}`（体只有 `name`）；7a 起加 `PUT /providers/{proxies,rules}/{名}`（让内核重新下载，不许带体）；`DELETE /connections/{id}`；`PATCH /configs`（体只有 `mode`，值是 `rule`、`global`、`direct`）。其余一律 403。实现与解析限制见 `specs/2026-12-23-phase4c-settings-subs-design.md` §2 和 `src/guard.rs`。2026-12-23 用户在本机开 TUN 确认可用（macOS）。
 - 开 TUN 期间内核被杀或服务重启时没有 kill switch：实测 sing-box 被 `kill -9` 后约 4 秒、服务被 `kill -9` 后至少 8 秒才恢复，期间流量回落到原来的路径。
 - 订阅地址等同密码：文件权限 0600，日志与报错里只显示域名。
+- **`clash://` 链接**（7c）来自任意网页：只认 `install-config`，订阅地址只收 `http`、`https`，限长；名称去掉控制字符和改变书写方向的字符。用户在窗口里点“添加”之前不联网，只留最后一个。安装时只声明能处理，不抢默认。
 - 内核更新只从官方 GitHub Release 下载，校验摘要后再替换；新内核起不来就换回旧的。装了服务的，替换服务目录里的内核要再次请求管理员授权，不让服务自己接收可执行文件。
+- 应用升级（7e）同样只从官方 GitHub Release 下，文件地址由应用自己拼，没有摘要、对不上、版本不更大都不装。信任的是 GitHub 的 TLS 和摘要；安装包是临时签名，验签只能说明没有损坏。要提权安装的，提权之后先复制到只有管理员能写的目录再核对一次。
+- WebDAV 备份（7e）只收 https，密码明文存在只有本人能读的 `webdav.json`，不进设置、备份、日志，也不发给窗口；重定向到别处时不带密码。
 - 设置里可以卸载服务；卸载应用时一并移除服务和它的目录。
 
 ## 9. 第一版功能
 
-页面：首页（流量曲线、当前节点、模式、开关）、代理（分组、测速、切换）、订阅、连接（筛选、断开）、规则、日志、测试（网站延迟与解锁）、设置。
+页面：首页（流量曲线、当前节点、模式、开关）、代理（分组、测速、切换）、订阅、连接（筛选、断开）、规则、日志、测试（网站延迟与十二项解锁检测，后六项是 7f 加的）、设置。首页另有出口 IP、内核内存、连接数（7d）。
 
-系统功能：TUN、系统代理（从菜单退出、注销、关机、被 SIGTERM 时关掉；被强杀的下次启动时恢复；只关还指着我们设的地址和端口的，别的代理软件后来改过的不动）、开机启动、静默启动、全局热键、全局脚本、托盘切换节点与模式、内核更新、应用更新检查（只在用户点时查，只提示版本号并打开发布页，见 `specs/2026-12-24-phase6c-update-design.md`）、手动备份与恢复。
+系统功能：TUN、系统代理（从菜单退出、注销、关机、被 SIGTERM 时关掉；被强杀的下次启动时恢复；只关还指着我们设的地址和端口的，别的代理软件后来改过的不动；7b 起开着时每 10 秒看一次，换了网络自动补设，另有缺省关的“防止被改掉”，1 分钟内重设 3 次仍被改就停手；可加绕过名单；Linux 支持 GNOME 与 KDE）、局域网访问与单独的 HTTP/SOCKS 端口（7b，见 §4、§8）、开机启动、静默启动、全局热键、全局脚本、覆写文件、从连接页加规则、`clash://` 导入（7c）、托盘切换订阅、节点与模式，断开全部连接、复制代理环境变量、显示网速（7d）、内核更新、应用更新检查（缺省只在用户点时查；7e 起可以打开每天自动查）、应用内升级（7e，用户确认后下载、校验、替换并重新打开，新版起不来换回旧的；换不了的装法仍打开下载页）、备份与恢复（手动；7e 起可以定时存在本地并传到 WebDAV）、Windows 上放行应用商店程序访问本机代理（7f，手动点，能撤销）。
 
 - 规则/全局/直连切换：sing-box 订阅只有在配置里写了 `clash_mode` 规则时才显示，否则切了也没效果。
-- 外观沿用 CantaBox：默认暗色，可切亮色，中英双语。**[提]** 具体界面稿在第四阶段开始前单独确认。
+- 外观沿用 CantaBox：默认暗色，可切亮色或跟随系统（7f），中英双语。界面稿在第四阶段开始前确认过。
 
 ## 10. 分发 [提]
 
 - 平台：macOS、Windows、Linux，各 x64 与 arm64。安装包：dmg、exe、deb 与 AppImage。
 - 两个内核随包附带固定版本，装完离线可用。Windows 与 Linux 的 sing-box 要连同 `libcronet` 一起放在同一目录，否则 naive 不可用。
-- mihomo 的 GEOIP、GEOSITE 规则要用地理数据文件，也随包附带（Clash Verge 和 Clash Party 都这样做）。否则首次启动要从 GitHub 下载，而这时代理还没起来。地理数据只随应用升级更新，应用内不单独下载（6a，2026-12-23 **[定]**）。
+- mihomo 的 GEOIP、GEOSITE 规则要用地理数据文件，也随包附带（Clash Verge 和 Clash Party 都这样做）。否则首次启动要从 GitHub 下载，而这时代理还没起来。地理数据随应用升级更新；6a 定过应用内不单独下载，2026-12-24 改为第七阶段 7e 加手动更新 **[定]**（已做，见第七阶段设计 §5.6）。
 - 许可证 GPL-3.0，与 CantaBox、两个内核以及 Slint 的 GPL 选项一致。
 - Linux 托盘依赖 StatusNotifierItem，GNOME 要装扩展。没有托盘时，再次启动应用即打开窗口。
 - 第六阶段决定公开发到 GitHub、暂不签名公证（2026-12-23 **[定]**）：macOS 与 Windows 首次打开会提示未知开发者。
@@ -244,6 +249,8 @@ proxies:
 4. **主要界面**：首页、代理、订阅、连接、规则、日志、设置。拆成 4a（外壳与暗色主题、首页、代理、订阅，见 `specs/2026-12-23-phase4a-main-window-design.md`）、4b（连接、日志、规则）、4c（设置页、订阅页补全、亮色主题、英文、§8 控制接口过滤代理；已在 macOS 完成，见 `docs/superpowers/phase4/report-4c.md`）。
 5. **补齐功能**：拆成 5a（全局脚本，见 `specs/2026-12-23-phase5a-script-design.md`）、5b（开机启动、静默启动、托盘切节点、热键，见 `specs/2026-12-23-phase5b-startup-tray-hotkey-design.md`）、5c（内核更新、备份恢复，见 `specs/2026-12-23-phase5c-update-backup-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5c.md`）、5d（测试页，见 `specs/2026-12-23-phase5d-test-page-design.md`；已在 macOS 完成，见 `docs/superpowers/phase5/report-5d.md`）。
 6. **打包发布**：三平台安装包、签名、更新检查。拆成 6a（macOS 安装包，见 `specs/2026-12-23-phase6a-macos-package-design.md`；已完成，见 `docs/superpowers/phase6/report-6a.md`）、6b（GitHub 仓库与 Actions，Windows、Linux 包，见 `specs/2026-12-24-phase6b-ci-packages-design.md`；已完成，见 `docs/superpowers/phase6/report-6b.md`）、6c（应用内检查更新，以及应用升级后更换 TUN 服务里的旧副本，见 `specs/2026-12-24-phase6c-update-design.md`；已完成，见 `docs/superpowers/phase6/report-6c.md`）。
+
+7. **补齐与 Clash Verge Rev 的差距**：7a 代理与更新、7b 网络、7c 订阅与规则、7d 托盘与首页、7e 备份与更新、7f 收尾。见 `specs/2026-12-24-phase7-verge-parity-design.md`；都已在 macOS 的隔离环境里完成，报告在 `docs/superpowers/phase7/`。要动真机的检查还没做，照 `docs/superpowers/phase7/machine-checklist.md` 过一遍之后才算完。
 
 另一个独立项目：在 `cantabox` 仓库里输出超集格式，格式定稿后在那边单独设计。在此之前用手写的本地文件测试兼容模式。
 

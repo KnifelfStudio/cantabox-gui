@@ -2,7 +2,7 @@ import { Bridge } from "bridge.slint";
 
 /// 颜色沿用 CantaBox 面板的主题令牌（暗色见 4a 设计 §3，亮色见 4c 设计 §5），两套文字配色对比度都 ≥ 4.5:1
 export global Theme {
-    out property <bool> light: Bridge.theme == "light";
+    out property <bool> light: Bridge.theme == "light" || (Bridge.theme == "system" && Bridge.system-light());
     out property <color> bg: light ? #FFFFFF : #090a10;
     out property <color> side: light ? #F8F9FD : #0f1017;
     out property <color> card: light ? #FFFFFF : #15161f;
