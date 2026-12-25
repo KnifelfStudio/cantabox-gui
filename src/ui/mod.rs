@@ -60,6 +60,8 @@ struct State {
     test_url: String,
     /// 等着确认的 `clash://` 链接的编号
     import: Option<u64>,
+    /// 提示条里说过的覆写错误，和那条提示的编号
+    override_told: Option<(subs::Told, u64)>,
     /// 当前订阅，换了就清掉上一份的测速结果和选中组
     active: Option<String>,
     api: Option<Api>,
@@ -413,7 +415,6 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     );
     let error = |e: &Option<String>| e.as_deref().map(headline).unwrap_or_default();
     b.set_override_error(error(&st.override_error).into());
-    b.set_sub_override_error(error(&st.sub_override_error).into());
     backups::show(&b, &st, &v.backups);
     settings::show_updates(&b, &st);
     b.set_theme(st.theme.as_str().into());
@@ -464,6 +465,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let kind = b.get_active_sub().kind;
     b.set_can_add_rules(!kind.is_empty() && kind != kind_label("singbox"));
     subs::show_import(w, st.import.clone());
+    subs::override_error(w, &st);
     testpage::status(w, &st);
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
@@ -926,7 +928,8 @@ mod tests {
             }
         }
 
-        /// 等后台投过来下一个活，跑掉它。结果是“什么都没变”时用
+        /// 等后台投过来下一个活，跑掉它。结果是“什么都没变”、等不到变化时用。
+        /// 偶尔会等到前一个测试晚到的活：那次就只是没查到，不会错怪
         pub fn one_job(&self) {
             let waiting = || !JOBS.lock().unwrap().is_empty();
             let start = Instant::now();
@@ -1669,8 +1672,8 @@ mod tests {
             s.w.set_page(2);
             s.pass(Duration::from_secs(1));
             s.shot();
-            // 最后一行从后往前：删除、编辑、更新、设为当前
-            for _ in 0..4 {
+            // 最后一行从后往前：删除、覆写、编辑、更新、设为当前
+            for _ in 0..5 {
                 s.press(Key::Backtab);
             }
             let enter = || {

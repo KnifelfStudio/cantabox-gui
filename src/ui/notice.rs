@@ -104,10 +104,19 @@ impl Notices {
     /// 做完了。返回结果的编号，到时候交给 `expire`
     fn finish(&mut self, id: u64, result: Option<Shown>) -> Option<u64> {
         self.running.retain(|(i, _)| *i != id);
-        let result = result?;
+        Some(self.tell(result?))
+    }
+
+    /// 不是用户点出来的事有了结果：别的提示不受影响
+    fn tell(&mut self, result: Shown) -> u64 {
         let seq = self.next();
         self.results.push((seq, result));
-        Some(seq)
+        seq
+    }
+
+    /// 说的事已经过去了。早就关掉了也没关系
+    fn take_back(&mut self, seq: u64) {
+        self.results.retain(|(i, _)| *i != seq);
     }
 
     fn dismiss(&mut self) {
@@ -186,6 +195,18 @@ pub fn end(w: &crate::MainWindow, id: u64, result: Option<Shown>) {
 pub fn show(w: &crate::MainWindow, result: Shown) {
     let id = begin(w, "");
     end(w, id, Some(result));
+}
+
+/// 后台出的错，关掉之前一直在。返回的编号交给 `take_back`
+pub fn tell(w: &crate::MainWindow, error: String) -> u64 {
+    let seq = NOTICES.with_borrow_mut(|n| n.tell(Shown::error(error)));
+    render(w);
+    seq
+}
+
+pub fn take_back(w: &crate::MainWindow, seq: u64) {
+    NOTICES.with_borrow_mut(|n| n.take_back(seq));
+    render(w);
 }
 
 /// 开始一件结果写在别处的事（出口 IP、测试页）：不出提示，但上一次的结果过时了

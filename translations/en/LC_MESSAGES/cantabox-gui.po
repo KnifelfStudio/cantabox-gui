@@ -425,17 +425,11 @@ msgstr "Current"
 msgid "删除后本地保存的订阅内容和节点选择一并清除"
 msgstr "The saved subscription and node choices are removed too"
 
-msgid "设为当前"
-msgstr "Use"
-
 msgid "把 {} 设为当前"
 msgstr "Use {}"
 
 msgid "更新中…"
 msgstr "Updating…"
-
-msgid "编辑"
-msgstr "Edit"
 
 msgid "编辑 {}"
 msgstr "Edit {}"
@@ -756,12 +750,6 @@ msgstr "Adding…"
 msgid "添加这个订阅"
 msgstr "Add this subscription"
 
-msgid "这份订阅的覆写"
-msgstr "Override for this subscription"
-
-msgid "加规则、节点、策略组，改 DNS；保存后自动生效"
-msgstr "Add rules, nodes and groups, or change DNS. Applied when saved"
-
 msgid "编辑覆写"
 msgstr "Edit override"
 
@@ -1013,3 +1001,15 @@ msgstr "Show the current address"
 
 msgid "收起现在的地址"
 msgstr "Hide the current address"
+
+msgid "已经是当前订阅"
+msgstr "Already in use"
+
+msgid "当前订阅不能删除"
+msgstr "The subscription in use cannot be deleted"
+
+msgid "sing-box 订阅不过覆写"
+msgstr "Overrides do not apply to sing-box subscriptions"
+
+msgid "覆写 {}"
+msgstr "Override for {}"

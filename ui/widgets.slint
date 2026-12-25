@@ -53,6 +53,11 @@ export component Card inherits Rectangle {
     border-radius: Theme.radius-card;
 }
 
+/// 不止一处用的图标
+export global Icons {
+    out property <string> trash: "M4 7H20M9 7V4H15V7M6 7L7 20H17L18 7M12 11V16";
+}
+
 /// 24×24 视框的描边图标
 export component Icon inherits Path {
     in property <color> tint: Theme.muted;
@@ -375,12 +380,19 @@ export component IconButton inherits Rectangle {
     /// 挨着输入框时要有边框，不然看不出能点
     in property <bool> bordered;
     in property <bool> enabled: true;
+    /// 用不了的原因：变灰时停上去说它，不说名字
+    in property <string> reason;
+    /// 鼠标停上去变红
+    in property <bool> danger;
+    /// 只有图标没有字、又排成一行的，大一点才认得清
+    in property <length> icon-size: root.bordered ? 16px : 14px;
     out property <bool> focused: press.focused;
     callback clicked();
     width: 28px;
     height: 28px;
     accessible-role: button;
     accessible-label: root.label;
+    accessible-description: root.enabled ? "" : root.reason;
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     forward-focus: press;
@@ -392,9 +404,15 @@ export component IconButton inherits Rectangle {
         border-width: root.bordered ? 1px : 0px;
         border-color: Theme.line;
         background: self.hovered && !root.dimmed ? Theme.raised : transparent;
-        Icon { commands: root.icon; width: root.bordered ? 16px : 14px; height: self.width; opacity: root.dimmed || !root.enabled ? 0.3 : 1; }
+        Icon {
+            commands: root.icon;
+            tint: root.danger && press.hovered ? Theme.bad : Theme.muted;
+            width: root.icon-size;
+            height: self.width;
+            opacity: root.dimmed || !root.enabled ? 0.3 : 1;
+        }
     }
-    Tooltip { Tip { text: root.label; } }
+    Tooltip { Tip { text: !root.enabled && root.reason != "" ? root.reason : root.label; } }
 }
 
 /// 只读长列表的键盘滚动（4c 设计 §6）：自己拿焦点，方向键、翻页键、Home、End 滚动，左右键横向滚。

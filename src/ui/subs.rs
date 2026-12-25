@@ -1,7 +1,7 @@
 //! 订阅页的接线：更新、全部更新、编辑（4c 设计 §4）。判断在 `model.rs` 里。
 use super::notice::{self, Action, Shown};
 use super::{Link, STATE, act, act_then, ask, model, reload};
-use crate::engine::{PendingImport, SubEdit};
+use crate::engine::{PendingImport, Status, SubEdit};
 use crate::ipc::{Req, Resp};
 use model::headline;
 use slint::{ComponentHandle, Model, SharedString};
@@ -345,6 +345,53 @@ fn save(w: &slint::Weak<crate::MainWindow>, l: &Link) {
             }
         };
         reload(&wk, &link, move |w| notice::end(w, job, result));
+    });
+}
+
+/// 哪份订阅的覆写出了什么错
+pub(super) struct Told {
+    id: String,
+    lang: String,
+    error: String,
+}
+
+impl Told {
+    /// 换语言时话会变，事还是那件
+    fn same(&self, new: &Told) -> bool {
+        self.id == new.id && (self.error == new.error || self.lang != new.lang)
+    }
+}
+
+/// 当前订阅的覆写没有生效：在提示条里说一次，改对了、换了订阅就收回来。
+/// 首页横幅另外还写着“仍在用原来的”，所以关掉之后不用再说
+pub(super) fn override_error(w: &crate::MainWindow, st: &Status) {
+    let name = w.global::<crate::Bridge>().get_active_sub().name;
+    let now = st.sub_override_error.as_ref().map(|e| Told {
+        id: st.active.clone().unwrap_or_default(),
+        lang: st.lang.clone(),
+        error: headline(e),
+    });
+    STATE.with_borrow_mut(|s| {
+        let old = s.override_told.take();
+        s.override_told = match (old, now) {
+            (Some((old, seq)), Some(now)) if old.same(&now) => Some((now, seq)),
+            (old, now) => {
+                if let Some((_, seq)) = old {
+                    notice::take_back(w, seq);
+                }
+                now.map(|now| {
+                    // “是覆写的错”外面已经说了
+                    let said = tr!("订阅覆写出错：", "Subscription override failed: ");
+                    let why = now.error.strip_prefix(said).unwrap_or(&now.error);
+                    let text = trf!(
+                        "“{name}”的覆写没有生效：{why}",
+                        "The override for “{name}” did not take effect: {why}"
+                    );
+                    let seq = notice::tell(w, text);
+                    (now, seq)
+                })
+            }
+        };
     });
 }
 
@@ -924,7 +971,8 @@ pub(super) mod tests {
         });
     }
 
-    /// 从列表点“编辑”进去，焦点在名称框里。只有一份订阅，是当前的就没有“删除”
+    /// 从列表点“编辑”进去，焦点在名称框里。`last` 是从最后往回数第几个：
+    /// 删除（当前的那份是灰的，不算）、覆写、编辑
     fn edit(s: &Screen, last: usize) {
         s.open(0);
         s.open(2);
@@ -964,7 +1012,7 @@ pub(super) mod tests {
             let tray = Tray::new();
             with_one(s, &tray);
             let b = s.w.global::<crate::Bridge>();
-            edit(s, 1);
+            edit(s, 2);
             assert_eq!(draft(&b), ["机场", "", "mihomo", "", ""]);
             s.press('x');
             b.set_edit_url("https://b.invalid/SECRET".into());
@@ -1021,7 +1069,7 @@ pub(super) mod tests {
                 assert_eq!(b.get_edit_url(), url);
                 assert!(!b.get_edit_url_dirty(), "只是看了一眼");
             };
-            edit(s, 1);
+            edit(s, 2);
             show();
             assert!(!b.get_edit_dirty());
             b.invoke_toggle_url();
@@ -1041,7 +1089,7 @@ pub(super) mod tests {
             s.back_and_enter(1);
             s.open(0);
             assert_eq!(b.get_edit_url(), "", "切走");
-            edit(s, 1);
+            edit(s, 2);
             show();
             b.set_edit_name("新的".into());
             s.open(0);
@@ -1055,7 +1103,7 @@ pub(super) mod tests {
             assert_eq!((b.get_notice_kind(), &*b.get_edit_url()), (2, ""));
 
             // 已经在别处删掉了：说一声
-            edit(s, 1);
+            edit(s, 2);
             tray.store.remove_sub("a");
             b.invoke_toggle_url();
             s.until(|| b.get_notice_kind() == 4);
@@ -1117,11 +1165,11 @@ pub(super) mod tests {
             let tray = Tray::new();
             with_one(s, &tray);
             let b = s.w.global::<crate::Bridge>();
-            edit(s, 1);
+            edit(s, 2);
             s.open(7);
             assert_eq!(b.get_editing().id, "");
             // 保存中的要等结果
-            edit(s, 1);
+            edit(s, 2);
             b.invoke_save_sub();
             s.open(0);
             assert_eq!(b.get_editing().id, "a");
@@ -1129,21 +1177,119 @@ pub(super) mod tests {
         });
     }
 
-    /// 编辑页开着时从托盘换了当前订阅：覆写的错误说的是新的那份，不能显示在这一份下面
+    /// 覆写写错了，在提示条里说一次：窗口每 5 秒刷新一次状态，关掉之后不能又冒出来
     #[test]
-    fn an_override_error_belongs_to_the_active_subscription() {
+    fn a_bad_override_is_told_once() {
         on_screen(|s| {
             let tray = Tray::new();
             with_one(s, &tray);
             let b = s.w.global::<crate::Bridge>();
-            edit(s, 1);
-            let quiet = s.shot();
-            b.set_sub_override_error("第 3 行写错了".into());
-            s.settle();
-            assert!(s.shot() != quiet, "没说");
-            b.set_active_sub(Default::default());
-            s.settle();
-            assert!(s.shot() == quiet, "别的订阅的错误");
+            let l = tray.link();
+            let refresh = || {
+                let done = Arc::new(AtomicUsize::new(0));
+                let mark = done.clone();
+                reload(&s.w.as_weak(), &l, move |_| mark.store(1, SeqCst));
+                s.until(|| done.load(SeqCst) == 1);
+            };
+            let write = |text: &str| {
+                tray.store.write_override(Some("a"), Some(text)).unwrap();
+                // 没有内核，总是应用不成；覆写有没有错看状态
+                let _ = tray.engine.apply();
+                refresh();
+            };
+            let told = |want: &str| {
+                assert_eq!(b.get_notice_kind(), 4);
+                let text = b.get_notice();
+                assert!(
+                    text.starts_with("“机场”的覆写没有生效：") && text.contains(want),
+                    "{text}"
+                );
+                assert!(!text.contains("订阅覆写出错"), "同一件事说了两遍：{text}");
+            };
+            write("nonsense: 1");
+            told("nonsense");
+            s.open(4);
+            told("nonsense");
+            b.invoke_dismiss_notice();
+            refresh();
+            assert_eq!(b.get_notice_kind(), 0, "关掉之后又冒出来");
+            write("other: 1");
+            told("other");
+            // 改对了，它还挂着就收掉
+            write("prepend-rules: []");
+            assert_eq!(b.get_notice(), "");
+            // 又写错成原来那样：是新的一次
+            write("other: 1");
+            told("other");
+            // 换了订阅，说的就不是现在这份了
+            tray.have("b", "备用", 2);
+            tray.use_sub(Some("b"));
+            let _ = tray.engine.apply();
+            refresh();
+            assert_eq!(b.get_notice(), "");
+        });
+    }
+
+    #[test]
+    fn same_override_error_cases() {
+        let told = |id: &str, lang: &str, error: &str| Told {
+            id: id.into(),
+            lang: lang.into(),
+            error: error.into(),
+        };
+        let old = told("a", "zh", "第 3 行");
+        for (new, same) in [
+            (told("a", "zh", "第 3 行"), true),
+            (told("a", "zh", "第 4 行"), false),
+            // 换了语言，话不一样了，事还是那件
+            (told("a", "en", "line 3"), true),
+            (told("b", "zh", "第 3 行"), false),
+            (told("b", "en", "line 3"), false),
+        ] {
+            assert_eq!(old.same(&new), same, "{}", new.error);
+        }
+    }
+
+    /// 五个按钮一直都在，用不了的变灰、焦点跳过去；删除问过再取消，焦点回到垃圾桶
+    #[test]
+    fn buttons_that_cannot_be_used_are_skipped() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let row = |id: &str, kind: &str| crate::SubRow {
+                id: id.into(),
+                name: id.into(),
+                kind: kind.into(),
+                active: id == "a",
+                busy: id == "c",
+                ..Default::default()
+            };
+            let rows = vec![row("a", "mihomo"), row("b", "sing-box"), row("c", "mihomo")];
+            b.set_subs(slint::ModelRc::new(slint::VecModel::from(rows)));
+            let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let add = |what: &'static str| {
+                let log = log.clone();
+                move |id: SharedString| log.borrow_mut().push(format!("{what} {id}"))
+            };
+            b.on_activate_sub(add("切换"));
+            b.on_update_sub(add("更新"));
+            b.on_edit_override(add("覆写"));
+            b.on_remove_sub(add("删掉了"));
+            let edit = add("编辑");
+            b.on_edit_sub(move |row| edit(row.id));
+            s.open(2);
+            // 从最后往回，一个个按过去
+            let press = |n| {
+                (0..n).for_each(|_| s.back_and_enter(1));
+                log.take()
+            };
+            assert!(press(1).is_empty(), "垃圾桶要先问");
+            // 焦点在“取消”上，按了回到垃圾桶
+            s.enter();
+            assert_eq!(press(3), ["覆写 c", "编辑 c", "切换 c"]);
+            assert!(press(1).is_empty());
+            s.enter();
+            assert_eq!(press(3), ["编辑 b", "更新 b", "切换 b"]);
+            assert_eq!(press(3), ["覆写 a", "编辑 a", "更新 a"]);
         });
     }
 
@@ -1162,14 +1308,14 @@ pub(super) mod tests {
                 4 => b.set_edit_interval("0".into()),
                 _ => {}
             };
-            // 从名称框往回一个；往后是地址、小眼睛、选文件、类型、UA、间隔、编辑覆写、取消
-            for (button, key, n) in [("返回订阅", Key::Backtab, 1), ("取消", Key::Tab, 8)] {
+            // 从名称框往回一个；往后是地址、小眼睛、选文件、类型、UA、间隔、取消
+            for (button, key, n) in [("返回订阅", Key::Backtab, 1), ("取消", Key::Tab, 7)] {
                 let press = || {
                     // 填了新地址，小眼睛就不能点，也停不住
                     let skip = usize::from(key == Key::Tab && b.get_edit_url_dirty());
                     (skip..n).for_each(|_| s.press(key));
                 };
-                edit(s, 1);
+                edit(s, 2);
                 press();
                 s.enter();
                 assert_eq!(b.get_editing().id, "", "{button}：没改过也问");
@@ -1202,12 +1348,12 @@ pub(super) mod tests {
             b.on_save_sub(|| ());
             s.enter();
             b.set_edit_name("新的".into());
-            (0..8).for_each(|_| s.press(Key::Tab));
+            (0..7).for_each(|_| s.press(Key::Tab));
             s.enter();
-            // 从“继续编辑”往回：放弃改动、编辑覆写、间隔
-            (0..3).for_each(|_| s.press(Key::Backtab));
+            // 从“继续编辑”往回：放弃改动、间隔
+            (0..2).for_each(|_| s.press(Key::Backtab));
             s.enter();
-            (0..2).for_each(|_| s.press(Key::Tab));
+            s.press(Key::Tab);
             s.enter();
             assert_eq!(b.get_editing().id, "a", "还在问");
         });
@@ -1229,7 +1375,7 @@ pub(super) mod tests {
                 s.until(|| b.get_notice_kind() != 1);
                 assert!(!b.get_edit_busy());
             };
-            edit(s, 1);
+            edit(s, 2);
             b.set_edit_name("新的".into());
             b.set_edit_url("/没有这个文件.yaml".into());
             #[cfg(windows)]
@@ -1252,7 +1398,7 @@ pub(super) mod tests {
             assert_eq!(tray.store.list_subs()[0].name, "新的");
 
             // 在别处删掉了：说清楚，能回列表
-            edit(s, 2);
+            edit(s, 3);
             b.set_edit_name("再改".into());
             tray.store.remove_sub("a");
             reload(&s.w.as_weak(), &l, |_| ());
@@ -1274,7 +1420,7 @@ pub(super) mod tests {
             let tray = Tray::new();
             with_one(s, &tray);
             let b = s.w.global::<crate::Bridge>();
-            edit(s, 1);
+            edit(s, 2);
             b.set_edit_name("新的".into());
             b.invoke_save_sub();
             s.back_and_enter(1);
