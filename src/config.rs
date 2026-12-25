@@ -222,10 +222,20 @@ pub fn same_rule(a: &str, b: &str) -> bool {
     tidy(a) == tidy(b)
 }
 
+fn is_match(rule: &str) -> bool {
+    let kind = rule.split(',').next().unwrap_or_default().trim();
+    kind.eq_ignore_ascii_case("MATCH")
+}
+
+/// 有没有兜底的 `MATCH`。没有的话一条都不给停用：正在兜底的可能就是要停用的那条
+/// （`IP-CIDR,0.0.0.0/0`、`NETWORK`、逻辑规则、`SUB-RULE` 都能兜底），停了就直连（实测）
+pub fn has_fallback<'a>(rules: impl IntoIterator<Item = &'a str>) -> bool {
+    rules.into_iter().any(is_match)
+}
+
 /// 能不能停用。没有兜底的 `MATCH`，没匹配上的流量会直连；`relay_rule` 防的是中转绕回 TUN
 pub fn can_turn_off(rule: &str) -> bool {
-    let kind = rule.split(',').next().unwrap_or_default().trim();
-    !kind.eq_ignore_ascii_case("MATCH") && !same_rule(rule, &relay_rule())
+    !is_match(rule) && !same_rule(rule, &relay_rule())
 }
 
 /// 去掉停用的规则。不用内核的 `PATCH /rules/disable`：它只管到下次重载（实测）。
@@ -240,6 +250,9 @@ pub fn without(yaml: String, off: &[RuleOff]) -> Result<String, String> {
     let Some(rules) = v.get_mut("rules").and_then(Value::as_sequence_mut) else {
         return Ok(yaml);
     };
+    if !has_fallback(rules.iter().filter_map(Value::as_str)) {
+        return Ok(yaml);
+    }
     let before = rules.len();
     rules.retain(|r| r.as_str().is_none_or(|r| !off.contains(&tidy(r))));
     if rules.len() == before {
@@ -835,8 +848,17 @@ mod tests {
             assert_eq!(v["rules"], Value::Sequence(want), "{off:?}");
             assert_eq!(v["x"], 1);
         }
-        let off = [RuleOff::default()];
-        for none in ["proxies: []\n", "rules: null\n", "rules: []\n"] {
+        let off = ["DOMAIN,a.example,P", "NETWORK,TCP,P"].map(|line| RuleOff {
+            line: line.into(),
+            at: 0,
+        });
+        for none in [
+            "proxies: []\n",
+            "rules: null\n",
+            "rules: []\n",
+            // 没有兜底的 `MATCH`：兜底的可能就是要停用的这条，一条都不去
+            "rules: [\"DOMAIN,a.example,P\", \"NETWORK,TCP,P\"]\n",
+        ] {
             assert_eq!(without(none.into(), &off).unwrap(), none);
         }
     }

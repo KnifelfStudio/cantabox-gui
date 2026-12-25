@@ -317,14 +317,6 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
         let path = store.script_file(id).expect("check 查过编号");
         write_private(&path, text.as_bytes()).map_err(write_err)?;
     }
-    for id in store.script_ids() {
-        if let Some(path) = store
-            .script_file(&id)
-            .filter(|_| !b.scripts.contains_key(&id))
-        {
-            std::fs::remove_file(path).map_err(write_err)?;
-        }
-    }
     let local = store.load_settings();
     store
         .save_settings(&Settings {
@@ -333,7 +325,17 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
             allow_lan: local.allow_lan,
             ..b.settings.clone()
         })
-        .map_err(write_err)
+        .map_err(write_err)?;
+    // 设置写成了才删，删不掉也不算没恢复成：停在半路，设置里列着的脚本就没了内容
+    for id in store.script_ids() {
+        if let Some(path) = store
+            .script_file(&id)
+            .filter(|_| !b.scripts.contains_key(&id))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -496,6 +498,18 @@ mod tests {
             let mode = file.metadata().unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "脚本里可能写着节点口令");
         }
+
+        // 有一个删不掉（Windows 上编辑器开着它）：照样恢复完，别的不丢。
+        // 半路停下的话设置还是旧的，再点一次，恢复前存的那份也只剩残缺的
+        let (_d, to) = dirty();
+        let stuck = to.script_file("ffffffff").unwrap();
+        std::fs::remove_file(&stuck).unwrap();
+        std::fs::create_dir(&stuck).unwrap();
+        write(&to, &parse(&bytes).unwrap()).unwrap();
+        assert_eq!(
+            to.scripts(&to.load_settings()),
+            from.scripts(&from.load_settings())
+        );
 
         // 0.2.x 的备份：只有老的那个，本机后来加的不留
         let mut old: Value = serde_json::from_slice(&bytes).unwrap();

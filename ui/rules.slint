@@ -74,36 +74,12 @@ component RowTools inherits VerticalLayout {
     callback cancel();
     callback remove();
     callback toggled(bool);
+    // 不写的话，脚本那一行里“确认删除”和“取消”会被拉宽
+    horizontal-stretch: 0;
     alignment: center;
     HorizontalLayout {
         spacing: 8px;
         if root.removing: Muted { width: Tools.edge; text: @tr("删除中…"); horizontal-alignment: center; }
-        if !root.removing && !root.asking: HorizontalLayout {
-            width: Tools.edge;
-            alignment: end;
-            spacing: 8px;
-            if root.removable: VerticalLayout {
-                alignment: center;
-                IconButton {
-                    icon: Icons.trash;
-                    icon-size: 16px;
-                    label: @tr("删除 {}", root.name);
-                    danger: true;
-                    enabled: !root.locked;
-                    init => { if (root.back) { root.refocused(); self.focus(); } }
-                    clicked => { root.ask(); }
-                }
-            }
-            Rectangle {
-                width: 40px;
-                if root.switchable: Switch {
-                    y: (parent.height - self.height) / 2;
-                    checked: root.on;
-                    label: @tr("启用 {}", root.name);
-                    toggled(on) => { root.toggled(on); }
-                }
-            }
-        }
         if !root.removing && root.asking: AppButton {
             height: 28px;
             text: @tr("确认删除");
@@ -112,14 +88,36 @@ component RowTools inherits VerticalLayout {
             clicked => { root.remove(); }
         }
         if !root.removing && root.asking: AppButton {
-            // 盖住垃圾桶和开关：连点两下，第二下点到的是“取消”
-            width: Tools.edge;
+            // 右边和垃圾桶对齐，盖住它：在垃圾桶上连点两下，第二下点到的是“取消”。
+            // 不盖开关：在“取消”上连点两下，第二下会把规则关掉
             height: 28px;
             text: @tr("取消");
             label: @tr("取消删除 {}", root.name);
             // 垃圾桶已经销毁，接住焦点
             init => { self.focus(); }
             clicked => { root.cancel(); }
+        }
+        if !root.removing && !root.asking: VerticalLayout {
+            width: 28px;
+            alignment: center;
+            if root.removable: IconButton {
+                icon: Icons.trash;
+                icon-size: 16px;
+                label: @tr("删除 {}", root.name);
+                danger: true;
+                enabled: !root.locked;
+                init => { if (root.back) { root.refocused(); self.focus(); } }
+                clicked => { root.ask(); }
+            }
+        }
+        if !root.removing: Rectangle {
+            width: 40px;
+            if root.switchable: Switch {
+                y: (parent.height - self.height) / 2;
+                checked: root.on;
+                label: @tr("启用 {}", root.name);
+                toggled(on) => { root.toggled(on); }
+            }
         }
     }
 }

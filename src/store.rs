@@ -469,7 +469,8 @@ impl Store {
         self.dir.join("script.js")
     }
 
-    /// 全局脚本，按运行顺序。旧版只有一个的，不搬文件，当成唯一的一个
+    /// 全局脚本，按运行顺序。旧版只有一个的，不搬文件，当成唯一的一个。
+    /// 降回旧版存过设置，清单会丢：`scripts` 里还有的列出来，关着，名字只能写编号
     pub fn scripts(&self, s: &Settings) -> Vec<ScriptMeta> {
         let old = || ScriptMeta {
             id: OLD_SCRIPT.into(),
@@ -478,8 +479,17 @@ impl Store {
         };
         let list = match &s.scripts {
             Some(list) => list.clone(),
-            None if self.script_path().exists() => vec![old()],
-            None => vec![],
+            None => {
+                let mut left = self.script_ids();
+                left.sort();
+                let left = left.into_iter().map(|id| ScriptMeta {
+                    name: id.clone(),
+                    id,
+                    on: false,
+                });
+                let old = self.script_path().exists().then(old);
+                old.into_iter().chain(left).collect()
+            }
         };
         let known = list
             .into_iter()
@@ -910,6 +920,18 @@ mod tests {
             now = s.load_settings();
             assert_eq!((s.scripts(&now), now.script), (list, script));
         }
+        // 降回旧版存过设置，清单就没了。文件还在的列出来，关着：里面可能有口令，不能谁也看不见
+        std::fs::write(s.script_file("0a1b2c3d").unwrap(), "x").unwrap();
+        assert_eq!(
+            s.scripts(&old(true)),
+            [
+                one("script", "全局脚本", true),
+                one("0a1b2c3d", "0a1b2c3d", false)
+            ]
+        );
+        std::fs::remove_file(s.script_path()).unwrap();
+        assert_eq!(s.scripts(&old(true)).len(), 1);
+        std::fs::write(s.script_path(), "x").unwrap();
         // 名称会显示在一行里；编号不对的（手改的、别人给的）不要
         now.set_scripts(vec![
             one("../x", "a", true),

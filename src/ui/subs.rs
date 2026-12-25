@@ -1089,6 +1089,14 @@ pub(super) mod tests {
             s.back_and_enter(1);
             s.open(0);
             assert_eq!(b.get_edit_url(), "", "切走");
+            // 改过再切走：草稿留着，原来的完整地址不留
+            edit(s, 2);
+            show();
+            b.set_edit_url("http://127.0.0.1:1/b".into());
+            s.open(0);
+            assert_eq!(b.get_edit_url(), "http://127.0.0.1:1/b");
+            assert_eq!(b.get_edit_shown(), "");
+            b.set_edit_url("".into());
             edit(s, 2);
             show();
             b.set_edit_name("新的".into());

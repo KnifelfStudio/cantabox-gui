@@ -991,6 +991,11 @@ mod tests {
 
         /// 有焦点的按钮占的地方：(左, 右), (上, 下)。窗口不在前台时焦点框收起来，差的就是它
         pub fn focused_box(&self) -> ((f32, f32), (f32, f32)) {
+            // 窗口回到前台时按钮重新得到焦点，页面会再把它滚进视野，有的字体下要挪几像素：先挪完
+            self.send(WindowEvent::WindowActiveChanged(false));
+            self.shot();
+            self.send(WindowEvent::WindowActiveChanged(true));
+            self.settle();
             let ringed = self.shot();
             self.send(WindowEvent::WindowActiveChanged(false));
             let bare = self.shot();
@@ -1011,11 +1016,6 @@ mod tests {
         pub fn double_click(&self) {
             for part in [0., 0.5] {
                 self.point(1., 1.);
-                // 窗口回到前台时按钮重新得到焦点，页面会再把它滚进视野，有的字体下要挪几像素：先挪完
-                self.send(WindowEvent::WindowActiveChanged(false));
-                self.shot();
-                self.send(WindowEvent::WindowActiveChanged(true));
-                self.settle();
                 let ((left, right), (top, bottom)) = self.focused_box();
                 let (x, y) = (left + 1. + (right - left) * part, (top + bottom) / 2.);
                 self.click(x, y);
@@ -1708,6 +1708,13 @@ mod tests {
             log!(on_remove_site(_), "删网站");
             log!(on_remove_rule(_), "删规则");
             log!(on_remove_script(_), "删脚本");
+            for on in ["开关规则", "开关脚本"] {
+                let done = done.clone();
+                match on {
+                    "开关规则" => b.on_set_rule(move |_, _| done.borrow_mut().push(on)),
+                    _ => b.on_set_script(move |_, _| done.borrow_mut().push(on)),
+                }
+            }
             log!(on_uninstall_service(), "卸载服务");
             log!(on_restore_backup(_), "恢复备份");
             log!(on_remove_backup(_), "删备份");
@@ -1745,6 +1752,7 @@ mod tests {
             b.set_rules(ModelRc::new(VecModel::from(vec![crate::RuleRow {
                 index: 1,
                 own: true,
+                switchable: true,
                 target: "PROXY".into(),
                 ..Default::default()
             }])));
@@ -1761,13 +1769,20 @@ mod tests {
             b.set_conns_open_count(123);
             b.set_conns_filter("a".into());
 
+            let fresh = |page| {
+                s.open(0);
+                // 这两处的确认状态不在页面里，换页不会没
+                b.set_conns_confirm(0);
+                b.set_rules_asked(0);
+                s.open(page);
+            };
             for lang in ["", "en"] {
                 slint::select_bundled_translation(lang).unwrap();
                 // 页、设置页的页签、从最后往回数第几个是要点的那个
                 for (what, page, tab, back) in [
                     ("删订阅", 2, 0, 1),
                     ("断开连接", 3, 0, 1),
-                    ("删规则", 4, 0, 6),
+                    ("删规则", 4, 0, 7),
                     ("删脚本", 4, 0, 2),
                     ("删网站", 6, 0, 4),
                     ("卸载服务", 7, 1, 1),
@@ -1776,10 +1791,9 @@ mod tests {
                     ("恢复备份", 7, 3, 10),
                     ("升级", 7, 4, 1),
                 ] {
-                    s.open(0);
                     b.set_running(page == 3 || page == 4);
                     s.w.set_settings_tab(tab);
-                    s.open(page);
+                    fresh(page);
                     (0..back).for_each(|_| s.press(Key::Backtab));
                     s.settle();
                     s.double_click();
@@ -1788,6 +1802,19 @@ mod tests {
                     s.enter();
                     s.back_and_enter(1);
                     assert_eq!(done.take(), [what], "{lang}");
+                    // 在“取消”上连点两下：第二下不能点到后面露出来的开关
+                    for part in [0.1, 0.5, 0.9] {
+                        fresh(page);
+                        s.back_and_enter(back);
+                        let ((left, right), (top, bottom)) = s.focused_box();
+                        let (x, y) = (left + (right - left) * part, (top + bottom) / 2.);
+                        s.click(x, y);
+                        s.shot();
+                        s.pass(Duration::from_millis(200));
+                        s.click(x, y);
+                        s.settle();
+                        assert_eq!(done.take(), [""; 0], "取消 {what} {lang} {part}");
+                    }
                 }
             }
         });

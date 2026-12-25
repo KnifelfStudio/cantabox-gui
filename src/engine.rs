@@ -2980,11 +2980,13 @@ impl Engine {
 
     /// 开关一个全局脚本。应用失败开关保持打开：改好脚本保存就自动重试
     pub fn set_script(&self, id: &str, on: bool) -> Result<(), String> {
-        self.change_scripts(id, |list, at| list[at].on = on)
+        self.change_scripts(&mut self.g(), id, |list, at| list[at].on = on)
     }
 
     pub fn remove_script(&self, id: &str) -> Result<(), String> {
-        let r = self.change_scripts(id, |list, at| drop(list.remove(at)));
+        // 锁拿到删完文件：放开的话，正好在恢复备份，会删掉刚恢复出来的同一个
+        let mut g = self.g();
+        let r = self.change_scripts(&mut g, id, |list, at| drop(list.remove(at)));
         // 配置没换上（另一个脚本是坏的）也要删：清单里没有它了，留着的文件谁也看不见，里面可能有口令
         let list = self.store.scripts(&self.store.load_settings());
         if let Some(path) = self.store.script_file(id)
@@ -2998,10 +3000,10 @@ impl Engine {
     /// `change` 的第二个参数是 `id` 在清单里的位置
     fn change_scripts(
         &self,
+        g: &mut Inner,
         id: &str,
         change: impl FnOnce(&mut Vec<ScriptMeta>, usize),
     ) -> Result<(), String> {
-        let mut g = self.g();
         let mut s = self.store.load_settings();
         let mut list = self.store.scripts(&s);
         let at = list.iter().position(|m| m.id == id);
@@ -3013,8 +3015,8 @@ impl Engine {
         if self.customizable(&s).is_none() {
             return Ok(());
         }
-        let r = self.apply_locked(&mut g);
-        r.map_err(|e| Self::blame(&mut g, new_config(), e))
+        let r = self.apply_locked(g);
+        r.map_err(|e| Self::blame(g, new_config(), e))
     }
 
     /// 覆写、脚本的内容和上次应用时不一样就重新应用（5a 设计 §3）。应用过返回 true
@@ -3130,6 +3132,13 @@ impl Engine {
         if !on && !config::can_turn_off(line) {
             return Err(tr!("这条规则不能停用", "This rule cannot be turned off").into());
         }
+        if !on && !config::has_fallback(self.good_rules().iter().map(String::as_str)) {
+            return Err(tr!(
+                "这份配置没有兜底的 MATCH 规则，停用别的规则可能会让流量直连",
+                "This config has no MATCH rule at the end, so turning off another rule could send traffic out directly"
+            )
+            .into());
+        }
         let is = |r: &RuleOff| config::same_rule(&r.line, line);
         if old.off.iter().any(is) != on {
             return Ok(());
@@ -3146,23 +3155,28 @@ impl Engine {
 
     /// 不等引擎锁：正在应用别的东西时规则页也要能读
     pub fn rule_book(&self) -> RuleBook {
+        let Some(sub) = self.customizable(&self.store.load_settings()) else {
+            return RuleBook::default();
+        };
+        let own = self.store.read_override(Some(&sub.id)).ok().flatten();
+        RuleBook {
+            own: own.map_or_else(Vec::new, |text| overlay::own_rules(&text)),
+            off: sub.rules_off,
+            // 读不出就都不给开关，规则照样看
+            lines: self.good_rules(),
+        }
+    }
+
+    /// 可用配置里的规则，读不出是空的
+    fn good_rules(&self) -> Vec<String> {
         /// 别的不留，几万行的配置也不占多少内存
         #[derive(Deserialize)]
         struct Good {
             rules: Vec<String>,
         }
-        let Some(sub) = self.customizable(&self.store.load_settings()) else {
-            return RuleBook::default();
-        };
-        let own = self.store.read_override(Some(&sub.id)).ok().flatten();
-        let good = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
-        let good = good.map(|text| serde_yaml_ng::from_str::<Good>(&text));
-        RuleBook {
-            own: own.map_or_else(Vec::new, |text| overlay::own_rules(&text)),
-            off: sub.rules_off,
-            // 读不出就都不给开关，规则照样看
-            lines: good.map_or_else(|_| vec![], |g| g.map_or_else(|_| vec![], |g| g.rules)),
-        }
+        let text = std::fs::read_to_string(self.store.mihomo_dir().join("good.yaml"));
+        let good = text.map(|text| serde_yaml_ng::from_str::<Good>(&text));
+        good.map_or_else(|_| vec![], |g| g.map_or_else(|_| vec![], |g| g.rules))
     }
 
     /// 这份订阅里用户自己改的。它得正用着
@@ -6212,6 +6226,16 @@ mod tests {
             let e = t.eng.set_rule(&id, line, false, 2).unwrap_err();
             assert!(e.contains("不能停用"), "{line}：{e}");
         }
+        // 没有 `MATCH` 的，不知道哪条在兜底：都不给停用
+        let bare = GOOD.replace("MATCH,PROXY", "NETWORK,TCP,PROXY");
+        let old = std::mem::replace(&mut *body.lock().unwrap(), bare);
+        t.eng.update_sub(&id).unwrap();
+        let e = t.eng.set_rule(&id, "NETWORK,TCP,PROXY", false, 0);
+        assert!(e.as_ref().unwrap_err().contains("MATCH"), "{e:?}");
+        assert_eq!(off(), is_off(b_line, 1));
+        *body.lock().unwrap() = old;
+        t.eng.update_sub(&id).unwrap();
+
         let e = t.eng.set_rule("zz", b_line, true, 0).unwrap_err();
         assert!(e.contains("订阅已经换了"), "{e}");
         // 设置文件被手改出来的也不算数

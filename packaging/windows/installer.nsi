@@ -113,8 +113,6 @@ Function un.onInit
 FunctionEnd
 
 Section
-  ; 前面拦过又改对了的，别带着那时的退出码
-  SetErrorLevel 0
   SetRegView 64
   SetShellVarContext all
   SetOutPath "$INSTDIR"
@@ -130,6 +128,8 @@ Section
   WriteRegStr HKLM "${UNINSTALL}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINSTALL}" "NoRepair" 1
+  ; 前面拦过又改对了的，别带着那时的退出码。只能放最后：装到一半失败的不能报成功
+  SetErrorLevel 0
 SectionEnd
 
 Section "Uninstall"

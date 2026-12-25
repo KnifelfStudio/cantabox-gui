@@ -1065,6 +1065,12 @@ mod tests {
                 "{line}"
             );
         }
+        // 装到一半失败时退出码不能是 0，升级脚本会当成装好了：放在最后，前面都做完才清
+        assert_eq!(
+            install.iter().rfind(|l| !l.is_empty()),
+            Some(&"SetErrorLevel 0")
+        );
+        assert_eq!(nsi.matches("SetErrorLevel 0").count(), 1);
         let page = |name| nsi.find(&format!("!insertmacro MUI_PAGE_{name}")).unwrap();
         assert!(page("DIRECTORY") < page("INSTFILES"));
         // 静默安装没有那一页，两处都要拦

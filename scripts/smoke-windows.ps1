@@ -151,8 +151,9 @@ Check (-not (Get-Service CantaBoxTun -ErrorAction SilentlyContinue)) '服务还�
 
 Write-Host '== 选装到哪（/D= 要放最后，不能带引号）'
 function Setup($options) { (Start-Process $setup -ArgumentList $options -Wait -PassThru).ExitCode }
-# 服务目录、它里面（绕着写、换大小写的也算）、外面包着它的都不行
-foreach ($bad in $serviceDir, "$serviceDir\app", "$env:ProgramFiles\x\..\CANTABOX\app", $env:ProgramFiles, "$env:SystemDrive\") {
+# 服务目录、它里面（绕着写、换大小写的也算）、外面包着它的都不行。
+# 盘符根不用试：NSIS 自己就不收，`.onInit` 之前已经换回缺省位置
+foreach ($bad in $serviceDir, "$serviceDir\app", "$env:ProgramFiles\x\..\CANTABOX\app", $env:ProgramFiles) {
   Check ((Setup "/S /D=$bad") -eq 3) "装进了 $bad"
 }
 Check (-not (Test-Path $serviceDir)) '拦下了还是建了服务目录'

@@ -1,5 +1,5 @@
 //! 规则页：内核 `/rules` → 表格行。纯函数。
-use crate::config::can_turn_off;
+use crate::config::{can_turn_off, has_fallback};
 use crate::store::RuleOff;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -66,7 +66,10 @@ pub fn parse(v: &Value, providers: &Value) -> Vec<Rule> {
 /// 规则页的表：内核给的，加上停用的插回停用时的位置。`lines` 是在用的配置里的规则，和内核的一条对一条。
 /// 正好在换配置时两边会对不上，那样关掉的就不是看着的那条，所以条数、去向都一样才给开关
 pub fn merge(mut rules: Vec<Rule>, lines: Vec<String>, mut off: Vec<RuleOff>) -> Vec<Rule> {
-    if rules.len() == lines.len() {
+    let fallback = has_fallback(lines.iter().map(String::as_str));
+    // 没生效的停用记录（见 `config::without`）不显示：那条规则在上面，正开着
+    off.retain(|o| can_turn_off(&o.line) && (fallback || lines.is_empty()));
+    if fallback && rules.len() == lines.len() {
         for (rule, line) in rules.iter_mut().zip(lines) {
             if can_turn_off(&line) && split(&line).is_some_and(|(_, _, to)| to == rule.target) {
                 rule.line = line;
@@ -367,6 +370,18 @@ mod tests {
                     ("a.example", "", false),
                     ("其余全部", "", false),
                 ],
+            ),
+            (
+                "没有兜底的：不知道关掉的是不是正在兜底的那条，都不给；停用着的没生效，不显示",
+                vec![a, "DOMAIN-SUFFIX,x,P"],
+                off(&[(a, 0)]),
+                vec![("a.example", "", false), ("其余全部", "", false)],
+            ),
+            (
+                "手改记录里写了兜底的：没生效，不能显示成停用",
+                vec![a, m],
+                off(&[(m, 0)]),
+                vec![("a.example", a, false), ("其余全部", "", false)],
             ),
             (
                 "去向对不上：正好在换配置，不敢给",
