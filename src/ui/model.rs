@@ -1000,6 +1000,7 @@ mod tests {
             tun: false,
             service: crate::service::ServiceState::NotInstalled,
             scripts: vec![],
+            applied: 0,
             override_error: None,
             sub_override_error: None,
             import: None,

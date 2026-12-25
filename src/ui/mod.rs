@@ -8,6 +8,7 @@ mod logs;
 pub(crate) mod model;
 mod notice;
 mod rules;
+mod scripts;
 mod sets;
 mod settings;
 mod subs;
@@ -46,6 +47,7 @@ struct State {
     groups: Rc<VecModel<crate::GroupRow>>,
     nodes: Rc<VecModel<crate::NodeRow>>,
     hotkeys: Rc<VecModel<crate::HotkeyRow>>,
+    scripts: Rc<VecModel<crate::ScriptRow>>,
     /// 内核的全部节点和组，见 `Api::nodes`
     proxies: Value,
     /// 代理页选中的组
@@ -405,14 +407,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             .into(),
     );
     b.set_tun(st.tun);
-    let old = st.scripts.iter().find(|s| s.id == crate::store::OLD_SCRIPT);
-    b.set_script(old.is_some_and(|s| s.on));
-    b.set_script_error(
-        old.and_then(|s| s.error.as_deref())
-            .map(model::headline)
-            .unwrap_or_default()
-            .into(),
-    );
+    scripts::show(&st.scripts);
     let error = |e: &Option<String>| e.as_deref().map(headline).unwrap_or_default();
     b.set_override_error(error(&st.override_error).into());
     backups::show(&b, &st, &v.backups);
@@ -469,6 +464,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     testpage::status(w, &st);
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
+    live::applied(w, st.applied);
 }
 
 /// 开关 TUN 单独处理：可能一直停在系统授权框上，期间开关要禁用，定时刷新不能把提示清掉
@@ -796,6 +792,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     addrule::wire(&w, &link);
     sets::wire(&w, &link);
     settings::wire(&w, &link);
+    scripts::wire(&w, &link);
     backups::wire(&w, &link);
     subs::wire(&w, &link);
     testpage::wire(&w, &link);
@@ -1611,17 +1608,16 @@ mod tests {
                     open("内核未运行", "端口被占用", 0) != said,
                     "页 {page}：没说原因"
                 );
+                // 它是最后一个能聚焦的；规则页下面还有脚本的名称框和“新建”
+                let back = if page == 4 { 3 } else { 1 };
                 for action in [1, 2] {
                     open("还没有订阅", "", action);
-                    // 它是最后一个能聚焦的
-                    s.press(Key::Backtab);
-                    s.press(Key::Return);
+                    s.back_and_enter(back);
                     assert_eq!(s.w.get_page(), 2, "页 {page} 按钮 {action}");
                 }
                 retries.set(0);
                 open("内核未运行", "", 3);
-                s.press(Key::Backtab);
-                s.press(Key::Return);
+                s.back_and_enter(back);
                 assert_eq!((retries.get(), s.w.get_page()), (1, page));
             }
         });
@@ -1710,6 +1706,7 @@ mod tests {
             log!(on_remove_sub(_), "删订阅");
             log!(on_remove_site(_), "删网站");
             log!(on_remove_rule(_), "删规则");
+            log!(on_remove_script(_), "删脚本");
             log!(on_uninstall_service(), "卸载服务");
             log!(on_restore_backup(_), "恢复备份");
             log!(on_remove_backup(_), "删备份");
@@ -1750,6 +1747,12 @@ mod tests {
                 target: "PROXY".into(),
                 ..Default::default()
             }])));
+            b.set_scripts(ModelRc::new(VecModel::from(vec![crate::ScriptRow {
+                id: "a".into(),
+                name: "a".into(),
+                on: true,
+                ..Default::default()
+            }])));
             b.set_webdav_set(true);
             b.set_service_removable(true);
             b.set_app_newer("9.9.9".into());
@@ -1763,7 +1766,8 @@ mod tests {
                 for (what, page, tab, back) in [
                     ("删订阅", 2, 0, 1),
                     ("断开连接", 3, 0, 1),
-                    ("删规则", 4, 0, 1),
+                    ("删规则", 4, 0, 6),
+                    ("删脚本", 4, 0, 2),
                     ("删网站", 6, 0, 4),
                     ("卸载服务", 7, 1, 1),
                     ("移除 WebDAV", 7, 3, 4),

@@ -502,13 +502,22 @@ msgid "规则"
 msgstr "Rule"
 
 msgid "全局脚本"
-msgstr "Global script"
+msgstr "Global scripts"
 
-msgid "改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效"
-msgstr "Rewrites mihomo and CantaBox configs; applies when saved"
+msgid "依次改写订阅的配置，保存后自动生效"
+msgstr "Run in order, applied when saved"
 
-msgid "编辑脚本"
-msgstr "Edit script"
+msgid "对 sing-box 订阅不起作用"
+msgstr "No effect on sing-box subscriptions"
+
+msgid "脚本名称"
+msgstr "Script name"
+
+msgid "新建"
+msgstr "New"
+
+msgid "新建全局脚本"
+msgstr "New global script"
 
 msgid "节点"
 msgstr "Nodes"

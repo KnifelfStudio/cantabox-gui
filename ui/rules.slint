@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, IconButton, Icons, Label, ListKeys, Muted, Placeholder, SearchBox, Switch } from "widgets.slint";
+import { AppButton, Card, IconButton, Icons, Input, Label, ListKeys, Muted, Placeholder, SearchBox, Switch, Tip } from "widgets.slint";
 import { Bridge, RuleRow } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
 
@@ -57,15 +57,23 @@ component Columns inherits HorizontalLayout {
     @children
 }
 
-/// 每行最右边：垃圾桶（自己加的才有）和开关，位置都固定。删除点了在行内再问一次
-component RuleTools inherits VerticalLayout {
-    in property <RuleRow> rule;
-    /// 取消之后焦点放回哪一行的垃圾桶，用过即清
-    in-out property <int> back;
-    /// 要删的那一行会消失，焦点交给别处
-    callback leave();
-    property <bool> asking: root.rule.own && Bridge.rules-asked == root.rule.index;
-    property <bool> removing: Bridge.rules-removing == root.rule.index;
+/// 每行最右边：垃圾桶和开关，位置都固定，哪个没有就空着。删除点了在行内再问一次
+component RowTools inherits VerticalLayout {
+    in property <string> name;
+    in property <bool> removable;
+    in property <bool> switchable;
+    in property <bool> on;
+    /// 在等确认、正在删的是这一行；`locked` = 别的行正忙着
+    in property <bool> asking;
+    in property <bool> removing;
+    in property <bool> locked;
+    /// 刚取消过这一行：焦点放回垃圾桶，放好了叫 `refocused`（不清的话，滚出去再滚回来又会抢一次）
+    in property <bool> back;
+    callback refocused();
+    callback ask();
+    callback cancel();
+    callback remove();
+    callback toggled(bool);
     alignment: center;
     HorizontalLayout {
         spacing: 8px;
@@ -74,49 +82,151 @@ component RuleTools inherits VerticalLayout {
             width: Tools.edge;
             alignment: end;
             spacing: 8px;
-            if root.rule.own: VerticalLayout {
+            if root.removable: VerticalLayout {
                 alignment: center;
                 IconButton {
                     icon: Icons.trash;
                     icon-size: 16px;
-                    label: @tr("删除 {}", root.rule.payload);
+                    label: @tr("删除 {}", root.name);
                     danger: true;
-                    enabled: Bridge.rules-removing == 0;
-                    init => { if (root.back == root.rule.index) { root.back = 0; self.focus(); } }
-                    clicked => { root.back = 0; Bridge.rules-asked = root.rule.index; }
+                    enabled: !root.locked;
+                    init => { if (root.back) { root.refocused(); self.focus(); } }
+                    clicked => { root.ask(); }
                 }
             }
             Rectangle {
                 width: 40px;
-                if root.rule.switchable: Switch {
+                if root.switchable: Switch {
                     y: (parent.height - self.height) / 2;
-                    // 先是拨过去的样子，没成再回来；做完之前的重复点击由 Rust 挡
-                    checked: (Bridge.rules-switching == root.rule.index) == root.rule.off;
-                    label: @tr("启用 {}", root.rule.payload);
-                    toggled(on) => { Bridge.set-rule(root.rule.index, on); }
+                    checked: root.on;
+                    label: @tr("启用 {}", root.name);
+                    toggled(on) => { root.toggled(on); }
                 }
             }
         }
         if !root.removing && root.asking: AppButton {
             height: 28px;
             text: @tr("确认删除");
-            label: @tr("确认删除 {}", root.rule.payload);
+            label: @tr("确认删除 {}", root.name);
             danger: true;
-            clicked => {
-                root.leave();
-                Bridge.rules-asked = 0;
-                Bridge.remove-rule(root.rule.index);
-            }
+            clicked => { root.remove(); }
         }
         if !root.removing && root.asking: AppButton {
             // 盖住垃圾桶和开关：连点两下，第二下点到的是“取消”
             width: Tools.edge;
             height: 28px;
             text: @tr("取消");
-            label: @tr("取消删除 {}", root.rule.payload);
+            label: @tr("取消删除 {}", root.name);
             // 垃圾桶已经销毁，接住焦点
             init => { self.focus(); }
-            clicked => { root.back = root.rule.index; Bridge.rules-asked = 0; }
+            clicked => { root.cancel(); }
+        }
+    }
+}
+
+/// 全局脚本（整改设计 §9）。内核没跑时也在：脚本写错可能正是它没起来的原因
+component Scripts inherits Card {
+    /// 在等确认删除的、取消之后焦点要放回去的是哪一个
+    property <string> asked;
+    property <string> back;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding: 1px;
+        HorizontalLayout {
+            height: 48px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            Label { text: @tr("全局脚本"); font-weight: 700; vertical-alignment: center; }
+            Muted {
+                horizontal-stretch: 1;
+                text: Bridge.can-add-rules || Bridge.active-sub.kind == "" ? @tr("依次改写订阅的配置，保存后自动生效") : @tr("对 sing-box 订阅不起作用");
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            VerticalLayout {
+                alignment: center;
+                Input {
+                    width: 140px;
+                    label: @tr("脚本名称");
+                    placeholder: @tr("脚本名称");
+                    text <=> Bridge.script-name;
+                    accepted => { Bridge.add-script(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                add := AppButton {
+                    height: 32px;
+                    text: @tr("新建");
+                    label: @tr("新建全局脚本");
+                    clicked => { Bridge.add-script(); }
+                }
+            }
+        }
+        if Bridge.scripts.length > 0: Rectangle { height: 1px; background: Theme.line; }
+        if Bridge.scripts.length > 0: ListKeys {
+            // 最多露三行，规则列表才有地方
+            height: min(Bridge.scripts.length, 3) * 44px;
+            vertical-stretch: 0;
+            // 三行以内没什么可滚的，不占一站
+            focus-on-tab-navigation: Bridge.scripts.length > 3;
+            offset-y <=> rows.content-y;
+            view-height: rows.visible-height;
+            content-height: rows.content-height;
+            rows := ListView {
+                for s[i] in Bridge.scripts: Rectangle {
+                    height: 44px;
+                    accessible-role: list-item;
+                    accessible-label: s.name + (s.on ? "" : " " + @tr("已停用")) + " " + s.error;
+                    if i > 0: Rectangle { y: 0; height: 1px; background: Theme.line; }
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                alignment: center;
+                                Text { accessible-role: none; text: s.name; color: Theme.fg; font-size: 13px; overflow: elide; opacity: s.on ? 1 : 0.45; }
+                                if s.error != "": Text { accessible-role: none; text: s.error; color: Theme.bad; font-size: 12px; overflow: elide; }
+                            }
+                            // 一行写不下的原因停上去看
+                            if s.error != "": Tooltip { Tip { text: s.error; } }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                icon: Icons.pencil;
+                                icon-size: 16px;
+                                label: @tr("编辑 {}", s.name);
+                                clicked => { Bridge.edit-script(s.id); }
+                            }
+                        }
+                        RowTools {
+                            name: s.name;
+                            removable: true;
+                            switchable: true;
+                            // 先是拨过去的样子，没成再回来；做完之前的重复点击由 Rust 挡
+                            on: (Bridge.script-busy == s.id && !Bridge.script-removing) != s.on;
+                            asking: root.asked == s.id;
+                            removing: Bridge.script-busy == s.id && Bridge.script-removing;
+                            locked: Bridge.script-busy != "" && Bridge.script-removing;
+                            back: root.back == s.id;
+                            refocused => { root.back = ""; }
+                            ask => { root.asked = s.id; }
+                            cancel => { root.back = s.id; root.asked = ""; }
+                            remove => {
+                                // 这一行会消失，焦点交给“新建”
+                                add.focus();
+                                root.asked = "";
+                                Bridge.remove-script(s.id);
+                            }
+                            toggled(on) => { Bridge.set-script(s.id, on); }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -126,7 +236,7 @@ export component RulesPage inherits VerticalLayout {
     callback open-sets();
     /// 从规则集返回：焦点放回入口，用过即清
     in-out property <bool> from-sets;
-    /// 见 `RuleTools.back`
+    /// 取消删除之后，焦点放回哪一行的垃圾桶
     property <int> back;
     spacing: 12px;
 
@@ -192,10 +302,26 @@ export component RulesPage inherits VerticalLayout {
                             off: r.off;
                             asking: r.own && Bridge.rules-asked == r.index;
                             // sing-box 订阅的规则不过我们的改写，删不了也关不了
-                            if Bridge.can-add-rules: RuleTools {
-                                rule: r;
-                                back <=> root.back;
-                                leave => { keys.focus(); }
+                            if Bridge.can-add-rules: RowTools {
+                                name: r.payload;
+                                removable: r.own;
+                                switchable: r.switchable;
+                                // 先是拨过去的样子，没成再回来；做完之前的重复点击由 Rust 挡
+                                on: (Bridge.rules-switching == r.index) == r.off;
+                                asking: r.own && Bridge.rules-asked == r.index;
+                                removing: Bridge.rules-removing == r.index;
+                                locked: Bridge.rules-removing != 0;
+                                back: root.back == r.index;
+                                refocused => { root.back = 0; }
+                                ask => { Bridge.rules-asked = r.index; }
+                                cancel => { root.back = r.index; Bridge.rules-asked = 0; }
+                                remove => {
+                                    // 这一行会消失，焦点交给列表
+                                    keys.focus();
+                                    Bridge.rules-asked = 0;
+                                    Bridge.remove-rule(r.index);
+                                }
+                                toggled(on) => { Bridge.set-rule(r.index, on); }
                             }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
@@ -215,4 +341,5 @@ export component RulesPage inherits VerticalLayout {
             }
         }
     }
+    Scripts { }
 }

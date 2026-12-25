@@ -230,8 +230,25 @@ fn editor(os: &str) -> (&'static str, &'static [&'static str]) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EDITED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 这个线程上到现在打开过哪些文件
+#[cfg(test)]
+pub fn take_edited() -> Vec<PathBuf> {
+    EDITED.take()
+}
+
 /// 用系统的文本编辑器打开文件
 pub fn edit_file(path: &Path) -> Result<(), String> {
+    // 跑测试时别真的弹出编辑器，只记下来
+    #[cfg(test)]
+    if true {
+        EDITED.with_borrow_mut(|v| v.push(path.into()));
+        return Ok(());
+    }
     let (program, args) = editor(std::env::consts::OS);
     launch(program.as_ref(), args, path.as_os_str())
 }

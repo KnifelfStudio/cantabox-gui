@@ -260,6 +260,9 @@ pub struct Status {
     /// 全局脚本，按运行顺序
     #[serde(default)]
     pub scripts: Vec<ScriptInfo>,
+    /// 配置换过几次。脚本、覆写存了盘会自动应用，窗口靠它知道规则要重读
+    #[serde(default)]
+    pub applied: u64,
     /// 全局覆写、当前订阅自己的覆写上次出错原因（第七阶段设计 §3.1）
     pub override_error: Option<String>,
     pub sub_override_error: Option<String>,
@@ -408,6 +411,8 @@ struct Inner {
     script_error: Option<(String, String)>,
     override_error: Option<String>,
     sub_override_error: Option<String>,
+    /// 见 `Status.applied`
+    applied: u64,
     /// 上次应用时读到的覆写和脚本；`poll_custom` 发现不一样才重新应用
     custom_seen: Custom,
     params: Option<RunParams>,
@@ -739,6 +744,7 @@ impl Engine {
             compat: None,
             mode_switch: true,
             script_error: None,
+            applied: 0,
             override_error: None,
             sub_override_error: None,
             custom_seen: Custom::default(),
@@ -1768,6 +1774,7 @@ impl Engine {
     /// 内核起来（或接管）后的收尾：落盘运行信息、恢复各组选择、让系统代理与设置一致。
     fn after_start(&self, g: &mut Inner, s: &Settings) {
         self.persist_run(g);
+        g.applied += 1;
         if let Some(k) = &g.kernel {
             g.mode_switch = match k.flavor {
                 Flavor::Mihomo => true, // 模式写在配置里
@@ -3430,6 +3437,7 @@ impl Engine {
             tun: s.tun,
             service,
             scripts,
+            applied: g.applied,
             override_error: said(&g.override_error),
             sub_override_error: said(&g.sub_override_error),
             import: self.pending_import(),
@@ -3982,8 +3990,10 @@ mod tests {
         assert!(has_proxy(&t.eng, "by sub"), "仍是上一份配置");
         assert!(!t.eng.poll_custom(), "坏脚本不反复应用");
 
+        let before = t.eng.status().applied;
         write(&add.replace("by ", "again "));
         assert!(t.eng.poll_custom());
+        assert!(t.eng.status().applied > before, "窗口靠它重读规则");
         assert!(has_proxy(&t.eng, "again sub") && !has_proxy(&t.eng, "by sub"));
         assert_eq!(t.eng.status().scripts[0].error, None);
 

@@ -124,7 +124,7 @@ component SubItem inherits Rectangle {
                         clicked => { Bridge.update-sub(root.sub.id); }
                     }
                     IconButton {
-                        icon: "M4 20L5 15.5L15.5 5L19 8.5L8.5 19L4 20M13 7.5L16.5 11";
+                        icon: Icons.pencil;
                         icon-size: 16px;
                         label: @tr("编辑 {}", root.sub.name);
                         init => { if (root.refocus) { root.refocused(); self.focus(); } }

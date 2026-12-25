@@ -557,7 +557,7 @@ fn set_url(w: &slint::Weak<crate::MainWindow>, l: &Link, url: String) {
 
 /// 用系统的编辑器打开脚本或覆写，`ensure` 在没有时写一份模板。
 /// 编辑器从窗口进程拉起：有界面的进程拉起的才会到前台
-fn edit(
+pub(super) fn edit(
     w: &slint::Weak<crate::MainWindow>,
     l: &Link,
     ensure: impl FnOnce(&Store) -> std::io::Result<std::path::PathBuf>,
@@ -672,7 +672,7 @@ fn update_service(w: &slint::Weak<crate::MainWindow>, l: &Link) {
 }
 
 /// 要重新应用配置的开关：内核自检、重载或重启
-fn applying() -> &'static str {
+pub(super) fn applying() -> &'static str {
     tr!("正在应用…", "Applying…")
 }
 
@@ -847,23 +847,6 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     hook!(on_set_test_url, |wk, l, url| set_url(&wk, &l, url.into()));
     hook!(on_uninstall_service, |wk, l| uninstall(&wk, &l));
     hook!(on_update_service, |wk, l| update_service(&wk, &l));
-    hook!(on_set_script, |wk, l, on| {
-        if let Some(w) = wk.upgrade() {
-            w.global::<crate::Bridge>().set_script(on);
-        }
-        act(
-            &wk,
-            &l,
-            Req::SetScript {
-                id: crate::store::OLD_SCRIPT.into(),
-                on,
-            },
-            applying(),
-            "",
-        );
-    });
-    hook!(on_edit_script, |wk, l| edit(&wk, &l, |s| s
-        .ensure_script(crate::store::OLD_SCRIPT)));
     hook!(on_edit_override, |wk, l, id| edit(&wk, &l, |s| s
         .ensure_override(
             Some(id.as_str()).filter(|id| !id.is_empty())

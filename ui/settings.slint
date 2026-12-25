@@ -665,28 +665,6 @@ export component SettingsPage inherits VerticalLayout {
                                 clicked => { Bridge.edit-override(""); }
                             }
                         }
-                        Divider { }
-                        script := SettingRow {
-                            title: @tr("全局脚本");
-                            note: @tr("改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效");
-                            error: Bridge.script-error;
-                            focused: script-on.focused;
-                            reveal(y, h) => { root.show(y, h); }
-                            VerticalLayout {
-                                alignment: center;
-                                script-on := Switch {
-                                    label: @tr("全局脚本");
-                                    checked: Bridge.script;
-                                    toggled(on) => { Bridge.set-script(on); }
-                                }
-                            }
-                            AppButton {
-                                height: 32px;
-                                text: @tr("编辑脚本");
-                                changed focused => { if (self.focused) { script.show-self(); } }
-                                clicked => { Bridge.edit-script(); }
-                            }
-                        }
                     }
                 }
             }

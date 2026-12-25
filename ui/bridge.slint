@@ -95,6 +95,14 @@ export struct RuleRow {
     off: bool,
 }
 
+/// 一个全局脚本。`error` 是上次应用时它出的错
+export struct ScriptRow {
+    id: string,
+    name: string,
+    on: bool,
+    error: string,
+}
+
 /// 测试页的一行。`level` 是结果的颜色等级，见 `Theme.level`
 export struct SiteRow { name: string, host: string, result: string, level: int, busy: bool }
 export struct UnlockRow { name: string, result: string, level: int, busy: bool }
@@ -358,6 +366,19 @@ export global Bridge {
     callback set-rule(int, bool);
     callback remove-rule(int);
 
+    /// 规则页下面的全局脚本，按运行顺序
+    in property <[ScriptRow]> scripts;
+    /// 新建的名称框：建成了由 Rust 清空
+    in-out property <string> script-name;
+    in property <bool> script-adding;
+    /// 正在开关或删除的那一个（`ScriptRow.id`），空 = 没有；`script-removing` = 是在删
+    in property <string> script-busy;
+    in property <bool> script-removing;
+    callback add-script();
+    callback edit-script(string);
+    callback set-script(string, bool);
+    callback remove-script(string);
+
     /// 测试页（5d）。结果只在内存里
     in property <[SiteRow]> sites;
     in property <[UnlockRow]> unlocks;
@@ -510,11 +531,6 @@ export global Bridge {
     in-out property <string> hotkey-hint;
     callback record-hotkey(string);
     callback clear-hotkey(string);
-    /// 全局脚本开关与上次出错原因
-    in-out property <bool> script;
-    in property <string> script-error;
-    callback set-script(bool);
-    callback edit-script();
     /// 覆写。空 = 全局那份，否则是订阅的 id
     callback edit-override(string);
     in property <string> override-error;

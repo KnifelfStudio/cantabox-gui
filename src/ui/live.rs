@@ -89,6 +89,8 @@ struct View {
     link: Option<Link>,
     /// 每次发起读取或丢弃结果加一，过期的应答不用
     rules_gen: u64,
+    /// 上次看到的 `Status.applied`
+    applied: u64,
     /// 首页的内核内存：首页看得见才连着
     memory: Follow,
     used: Option<u64>,
@@ -240,6 +242,14 @@ pub fn status(w: &crate::MainWindow, main: Option<Api>, relay: Option<Api>) {
     }
     if changed && w.get_page() == RULES_PAGE {
         fetch_rules(w);
+    }
+}
+
+/// 每次取到状态快照时调用：脚本、覆写存了盘是托盘自己应用的，控制接口没变，规则可能变了
+pub fn applied(w: &crate::MainWindow, times: u64) {
+    let seen = VIEW.with_borrow_mut(|v| std::mem::replace(&mut v.applied, times));
+    if seen != times {
+        reload_rules(w);
     }
 }
 
@@ -902,9 +912,9 @@ mod tests {
             let own = [(1, true), (2, true), (3, true), (4, false), (5, false)];
             assert_eq!(rows(), own);
 
-            // 最后一个能聚焦的是第 3 行的“删除”，往前是第 2 行的
+            // 列表后面还有脚本的名称框和“新建”；再往前是第 3 行的“删除”，然后是第 2 行的
             s.settle();
-            s.back_and_enter(1);
+            s.back_and_enter(3);
             assert_eq!(b.get_rules_asked(), 3);
             s.enter();
             assert_eq!(b.get_rules_asked(), 0, "焦点先落在“取消”上");
@@ -936,7 +946,7 @@ mod tests {
             b.invoke_rules_filtered();
             assert_eq!(b.get_rules_asked(), 0);
             s.settle();
-            s.back_and_enter(1);
+            s.back_and_enter(3);
             s.back_and_enter(1);
             s.until(|| b.get_rules_removing() == 0 && b.get_rules().row_count() == 0);
             assert_eq!(sent(), ["甲 DOMAIN-SUFFIX,b.example,DIRECT"]);
@@ -946,7 +956,7 @@ mod tests {
             b.set_rules_filter("".into());
             b.invoke_rules_filtered();
             s.settle();
-            s.back_and_enter(1);
+            s.back_and_enter(3);
             assert_eq!(b.get_rules_asked(), 1);
             s.open(CONNS_PAGE);
             s.open(RULES_PAGE);
@@ -981,6 +991,7 @@ mod tests {
             let sent = Arc::new(Mutex::new(Vec::<String>::new()));
             let dir = tempfile::tempdir().unwrap();
             let (kernel_rules, log, tray) = (rules.clone(), sent.clone(), book.clone());
+            let kernel_side = rules.clone();
             crate::ipc::fake(dir.path(), move |req| {
                 let mut book = tray.lock().unwrap();
                 match req {
@@ -1037,9 +1048,9 @@ mod tests {
             ];
             assert_eq!(shown(), all_on);
 
-            // 兜底的没有开关：从最后往回头一个是第 2 行的
+            // 兜底的没有开关：从最后往回，脚本的名称框和“新建”之前是第 2 行的
             s.settle();
-            s.back_and_enter(1);
+            s.back_and_enter(3);
             assert_eq!(b.get_rules_switching(), 2);
             // 还没做完，再按不再发
             s.enter();
@@ -1060,6 +1071,17 @@ mod tests {
             assert_eq!((b.get_notice_kind(), &*b.get_notice()), (4, "没有这个组"));
             assert_eq!(shown(), all_on);
             assert_eq!(sent(), ["甲 DOMAIN,a.example,PROXY false 0"]);
+
+            // 托盘自己应用过（脚本存了盘）：重读，期间旧的留着
+            let shorter = kernel_side.lock().unwrap().remove(0);
+            applied(&s.w, 1);
+            assert_eq!((b.get_rules_state(), shown().len()), (1, 3));
+            s.until(|| shown().len() == 2);
+            kernel_side.lock().unwrap().insert(0, shorter);
+            applied(&s.w, 1);
+            assert_eq!(shown().len(), 2, "没应用过不重读");
+            applied(&s.w, 2);
+            s.until(|| shown() == all_on);
 
             // 筛过之后拨的还是看着的那条
             b.set_rules_filter("suffix".into());
