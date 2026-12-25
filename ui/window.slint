@@ -46,8 +46,10 @@ export component MainWindow inherits Window {
         root.from-config = false;
         root.show-sets = false;
         root.from-sets = false;
+        // 地址只是看了一眼的，草稿留着也不留它
+        if (!Bridge.edit-url-dirty) { Bridge.hide-url(); }
         // 没改过的编辑页不留：之后恢复了备份，它里面还是旧的样子
-        if (!Bridge.edit-dirty && !Bridge.edit-busy) { Bridge.editing = { }; }
+        if (!Bridge.edit-dirty && !Bridge.edit-busy) { Bridge.close-edit(); }
         Bridge.close-rule();
         Bridge.rule-conn = "";
         Bridge.page-changed(root.page);

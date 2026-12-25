@@ -258,11 +258,39 @@ fn open_edit(w: &slint::Weak<crate::MainWindow>, row: crate::SubRow) {
     b.set_interval_error("".into());
     b.set_edit_busy(false);
     b.set_edit_name(row.name.clone());
-    b.set_edit_url("".into());
+    b.invoke_hide_url();
     b.set_edit_kind(row.kind.clone());
     b.set_edit_ua(row.ua.clone());
     b.set_edit_interval(row.interval.clone());
     b.set_editing(row);
+}
+
+/// 小眼睛。地址等同密码，点了才向托盘要；看完（收起、离开、保存）就清掉
+fn toggle_url(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_edit_url_dirty() {
+        return;
+    }
+    if b.get_edit_url_shown() {
+        return b.invoke_hide_url();
+    }
+    let id = b.get_editing().id;
+    ask(w, l, Req::SubUrl(id.to_string()), move |w, resp| {
+        let b = w.global::<crate::Bridge>();
+        // 等应答期间可能已经在填新的，或者走了、换了一份
+        if b.get_editing().id != id || w.get_page() != 2 || !b.get_edit_url().is_empty() {
+            return;
+        }
+        match resp {
+            Ok(Resp::SubUrl(url)) => {
+                b.set_edit_shown(url.0.as_str().into());
+                b.set_edit_url(url.0.into());
+            }
+            Ok(_) => notice::show(w, unexpected()),
+            Err(e) => notice::show(w, Shown::error(headline(&e))),
+        }
+    });
 }
 
 fn save(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -279,7 +307,8 @@ fn save(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let id = b.get_editing().id;
     let edit = SubEdit {
         name: b.get_edit_name().into(),
-        url: Some(b.get_edit_url().into()),
+        // 只是显示着、没改的不发：等应答时别处可能已经换了地址
+        url: b.get_edit_url_dirty().then(|| b.get_edit_url().into()),
         kind: model::kind_id(&b.get_edit_kind()).into(),
         ua: Some(b.get_edit_ua().into()),
         interval,
@@ -302,8 +331,7 @@ fn save(w: &slint::Weak<crate::MainWindow>, l: &Link) {
         let result = match resp {
             Ok(_) => {
                 if here {
-                    b.set_edit_url("".into());
-                    b.set_editing(Default::default());
+                    b.invoke_close_edit();
                 }
                 Some(Shown::ok(tr!("已保存", "Saved")))
             }
@@ -470,6 +498,10 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     {
         let wk = w.as_weak();
         b.on_edit_sub(move |row| open_edit(&wk, row));
+    }
+    {
+        let (wk, l) = (w.as_weak(), link.clone());
+        b.on_toggle_url(move || toggle_url(&wk, &l));
     }
     let (wk, l) = (w.as_weak(), link.clone());
     b.on_save_sub(move || save(&wk, &l));
@@ -975,6 +1007,109 @@ pub(super) mod tests {
         });
     }
 
+    /// 小眼睛：点了才去要完整地址，再点收起来。改过的不收，免得把草稿丢了
+    #[test]
+    fn the_eye_shows_the_address_in_use() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            let url = "http://127.0.0.1:1/a/SECRET";
+            let show = || {
+                b.invoke_toggle_url();
+                s.until(|| !b.get_edit_url().is_empty());
+                assert_eq!(b.get_edit_url(), url);
+                assert!(!b.get_edit_url_dirty(), "只是看了一眼");
+            };
+            edit(s, 1);
+            show();
+            assert!(!b.get_edit_dirty());
+            b.invoke_toggle_url();
+            assert_eq!((&*b.get_edit_url(), b.get_edit_dirty()), ("", false));
+
+            show();
+            b.set_edit_url("http://127.0.0.1:1/b".into());
+            assert!(b.get_edit_dirty());
+            b.invoke_toggle_url();
+            assert_eq!(b.get_edit_url(), "http://127.0.0.1:1/b", "草稿丢了");
+            // 清空等于不改
+            b.set_edit_url("".into());
+            assert!(!b.get_edit_dirty());
+
+            // 看完就走：返回、切页、别的框改过再切页，都不留着
+            show();
+            s.back_and_enter(1);
+            s.open(0);
+            assert_eq!(b.get_edit_url(), "", "切走");
+            edit(s, 1);
+            show();
+            b.set_edit_name("新的".into());
+            s.open(0);
+            assert_eq!((&*b.get_editing().id, &*b.get_edit_name()), ("a", "新的"));
+            assert_eq!(b.get_edit_url(), "", "改的是名称，地址只是看了一眼");
+            // 显示着就保存：等于没改地址，不用重新下载（这个地址连不上）
+            s.open(2);
+            show();
+            b.invoke_save_sub();
+            s.until(|| b.get_notice_kind() != 1);
+            assert_eq!((b.get_notice_kind(), &*b.get_edit_url()), (2, ""));
+
+            // 已经在别处删掉了：说一声
+            edit(s, 1);
+            tray.store.remove_sub("a");
+            b.invoke_toggle_url();
+            s.until(|| b.get_notice_kind() == 4);
+            assert_eq!((&*b.get_notice(), &*b.get_edit_url()), ("订阅不存在", ""));
+        });
+    }
+
+    /// 地址回来得晚：已经在填新的、已经走了，都不能再填进去
+    #[test]
+    fn a_late_address_is_dropped() {
+        on_screen(|s| {
+            let dir = tempfile::tempdir().unwrap();
+            let (go, gate) = std::sync::mpsc::channel::<()>();
+            let gate = std::sync::Mutex::new(gate);
+            crate::ipc::fake(dir.path(), move |req| match req {
+                Req::SubUrl(_) => {
+                    let _ = gate.lock().unwrap().recv();
+                    Resp::SubUrl(crate::ipc::Secret("https://h.example/SECRET".into()))
+                }
+                _ => Resp::Err("不该问".into()),
+            });
+            let b = s.w.global::<crate::Bridge>();
+            let link = Link {
+                dir: dir.path().to_path_buf(),
+                token: "t".into(),
+            };
+            wire(&s.w, &link);
+            let row = |id: &str| crate::SubRow {
+                id: id.into(),
+                ..Default::default()
+            };
+            let leave: [(&str, &dyn Fn()); 3] = [
+                ("在填新的", &|| {
+                    b.set_edit_url("https://b.invalid/".into())
+                }),
+                ("切走了", &|| s.open(0)),
+                ("换了一份", &|| {
+                    b.invoke_close_edit();
+                    b.invoke_edit_sub(row("b"));
+                }),
+            ];
+            for (what, act) in leave {
+                s.open(2);
+                b.invoke_edit_sub(row("a"));
+                b.invoke_toggle_url();
+                act();
+                let kept = b.get_edit_url();
+                go.send(()).unwrap();
+                s.one_job();
+                assert_eq!(b.get_edit_url(), kept, "{what}");
+            }
+        });
+    }
+
     /// 没改过就切走的不留着：之后恢复了备份，回来还是旧的样子，只改间隔一存，名称也写了回去
     #[test]
     fn an_untouched_editor_closes_on_leaving() {
@@ -1027,9 +1162,13 @@ pub(super) mod tests {
                 4 => b.set_edit_interval("0".into()),
                 _ => {}
             };
-            // 从名称框往回一个；往后是地址、选文件、类型、UA、间隔、编辑覆写、取消
-            for (button, key, n) in [("返回订阅", Key::Backtab, 1), ("取消", Key::Tab, 7)] {
-                let press = || (0..n).for_each(|_| s.press(key));
+            // 从名称框往回一个；往后是地址、小眼睛、选文件、类型、UA、间隔、编辑覆写、取消
+            for (button, key, n) in [("返回订阅", Key::Backtab, 1), ("取消", Key::Tab, 8)] {
+                let press = || {
+                    // 填了新地址，小眼睛就不能点，也停不住
+                    let skip = usize::from(key == Key::Tab && b.get_edit_url_dirty());
+                    (skip..n).for_each(|_| s.press(key));
+                };
                 edit(s, 1);
                 press();
                 s.enter();
@@ -1063,7 +1202,7 @@ pub(super) mod tests {
             b.on_save_sub(|| ());
             s.enter();
             b.set_edit_name("新的".into());
-            (0..7).for_each(|_| s.press(Key::Tab));
+            (0..8).for_each(|_| s.press(Key::Tab));
             s.enter();
             // 从“继续编辑”往回：放弃改动、编辑覆写、间隔
             (0..3).for_each(|_| s.press(Key::Backtab));

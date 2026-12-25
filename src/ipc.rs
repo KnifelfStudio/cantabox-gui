@@ -19,7 +19,7 @@ use std::time::Duration;
 /// 请求行上限：最长的请求也就是一个订阅地址或文件路径
 const LINE_LIMIT: u64 = 1 << 20;
 
-/// 不能跟着 `Req` 的调试输出漏出去的：`clash://` 链接（里面的订阅地址等同密码）、WebDAV 的用户名和密码
+/// 不能跟着 `Req`、`Resp` 的调试输出漏出去的：订阅的完整地址、`clash://` 链接（里面的订阅地址等同密码）、WebDAV 的用户名和密码
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct Secret(pub String);
 
@@ -47,6 +47,8 @@ pub enum Req {
     },
     Activate(String),
     RemoveSub(String),
+    /// 这份订阅的完整地址。只在编辑页点了小眼睛时问
+    SubUrl(String),
     SetMode(String),
     SetSystemProxy(bool),
     SetTun(bool),
@@ -147,6 +149,7 @@ pub enum Resp {
     Err(String),
     Status(Status),
     Subs(Vec<SubMeta>),
+    SubUrl(Secret),
     /// 新加的订阅
     Id(String),
     /// 要加的订阅已经有了。只有编号和名称，不带地址
@@ -193,6 +196,7 @@ fn after(req: &Req) -> After {
     match req {
         Req::Status
         | Req::Subs
+        | Req::SubUrl(_)
         | Req::Config
         | Req::About
         | Req::CheckUpdates
@@ -252,7 +256,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
     };
     match req {
         Req::Status => Resp::Status(e.status()),
-        // 窗口用不着完整订阅地址，少一处泄漏
+        // 列表用不着完整订阅地址，少一处泄漏；要看的走 `SubUrl`
         Req::Subs => Resp::Subs(
             e.subs()
                 .into_iter()
@@ -276,6 +280,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::EditSub { id, edit } => unit(e.edit_sub(&id, edit)),
         Req::Activate(id) => unit(e.activate(&id)),
         Req::RemoveSub(id) => unit(e.remove_sub(&id)),
+        Req::SubUrl(id) => e
+            .sub_url(&id)
+            .map_or_else(Resp::Err, |url| Resp::SubUrl(Secret(url))),
         Req::SetMode(m) => unit(e.set_mode(&m)),
         Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
         Req::SetTun(on) => unit(e.set_tun(on)),
@@ -805,6 +812,22 @@ mod tests {
         let text = serde_json::to_string(&r).unwrap();
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("h.example.com"));
+    }
+
+    /// 完整地址只在点了小眼睛时给一次，调试输出里也不带
+    #[test]
+    fn a_full_url_comes_only_when_asked_for() {
+        let (d, store, _e, token) = setup();
+        let url = "https://h.example.com/s?token=SECRET";
+        let m = serde_json::json!({"id": "a1", "name": "n", "url": url});
+        let m: SubMeta = serde_json::from_value(m).unwrap();
+        store.save_sub(&m, Some("proxies: []")).unwrap();
+        let ask = |id: &str| call(d.path(), &token, &Req::SubUrl(id.into())).unwrap();
+        let resp = ask("a1");
+        assert!(!format!("{resp:?}").contains("SECRET"), "{resp:?}");
+        assert!(matches!(resp, Resp::SubUrl(got) if got.0 == url));
+        assert!(matches!(ask("nope"), Resp::Err(e) if e.contains("不存在")));
+        assert_eq!(after(&Req::SubUrl("a1".into())), After::Nothing);
     }
 
     #[test]

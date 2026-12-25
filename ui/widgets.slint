@@ -374,22 +374,25 @@ export component IconButton inherits Rectangle {
     in property <bool> dimmed;
     /// 挨着输入框时要有边框，不然看不出能点
     in property <bool> bordered;
+    in property <bool> enabled: true;
     out property <bool> focused: press.focused;
     callback clicked();
     width: 28px;
     height: 28px;
     accessible-role: button;
     accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
     forward-focus: press;
 
     press := Pressable {
+        enabled: root.enabled;
         activated => { root.clicked(); }
         border-radius: Theme.radius;
         border-width: root.bordered ? 1px : 0px;
         border-color: Theme.line;
         background: self.hovered && !root.dimmed ? Theme.raised : transparent;
-        Icon { commands: root.icon; width: root.bordered ? 16px : 14px; height: self.width; opacity: root.dimmed ? 0.3 : 1; }
+        Icon { commands: root.icon; width: root.bordered ? 16px : 14px; height: self.width; opacity: root.dimmed || !root.enabled ? 0.3 : 1; }
     }
     Tooltip { Tip { text: root.label; } }
 }

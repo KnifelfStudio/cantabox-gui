@@ -926,6 +926,17 @@ mod tests {
             }
         }
 
+        /// 等后台投过来下一个活，跑掉它。结果是“什么都没变”时用
+        pub fn one_job(&self) {
+            let waiting = || !JOBS.lock().unwrap().is_empty();
+            let start = Instant::now();
+            while !waiting() {
+                assert!(start.elapsed() < Duration::from_secs(20), "等不到");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.until(|| !waiting());
+        }
+
         fn send(&self, event: WindowEvent) {
             self.w.window().dispatch_event(event);
         }

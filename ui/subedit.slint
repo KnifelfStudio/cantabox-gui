@@ -20,7 +20,7 @@ component AskLeave inherits HorizontalLayout {
     }
 }
 
-/// 编辑一份订阅。打开时的值在 `Bridge.editing`，草稿在 `Bridge.edit-*`；地址框留空表示不改（完整地址不发给窗口）
+/// 编辑一份订阅。打开时的值在 `Bridge.editing`，草稿在 `Bridge.edit-*`；地址框留空表示不改，点小眼睛才向托盘要现在的地址
 export component SubEditor inherits VerticalLayout {
     /// 从列表点开的是哪一份；空 = 切走之后又回来
     in-out property <string> edited;
@@ -40,16 +40,12 @@ export component SubEditor inherits VerticalLayout {
             root.cover = root.absolute-position.x + root.width - left;
             root.asking = button;
         } else {
-            root.close();
+            Bridge.close-edit();
         }
     }
     function stay() {
         root.refocus = root.asking;
         root.asking = 0;
-    }
-    function close() {
-        Bridge.edit-url = "";
-        Bridge.editing = { };
     }
 
     init => {
@@ -72,7 +68,7 @@ export component SubEditor inherits VerticalLayout {
             if root.asking == 1: AskLeave {
                 cover: root.cover;
                 stay => { root.stay(); }
-                discard => { root.close(); }
+                discard => { Bridge.close-edit(); }
             }
         }
     }
@@ -107,6 +103,17 @@ export component SubEditor inherits VerticalLayout {
                         placeholder: @tr("现为：{}", Bridge.editing.host);
                         text <=> Bridge.edit-url;
                         accepted => { root.save(); }
+                    }
+                    IconButton {
+                        width: 32px;
+                        height: 32px;
+                        bordered: true;
+                        // 改过的不收，免得把草稿丢了
+                        enabled: !Bridge.edit-url-dirty;
+                        icon: "M2 12C4.5 7.5 8 5.5 12 5.5S19.5 7.5 22 12C19.5 16.5 16 18.5 12 18.5S4.5 16.5 2 12ZM9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12Z"
+                            + (Bridge.edit-url-shown ? "M4 20L20 4" : "");
+                        label: Bridge.edit-url-shown ? @tr("收起现在的地址") : @tr("显示现在的地址");
+                        clicked => { Bridge.toggle-url(); }
                     }
                     IconButton {
                         width: 32px;
@@ -181,7 +188,7 @@ export component SubEditor inherits VerticalLayout {
         if root.asking == 2: AskLeave {
             cover: root.cover;
             stay => { root.stay(); }
-            discard => { root.close(); }
+            discard => { Bridge.close-edit(); }
         }
     }
     Rectangle { vertical-stretch: 1; }

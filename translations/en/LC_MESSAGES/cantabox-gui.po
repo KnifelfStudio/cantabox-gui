@@ -1007,3 +1007,9 @@ msgstr "Cancel the download"
 
 msgid "有新版本"
 msgstr "Update available"
+
+msgid "显示现在的地址"
+msgstr "Show the current address"
+
+msgid "收起现在的地址"
+msgstr "Hide the current address"

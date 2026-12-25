@@ -1080,7 +1080,14 @@ mod tests {
             assert!(width(&line) <= menu_width(), "{line}");
         }
         assert_eq!(sub_title("机场"), "订阅 · 机场");
-        assert_eq!(sub_title("一个名字特别长"), if cfg!(windows) { "订阅 · 一个名字特别长" } else { "订阅 · 一个名字…" });
+        assert_eq!(
+            sub_title("一个名字特别长"),
+            if cfg!(windows) {
+                "订阅 · 一个名字特别长"
+            } else {
+                "订阅 · 一个名字…"
+            }
+        );
         assert_eq!(sub_title(""), "订阅");
         let ran = || st(true, None, Some("a"));
         let mut broken = [ran(), ran(), ran(), st(false, None, None)];
@@ -1128,7 +1135,10 @@ mod tests {
         let got = tray_groups(&groups);
         assert_eq!((&*got[0].title, &*got[0].name), ("节点选择", "节点\n选择"));
         let nodes: Vec<_> = got[0].nodes.iter().collect();
-        assert_eq!((&*nodes[0].title, &*nodes[0].name), (&*fit_name(long), long));
+        assert_eq!(
+            (&*nodes[0].title, &*nodes[0].name),
+            (&*fit_name(long), long)
+        );
         assert!(nodes[0].current && !nodes[1].current);
         assert_eq!((&*nodes[1].title, &*nodes[1].name), ("日本", "日本"));
     }

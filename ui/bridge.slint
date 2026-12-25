@@ -198,14 +198,30 @@ export global Bridge {
     /// 打开编辑页：填好草稿，清掉上次留下的错误
     callback edit-sub(SubRow);
     /// 编辑页的草稿。放在这里，切到别的页再回来还在。
-    /// 地址框空着表示不改；它等同密码，编辑页一关就清空。系统对话框选中的路径也写到它里面
+    /// 地址框空着表示不改；它等同密码，编辑页一关就清空（`close-edit`）。系统对话框选中的路径也写到它里面
     in-out property <string> edit-name;
     in-out property <string> edit-url;
     in-out property <string> edit-kind;
     in-out property <string> edit-ua;
     in-out property <string> edit-interval;
+    /// 点了小眼睛，托盘给的现在的地址；空 = 没要过
+    in-out property <string> edit-shown;
+    /// 显示现在的地址，或收起来
+    callback toggle-url();
+    /// 填了新地址，不是显示出来的那个
+    out property <bool> edit-url-dirty: self.edit-url != "" && self.edit-url != self.edit-shown;
+    /// 框里就是现在的地址
+    out property <bool> edit-url-shown: self.edit-url != "" && self.edit-url == self.edit-shown;
+    public function hide-url() {
+        self.edit-shown = "";
+        self.edit-url = "";
+    }
+    public function close-edit() {
+        self.hide-url();
+        self.editing = { };
+    }
     /// 草稿和打开时不一样
-    out property <bool> edit-dirty: self.edit-url != "" || self.edit-name != self.editing.name
+    out property <bool> edit-dirty: self.edit-url-dirty || self.edit-name != self.editing.name
         || self.edit-kind != self.editing.kind || self.edit-ua != self.editing.ua
         || self.edit-interval != self.editing.interval;
     /// true = 编辑页的地址框

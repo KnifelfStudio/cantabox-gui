@@ -629,7 +629,7 @@ fn placement_ok(f: Flavor, good: &Path, s: &Settings) -> bool {
 pub struct SubEdit {
     /// 空 = 不改
     pub name: String,
-    /// None 或空 = 不改：完整地址不发给窗口，编辑框里是空的
+    /// None 或空 = 不改：没点小眼睛时编辑框是空的
     pub url: Option<String>,
     pub kind: String,
     /// None 或空 = 缺省 UA
@@ -1583,6 +1583,12 @@ impl Engine {
                 relay: None,
             },
         })
+    }
+
+    /// 完整的订阅地址，等同密码
+    pub fn sub_url(&self, id: &str) -> Result<String, String> {
+        let gone = tr!("订阅不存在", "The subscription no longer exists");
+        Ok(self.find_sub(id).ok_or(gone)?.url)
     }
 
     fn find_sub(&self, id: &str) -> Option<SubMeta> {
