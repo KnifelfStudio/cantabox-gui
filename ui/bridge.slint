@@ -95,6 +95,13 @@ export struct RuleRow {
     off: bool,
 }
 
+/// 一种能导入订阅的链接。`ours` = 已经由我们打开
+export struct LinkRow {
+    scheme: string,
+    ours: bool,
+    error: string,
+}
+
 /// 一个全局脚本。`error` 是上次应用时它出的错
 export struct ScriptRow {
     id: string,
@@ -534,10 +541,9 @@ export global Bridge {
     /// 覆写。空 = 全局那份，否则是订阅的 id
     callback edit-override(string);
     in property <string> override-error;
-    /// `clash://` 链接已经由我们打开
-    in property <bool> links-ours;
-    in property <string> links-error;
-    callback claim-links();
+    /// 设置页上一种链接一行
+    in property <[LinkRow]> links;
+    callback claim-links(string);
     /// 应用商店程序的放行，只有 Windows 有这一行。`store-busy`：1 正在放行、2 正在撤销（多半停在授权框上）
     in property <bool> store-shown;
     in property <int> store-busy;

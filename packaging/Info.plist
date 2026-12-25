@@ -35,6 +35,19 @@
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 		</dict>
+		<!-- 我们自己的，没有人要让 -->
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.cantabox.gui.cantabox</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>cantabox</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
 	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>

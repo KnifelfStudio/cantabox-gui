@@ -354,17 +354,21 @@ export component SettingsPage inherits VerticalLayout {
                 Card {
                     VerticalLayout {
                         padding: 1px;
-                        links := SettingRow {
-                            title: @tr("clash:// 链接");
-                            note: @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加");
-                            error: Bridge.links-error;
-                            reveal(y, h) => { root.show(y, h); }
-                            AppButton {
-                                height: 32px;
-                                text: Bridge.links-ours ? @tr("已由 CantaBox 打开") : @tr("用 CantaBox 打开");
-                                enabled: !Bridge.links-ours;
-                                changed focused => { if (self.focused) { links.show-self(); } }
-                                clicked => { Bridge.claim-links(); }
+                        for link[i] in Bridge.links: VerticalLayout {
+                            if i > 0: Divider { }
+                            links := SettingRow {
+                                title: @tr("{}:// 链接", link.scheme);
+                                note: link.scheme == "clash" ? @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加") : @tr("同样的导入链接，只有 CantaBox 认；不和别的客户端抢");
+                                error: link.error;
+                                reveal(y, h) => { root.show(y, h); }
+                                AppButton {
+                                    height: 32px;
+                                    text: link.ours ? @tr("已由 CantaBox 打开") : @tr("用 CantaBox 打开");
+                                    label: link.scheme + ":// " + self.text;
+                                    enabled: !link.ours;
+                                    changed focused => { if (self.focused) { links.show-self(); } }
+                                    clicked => { Bridge.claim-links(link.scheme); }
+                                }
                             }
                         }
                     }

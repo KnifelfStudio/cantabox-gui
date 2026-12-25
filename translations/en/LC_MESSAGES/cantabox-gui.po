@@ -771,8 +771,11 @@ msgstr "Global override"
 msgid "给所有 mihomo 与 CantaBox 订阅加规则、节点、策略组，改 DNS；保存后自动生效"
 msgstr "Add rules, nodes and groups to every mihomo and CantaBox subscription, or change DNS. Applied when saved"
 
-msgid "clash:// 链接"
-msgstr "clash:// links"
+msgid "{}:// 链接"
+msgstr "{}:// links"
+
+msgid "同样的导入链接，只有 CantaBox 认；不和别的客户端抢"
+msgstr "The same import links, but only CantaBox handles them"
 
 msgid "网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加"
 msgstr "Buttons such as “Import to Clash” on web pages. CantaBox asks before adding anything"

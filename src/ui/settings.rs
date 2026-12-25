@@ -1,6 +1,7 @@
 //! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
 use super::notice::{self, Shown};
-use super::{Link, act, act_then, ask, model, reload, subs, sync};
+use super::{Link, STATE, act, act_then, ask, model, reload, subs, sync};
+use crate::deeplink::SCHEMES;
 use crate::engine::{APP, ConfigView, Download, GEO, KernelInfo, Status, UpdateCheck, now};
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
@@ -10,7 +11,7 @@ use model::headline;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
 use slint::winit_030::winit::keyboard::{ModifiersState, PhysicalKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -99,7 +100,7 @@ fn drop_errors(b: &crate::Bridge<'_>) {
     });
     b.set_geo_error("".into());
     b.set_store_error("".into());
-    b.set_links_error("".into());
+    edit_links(|row| row.error = "".into());
     b.set_port_error("".into());
     b.set_url_error("".into());
     b.set_bypass_error("".into());
@@ -410,7 +411,7 @@ pub(super) fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_webdav_pass("".into());
     b.set_webdav_bad("".into());
     b.set_autostart(crate::platform::autostart_enabled());
-    b.set_links_error("".into());
+    edit_links(|row| row.error = "".into());
     load_links(w);
     load_kernels(w, l);
 }
@@ -574,26 +575,45 @@ pub(super) fn edit(
     notice::end(&ui, id, failed);
 }
 
-/// `clash://` 链接归不归我们。Linux 上要起外部命令，放后台线程
+/// 改“链接”那几行，没变的不动
+fn edit_links(change: impl Fn(&mut crate::LinkRow)) {
+    let rows = STATE.with_borrow(|s| s.links.clone());
+    let mut new: Vec<_> = rows.iter().collect();
+    new.iter_mut().for_each(change);
+    sync(&rows, new);
+}
+
+/// 各种链接归不归我们。Linux 上要起外部命令，放后台线程
 fn load_links(w: &slint::Weak<crate::MainWindow>) {
     let w = w.clone();
     std::thread::spawn(move || {
-        let ours = crate::platform::links_ours();
-        let _ = w.upgrade_in_event_loop(move |w| w.global::<crate::Bridge>().set_links_ours(ours));
+        let ours = SCHEMES.map(crate::platform::links_ours);
+        let _ = w.upgrade_in_event_loop(move |_| {
+            edit_links(|row| {
+                let i = SCHEMES.iter().position(|s| row.scheme == *s);
+                row.ours = i.is_some_and(|i| ours[i]);
+            });
+        });
     });
 }
 
-fn claim_links(w: &slint::Weak<crate::MainWindow>) {
+fn claim_links(w: &slint::Weak<crate::MainWindow>, scheme: SharedString) {
     let Some(ui) = w.upgrade() else { return };
     notice::clear(&ui);
     let w = w.clone();
     std::thread::spawn(move || {
-        let error = crate::platform::claim_links().err().unwrap_or_default();
-        let shown = w.clone();
-        let _ = shown.upgrade_in_event_loop(move |w| {
-            w.global::<crate::Bridge>().set_links_error(error.into());
-        });
+        let error = crate::platform::claim_links(&scheme).err();
+        let _ = w.upgrade_in_event_loop(move |_| link_error(&scheme, error));
         load_links(&w);
+    });
+}
+
+/// 只写在点的那一行；做成了，那一行上次的错误也不留
+fn link_error(scheme: &str, error: Option<String>) {
+    edit_links(|row| {
+        if row.scheme == scheme {
+            row.error = error.clone().unwrap_or_default().into();
+        }
     });
 }
 
@@ -795,6 +815,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             b.$on(move |$($a),*| $body);
         }};
     }
+    let links = STATE.with_borrow(|s| s.links.clone());
+    links.set_vec(SCHEMES.map(|scheme| crate::LinkRow {
+        scheme: scheme.into(),
+        ..Default::default()
+    }));
+    b.set_links(links.into());
     hook!(on_open_settings, |wk, l| open_settings(&wk, &l));
     hook!(on_check_updates, |wk, l| check_updates(&wk, &l));
     hook!(on_upgrade, |wk, l| upgrade(&wk, &l));
@@ -852,7 +878,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             Some(id.as_str()).filter(|id| !id.is_empty())
         )));
     hook!(on_open_data_dir, |wk, l| open_data_dir(&wk, &l.dir));
-    hook!(on_claim_links, |wk, _l| claim_links(&wk));
+    hook!(on_claim_links, |wk, _l, scheme| claim_links(&wk, scheme));
     hook!(on_store_apps, |wk, _l, allow| store_apps(&wk, allow));
     hook!(on_set_autostart, |wk, _l, on| set_autostart(&wk, on));
     hook!(on_set_silent_start, |wk, l, on| {
@@ -924,7 +950,6 @@ mod tests {
     use crate::ui::notice;
     use crate::ui::subs::tests::Tray;
     use crate::ui::tests::{Screen, nobody, on_screen};
-    use slint::Model;
     use slint::platform::Key;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::mpsc::{Sender, channel};
@@ -1144,7 +1169,7 @@ mod tests {
             b.set_port_error("旧的".into());
             b.set_url_error("旧的".into());
             b.set_bypass_error("旧的".into());
-            b.set_links_error("旧的".into());
+            link_error("clash", Some("旧的".into()));
             b.set_webdav_bad("旧的".into());
             b.set_add_error("旧的".into());
             b.set_add_exists("a".into());
@@ -1169,8 +1194,8 @@ mod tests {
             );
             let left = [b.get_app_error(), b.get_app_status(), b.get_geo_error()];
             assert_eq!(left.map(String::from), ["", "", ""]);
-            let left = [b.get_store_error(), b.get_links_error()];
-            assert_eq!(left.map(String::from), ["", ""]);
+            assert_eq!(b.get_store_error(), "");
+            assert!(b.get_links().iter().all(|row| row.error.is_empty()));
             let left = [b.get_port_error(), b.get_url_error(), b.get_bypass_error()];
             assert_eq!(left.map(String::from), ["", "", ""]);
             assert_eq!(b.get_webdav_bad(), "");
@@ -1561,6 +1586,43 @@ mod tests {
             s.back_and_enter(1);
             assert_eq!(b.get_notice_kind(), 4);
             assert!(b.get_notice().contains("目录不存在"), "{}", b.get_notice());
+        });
+    }
+
+    /// 一种链接一行，错误写在点的那一行；按钮已经归我们的按不动
+    #[test]
+    fn each_kind_of_link_has_its_own_row() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            open(s, &nobody(), 0);
+            let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = asked.clone();
+            // 真的去登记会改这台电脑的默认程序
+            b.on_claim_links(move |scheme| log.borrow_mut().push(scheme.into()));
+            link_error("cantabox", Some("没成".into()));
+            let rows = || {
+                let row = |r: crate::LinkRow| (r.scheme.into(), r.error.into());
+                b.get_links()
+                    .iter()
+                    .map(row)
+                    .collect::<Vec<(String, String)>>()
+            };
+            let row = |scheme: &str, error: &str| (scheme.to_string(), error.to_string());
+            assert_eq!(rows(), [row("clash", ""), row("cantabox", "没成")]);
+            link_error("cantabox", None);
+            assert_eq!(rows()[1], row("cantabox", ""));
+
+            edit_links(|row| row.ours = row.scheme == "clash");
+            s.settle();
+            // 没有热键的时候，这一页签最后一个能按的
+            s.back_and_enter(1);
+            assert_eq!(asked.take(), ["cantabox"]);
+            edit_links(|row| row.ours = row.scheme == "cantabox");
+            s.settle();
+            s.w.set_page(0);
+            s.open(7);
+            s.back_and_enter(1);
+            assert_eq!(asked.take(), ["clash"]);
         });
     }
 }

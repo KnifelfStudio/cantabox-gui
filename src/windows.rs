@@ -11,9 +11,11 @@ use std::path::Path;
 pub const SERVICE_SOCKET: &str = r"\\.\pipe\cantabox-gui.service";
 pub const SERVICE_NAME: &str = "CantaBoxTun";
 
-/// 当前用户的 `clash://` 打开方式（`HKCU` 下）
+/// 当前用户的一种链接的打开方式（`HKCU` 下）
 #[cfg(any(windows, test))]
-const LINK_KEY: &str = r"Software\Classes\clash";
+fn link_key(scheme: &str) -> String {
+    format!(r"Software\Classes\{scheme}")
+}
 /// 开机启动的注册表项（`HKCU` 下），值名 `CantaBox`
 #[cfg(any(windows, test))]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -33,28 +35,30 @@ pub fn autostart_enabled(exe: &str) -> bool {
     reg_get_sz(RUN_KEY, "CantaBox").is_some_and(|v| v == run_value(exe))
 }
 
-/// 打开 `clash://` 链接的命令行，`%1` 是链接
+/// 打开链接的命令行，`%1` 是链接
 #[cfg_attr(not(windows), allow(dead_code))]
 fn link_command(exe: &str) -> String {
     format!("\"{exe}\" \"%1\"")
 }
 
-// ponytail: 用户在系统设置里给 `clash` 选过程序的话（UserChoice，带校验值、别的程序写不了），以那个为准，
+// ponytail: 用户在系统设置里给链接选过程序的话（UserChoice，带校验值、别的程序写不了），以那个为准，
 // 这里仍会说“已经是我们”。真有人碰到再去读它
 #[cfg(windows)]
-pub fn links_ours(exe: &str) -> bool {
-    reg_get_sz(&format!(r"{LINK_KEY}\shell\open\command"), "")
+pub fn links_ours(exe: &str, scheme: &str) -> bool {
+    reg_get_sz(&format!(r"{}\shell\open\command", link_key(scheme)), "")
         .is_some_and(|v| v == link_command(exe))
 }
 
 #[cfg(windows)]
-pub fn claim_links(exe: &str) -> Result<(), String> {
+pub fn claim_links(exe: &str, scheme: &str) -> Result<(), String> {
     let command = link_command(exe);
+    let key = link_key(scheme);
+    let title = format!("URL:{scheme}");
     for (key, name, value) in [
-        (LINK_KEY.to_string(), "", "URL:clash"),
+        (key.clone(), "", &*title),
         // 有这个值系统才当它是网址协议
-        (LINK_KEY.to_string(), "URL Protocol", ""),
-        (format!(r"{LINK_KEY}\shell\open\command"), "", &*command),
+        (key.clone(), "URL Protocol", ""),
+        (format!(r"{key}\shell\open\command"), "", &*command),
     ] {
         let code = reg_set(&key, name, Reg::Sz(value));
         if code != 0 {
@@ -1028,21 +1032,68 @@ mod tests {
         assert!(uninstall_script().contains("Join-Path $env:ProgramFiles 'CantaBox'"));
     }
 
-    /// 安装程序不抢 `clash://`；卸载时只有还指着我们才删，别的客户端后来设的不能动
+    /// 能选装到哪（整改设计 §12）；装过的装回原处，应用内升级（`/S`）靠它。
+    /// 这里只管写的和读的是同一个地方，真的装一遍在 `smoke-windows.ps1`
+    #[test]
+    fn installer_goes_back_to_where_it_was() {
+        let nsi = include_str!("../packaging/windows/installer.nsi");
+        let part = |from: &str, to: &str| {
+            let rest = nsi
+                .split_once(from)
+                .unwrap_or_else(|| panic!("缺 {from}"))
+                .1;
+            let part = rest.split_once(to).unwrap().0;
+            part.lines().map(str::trim).collect::<Vec<_>>()
+        };
+        let init = part("Function .onInit", "FunctionEnd");
+        let install = part("\nSection\n", "SectionEnd");
+        for (lines, line) in [
+            (
+                &init,
+                r#"ReadRegStr $0 HKLM "${UNINSTALL}" "InstallLocation""#,
+            ),
+            (
+                &install,
+                r#"WriteRegStr HKLM "${UNINSTALL}" "InstallLocation" "$INSTDIR""#,
+            ),
+        ] {
+            let at = |line: &str| lines.iter().position(|l| *l == line);
+            let place = at(line).unwrap_or_else(|| panic!("缺 {line}"));
+            // 不写这句，读写的是 32 位程序的那一份
+            assert!(
+                at("SetRegView 64").is_some_and(|view| view < place),
+                "{line}"
+            );
+        }
+        let page = |name| nsi.find(&format!("!insertmacro MUI_PAGE_{name}")).unwrap();
+        assert!(page("DIRECTORY") < page("INSTFILES"));
+        // 静默安装没有那一页，两处都要拦
+        for from in ["Function .onInit", "Function LeavePlace"] {
+            assert!(
+                part(from, "FunctionEnd").contains(&"Call CheckPlace"),
+                "{from}"
+            );
+        }
+    }
+
+    /// 安装程序不抢链接；卸载时只有还指着我们才删，别的客户端后来设的不能动
     #[test]
     fn installer_leaves_links_of_others_alone() {
         let nsi = include_str!("../packaging/windows/installer.nsi");
         let (install, uninstall) = nsi.split_once("Section \"Uninstall\"").unwrap();
-        assert!(!install.contains(LINK_KEY), "安装程序不写");
         let lines: Vec<&str> = uninstall.lines().map(str::trim).collect();
         let command = link_command(r"$INSTDIR\cantabox-gui.exe");
-        let want = [
-            format!("ReadRegStr $0 HKCU \"{LINK_KEY}\\shell\\open\\command\" \"\""),
-            format!("${{If}} $0 == '{command}'"),
-            format!("DeleteRegKey HKCU \"{LINK_KEY}\""),
-            "${EndIf}".into(),
-        ];
-        assert!(lines.windows(4).any(|w| w == want), "缺: {want:#?}");
+        for scheme in crate::deeplink::SCHEMES {
+            let key = link_key(scheme);
+            assert!(!install.contains(&key), "安装程序不写");
+            let want = [
+                format!("ReadRegStr $0 HKCU \"{key}\\shell\\open\\command\" \"\""),
+                format!("${{If}} $0 == '{command}'"),
+                format!("DeleteRegKey HKCU \"{key}\""),
+                "${EndIf}".into(),
+            ];
+            assert!(lines.windows(4).any(|w| w == want), "缺: {want:#?}");
+        }
         assert_eq!(
             link_command(r"C:\a b\cantabox-gui.exe"),
             r#""C:\a b\cantabox-gui.exe" "%1""#

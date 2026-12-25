@@ -148,5 +148,24 @@ for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) { Start-Sleep -Seconds 1 }
 Check (-not (Test-Path $app)) '应用目录还在'
 Check (-not (Test-Path $serviceDir)) '服务目录还在'
 Check (-not (Get-Service CantaBoxTun -ErrorAction SilentlyContinue)) '服务还在'
+
+Write-Host '== 选装到哪（/D= 要放最后，不能带引号）'
+function Setup($options) { (Start-Process $setup -ArgumentList $options -Wait -PassThru).ExitCode }
+# 服务目录、它里面（绕着写、换大小写的也算）、外面包着它的都不行
+foreach ($bad in $serviceDir, "$serviceDir\app", "$env:ProgramFiles\x\..\CANTABOX\app", $env:ProgramFiles, "$env:SystemDrive\") {
+  Check ((Setup "/S /D=$bad") -eq 3) "装进了 $bad"
+}
+Check (-not (Test-Path $serviceDir)) '拦下了还是建了服务目录'
+$custom = Join-Path $env:RUNNER_TEMP 'smoke\my apps\CantaBox'
+Check ((Setup "/S /D=$custom") -eq 0) '装到自定目录的退出码'
+Check (Test-Path "$custom\cantabox-gui.exe") '没装到自定目录'
+# 应用内升级就是这样跑的：不带位置，要装回原处
+Set-Content "$custom\THIRD-PARTY.md" 'old'
+Check ((Setup '/S') -eq 0) '装回原处的退出码'
+Check ((Get-Item "$custom\THIRD-PARTY.md").Length -gt 100) '没有装回原处'
+Check (-not (Test-Path $app)) '在缺省位置又装了一份'
+Start-Process "$custom\uninstall.exe" -ArgumentList '/S' -Wait
+for ($i = 0; $i -lt 60 -and (Test-Path $custom); $i++) { Start-Sleep -Seconds 1 }
+Check (-not (Test-Path $custom)) '自定目录还在'
 if ($failed) { throw "冒烟失败 $($failed.Count) 处: $($failed -join '；')" }
 Write-Host '冒烟通过'

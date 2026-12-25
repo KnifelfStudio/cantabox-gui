@@ -48,6 +48,7 @@ struct State {
     nodes: Rc<VecModel<crate::NodeRow>>,
     hotkeys: Rc<VecModel<crate::HotkeyRow>>,
     scripts: Rc<VecModel<crate::ScriptRow>>,
+    links: Rc<VecModel<crate::LinkRow>>,
     /// 内核的全部节点和组，见 `Api::nodes`
     proxies: Value,
     /// 代理页选中的组

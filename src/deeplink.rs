@@ -1,9 +1,11 @@
-//! `clash://install-config?url=…&name=…`（第七阶段设计 §3.3）。任何网页都能触发，所以这里只认出内容，
+//! `clash://install-config?url=…&name=…`（第七阶段设计 §3.3），和只有我们认的 `cantabox://`，规则一样。
+//! 任何网页都能触发，所以这里只认出内容，
 //! 要不要添加由用户在窗口里确认，确认之前不联网。报错里不带链接的内容：订阅地址等同密码。
 
 use crate::subscription::{host_of, is_http, percent_decode};
 
-const SCHEME: &str = "clash://";
+/// 认得的链接。界面上、系统里各登记各的
+pub const SCHEMES: [&str; 2] = ["clash", "cantabox"];
 /// 正常的链接几百字节；再长的不是订阅
 const MAX_LINK: usize = 8192;
 const MAX_NAME: usize = 64;
@@ -16,10 +18,16 @@ pub struct Import {
     pub name: String,
 }
 
+/// `://` 后面的部分；不是我们认得的链接是 None
+fn rest(s: &str) -> Option<&str> {
+    let (scheme, rest) = s.split_once("://")?;
+    let known = SCHEMES.iter().any(|k| scheme.eq_ignore_ascii_case(k));
+    known.then_some(rest)
+}
+
 /// 是不是要交给 `parse` 的链接
 pub fn is_link(s: &str) -> bool {
-    s.get(..SCHEME.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(SCHEME))
+    rest(s).is_some()
 }
 
 pub fn parse(link: &str) -> Result<Import, String> {
@@ -27,11 +35,13 @@ pub fn parse(link: &str) -> Result<Import, String> {
         return Err(tr!("链接太长", "The link is too long").into());
     }
     let unknown = tr!(
-        "不认识的 clash:// 链接，只支持导入订阅的",
-        "Unknown clash:// link; only links that import a subscription are supported"
+        "不认识的链接，只支持导入订阅的",
+        "Unknown link; only links that import a subscription are supported"
     );
-    let rest = is_link(link).then(|| &link[SCHEME.len()..]);
-    let (action, query) = rest.ok_or(unknown)?.split_once('?').unwrap_or_default();
+    let (action, query) = rest(link)
+        .ok_or(unknown)?
+        .split_once('?')
+        .unwrap_or_default();
     if !action
         .trim_end_matches('/')
         .eq_ignore_ascii_case("install-config")
@@ -165,8 +175,12 @@ mod tests {
                 url: url.into(),
                 name: name.into(),
             };
-            assert!(is_link(link));
-            assert_eq!(parse(link).as_ref(), Ok(&want), "{link}");
+            // 我们自己的 `cantabox://` 规则完全一样
+            let ours = format!("CantaBox{}", &link["clash".len()..]);
+            for link in [link, &ours] {
+                assert!(is_link(link));
+                assert_eq!(parse(link).as_ref(), Ok(&want), "{link}");
+            }
         }
 
         let long = format!(
@@ -192,6 +206,9 @@ mod tests {
             "clash://install-config",
             "clash://other?url=https://secret.example",
             "clash://",
+            "cantabox://other?url=https://secret.example",
+            "cantabox://install-config?url=cantabox%3A%2F%2Finstall-config",
+            "sing-box://import-remote-profile?url=https://secret.example",
             "clash:install-config?url=https://secret.example",
             "http://secret.example",
             "",
@@ -224,12 +241,17 @@ mod tests {
     }
 
     #[test]
-    fn only_clash_links_count() {
+    fn only_these_links_count() {
         for (s, yes) in [
             ("clash://x", true),
             ("Clash://", true),
             ("clash:", false),
             ("clash-verge://x", false),
+            ("cantabox://x", true),
+            ("cantabox:", false),
+            ("cantabox-gui://x", false),
+            ("xclash://x", false),
+            ("ui clash://x", false),
             ("ui", false),
             ("--clash://", false),
             ("中文中文中文", false),

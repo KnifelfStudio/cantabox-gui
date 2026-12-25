@@ -184,7 +184,7 @@ pub fn on_reopen(f: impl Fn() + 'static) {
 #[cfg(not(target_os = "macos"))]
 pub fn on_reopen(_f: impl Fn() + 'static) {}
 
-/// 系统要我们打开 `clash://` 链接（第七阶段设计 §3.3）。须在事件循环启动**前**、主线程上调用：
+/// 系统要我们打开 `clash://`、`cantabox://` 链接（第七阶段设计 §3.3）。须在事件循环启动**前**、主线程上调用：
 /// 应用没在跑时点链接，这个事件跟着启动一起来，`willFinishLaunching` 里就得装好，晚了会丢
 #[cfg(target_os = "macos")]
 pub fn on_open_url(f: impl Fn(String) + 'static) {
@@ -212,19 +212,19 @@ pub fn bundle_of(exe: &std::path::Path) -> Option<&std::path::Path> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn links_ours(exe: &str) -> bool {
+pub fn links_ours(exe: &str, scheme: &str) -> bool {
     use objc2_foundation::{NSString, NSURL};
     let Some(app) = bundle_of(exe.as_ref()) else {
         return false;
     };
-    let now = NSURL::URLWithString(&NSString::from_str("clash://x"))
+    let now = NSURL::URLWithString(&NSString::from_str(&format!("{scheme}://x")))
         .and_then(|u| objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&u))
         .and_then(|app| app.path());
     now.is_some_and(|p| std::path::Path::new(&p.to_string()) == app)
 }
 
 #[cfg(target_os = "macos")]
-pub fn claim_links(exe: &str) -> Result<(), String> {
+pub fn claim_links(exe: &str, scheme: &str) -> Result<(), String> {
     use objc2_foundation::{NSString, NSURL};
     let app = bundle_of(exe.as_ref()).and_then(std::path::Path::to_str);
     let app = app.ok_or(tr!(
@@ -234,13 +234,13 @@ pub fn claim_links(exe: &str) -> Result<(), String> {
     objc2_app_kit::NSWorkspace::sharedWorkspace()
         .setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(
             &NSURL::fileURLWithPath(&NSString::from_str(app)),
-            &NSString::from_str("clash"),
+            &NSString::from_str(scheme),
             None,
         );
     // 系统是异步改的。不接完成回调：它给的错误也只有一句“没成”，看结果更实在
     let done = (0..30).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        links_ours(exe)
+        links_ours(exe, scheme)
     });
     done.then_some(()).ok_or(
         tr!(
@@ -544,17 +544,19 @@ mod tests {
         }
     }
 
-    /// 只声明能打开，不抢别的客户端已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面
+    /// `clash://` 只声明能打开，不抢别的客户端已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面。
+    /// `cantabox://` 是我们自己的
     #[test]
     fn info_plist_declares_links_without_taking_over() {
         let plist = include_str!("../packaging/Info.plist");
         let compact: String = plist.split_whitespace().collect();
-        for part in [
-            "<key>CFBundleURLSchemes</key><array><string>clash</string></array>",
-            "<key>LSHandlerRank</key><string>Alternate</string>",
-        ] {
-            assert!(compact.contains(part), "缺: {part}");
+        for (scheme, rank) in [("clash", "Alternate"), ("cantabox", "Owner")] {
+            let part = format!(
+                "<key>CFBundleURLSchemes</key><array><string>{scheme}</string></array><key>LSHandlerRank</key><string>{rank}</string>"
+            );
+            assert!(compact.contains(&part), "缺: {part}");
         }
+        assert_eq!(compact.matches("CFBundleURLSchemes").count(), 2);
     }
 
     #[test]
