@@ -67,21 +67,20 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 12px;
                 spacing: 4px;
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-bottom: 12px;
-                    spacing: 8px;
-                    alignment: start;
-                    VerticalLayout {
+                VerticalLayout {
+                    padding-top: 4px;
+                    padding-bottom: 8px;
+                    spacing: 4px;
+                    HorizontalLayout {
                         alignment: center;
                         // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
                         Image {
                             source: @image-url("../assets/icon.svg");
-                            width: 20px;
-                            height: 20px;
+                            width: 48px;
+                            height: 48px;
                         }
                     }
-                    Label { text: "CantaBox"; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                    Label { text: "CantaBox"; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
                 }
                 NavItem {
                     text: @tr("首页");

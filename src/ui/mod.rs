@@ -1919,7 +1919,7 @@ mod tests {
     fn a_held_control_looks_pressed() {
         on_screen(|s| {
             // 侧栏的“首页”：点了还在首页，前后只差按没按着
-            let position = slint::LogicalPosition::new(88., 66.);
+            let position = slint::LogicalPosition::new(88., 116.);
             let button = slint::platform::PointerEventButton::Left;
             s.send(WindowEvent::PointerMoved { position });
             let hovered = s.shot();

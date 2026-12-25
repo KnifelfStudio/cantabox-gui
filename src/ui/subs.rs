@@ -1028,12 +1028,12 @@ pub(super) mod tests {
                 assert_eq!(draft(&b), typed, "{what}");
                 assert_eq!(b.get_editing(), opened, "{what}");
             };
-            s.click(88., 146.);
+            s.click(88., 196.);
             kept("点侧栏的“订阅”");
-            s.click(88., 66.);
+            s.click(88., 116.);
             assert_eq!(s.w.get_page(), 0);
             kept("切走");
-            s.click(88., 146.);
+            s.click(88., 196.);
             assert_eq!(s.w.get_page(), 2);
             kept("回来");
             // 焦点留在侧栏那边：连按两下回车打开订阅页，第二下不能把草稿存了
