@@ -61,7 +61,8 @@ Copy-Item "$env:SystemRoot\System32\ping.exe" "$serviceDir\bin\cantabox-gui.exe"
 $service = Start-Process "$serviceDir\bin\cantabox-gui.exe" -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden -PassThru
 Start-Sleep -Seconds 2
 Check (-not $service.HasExited) '扮演 TUN 服务的程序自己退了'
-# 扮演托盘的是单测里的 smoke_upgrade：正式程序只认 GitHub 上的发布，不留别的入口
+# 扮演托盘的是单测里的 smoke_upgrade：正式程序只认 GitHub 上的发布，不留别的入口。
+# 本脚本由 PowerShell 7 跑，它的模块路径会传给提权的 5.1，和从 7 的终端里打开应用一样
 $driver = cargo test --locked --no-run --bin cantabox-gui --message-format=json |
   ForEach-Object { $_ | ConvertFrom-Json } |
   Where-Object { $_.executable -and $_.profile.test } |
@@ -93,8 +94,11 @@ function Upgrade($file, $version, $dir) {
   Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'cantabox|setup|powershell' } |
     ForEach-Object { Write-Host $_.ProcessId $_.ParentProcessId $_.CreationDate ("$($_.CommandLine)" -replace '(.{300}).*', '$1…') }
   Get-ChildItem $upgrade -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName $_.Length }
-  Get-WinEvent -LogName Application -MaxEvents 300 | Where-Object { $_.ProviderName -eq 'CantaBox' } |
-    ForEach-Object { Write-Host '事件日志:' $_.TimeCreated $_.Properties.Value }
+  Events | ForEach-Object { Write-Host '事件日志:' $_ }
+}
+# 提权脚本写的失败原因，新的在前
+function Events {
+  Get-WinEvent -LogName Application -MaxEvents 300 | Where-Object { $_.ProviderName -eq 'CantaBox' } | ForEach-Object { $_.Properties.Value }
 }
 # 新旧是同一个安装程序：改掉一个装好的文件，看它有没有被换回来
 Set-Content "$app\THIRD-PARTY.md" 'old'
@@ -110,6 +114,7 @@ Quit
 Write-Host '== 新版装不上：打开旧版的副本'
 Upgrade "$env:SystemRoot\System32\hostname.exe" '99.0.0' "$upgrade\old"
 Check (Running "$upgrade\old") '旧版副本没打开'
+Check ("$(Events | Select-Object -First 1)" -like 'step 4: *') '不是倒在运行安装程序那一步'
 Stop-Process -Id $service.Id -Force -ErrorAction SilentlyContinue
 Quit
 

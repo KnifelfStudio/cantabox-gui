@@ -310,7 +310,11 @@ fn ps_str(s: &str) -> String {
 
 /// 脚本公共头：`Dec` 解码嵌入的字符串，`Ck` 在原生命令（icacls、sc、robocopy 之外的）失败时抛错，
 /// `$s` 记当前步骤，失败时把 `100 + $s` 作为退出码传回（提权的 PowerShell 的 stderr 托盘读不到）
-const PS_HEAD: &str = r"$ErrorActionPreference = 'Stop'
+///
+/// 模块只从系统目录装载：应用从 PowerShell 7 的终端里打开时，模块路径会一路传进来，7 的模块排在前面，
+/// 5.1 照它的清单装出来的缺 `Get-FileHash`（CI 实测）；提权的脚本也不该去用户写得了的目录里找模块
+const PS_HEAD: &str = r"$env:PSModulePath = $PSHOME + '\Modules'
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $s = 0
 function Dec($b) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)) }
@@ -1162,6 +1166,59 @@ mod tests {
                 assert!(!in_str, "{name}: 单引号不成对");
             }
         }
+    }
+
+    /// 改模块路径要在第一条命令之前：装载过的不会重来
+    #[test]
+    fn elevated_scripts_load_modules_from_the_system_only() {
+        for s in [
+            install_script(&args()),
+            uninstall_script(),
+            upgrade_script(r"C:\x", &"a".repeat(64), 1),
+            store_apps_script(SID, true),
+        ] {
+            assert!(
+                s.starts_with("$env:PSModulePath = $PSHOME + '\\Modules'\n"),
+                "{s}"
+            );
+        }
+    }
+
+    /// 真的用系统自带的 5.1 跑。假的模块照 PowerShell 7 的清单写
+    #[cfg(windows)]
+    #[test]
+    fn modules_of_powershell_7_do_not_get_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "Microsoft.PowerShell.Utility";
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        std::fs::write(
+            dir.path().join(name).join(format!("{name}.psd1")),
+            "@{ GUID = '1DA87E53-152B-403E-98DC-74D7B4D63D59'; ModuleVersion = '7.0.0.0'; PowerShellVersion = '3.0'; \
+             CompatiblePSEditions = @('Core'); FunctionsToExport = @(); CmdletsToExport = @('Get-FileHash', 'New-Object'); \
+             NestedModules = @('Microsoft.PowerShell.Commands.Utility.dll') }",
+        )
+        .unwrap();
+        let path = format!(
+            r"{};{}",
+            dir.path().display(),
+            system32(r"WindowsPowerShell\v1.0\Modules").display()
+        );
+        let run = |head: &str| {
+            let script = format!(
+                "{head}  New-Object Object | Out-Null\n  Get-FileHash -LiteralPath {} | Out-Null\n  exit 0\n}} catch {{ exit 7 }}",
+                ps_str(&system32("whoami.exe").to_string_lossy())
+            );
+            std::process::Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+                .arg(encoded_command(&script))
+                .env("PSModulePath", &path)
+                .status()
+                .unwrap()
+                .code()
+        };
+        // 后一个去掉了改模块路径的那行：它得真的不行，不然前一个证明不了什么
+        let without = PS_HEAD.split_once('\n').unwrap().1;
+        assert_eq!((run(PS_HEAD), run(without)), (Some(0), Some(7)));
     }
 
     #[test]
