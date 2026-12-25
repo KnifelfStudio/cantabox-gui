@@ -405,10 +405,10 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             .into(),
     );
     b.set_tun(st.tun);
-    b.set_script(st.script);
+    let old = st.scripts.iter().find(|s| s.id == crate::store::OLD_SCRIPT);
+    b.set_script(old.is_some_and(|s| s.on));
     b.set_script_error(
-        st.script_error
-            .as_deref()
+        old.and_then(|s| s.error.as_deref())
             .map(model::headline)
             .unwrap_or_default()
             .into(),

@@ -138,7 +138,8 @@ pub enum Part {
     Global,
     /// 订阅自己的覆写
     Own,
-    Script,
+    /// 第几个脚本，从 0 起
+    Script(usize),
 }
 
 /// 用户自己的改动，按顺序作用于解析后的订阅：全局覆写 → 订阅自己的覆写 → 全局脚本。
@@ -147,7 +148,7 @@ pub fn customize(
     sub_yaml: &str,
     global: Option<&str>,
     own: Option<&str>,
-    script: Option<&crate::script::Script>,
+    scripts: &[crate::script::Script],
     cantabox: bool,
 ) -> Result<String, (Part, String)> {
     let mut v = parse(sub_yaml).map_err(|e| (Part::Sub, e))?;
@@ -161,10 +162,7 @@ pub fn customize(
             crate::overlay::apply(v.as_mapping_mut().expect("parse 已确认是映射"), o);
         }
     }
-    let v = match script {
-        Some(script) => crate::script::run(script, &v).map_err(|e| (Part::Script, e))?,
-        None => v,
-    };
+    let v = crate::script::run_all(scripts, v).map_err(|(i, e)| (Part::Script(i), e))?;
     serde_yaml_ng::to_string(&v).map_err(|e| (Part::Sub, e.to_string()))
 }
 
@@ -1283,7 +1281,7 @@ mod tests {
             source: source.into(),
             profile: "s".into(),
         };
-        customize(input, None, None, Some(&script), cantabox).map_err(|(_, e)| e)
+        customize(input, None, None, &[script], cantabox).map_err(|(_, e)| e)
     }
 
     #[test]
@@ -1323,12 +1321,12 @@ mod tests {
     /// 全局 → 订阅自己的 → 脚本，后面的看得到前面的结果
     #[test]
     fn overrides_run_before_the_script() {
-        let script = crate::script::Script {
+        let good = [crate::script::Script {
             source: "function main(c) { c.rules.unshift('S' + c.rules.length); return c }".into(),
             profile: "s".into(),
-        };
-        let run = |sub: &str, global, own, script, cantabox| {
-            customize(sub, global, own, script, cantabox).map(|text| {
+        }];
+        let run = |sub: &str, global, own, scripts, cantabox| {
+            customize(sub, global, own, scripts, cantabox).map(|text| {
                 serde_yaml_ng::from_str::<Value>(&text).unwrap()["rules"]
                     .as_sequence()
                     .unwrap()
@@ -1342,25 +1340,25 @@ mod tests {
         let global = Some("prepend-rules: [g]\nappend-rules: [gz, 'MATCH,G']\n");
         let own = Some("prepend-rules: [o]\nappend-rules: [oz]\n");
         for (g, o, s, want) in [
-            (None, None, None, "r MATCH,X"),
-            (global, None, None, "g r gz MATCH,G MATCH,X"),
-            (global, own, None, "o g r gz oz MATCH,G MATCH,X"),
-            (global, own, Some(&script), "S7 o g r gz oz MATCH,G MATCH,X"),
+            (None, None, &[][..], "r MATCH,X"),
+            (global, None, &[], "g r gz MATCH,G MATCH,X"),
+            (global, own, &[], "o g r gz oz MATCH,G MATCH,X"),
+            (global, own, &good, "S7 o g r gz oz MATCH,G MATCH,X"),
         ] {
             assert_eq!(run(sub, g, o, s, true).unwrap(), want);
         }
         let bad = Some("rules: []");
-        let broken = crate::script::Script {
+        let broken = [crate::script::Script {
             source: "nonsense(".into(),
             profile: "s".into(),
-        };
+        }];
         for (sub, g, o, s, part) in [
-            ("rules: {", global, own, None, Part::Sub),
+            ("rules: {", global, own, &[][..], Part::Sub),
             // 版本认不得时先说这个，不能让后面的步骤抹掉版本号
-            ("cantabox: 99", bad, bad, Some(&broken), Part::Sub),
-            (sub, bad, bad, Some(&broken), Part::Global),
-            (sub, global, bad, Some(&broken), Part::Own),
-            (sub, global, own, Some(&broken), Part::Script),
+            ("cantabox: 99", bad, bad, &broken, Part::Sub),
+            (sub, bad, bad, &broken, Part::Global),
+            (sub, global, bad, &broken, Part::Own),
+            (sub, global, own, &broken, Part::Script(0)),
         ] {
             assert_eq!(run(sub, g, o, s, true).unwrap_err().0, part);
         }
@@ -1370,7 +1368,7 @@ mod tests {
     #[test]
     fn overrides_cannot_touch_client_settings() {
         let own = "dns: {enable: true, listen: '0.0.0.0:53', nameserver: [1.1.1.1]}\ntun: {enable: true, stack: gvisor, device: evil0, file-descriptor: 3, mtu: 1400}\n";
-        let custom = |own: &str, sub: &str| customize(sub, None, Some(own), None, true).unwrap();
+        let custom = |own: &str, sub: &str| customize(sub, None, Some(own), &[], true).unwrap();
         let sub = "cantabox: 1\nproxies: []\n";
         let off = built(&custom(own, sub), &Settings::default());
         assert_eq!(off["tun"]["enable"], false);

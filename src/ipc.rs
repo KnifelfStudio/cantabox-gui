@@ -53,7 +53,13 @@ pub enum Req {
     SetMode(String),
     SetSystemProxy(bool),
     SetTun(bool),
-    SetScript(bool),
+    /// 新建一个全局脚本，给的是名称
+    AddScript(String),
+    SetScript {
+        id: String,
+        on: bool,
+    },
+    RemoveScript(String),
     AddRule(NewRule),
     /// 撤销最近一次加的规则，它得还是这一条
     UndoRule(String),
@@ -158,7 +164,7 @@ pub enum Resp {
     Status(Status),
     Subs(Vec<SubMeta>),
     SubUrl(Secret),
-    /// 新加的订阅
+    /// 新加的订阅、脚本
     Id(String),
     /// 要加的订阅已经有了。只有编号和名称，不带地址
     Exists {
@@ -293,7 +299,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetMode(m) => unit(e.set_mode(&m)),
         Req::SetSystemProxy(on) => unit(e.set_system_proxy(on)),
         Req::SetTun(on) => unit(e.set_tun(on)),
-        Req::SetScript(on) => unit(e.set_script(on)),
+        Req::AddScript(name) => e.add_script(&name).map_or_else(Resp::Err, Resp::Id),
+        Req::SetScript { id, on } => unit(e.set_script(&id, on)),
+        Req::RemoveScript(id) => unit(e.remove_script(&id)),
         Req::AddRule(new) => unit(e.add_rule(&new)),
         Req::UndoRule(line) => unit(e.undo_rule(&line)),
         Req::RemoveRule { sub, line } => unit(e.remove_rule(&sub, &line)),

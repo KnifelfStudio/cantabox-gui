@@ -930,7 +930,8 @@ mod tests {
                 profile: "s".into(),
             };
             let config = serde_yaml_ng::from_str("{a: [1]}").unwrap();
-            assert_eq!(crate::script::run(&script, &config).unwrap(), config);
+            let out = crate::script::run_all(&[script], serde_yaml_ng::Value::clone(&config));
+            assert_eq!(out.unwrap(), config);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

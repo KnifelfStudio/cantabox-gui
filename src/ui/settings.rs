@@ -851,7 +851,16 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_script(on);
         }
-        act(&wk, &l, Req::SetScript(on), applying(), "");
+        act(
+            &wk,
+            &l,
+            Req::SetScript {
+                id: crate::store::OLD_SCRIPT.into(),
+                on,
+            },
+            applying(),
+            "",
+        );
     });
     hook!(on_edit_script, |wk, l| edit(&wk, &l, |s| s
         .ensure_script(crate::store::OLD_SCRIPT)));

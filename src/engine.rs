@@ -16,8 +16,8 @@ use crate::relay::RelayParams;
 use crate::script::Script;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, PortKind, RuleOff, RunInfo, Settings, Site, Store,
-    SubMeta, THEMES, check_bypass, check_ports, check_sites, random_hex, valid_test_url,
+    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, PortKind, RuleOff, RunInfo, ScriptMeta, Settings, Site,
+    Store, SubMeta, THEMES, check_bypass, check_ports, check_sites, random_hex, valid_test_url,
     write_private,
 };
 use crate::subscription;
@@ -257,9 +257,9 @@ pub struct Status {
     /// TUN 设置值（不是内核此刻的位置；开关失败时已改回）
     pub tun: bool,
     pub service: ServiceState,
-    /// 全局脚本开关与上次出错原因（5a 设计 §3）
-    pub script: bool,
-    pub script_error: Option<String>,
+    /// 全局脚本，按运行顺序
+    #[serde(default)]
+    pub scripts: Vec<ScriptInfo>,
     /// 全局覆写、当前订阅自己的覆写上次出错原因（第七阶段设计 §3.1）
     pub override_error: Option<String>,
     pub sub_override_error: Option<String>,
@@ -373,15 +373,25 @@ fn override_failed(e: impl std::fmt::Display) -> String {
     )
 }
 
-/// None = 没有这个文件（脚本：开关关着）；读不了的是原因
+/// None = 没有这个文件；读不了的是原因
 type Text = Option<Result<String, String>>;
 
-/// 用户自己的改动：两份覆写和全局脚本现在的内容
+/// 规则页上的一个全局脚本
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ScriptInfo {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// 上次应用时它出的错；只有开着的会有
+    pub error: Option<String>,
+}
+
+/// 用户自己的改动：两份覆写和开着的全局脚本现在的内容
 #[derive(Default, Clone, PartialEq)]
 struct Custom {
     global: Text,
     own: Text,
-    script: Text,
+    scripts: Vec<(ScriptMeta, Result<String, String>)>,
 }
 
 struct Inner {
@@ -394,8 +404,8 @@ struct Inner {
     starting: Option<crate::store::ProcRef>,
     compat: Option<String>,
     mode_switch: bool,
-    /// 全局脚本上次出错原因（5a 设计 §3）
-    script_error: Option<String>,
+    /// 上次应用时出错的全局脚本：编号和原因
+    script_error: Option<(String, String)>,
     override_error: Option<String>,
     sub_override_error: Option<String>,
     /// 上次应用时读到的覆写和脚本；`poll_custom` 发现不一样才重新应用
@@ -2123,14 +2133,18 @@ impl Engine {
         Custom {
             global: read(None),
             own: read(Some(&sub.id)),
-            script: s.script.then(|| {
-                std::fs::read_to_string(self.store.script_path()).map_err(|e| {
-                    trf!(
-                        "读取全局脚本失败：{e}",
-                        "Cannot read the global script: {e}"
-                    )
+            scripts: self
+                .store
+                .scripts(s)
+                .into_iter()
+                .filter(|m| m.on)
+                .map(|m| {
+                    let path = self.store.script_file(&m.id).expect("scripts() 只给认得的");
+                    let text = std::fs::read_to_string(path)
+                        .map_err(|e| trf!("读不了：{e}", "cannot read it: {e}"));
+                    (m, text)
                 })
-            }),
+                .collect(),
         }
     }
 
@@ -2154,18 +2168,15 @@ impl Engine {
         };
         let r = text(Part::Global, &c.global).and_then(|global| {
             let own = text(Part::Own, &c.own)?;
-            let script = text(Part::Script, &c.script)?.map(|source| Script {
-                source,
-                profile: sub.name.clone(),
+            let scripts = c.scripts.iter().enumerate().map(|(i, (_, source))| {
+                Ok(Script {
+                    source: source.clone().map_err(|e| (Part::Script(i), e))?,
+                    profile: sub.name.clone(),
+                })
             });
+            let scripts = scripts.collect::<Result<Vec<_>, (Part, String)>>()?;
             let cantabox = sub.kind == "cantabox";
-            config::customize(
-                &body,
-                global.as_deref(),
-                own.as_deref(),
-                script.as_ref(),
-                cantabox,
-            )
+            config::customize(&body, global.as_deref(), own.as_deref(), &scripts, cantabox)
         });
         r.map_err(|(part, e)| {
             let (slot, e) = match part {
@@ -2178,7 +2189,15 @@ impl Engine {
                     &mut g.sub_override_error,
                     trf!("订阅覆写出错：{e}", "Subscription override failed: {e}"),
                 ),
-                Part::Script => (&mut g.script_error, e),
+                Part::Script(i) => {
+                    let m = &c.scripts[i].0;
+                    let name = &m.name;
+                    g.script_error = Some((m.id.clone(), e.clone()));
+                    return trf!(
+                        "全局脚本“{name}”出错：{e}",
+                        "Global script “{name}” failed: {e}"
+                    );
+                }
             };
             *slot = Some(e.clone());
             e
@@ -2919,16 +2938,69 @@ impl Engine {
         self.set_pref(|s| s.test_sites.retain(|t| t.name != name))
     }
 
-    /// 开关全局脚本（5a 设计 §3）。应用失败开关保持打开：改好脚本保存就自动重试
-    pub fn set_script(&self, on: bool) -> Result<(), String> {
-        let mut g = self.g();
-        if on {
-            self.store
-                .ensure_script(crate::store::OLD_SCRIPT)
-                .map_err(|e| trf!("写全局脚本失败：{e}", "Cannot write the global script: {e}"))?;
-        }
+    /// 新建一个全局脚本：写好模板、打开着，返回编号。模板不改任何东西，不用在这里应用，
+    /// 几秒内 `poll_custom` 会看到它
+    pub fn add_script(&self, name: &str) -> Result<String, String> {
+        let _g = self.g(); // 读、校验、写在同一把锁里
         let mut s = self.store.load_settings();
-        s.script = on;
+        let mut list = self.store.scripts(&s);
+        let name = crate::deeplink::clean(name, usize::MAX);
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err(tr!(
+                "脚本名称要填，最长 40 个字符",
+                "A script needs a name of at most 40 characters"
+            )
+            .into());
+        }
+        if list.iter().any(|m| m.name == name) {
+            return Err(trf!(
+                "已经有叫 {name} 的脚本了",
+                "There is already a script named {name}"
+            ));
+        }
+        let id = random_hex(4);
+        let failed = |e| trf!("写全局脚本失败：{e}", "Cannot write the global script: {e}");
+        self.store.ensure_script(&id).map_err(failed)?;
+        list.push(ScriptMeta {
+            id: id.clone(),
+            name,
+            on: true,
+        });
+        s.set_scripts(list);
+        self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// 开关一个全局脚本。应用失败开关保持打开：改好脚本保存就自动重试
+    pub fn set_script(&self, id: &str, on: bool) -> Result<(), String> {
+        self.change_scripts(id, |list, at| list[at].on = on)
+    }
+
+    pub fn remove_script(&self, id: &str) -> Result<(), String> {
+        let r = self.change_scripts(id, |list, at| drop(list.remove(at)));
+        // 配置没换上（另一个脚本是坏的）也要删：清单里没有它了，留着的文件谁也看不见，里面可能有口令
+        let list = self.store.scripts(&self.store.load_settings());
+        if let Some(path) = self.store.script_file(id)
+            && list.iter().all(|m| m.id != id)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        r
+    }
+
+    /// `change` 的第二个参数是 `id` 在清单里的位置
+    fn change_scripts(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Vec<ScriptMeta>, usize),
+    ) -> Result<(), String> {
+        let mut g = self.g();
+        let mut s = self.store.load_settings();
+        let mut list = self.store.scripts(&s);
+        let at = list.iter().position(|m| m.id == id);
+        let at = at.ok_or(tr!("脚本不存在", "The script no longer exists"))?;
+        change(&mut list, at);
+        s.set_scripts(list);
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         g.script_error = None;
         if self.customizable(&s).is_none() {
@@ -3312,6 +3384,16 @@ impl Engine {
             )
         };
         let s = self.store.load_settings();
+        let scripts = self.store.scripts(&s).into_iter().map(|m| {
+            let error = g.script_error.as_ref().filter(|(id, _)| *id == m.id);
+            ScriptInfo {
+                error: said(&error.map(|(_, e)| e.clone())),
+                id: m.id,
+                name: m.name,
+                on: m.on,
+            }
+        });
+        let scripts = scripts.collect();
         Status {
             running,
             error: g.error.as_ref().map(|e| localize(&e.why)),
@@ -3347,8 +3429,7 @@ impl Engine {
             mode_switch: !running || g.mode_switch,
             tun: s.tun,
             service,
-            script: s.script,
-            script_error: said(&g.script_error),
+            scripts,
             override_error: said(&g.override_error),
             sub_override_error: said(&g.sub_override_error),
             import: self.pending_import(),
@@ -3873,18 +3954,21 @@ mod tests {
         all["proxies"][name].is_object()
     }
 
+    /// 新建一个脚本，写上内容；返回编号
+    fn add_script(t: &T, name: &str, source: &str) -> String {
+        let id = t.eng.add_script(name).unwrap();
+        std::fs::write(t.store.script_file(&id).unwrap(), source).unwrap();
+        id
+    }
+
     #[test]
     fn script_rewrites_and_reloads_on_change() {
         let Some(t) = t() else { return };
         let (url, _) = serve("proxies: []\nrules: []\n");
         t.eng.add_sub("sub", &url, "mihomo", None).unwrap();
-        // 没有脚本文件时打开开关：写模板，不报错
-        t.eng.set_script(true).unwrap();
-        assert!(t.store.script_path().exists());
-
-        let write = |s: &str| std::fs::write(t.store.script_path(), s).unwrap();
         let add = "function main(c, name) { c.proxies.push({ name: 'by ' + name, type: 'direct' }); return c }";
-        write(add);
+        let id = add_script(&t, "加节点", add);
+        let write = |s: &str| std::fs::write(t.store.script_file(&id).unwrap(), s).unwrap();
         assert!(t.eng.poll_custom());
         assert!(has_proxy(&t.eng, "by sub"));
         assert!(!t.eng.poll_custom(), "内容没变不重新应用");
@@ -3892,8 +3976,8 @@ mod tests {
         write("function main(c) { oops() }");
         assert!(t.eng.poll_custom());
         let st = t.eng.status();
-        assert!(st.running && st.script, "开关保持打开");
-        let e = st.script_error.expect("要有原因");
+        assert!(st.running && st.scripts[0].on, "开关保持打开");
+        let e = st.scripts[0].error.as_ref().expect("要有原因");
         assert!(e.contains("oops"), "{e}");
         assert!(has_proxy(&t.eng, "by sub"), "仍是上一份配置");
         assert!(!t.eng.poll_custom(), "坏脚本不反复应用");
@@ -3901,7 +3985,7 @@ mod tests {
         write(&add.replace("by ", "again "));
         assert!(t.eng.poll_custom());
         assert!(has_proxy(&t.eng, "again sub") && !has_proxy(&t.eng, "by sub"));
-        assert_eq!(t.eng.status().script_error, None);
+        assert_eq!(t.eng.status().scripts[0].error, None);
 
         // 托盘启动时脚本是坏的：用上一份配置起来
         t.eng.shutdown();
@@ -3911,13 +3995,93 @@ mod tests {
         assert!(e2.status().running);
         assert!(has_proxy(&e2, "again sub"));
 
-        let e = e2.set_script(true).unwrap_err();
-        let want = "新的配置没有换上，仍在用原来的。原因：";
-        assert!(e.starts_with(want) && e.contains("全局脚本出错"), "{e}");
-        e2.set_script(false).unwrap();
+        let e = e2.set_script(&id, true).unwrap_err();
+        let want = "新的配置没有换上，仍在用原来的。原因：全局脚本“加节点”出错：";
+        assert!(e.starts_with(want), "{e}");
+        e2.set_script(&id, false).unwrap();
         assert!(!has_proxy(&e2, "again sub"));
-        assert_eq!(e2.status().script_error, None);
+        assert_eq!(e2.status().scripts[0].error, None);
         e2.shutdown();
+    }
+
+    /// 按列表的顺序跑，关着的不跑；哪个坏了就说哪个；删掉的不留文件
+    #[test]
+    fn several_scripts_run_in_list_order() {
+        let Some(t) = t() else { return };
+        // 0.2.1 留下的那个，本来开着
+        let rule = |r: &str| {
+            format!("function main(c) {{ c.rules.unshift('DOMAIN,{r},DIRECT'); return c }}")
+        };
+        std::fs::write(t.store.script_path(), rule("old")).unwrap();
+        let mut s = t.store.load_settings();
+        s.script = true;
+        t.store.save_settings(&s).unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        assert_eq!(rules_of(&t.eng), ["old>DIRECT", ">PROXY"]);
+
+        let a = add_script(&t, "甲", &rule("a"));
+        let b = add_script(&t, "乙", &rule("b"));
+        t.eng.poll_custom();
+        assert_eq!(
+            rules_of(&t.eng),
+            ["b>DIRECT", "a>DIRECT", "old>DIRECT", ">PROXY"]
+        );
+        let list = || {
+            let all = t.eng.status().scripts;
+            all.into_iter()
+                .map(|s| (s.name, s.on, s.error.is_some()))
+                .collect::<Vec<_>>()
+        };
+        let row = |name: &str, on, bad| (name.to_string(), on, bad);
+        assert_eq!(
+            list(),
+            [
+                row("全局脚本", true, false),
+                row("甲", true, false),
+                row("乙", true, false)
+            ]
+        );
+
+        t.eng.set_script("script", false).unwrap();
+        assert_eq!(rules_of(&t.eng), ["b>DIRECT", "a>DIRECT", ">PROXY"]);
+        assert!(!t.store.load_settings().script, "退回旧版时要认得出它关着");
+        std::fs::write(t.store.script_file(&a).unwrap(), "nonsense(").unwrap();
+        t.eng.poll_custom();
+        assert_eq!(
+            list(),
+            [
+                row("全局脚本", false, false),
+                row("甲", true, true),
+                row("乙", true, false)
+            ]
+        );
+        // 关着的坏了不碍事
+        t.eng.set_script(&a, false).unwrap();
+        assert_eq!((rules_of(&t.eng).len(), list()[1].2), (2, false));
+
+        // 还有一个坏的：配置换不上，但要删的照样删干净
+        t.eng.set_script(&a, true).unwrap_err();
+        t.eng.remove_script(&b).unwrap_err();
+        assert!(!t.store.script_file(&b).unwrap().exists());
+        assert_eq!(list().len(), 2);
+        t.eng.set_script(&a, false).unwrap();
+        assert_eq!(rules_of(&t.eng), [">PROXY"]);
+        t.eng.remove_script("script").unwrap();
+        assert!(!t.store.script_path().exists());
+        assert_eq!(list(), [row("甲", false, false)]);
+
+        for (what, r) in [
+            ("开关", t.eng.set_script(&b, true)),
+            ("删除", t.eng.remove_script(&b)),
+            ("路径", t.eng.remove_script("../x")),
+            ("没填名称", t.eng.add_script(" \n").map(drop)),
+            ("重名", t.eng.add_script(" 甲 ").map(drop)),
+            ("太长", t.eng.add_script(&"长".repeat(41)).map(drop)),
+        ] {
+            assert!(r.is_err(), "{what}");
+        }
+        assert_eq!(list().len(), 1);
     }
 
     #[test]
@@ -3925,13 +4089,13 @@ mod tests {
         let Some(t) = t2() else { return };
         let (url, _) = serve(SB);
         t.eng.add_sub("x", &url, "singbox", None).unwrap();
-        std::fs::write(t.store.script_path(), "nonsense(").unwrap();
-        t.eng.set_script(true).unwrap();
+        let id = add_script(&t, "坏的", "nonsense(");
+        t.eng.set_script(&id, true).unwrap();
         assert!(!t.eng.poll_custom());
         t.eng.apply().unwrap();
         let st = t.eng.status();
-        assert!(st.running && st.script);
-        assert_eq!((st.error, st.script_error), (None, None));
+        assert!(st.running && st.scripts[0].on);
+        assert_eq!((st.error, st.scripts[0].error.clone()), (None, None));
     }
 
     /// 内核里现在的规则，一条一个 `条件>去向`
@@ -5422,7 +5586,7 @@ mod tests {
             let mut g = eng.g();
             g.error = old().map(Into::into);
             g.proxy_error = old();
-            g.script_error = old();
+            g.script_error = Some(("script".into(), old().unwrap()));
             g.override_error = old();
             g.sub_override_error = old();
             let mut c = eng.chores();
@@ -5433,6 +5597,7 @@ mod tests {
         eng.set_hotkey_errors([("tun".into(), old().unwrap())].into());
         eng.import_slot().link = Some(Err(old().unwrap()));
         eng.set_path(Flavor::Mihomo, Err(old().unwrap()));
+        store.ensure_script("script").unwrap();
         let meta = serde_json::json!({"id": "a", "name": "x", "url": "x", "error": old()});
         let meta = serde_json::from_value(meta).unwrap();
         store.save_sub(&meta, None).unwrap();
@@ -5441,7 +5606,7 @@ mod tests {
         for (what, said) in [
             ("内核", st.error),
             ("系统代理", st.proxy_error),
-            ("脚本", st.script_error),
+            ("脚本", st.scripts[0].error.clone()),
             ("全局覆写", st.override_error),
             ("订阅覆写", st.sub_override_error),
             ("备份", st.backup_error),
