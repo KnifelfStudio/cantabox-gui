@@ -185,7 +185,7 @@ swift -e 'import AppKit; NSWorkspace.shared.setDefaultApplication(at: URL(fileUR
 
 **想退回 0.1.3**：退出 CantaBox，从 GitHub 下 0.1.3 的 dmg 装上，把 `~/Library/Application Support/cantabox-gui` 换成桌面上那份旧数据。TUN 服务已经是新的，0.1.3 会说它要更新，再装一次就行（要密码）。
 
-## 易用性整改（0.2.0 之后，还没发布）
+## 易用性整改（0.2.1）
 
 设计见 `docs/superpowers/specs/2026-12-25-ux-feedback-design.md`。界面流程在离屏窗口里走过；下面是只有真机才看得到的。
 
