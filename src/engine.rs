@@ -2924,7 +2924,7 @@ impl Engine {
         let mut g = self.g();
         if on {
             self.store
-                .ensure_script()
+                .ensure_script(crate::store::OLD_SCRIPT)
                 .map_err(|e| trf!("写全局脚本失败：{e}", "Cannot write the global script: {e}"))?;
         }
         let mut s = self.store.load_settings();

@@ -1,17 +1,17 @@
 //! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
 use crate::hotkey;
 use crate::store::{
-    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, Settings, Store, SubMeta, THEMES, check_bypass,
-    check_ports, check_sites, valid_test_url, write_private,
+    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, OLD_SCRIPT, Settings, Store, SubMeta, THEMES,
+    check_bypass, check_ports, check_sites, is_script_id, valid_test_url, write_private,
 };
 use crate::ui::model::ymd;
 use crate::update::sha256;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// 2 = 带覆写文件。1 的照常能读
-const FORMAT: u32 = 2;
+/// 2 = 带覆写文件，3 = 不止一个全局脚本。旧的照常能读
+const FORMAT: u32 = 3;
 pub const LIMIT: u64 = 64 << 20;
 /// 定时备份留几份
 pub const KEEP: usize = 10;
@@ -128,7 +128,11 @@ pub struct Backup {
     cantabox_backup: u32,
     settings: Settings,
     subs: Vec<Sub>,
+    /// 老的那个全局脚本，见 `store::OLD_SCRIPT`
     script: Option<String>,
+    /// 其余的全局脚本：编号 → 内容。名称、开关、顺序在设置里
+    #[serde(default)]
+    scripts: BTreeMap<String, String>,
     /// 全局覆写
     #[serde(rename = "override", default)]
     overlay: Option<String>,
@@ -164,16 +168,27 @@ pub fn export(store: &Store) -> Result<Vec<u8>, String> {
             })
         })
         .collect::<Result<_, String>>()?;
-    let script = match std::fs::read_to_string(store.script_path()) {
-        Ok(s) => Some(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(read_err(e)),
+    let read = |path: &Path| match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(read_err(e)),
     };
+    let settings = store.load_settings();
+    let mut scripts = BTreeMap::new();
+    for m in store.scripts(&settings) {
+        let path = store.script_file(&m.id).filter(|_| m.id != OLD_SCRIPT);
+        if let Some(path) = path
+            && let Some(text) = read(&path)?
+        {
+            scripts.insert(m.id, text);
+        }
+    }
     let b = Backup {
         cantabox_backup: FORMAT,
-        settings: store.load_settings(),
+        settings,
         subs,
-        script,
+        script: read(&store.script_path())?,
+        scripts,
         overlay: store.read_override(None).map_err(read_err)?,
     };
     serde_json::to_vec_pretty(&b).map_err(|e| read_err(e.into()))
@@ -223,6 +238,18 @@ pub fn check(bytes: &[u8]) -> Result<Backup, String> {
         if !["mihomo", "singbox", "cantabox"].contains(&s.meta.kind.as_str()) {
             return Err(tr!("订阅类型", "subscription type").into());
         }
+    }
+    // 编号会拼进文件名，同上。老的那个有自己的键
+    let listed = b.settings.scripts.iter().flatten().map(|m| m.id.as_str());
+    let mut seen = BTreeSet::new();
+    if !listed
+        .into_iter()
+        .all(|id| is_script_id(id) && seen.insert(id))
+        || b.scripts
+            .keys()
+            .any(|id| !is_script_id(id) || id == OLD_SCRIPT)
+    {
+        return Err(tr!("脚本编号", "script id").into());
     }
     let overlays = b.subs.iter().map(|s| (&s.overlay, s.meta.name.as_str()));
     for (text, name) in overlays.chain([(&b.overlay, "")]) {
@@ -286,6 +313,18 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
             _ => {}
         },
     }
+    for (id, text) in &b.scripts {
+        let path = store.script_file(id).expect("check 查过编号");
+        write_private(&path, text.as_bytes()).map_err(write_err)?;
+    }
+    for id in store.script_ids() {
+        if let Some(path) = store
+            .script_file(&id)
+            .filter(|_| !b.scripts.contains_key(&id))
+        {
+            std::fs::remove_file(path).map_err(write_err)?;
+        }
+    }
     let local = store.load_settings();
     store
         .save_settings(&Settings {
@@ -300,6 +339,7 @@ pub fn write(store: &Store, b: &Backup) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ScriptMeta;
     use serde_json::{Value, json};
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -329,7 +369,7 @@ mod tests {
         };
         let bytes = export(&from).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["cantabox_backup"], 2);
+        assert_eq!(v["cantabox_backup"], 3);
         let dirty = || {
             let (d, to) = store();
             for id in [None, Some("a1"), Some("b2")] {
@@ -357,7 +397,13 @@ mod tests {
 
     fn filled() -> (tempfile::TempDir, Store) {
         let (d, s) = store();
+        let script = |id: &str, on| ScriptMeta {
+            id: id.into(),
+            name: format!("名 {id}"),
+            on,
+        };
         s.save_settings(&Settings {
+            scripts: Some(vec![script("script", true), script("0a1b2c3d", false)]),
             mixed_port: 7001,
             mode: "global".into(),
             theme: "system".into(),
@@ -376,6 +422,7 @@ mod tests {
         s.save_sub(&sub("a1"), Some("body a")).unwrap();
         s.save_sub(&sub("b2"), Some("body b")).unwrap();
         std::fs::write(s.script_path(), "X").unwrap();
+        std::fs::write(s.script_file("0a1b2c3d").unwrap(), "Z").unwrap();
         (d, s)
     }
 
@@ -417,6 +464,57 @@ mod tests {
         std::fs::remove_file(from.script_path()).unwrap();
         write(&to, &parse(&export(&from).unwrap()).unwrap()).unwrap();
         assert!(!to.script_path().exists());
+    }
+
+    /// 每个脚本的内容、名称、开关、顺序都回来；本机多出来的删掉
+    #[test]
+    fn scripts_are_backed_up() {
+        let (_a, from) = filled();
+        let bytes = export(&from).unwrap();
+        let read = |s: &Store, id: &str| std::fs::read_to_string(s.script_file(id).unwrap()).ok();
+        let dirty = || {
+            let (d, to) = store();
+            for id in ["script", "0a1b2c3d", "ffffffff"] {
+                std::fs::write(to.script_file(id).unwrap(), "本机的").unwrap();
+            }
+            std::fs::write(d.path().join("scripts/notes.txt"), "不是我们的").unwrap();
+            (d, to)
+        };
+        let (d, to) = dirty();
+        write(&to, &parse(&bytes).unwrap()).unwrap();
+        assert_eq!(
+            to.scripts(&to.load_settings()),
+            from.scripts(&from.load_settings())
+        );
+        let files = |s: &Store| ["script", "0a1b2c3d", "ffffffff"].map(|id| read(s, id));
+        assert_eq!(files(&to), [Some("X".into()), Some("Z".into()), None]);
+        assert!(d.path().join("scripts/notes.txt").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = to.script_file("0a1b2c3d").unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "脚本里可能写着节点口令");
+        }
+
+        // 0.2.x 的备份：只有老的那个，本机后来加的不留
+        let mut old: Value = serde_json::from_slice(&bytes).unwrap();
+        old["cantabox_backup"] = json!(2);
+        old.as_object_mut().unwrap().remove("scripts");
+        old["settings"].as_object_mut().unwrap().remove("scripts");
+        let (_d, to) = dirty();
+        write(&to, &parse(&serde_json::to_vec(&old).unwrap()).unwrap()).unwrap();
+        assert_eq!(files(&to), [Some("X".into()), None, None]);
+        let list = to.scripts(&to.load_settings());
+        assert_eq!(list.len(), 1);
+        assert!(list[0].id == "script" && list[0].on);
+
+        // 清单里有、文件没了的：备份照样能做、能恢复，那一个到时候自己报错
+        std::fs::remove_file(from.script_file("0a1b2c3d").unwrap()).unwrap();
+        let (_d, to) = dirty();
+        write(&to, &parse(&export(&from).unwrap()).unwrap()).unwrap();
+        assert_eq!(files(&to), [Some("X".into()), None, None]);
+        assert_eq!(to.scripts(&to.load_settings()).len(), 2);
     }
 
     #[test]
@@ -508,6 +606,8 @@ mod tests {
             ("/subs/0/override", Value::Null, false),
             ("/override", json!("dns: {ipv6: true}"), false),
             ("/script", json!("Y"), false),
+            ("/scripts/0a1b2c3d", json!("Y"), false),
+            ("/settings/scripts/1/on", json!(true), false),
             ("/settings/theme", json!("dark"), false),
             ("/settings/active", json!("b2"), false),
             ("/subs", json!([]), false),
@@ -585,10 +685,21 @@ mod tests {
         for (case, bytes) in [
             ("不是 JSON", b"proxies: []".to_vec()),
             ("别的 JSON", b"{}".to_vec()),
-            ("新版本", with("/cantabox_backup", json!(3))),
+            ("新版本", with("/cantabox_backup", json!(4))),
             ("版本 0", with("/cantabox_backup", json!(0))),
             ("全局覆写", with("/override", json!("rules: []"))),
             ("订阅覆写", with("/subs/1/override", json!("dns: {"))),
+            // 脚本编号也会拼进文件名
+            ("脚本路径穿越", with("/scripts", json!({"../a1b2c": "x"}))),
+            ("老脚本走另一个键", with("/scripts", json!({"script": "x"}))),
+            (
+                "清单里的脚本编号",
+                with("/settings/scripts/1/id", json!("../a1b2c")),
+            ),
+            (
+                "脚本编号重复",
+                with("/settings/scripts/1/id", json!("script")),
+            ),
             // id 会拼进文件名
             ("路径穿越", with("/subs/0/meta/id", json!("../x"))),
             ("大写 id", with("/subs/0/meta/id", json!("A1"))),
@@ -632,7 +743,7 @@ mod tests {
         ] {
             assert!(parse(&bytes).is_err(), "{case}");
         }
-        let e = parse(&with("/cantabox_backup", json!(3))).unwrap_err();
+        let e = parse(&with("/cantabox_backup", json!(4))).unwrap_err();
         assert!(e.contains("请升级应用"), "{e}");
         // 指向不存在订阅的 active 当作没有，不拒绝整份备份
         let b = parse(&with("/settings/active", json!("zz"))).unwrap();

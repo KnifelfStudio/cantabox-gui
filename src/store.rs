@@ -35,8 +35,11 @@ pub struct Settings {
     pub active: Option<String>,
     /// TUN 模式：内核改由 root 服务起（第三阶段 3a）。旧设置文件没有这个键，缺省关
     pub tun: bool,
-    /// 全局脚本开关（5a 设计 §3）。脚本本身在 `Store::script_path`
+    /// 老的那个全局脚本（`OLD_SCRIPT`）开着没有。应用内升级失败会退回旧版，旧版只认这个
     pub script: bool,
+    /// 全局脚本，按运行顺序；None = 旧版写的设置。读用 `Store::scripts`，写用 `set_scripts`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scripts: Option<Vec<ScriptMeta>>,
     /// 界面外观，见 `THEMES`
     pub theme: String,
     /// 界面语言："zh" | "en"
@@ -150,6 +153,7 @@ impl Default for Settings {
             active: None,
             tun: false,
             script: false,
+            scripts: None,
             theme: "dark".into(),
             lang: "zh".into(),
             test_url: String::new(),
@@ -168,6 +172,30 @@ impl Default for Settings {
             backup_every_h: 0,
             auto_check: false,
         }
+    }
+}
+
+/// 一个全局脚本（整改设计 §9），内容在 `Store::script_file`
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ScriptMeta {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+}
+
+/// 还只有一个脚本的时候（0.2.1 及以前）就有的那个，文件在老地方
+pub const OLD_SCRIPT: &str = "script";
+
+/// 编号会拼进文件名：除了老的那个，只认 `random_hex(4)` 起的，8 位小写十六进制
+pub fn is_script_id(id: &str) -> bool {
+    let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    id == OLD_SCRIPT || id.len() == 8 && id.bytes().all(hex)
+}
+
+impl Settings {
+    pub fn set_scripts(&mut self, list: Vec<ScriptMeta>) {
+        self.script = list.iter().any(|m| m.id == OLD_SCRIPT && m.on);
+        self.scripts = Some(list);
     }
 }
 
@@ -358,6 +386,7 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 impl Store {
     pub fn new(dir: PathBuf) -> io::Result<Store> {
         std::fs::create_dir_all(dir.join("subs"))?;
+        std::fs::create_dir_all(dir.join("scripts"))?;
         #[cfg(unix)]
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         Ok(Store { dir })
@@ -440,9 +469,52 @@ impl Store {
         self.dir.join("script.js")
     }
 
+    /// 全局脚本，按运行顺序。旧版只有一个的，不搬文件，当成唯一的一个
+    pub fn scripts(&self, s: &Settings) -> Vec<ScriptMeta> {
+        let old = || ScriptMeta {
+            id: OLD_SCRIPT.into(),
+            name: tr!("全局脚本", "Global script").into(),
+            on: s.script,
+        };
+        let list = match &s.scripts {
+            Some(list) => list.clone(),
+            None if self.script_path().exists() => vec![old()],
+            None => vec![],
+        };
+        let known = list
+            .into_iter()
+            .filter(|m| self.script_file(&m.id).is_some());
+        known
+            .map(|m| ScriptMeta {
+                name: Some(crate::deeplink::clean(&m.name, usize::MAX))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| m.id.clone()),
+                ..m
+            })
+            .collect()
+    }
+
+    /// None = 编号不对
+    pub fn script_file(&self, id: &str) -> Option<PathBuf> {
+        is_script_id(id).then(|| match id {
+            OLD_SCRIPT => self.script_path(),
+            _ => self.dir.join("scripts").join(format!("{id}.js")),
+        })
+    }
+
+    /// `scripts` 目录里有哪几个
+    pub fn script_ids(&self) -> Vec<String> {
+        let files = std::fs::read_dir(self.dir.join("scripts"));
+        let names = files.into_iter().flatten().flatten().map(|e| e.file_name());
+        names
+            .filter_map(|n| Some(n.to_str()?.strip_suffix(".js")?.to_string()))
+            .filter(|id| id != OLD_SCRIPT && self.script_file(id).is_some())
+            .collect()
+    }
+
     /// 脚本文件不存在时写一份原样返回的模板。已有的不动
-    pub fn ensure_script(&self) -> io::Result<PathBuf> {
-        let path = self.script_path();
+    pub fn ensure_script(&self, id: &str) -> io::Result<PathBuf> {
+        let path = self.script_file(id).ok_or(io::ErrorKind::InvalidInput)?;
         if !path.exists() {
             let template = trf!(
                 "// 全局脚本：改写 mihomo 与 CantaBox 订阅的配置，保存后自动生效。\nfunction main(config, profileName) {{\n  return config;\n}}\n",
@@ -779,25 +851,97 @@ mod tests {
         assert!(check_bypass(&vec!["a".into(); MAX_BYPASS + 1]).is_err());
     }
 
+    /// 编号会拼进文件名：只认老脚本的和我们自己起的
+    #[test]
+    fn script_ids_that_become_file_names() {
+        let (d, s) = store();
+        let new = d.path().join("scripts").join("0a1b2c3d.js");
+        for (id, want) in [
+            ("script", Some(d.path().join("script.js"))),
+            ("0a1b2c3d", Some(new)),
+            ("", None),
+            ("0a1b2c3", None),
+            ("0a1b2c3d4", None),
+            // 不分大小写的文件系统上会互相覆盖
+            ("0A1B2C3D", None),
+            ("Script", None),
+            ("../a1b2c", None),
+            ("a1b2/../", None),
+            ("０a1b2c3", None),
+        ] {
+            assert_eq!(s.script_file(id), want, "{id:?}");
+        }
+    }
+
+    /// 只有一个脚本的时候留下的：不搬文件，当成列表里唯一的一个；它的开关旧版还要看
+    #[test]
+    fn the_old_script_is_the_first_in_the_list() {
+        let (_d, s) = store();
+        let one = |id: &str, name: &str, on| ScriptMeta {
+            id: id.into(),
+            name: name.into(),
+            on,
+        };
+        let old = |script| Settings {
+            script,
+            ..Default::default()
+        };
+        assert_eq!(s.scripts(&old(true)), [], "没有文件");
+        std::fs::write(s.script_path(), "x").unwrap();
+        for on in [true, false] {
+            assert_eq!(s.scripts(&old(on)), [one("script", "全局脚本", on)]);
+        }
+        let mut now = old(true);
+        for (list, script) in [
+            (
+                vec![one("script", "我的", true), one("0a1b2c3d", "b", false)],
+                true,
+            ),
+            (
+                vec![one("script", "我的", false), one("0a1b2c3d", "b", true)],
+                false,
+            ),
+            // 老的删掉了：文件要是还在（没删成），也不能又冒出来
+            (vec![one("0a1b2c3d", "b", true)], false),
+            (vec![], false),
+        ] {
+            now.set_scripts(list.clone());
+            s.save_settings(&now).unwrap();
+            now = s.load_settings();
+            assert_eq!((s.scripts(&now), now.script), (list, script));
+        }
+        // 名称会显示在一行里；编号不对的（手改的、别人给的）不要
+        now.set_scripts(vec![
+            one("../x", "a", true),
+            one("0a1b2c3d", "a\nb\u{202e}", true),
+            one("0a1b2c3e", "\n", true),
+        ]);
+        let names: Vec<_> = s.scripts(&now).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["ab", "0a1b2c3e"]);
+    }
+
     #[test]
     fn ensure_script_writes_template_once() {
         let (_d, s) = store();
-        let path = s.ensure_script().unwrap();
-        let script = crate::script::Script {
-            source: std::fs::read_to_string(&path).unwrap(),
-            profile: "s".into(),
-        };
-        let config = serde_yaml_ng::from_str("{a: [1]}").unwrap();
-        assert_eq!(crate::script::run(&script, &config).unwrap(), config);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0);
+        for id in ["script", "0a1b2c3d"] {
+            let path = s.ensure_script(id).unwrap();
+            let script = crate::script::Script {
+                source: std::fs::read_to_string(&path).unwrap(),
+                profile: "s".into(),
+            };
+            let config = serde_yaml_ng::from_str("{a: [1]}").unwrap();
+            assert_eq!(crate::script::run(&script, &config).unwrap(), config);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0);
+            }
+            std::fs::write(&path, "mine").unwrap();
+            s.ensure_script(id).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine", "不能覆盖");
         }
-        std::fs::write(&path, "mine").unwrap();
-        s.ensure_script().unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine", "不能覆盖");
+        assert!(s.ensure_script("../x").is_err());
     }
 
     #[test]

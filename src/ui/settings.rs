@@ -853,7 +853,8 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }
         act(&wk, &l, Req::SetScript(on), applying(), "");
     });
-    hook!(on_edit_script, |wk, l| edit(&wk, &l, Store::ensure_script));
+    hook!(on_edit_script, |wk, l| edit(&wk, &l, |s| s
+        .ensure_script(crate::store::OLD_SCRIPT)));
     hook!(on_edit_override, |wk, l, id| edit(&wk, &l, |s| s
         .ensure_override(
             Some(id.as_str()).filter(|id| !id.is_empty())
