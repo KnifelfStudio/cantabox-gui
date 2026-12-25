@@ -1,5 +1,6 @@
 //! 连接页“加规则”的小表单（第七阶段设计 §3.2）。那一行怎么写由 `overlay` 定，写文件、应用都在托盘。
-use super::{Link, STATE, ask, live, model, reload};
+use super::notice::{self, Action, Shown};
+use super::{Link, STATE, act_then, ask, live, model, reload};
 use crate::engine::NewRule;
 use crate::ipc::Req;
 use crate::overlay::{Match, rule_line};
@@ -86,6 +87,7 @@ fn submit(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_rule_error("".into());
     let (wk, link) = (w.clone(), l.clone());
     let (id, line) = (b.get_rule_conn(), b.get_rule_preview());
+    let job = notice::begin(&ui, tr!("正在加规则…", "Adding the rule…"));
     ask(w, l, Req::AddRule(new), move |w, resp| {
         let b = w.global::<crate::Bridge>();
         // 等应答期间用户可能已经关掉、又给别的连接打开了
@@ -93,25 +95,43 @@ fn submit(w: &slint::Weak<crate::MainWindow>, l: &Link) {
         if here {
             b.set_rule_busy(false);
         }
-        let message = match resp {
+        let result = match resp {
             Ok(_) => {
                 if here {
                     close(&b);
                 }
-                // 真机上用户加完找不到删的地方：规则页只能看
-                Some(trf!(
-                    "已加规则：{line}。要删就到 订阅 → 编辑 → 编辑覆写，去掉这一行",
-                    "Rule added: {line}. To remove it, delete the line in Subscriptions → Edit → Edit override"
-                ))
+                let text = trf!("已加规则：{line}", "Rule added: {line}");
+                Some(Shown::ok(text).with(Action::UndoRule(line.into())))
             }
             Err(e) if here => {
                 b.set_rule_error(headline(&e).into());
                 None
             }
-            Err(e) => Some(headline(&e)),
+            Err(e) => Some(Shown::error(headline(&e))),
         };
-        reload(&wk, &link, message);
+        reload(&wk, &link, move |w| {
+            notice::end(w, job, result);
+            live::reload_rules(w);
+        });
     });
+}
+
+/// 提示条上的“撤销”
+pub(super) fn undo(w: &slint::Weak<crate::MainWindow>, l: &Link, line: String) {
+    let wk = w.clone();
+    let busy = tr!("正在撤销…", "Undoing…");
+    act_then(
+        w,
+        l,
+        Req::UndoRule(line),
+        busy,
+        tr!("已撤销", "Undone"),
+        move |_| {
+            if let Some(w) = wk.upgrade() {
+                live::reload_rules(&w);
+            }
+        },
+    );
 }
 
 pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
@@ -132,4 +152,69 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     hook!(on_close_rule, |b| close(&b));
     let (wk, l) = (w.as_weak(), link.clone());
     b.on_add_rule(move || submit(&wk, &l));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::Resp;
+    use crate::ui::tests::on_screen;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// 加好了：提示条上能撤销，不按时间消失；撤不了的说原因
+    #[test]
+    fn an_added_rule_can_be_undone() {
+        on_screen(|s| {
+            let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+            let log = sent.clone();
+            let dir = tempfile::tempdir().unwrap();
+            crate::ipc::fake(dir.path(), move |req| {
+                let mut log = log.lock().unwrap();
+                match req {
+                    Req::AddRule(new) => log.push(format!("加 {} {}", new.sub, new.value)),
+                    // 第二次撤不了
+                    Req::UndoRule(_) if log.len() > 1 => {
+                        return Resp::Err("改过了".into());
+                    }
+                    Req::UndoRule(line) => log.push(format!("撤销 {line}")),
+                    _ => return Resp::Err("假的".into()),
+                }
+                Resp::Ok
+            });
+            let link = Link {
+                dir: dir.path().into(),
+                token: String::new(),
+            };
+            let b = s.w.global::<crate::Bridge>();
+            notice::wire(&s.w, &link);
+            wire(&s.w, &link);
+            let notice = || (b.get_notice_kind(), String::from(b.get_notice()));
+            let (add, undo) = ("加 甲 a.example", "撤销 DOMAIN,a.example,PROXY");
+            for (undone, log) in [
+                ((2, "已撤销"), &[add, undo][..]),
+                ((4, "改过了"), &[add, undo, add]),
+            ] {
+                FORM.set(Some(Form {
+                    sub: "甲".into(),
+                    conn: None,
+                }));
+                b.set_rule_domain("a.example".into());
+                b.set_rule_target("PROXY".into());
+                b.set_rule_open(true);
+                b.invoke_rule_changed();
+                b.invoke_add_rule();
+                s.until(|| b.get_notice_kind() != 1);
+                assert_eq!(notice(), (2, "已加规则：DOMAIN,a.example,PROXY".into()));
+                assert!(!b.get_rule_open());
+                s.pass(Duration::from_secs(60));
+                assert_eq!(b.get_notice_action(), "撤销");
+                b.invoke_notice_act();
+                assert_eq!((b.get_notice_kind(), &*b.get_notice_action()), (1, ""));
+                s.until(|| b.get_notice_kind() != 1);
+                assert_eq!(notice(), (undone.0, undone.1.into()));
+                assert_eq!(*sent.lock().unwrap(), log);
+            }
+        });
+    }
 }

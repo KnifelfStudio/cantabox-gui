@@ -226,10 +226,7 @@ const PREPEND: &str = "prepend-rules";
 // 要全支持得换成带位置信息的 YAML 解析器。
 pub fn add_rule(text: &str, line: &str) -> Result<String, String> {
     let mut want = parse(text)?.0;
-    let mut rules = match want.get(PREPEND) {
-        Some(Value::Sequence(rules)) => rules.clone(),
-        _ => vec![],
-    };
+    let mut rules = prepended(&want);
     if rules.first().and_then(Value::as_str) == Some(line) {
         return Ok(text.into());
     }
@@ -242,19 +239,58 @@ pub fn add_rule(text: &str, line: &str) -> Result<String, String> {
     rules.insert(0, line.into());
     want.insert(PREPEND.into(), Value::Sequence(rules));
 
-    let manual = || {
+    checked(insert(text, line, same), &want).ok_or_else(|| {
         tr!(
             "这份覆写的写法没法自动改，请手动编辑覆写文件加这条规则",
             "This override file is written in a way that cannot be changed automatically; edit it by hand to add the rule"
         )
-        .to_string()
+        .into()
+    })
+}
+
+/// 从 `prepend-rules` 里去掉内容就是 `line` 的那条，有几份相同的去掉第一份。和加的时候一样按文本改，
+/// 那一行（连同行尾注释）之外一个字都不动
+pub fn remove_rule(text: &str, line: &str) -> Result<String, String> {
+    let mut want = parse(text)?.0;
+    let mut rules = prepended(&want);
+    let at = rules
+        .iter()
+        .position(|r| r.as_str() == Some(line))
+        .ok_or(tr!(
+            "里面没有这条规则，可能刚改过",
+            "the rule is not in it; it may have just been edited"
+        ))?;
+    rules.remove(at);
+    // 删空了键还在，后面什么都没有
+    let left = match rules.is_empty() {
+        true => Value::Null,
+        false => Value::Sequence(rules),
     };
-    let new = insert(text, line, same).ok_or_else(manual)?;
-    // 按文本改总有想不到的写法：重新解析，和预想的完全一样才算数
-    match parse(&new) {
-        Ok(got) if got.0 == want => Ok(new),
-        _ => Err(manual()),
-    }
+    want.insert(PREPEND.into(), left);
+    checked(cut(text, at), &want).ok_or_else(|| {
+        tr!(
+            "这份覆写的写法没法自动改，请手动编辑",
+            "This override file is written in a way that cannot be changed automatically; edit it by hand"
+        )
+        .into()
+    })
+}
+
+/// `prepend-rules` 里的规则，按顺序。文件解析不了就当没有
+pub fn own_rules(text: &str) -> Vec<String> {
+    let rules = parse(text).map(|o| prepended(&o.0)).unwrap_or_default();
+    let text = |r: &Value| r.as_str().map(String::from);
+    rules.iter().filter_map(text).collect()
+}
+
+fn prepended(overlay: &Mapping) -> Vec<Value> {
+    let rules = overlay.get(PREPEND).and_then(Value::as_sequence);
+    rules.cloned().unwrap_or_default()
+}
+
+/// 按文本改总有想不到的写法：重新解析，和预想的完全一样才算数
+fn checked(new: Option<String>, want: &Mapping) -> Option<String> {
+    new.filter(|new| parse(new).is_ok_and(|got| got.0 == *want))
 }
 
 /// 规则的条件部分（前两段），比较用
@@ -278,11 +314,7 @@ fn insert(text: &str, line: &str, same: Option<usize>) -> Option<String> {
         }
     };
 
-    let found = lines
-        .iter()
-        .enumerate()
-        .find_map(|(i, l)| Some((i, key_end(l)?)));
-    let Some((key, colon)) = found else {
+    let Some((key, colon)) = find_key(&lines) else {
         if let Some(last) = lines.last_mut() {
             end_line(last);
         }
@@ -301,27 +333,13 @@ fn insert(text: &str, line: &str, same: Option<usize>) -> Option<String> {
     }
     end_line(&mut lines[key]);
 
-    let is_item = |l: &str| l.starts_with("- ") || l.trim_end() == "-";
-    let first = lines[key + 1..]
-        .iter()
-        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .filter(|l| is_item(l.trim_start()));
-    let indent = match first {
-        Some(l) => l[..l.len() - l.trim_start().len()].to_string(),
-        None => "  ".into(),
-    };
+    let indent = item_indent(&lines, key).unwrap_or("  ").to_string();
     let Some(same) = same else {
         lines.insert(key + 1, format!("{indent}- {scalar}{eol}"));
         return Some(lines.concat());
     };
 
-    let at = lines
-        .iter()
-        .enumerate()
-        .skip(key + 1)
-        .filter(|(_, l)| l.strip_prefix(&indent).is_some_and(is_item))
-        .nth(same)?
-        .0;
+    let at = nth_item(&lines, key, &indent, same)?;
     let old = &lines[at];
     let start = indent.len() + 1;
     let start = start + old[start..].len() - old[start..].trim_start().len();
@@ -335,6 +353,41 @@ fn insert(text: &str, line: &str, same: Option<usize>) -> Option<String> {
         lines.insert(key + 1, new);
     }
     Some(lines.concat())
+}
+
+/// 去掉第 `n` 条所在的那一行
+fn cut(text: &str, n: usize) -> Option<String> {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+    let (key, _) = find_key(&lines)?;
+    let at = nth_item(&lines, key, item_indent(&lines, key)?, n)?;
+    lines.remove(at);
+    Some(lines.concat())
+}
+
+/// `prepend-rules:` 在第几行，冒号之后的位置
+fn find_key(lines: &[String]) -> Option<(usize, usize)> {
+    let mut lines = lines.iter().enumerate();
+    lines.find_map(|(i, l)| Some((i, key_end(l)?)))
+}
+
+fn is_item(l: &str) -> bool {
+    l.starts_with("- ") || l.trim_end() == "-"
+}
+
+/// 第 `key` 行下面的块列表的缩进，None = 下面不是块列表
+fn item_indent(lines: &[String], key: usize) -> Option<&str> {
+    let first = lines[key + 1..]
+        .iter()
+        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .filter(|l| is_item(l.trim_start()))?;
+    Some(&first[..first.len() - first.trim_start().len()])
+}
+
+/// 块列表的第 `n` 条在第几行
+fn nth_item(lines: &[String], key: usize, indent: &str, n: usize) -> Option<usize> {
+    let items = lines.iter().enumerate().skip(key + 1);
+    let mut items = items.filter(|(_, l)| l.strip_prefix(indent).is_some_and(is_item));
+    Some(items.nth(n)?.0)
 }
 
 /// 这一行是顶格的 `prepend-rules:` 时，冒号之后的位置
@@ -651,5 +704,120 @@ mod tests {
         }
         let e = add_rule("rules: []\n", LINE).unwrap_err();
         assert!(e.contains("不认识的键"), "本来就坏着的说原来的错：{e}");
+    }
+
+    /// 删的也是用户手写的文件：只少那一行，别处一个字都不动
+    #[test]
+    fn remove_rule_keeps_the_text() {
+        const LINE: &str = "DOMAIN,a.example,X";
+        for (what, text, want) in [
+            (
+                "中间一条：注释、空行、缩进不动，它自己的行尾注释跟着走",
+                "# 头\nprepend-rules: # c\n\n    # 内网\n    - b # LINE\n    - LINE   # 行尾\n\n    # - LINE\n    - c\n# 尾\ndns: {}\n",
+                "# 头\nprepend-rules: # c\n\n    # 内网\n    - b # LINE\n\n    # - LINE\n    - c\n# 尾\ndns: {}\n",
+            ),
+            (
+                "第一条，不缩进，CRLF",
+                "\"prepend-rules\":\r\n- LINE\r\n- b\r\ndns: {}",
+                "\"prepend-rules\":\r\n- b\r\ndns: {}",
+            ),
+            (
+                "最后一条，末尾没有换行",
+                "prepend-rules:\r\n- b\r\n- LINE",
+                "prepend-rules:\r\n- b\r\n",
+            ),
+            (
+                "双引号，里面有转义",
+                "prepend-rules:\n  - \"DOMAIN,a\\x2eexample,X\" # c\n  - b\n",
+                "prepend-rules:\n  - b\n",
+            ),
+            (
+                "单引号",
+                "prepend-rules:\n  - b\n  -   'LINE'\n",
+                "prepend-rules:\n  - b\n",
+            ),
+            (
+                "只有这一条：键和注释留着",
+                "prepend-rules: # 我的\n  # 说明\n  - LINE\ndns: {}\n",
+                "prepend-rules: # 我的\n  # 说明\ndns: {}\n",
+            ),
+            (
+                "相同的有几份，删第一份",
+                "prepend-rules:\n  - b\n  - LINE # 一\n  - c\n  - LINE # 二\n",
+                "prepend-rules:\n  - b\n  - c\n  - LINE # 二\n",
+            ),
+            (
+                "别的键里相同的不动",
+                "append-rules:\n  - LINE\nprepend-rules:\n  - b\n  - LINE\nappend-proxies: []\n",
+                "append-rules:\n  - LINE\nprepend-rules:\n  - b\nappend-proxies: []\n",
+            ),
+        ] {
+            let fill = |s: &str| s.replace("LINE", LINE);
+            let got = remove_rule(&fill(text), LINE).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(got, fill(want), "{what}");
+            parse(&got).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+
+        for (what, text) in [
+            ("行内列表", "prepend-rules: ['LINE', b]\n"),
+            ("整个文件是一个行内映射", "{prepend-rules: ['LINE']}\n"),
+            (
+                "别处引用了整个列表",
+                "prepend-rules: &r\n  - LINE\nappend-rules: *r\n",
+            ),
+            (
+                "别处引用了这一条",
+                "prepend-rules:\n  - &r LINE\nappend-rules: [*r]\n",
+            ),
+            ("写在下一行", "prepend-rules:\n  -\n    LINE\n  - b\n"),
+        ] {
+            let e = remove_rule(&text.replace("LINE", LINE), LINE).unwrap_err();
+            assert!(e.contains("手动"), "{what}: {e}");
+        }
+
+        for (what, text, line) in [
+            ("空文件", "", LINE),
+            ("空列表", "prepend-rules:\n", LINE),
+            ("在注释里", "prepend-rules:\n  # - LINE\n  - b\n", LINE),
+            (
+                "去向不同",
+                "prepend-rules:\n  - LINE\n",
+                "DOMAIN,a.example,Y",
+            ),
+            (
+                "只对上一部分",
+                "prepend-rules:\n  - LINE\n",
+                "DOMAIN,a.example",
+            ),
+            (
+                "带着别的内容",
+                "prepend-rules:\n  - LINE\n",
+                "DOMAIN,a.example,X\n  - MATCH,X",
+            ),
+        ] {
+            let e = remove_rule(&text.replace("LINE", LINE), line).unwrap_err();
+            assert!(e.contains("没有这条规则"), "{what}: {e}");
+        }
+        let e = remove_rule("rules: []\n", LINE).unwrap_err();
+        assert!(e.contains("不认识的键"), "本来就坏着的说原来的错：{e}");
+    }
+
+    #[test]
+    fn own_rules_cases() {
+        for (text, want) in [
+            ("", &[][..]),
+            ("append-rules: [a]", &[]),
+            ("prepend-rules:\n", &[]),
+            (
+                "prepend-rules:\n  - b # c\n  # - x\n  - 'a'\n  - b\n",
+                &["b", "a", "b"],
+            ),
+            ("prepend-rules: [a, 'DOMAIN,x,Y']", &["a", "DOMAIN,x,Y"]),
+            // 解析不了的
+            ("prepend-rules: [a]\nrules: []", &[]),
+            ("prepend-rules: [", &[]),
+        ] {
+            assert_eq!(own_rules(text), want, "{text}");
+        }
     }
 }

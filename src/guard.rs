@@ -628,14 +628,9 @@ mod tests {
         assert!(!roundtrip(port, long.as_bytes()).starts_with("HTTP/1.1 200"));
         assert!(rx.try_recv().is_err(), "被拒的请求不能到内核");
 
-        // 停掉后端口就能再绑。给一点余量：并行的别的测试起子进程时，子进程在 exec 之前持有监听套接字的副本，
-        // 那几十微秒里端口还占着（实测过）
+        // 停掉后端口就能再绑
         drop(g);
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
-            assert!(std::time::Instant::now() < deadline, "端口没有释放: {e}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        crate::kernel::bind_soon(|| TcpListener::bind(("127.0.0.1", port))).expect("端口没有释放");
     }
 
     /// 日志流可能很久没有下一行：客户端断开时要关上游，不能等内核先说话

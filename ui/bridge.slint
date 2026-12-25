@@ -87,6 +87,8 @@ export struct RuleRow {
     /// 规则集里的条数，没有为空
     count: string,
     target: string,
+    /// 自己加的（在当前订阅的覆写里），能删
+    own: bool,
 }
 
 /// 测试页的一行。`level` 是结果的颜色等级，见 `Theme.level`
@@ -107,11 +109,24 @@ export global Bridge {
     /// 连不上托盘：内核可能还在跑，不能说它没跑
     in property <bool> offline;
     in property <string> compat;
-    in property <string> message;
+    /// 底部的提示条，见 `src/ui/notice.rs`。种类：0 没有、1 进行中、2 成功、3 说明、4 失败
+    in property <int> notice-kind;
+    in property <string> notice;
+    /// 提示旁边按钮的文字，空 = 没有按钮
+    in property <string> notice-action;
+    callback notice-act();
+    callback dismiss-notice();
+    /// 界面自己就做完的事（复制），出一条成功提示
+    callback done(string);
     /// 空 = 不显示横幅
     in property <string> banner-title;
     in property <string> banner-detail;
     in property <bool> banner-retry;
+    /// 内核没跑时，代理、连接、规则、日志四页说什么。都空 = 还不知道
+    in property <string> down-text;
+    in property <string> down-detail;
+    /// 下面的按钮：0 没有、1 添加订阅、2 去选一份订阅、3 重试
+    in property <int> down-action;
     in property <string> mode;
     in property <bool> mode-switch: true;
     in property <bool> system-proxy;
@@ -123,6 +138,8 @@ export global Bridge {
     in property <string> current-node;
     in property <string> current-delay;
     in property <int> current-level;
+    /// 选的是全局模式，实际却走直连
+    in property <bool> global-direct;
     /// name 空 = 没有当前订阅
     in property <SubRow> active-sub;
     /// 首页标题旁：内核内存与连接数，内核没跑时为空
@@ -151,21 +168,43 @@ export global Bridge {
     in property <[NodeRow]> nodes;
     in property <bool> testing;
     callback retry();
+    in property <bool> retry-busy;
     callback set-mode(string);
     callback set-system-proxy(bool);
     callback set-tun(bool);
-    callback add-sub(string, string, string);
+    /// 用下面两个框里的名称、地址加一份，参数是类型
+    callback add-sub(string);
+    in property <bool> add-busy;
+    /// 添加行的两个框：加成了由 Rust 清空，地址等同密码。系统对话框选中的路径也写到 `add-url`
+    in-out property <string> add-name;
+    in-out property <string> add-url;
+    /// 地址框下面的红字；是因为已经有这份订阅了，`add-exists` 就是它的 id
+    in property <string> add-error;
+    in property <string> add-exists;
+    /// 地址改了：红字过时了
+    callback add-edited();
+    /// 改成更新已经有的那份
+    callback update-exists();
     callback update-sub(string);
     callback activate-sub(string);
+    /// 正在切换到哪份订阅，空 = 没有
+    in property <string> activating;
     callback remove-sub(string);
-    /// 正在编辑的订阅；id 空 = 在列表
+    /// 正在编辑的订阅，是打开那一刻的样子；id 空 = 在列表
     in-out property <SubRow> editing;
-    /// 打开编辑页：清掉上次留下的错误
+    /// 打开编辑页：填好草稿，清掉上次留下的错误
     callback edit-sub(SubRow);
-    /// id、名称、地址、类型、UA、间隔
-    /// 添加行和编辑页的地址框：系统对话框选中的路径写到这里
-    in-out property <string> add-url;
+    /// 编辑页的草稿。放在这里，切到别的页再回来还在。
+    /// 地址框空着表示不改；它等同密码，编辑页一关就清空。系统对话框选中的路径也写到它里面
+    in-out property <string> edit-name;
     in-out property <string> edit-url;
+    in-out property <string> edit-kind;
+    in-out property <string> edit-ua;
+    in-out property <string> edit-interval;
+    /// 草稿和打开时不一样
+    out property <bool> edit-dirty: self.edit-url != "" || self.edit-name != self.editing.name
+        || self.edit-kind != self.editing.kind || self.edit-ua != self.editing.ua
+        || self.edit-interval != self.editing.interval;
     /// true = 编辑页的地址框
     callback pick-file(bool);
     /// 选的外观换了：系统标题栏要由 Rust 去改
@@ -173,7 +212,8 @@ export global Bridge {
     /// 系统现在是不是亮色。只能问 Rust：`Palette.color-scheme` 被我们设成了自己的结果，读不到系统的。
     /// 那边读的是 Slint 的属性，系统一变，用到它的绑定会自己重算
     pure callback system-light() -> bool;
-    callback save-sub(string, string, string, string, string, string);
+    /// 保存草稿
+    callback save-sub();
     in property <bool> edit-busy;
     in property <string> edit-error;
     in property <string> interval-error;
@@ -192,6 +232,8 @@ export global Bridge {
     in property <bool> updating-all;
     callback pick-group(string);
     callback select-node(string);
+    /// 点了自动组里的节点：说明为什么不能选
+    callback explain-auto();
     callback test-group();
     callback test-node(string);
     /// 换组也留着，窗口关了才清
@@ -284,6 +326,11 @@ export global Bridge {
     in-out property <string> rules-filter;
     callback rules-filtered();
     callback rules-retry();
+    /// 在等确认删除、正在删除的是哪一行（`RuleRow.index`），0 = 没有。
+    /// 列表换了由 Rust 清掉前一个：同一个位置上已经是另一条
+    in-out property <int> rules-asked;
+    in property <int> rules-removing;
+    callback remove-rule(int);
 
     /// 测试页（5d）。结果只在内存里
     in property <[SiteRow]> sites;
@@ -314,6 +361,10 @@ export global Bridge {
     in property <bool> service-update-busy;
     callback update-service();
     in property <[KernelRow]> kernels;
+    /// 正在下载的是哪一行：`KernelRow.id`、"CantaBox"、"geo"，空 = 没有。文字是下到哪了，或“正在取消…”
+    in property <string> download-what;
+    in property <string> download-text;
+    callback cancel-download();
     /// 正在查更新
     in property <bool> update-checking;
     callback check-updates();
@@ -375,6 +426,7 @@ export global Bridge {
     callback restore-remote(string);
     callback remove-remote(string);
     in property <string> data-dir;
+    callback open-data-dir();
     in property <string> app-version;
     /// 当前平台的等宽字体
     in property <string> mono-font;
@@ -394,9 +446,13 @@ export global Bridge {
     in property <int> http-port;
     in property <int> socks-port;
     callback set-port(int, string);
-    /// 局域网里的设备也能用这几个端口；`lan-address` 是它们该填的地址，没开是空
-    in-out property <bool> allow-lan;
+    /// 局域网里的设备也能用这几个端口；`lan-address` 说它们该填什么，没开是空；
+    /// `lan-copy` 是点“复制”拿到的地址，没连上局域网也是空
+    in property <bool> allow-lan;
+    /// 正在应用：开关它要重启内核
+    in property <bool> lan-busy;
     in property <string> lan-address;
+    in property <string> lan-copy;
     callback set-allow-lan(bool);
     /// 系统代理：防篡改、绕过名单、被改掉又设不回去的原因
     in-out property <bool> proxy-guard;

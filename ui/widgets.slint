@@ -7,6 +7,9 @@ export component Pressable inherits Rectangle {
     in property <bool> enabled: true;
     out property <bool> hovered: touch.has-hover && root.enabled;
     out property <bool> focused: focus.has-focus;
+    /// 鼠标或空格、回车正按着
+    out property <bool> pressed: root.enabled && (touch.pressed || root.held);
+    property <bool> held;
     in property <color> ring: Theme.primary;
     callback activated();
     forward-focus: focus;
@@ -14,12 +17,17 @@ export component Pressable inherits Rectangle {
     focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
+            // 禁用时焦点可能还在这里，按键照样送来
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.held = true;
                 root.activated();
                 return accept;
             }
             return reject;
         }
+        key-released => { root.held = false; return reject; }
+        // 焦点走了就等不到松开
+        focus-lost => { root.held = false; }
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -31,6 +39,7 @@ export component Pressable inherits Rectangle {
         border-radius: root.border-radius;
         border-width: focus.has-focus ? 2px : 0px;
         border-color: root.ring;
+        background: root.pressed ? Theme.fg.with-alpha(0.12) : transparent;
     }
 }
 
@@ -310,7 +319,54 @@ export component FormItem inherits VerticalLayout {
     @children
 }
 
-/// 只有图标的小按钮；读屏名称必填
+/// 悬停提示的内容，放在 `Tooltip` 里用。自带的那种样式不跟我们的主题走
+export component Tip inherits Rectangle {
+    in property <string> text;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.input;
+    border-radius: 4px;
+    HorizontalLayout {
+        padding: 6px;
+        padding-left: 9px;
+        padding-right: 9px;
+        Label {
+            // 按钮的名称里已经有了
+            accessible-role: none;
+            text: root.text;
+            font-size: 12px;
+            max-width: 360px;
+            overflow: elide;
+        }
+    }
+}
+
+/// 复制走看不见的输入框的剪贴板操作，不为一个按钮加剪贴板依赖
+export component CopyButton inherits HorizontalLayout {
+    /// 读屏名称：复制的是什么
+    in property <string> label;
+    out property <bool> focused: press.focused;
+    /// 点的时候才取，空串 = 没什么可复制
+    callback take() -> string;
+    callback copied();
+    forward-focus: press;
+    hidden := TextInput { width: 0px; visible: false; }
+    press := AppButton {
+        text: @tr("复制");
+        label: root.label;
+        clicked => {
+            hidden.text = root.take();
+            if (hidden.text != "") {
+                hidden.select-all();
+                hidden.copy();
+                hidden.text = "";
+                root.copied();
+            }
+        }
+    }
+}
+
+/// 只有图标的小按钮；读屏名称必填，鼠标停上去也显示它
 export component IconButton inherits Rectangle {
     in property <string> icon;
     in property <string> label;
@@ -335,6 +391,7 @@ export component IconButton inherits Rectangle {
         background: self.hovered && !root.dimmed ? Theme.raised : transparent;
         Icon { commands: root.icon; width: root.bordered ? 16px : 14px; height: self.width; opacity: root.dimmed ? 0.3 : 1; }
     }
+    Tooltip { Tip { text: root.label; } }
 }
 
 /// 只读长列表的键盘滚动（4c 设计 §6）：自己拿焦点，方向键、翻页键、Home、End 滚动，左右键横向滚。

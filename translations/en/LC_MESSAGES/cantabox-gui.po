@@ -311,9 +311,6 @@ msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
 msgid "允许局域网连接"
 msgstr "Allow LAN connections"
 
-msgid "同一网络里的设备都能用你的代理，没有密码"
-msgstr "Any device on the same network can use your proxy, without a password"
-
 msgid "防止被改掉"
 msgstr "Keep it in place"
 
@@ -363,7 +360,7 @@ msgid "取消卸载服务"
 msgstr "Cancel uninstalling the service"
 
 msgid "确认卸载"
-msgstr "Uninstall"
+msgstr "Confirm uninstall"
 
 msgid "实际交给内核的配置（密码与密钥已遮盖）"
 msgstr "The config actually given to the core (passwords and keys masked)"
@@ -453,7 +450,7 @@ msgid "取消删除 {}"
 msgstr "Cancel deleting {}"
 
 msgid "确认删除"
-msgstr "Delete"
+msgstr "Confirm delete"
 
 msgid "确认删除 {}"
 msgstr "Confirm deleting {}"
@@ -577,7 +574,7 @@ msgid "取消安装新版本"
 msgstr "Cancel installing the new version"
 
 msgid "确认安装"
-msgstr "Install"
+msgstr "Confirm install"
 
 msgid "打开下载页"
 msgstr "Open download page"
@@ -616,7 +613,7 @@ msgid "取消恢复备份"
 msgstr "Cancel restoring"
 
 msgid "确认恢复"
-msgstr "Restore"
+msgstr "Confirm restore"
 
 msgid "测试"
 msgstr "Test"
@@ -926,3 +923,81 @@ msgstr "Allow Microsoft Store apps"
 
 msgid "撤销应用商店程序的放行"
 msgstr "Undo for Microsoft Store apps"
+
+msgid "关闭提示"
+msgstr "Dismiss the message"
+
+msgid "重试中…"
+msgstr "Retrying…"
+
+msgid "切换中…"
+msgstr "Switching…"
+
+msgid "更新它"
+msgstr "Update it"
+
+msgid "去选一份"
+msgstr "Choose one"
+
+msgid "还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”"
+msgstr "No subscriptions yet. Paste the address from your provider above, or choose a local config file, then click “Add”"
+
+msgid "全局模式现在走直连；点“切换节点”换一个"
+msgstr "Global mode is going direct; click “Change node”"
+
+msgid "点一下单独测速"
+msgstr "Click to test this node"
+
+msgid "复制出口 IP"
+msgstr "Copy the exit IP"
+
+msgid "已复制出口 IP"
+msgstr "Exit IP copied"
+
+msgid "复制局域网地址"
+msgstr "Copy the LAN address"
+
+msgid "已复制 {}"
+msgstr "Copied {}"
+
+msgid "正在应用…"
+msgstr "Applying…"
+
+msgid "同一网络里的设备都能用你的代理，没有密码"
+msgstr "Any device on the same network can use your proxy, without a password"
+
+msgid "开关它会重启内核，现有连接会断开"
+msgstr "Switching this restarts the core and drops current connections"
+
+msgid "地址、用户名、密码都会清掉；网盘里存着的备份不动"
+msgstr "Clears the address, user name and password here; the backups on WebDAV stay"
+
+msgid "取消移除 WebDAV 设置"
+msgstr "Cancel removing WebDAV settings"
+
+msgid "确认移除"
+msgstr "Confirm removal"
+
+msgid "确认移除 WebDAV 设置"
+msgstr "Confirm removing WebDAV settings"
+
+msgid "打开"
+msgstr "Open"
+
+msgid "打开数据目录"
+msgstr "Open the data directory"
+
+msgid "有改动没保存"
+msgstr "Unsaved changes"
+
+msgid "放弃改动"
+msgstr "Discard"
+
+msgid "继续编辑"
+msgstr "Keep editing"
+
+msgid "删除中…"
+msgstr "Deleting…"
+
+msgid "取消下载"
+msgstr "Cancel the download"

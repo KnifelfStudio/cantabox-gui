@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { AppButton, Card, Icon, Label, Muted, Segment, Segmented, Switch } from "widgets.slint";
+import { AppButton, Card, CopyButton, Icon, Label, Muted, Segment, Segmented, Switch } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 component SwitchRow inherits HorizontalLayout {
@@ -109,6 +109,8 @@ export component HomePage inherits VerticalLayout {
     callback open-proxies();
     callback open-subs();
     property <bool> empty: Bridge.loaded && Bridge.subs.length == 0;
+    /// 焦点在出口 IP 的“复制”上
+    property <bool> on-copy;
     spacing: 12px;
 
     HorizontalLayout {
@@ -145,11 +147,12 @@ export component HomePage inherits VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
                 Label { accessible-role: none; text: Bridge.banner-title; font-weight: 700; }
-                Muted { accessible-role: none; text: Bridge.banner-detail; overflow: elide; }
+                Muted { accessible-role: none; text: Bridge.banner-detail; wrap: word-wrap; overflow: elide; max-lines: 2; }
             }
             if Bridge.banner-retry: VerticalLayout {
                 alignment: center;
-                AppButton { text: @tr("重试"); clicked => { Bridge.retry(); } }
+                // 不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡
+                AppButton { text: Bridge.retry-busy ? @tr("重试中…") : @tr("重试"); clicked => { Bridge.retry(); } }
             }
         }
     }
@@ -174,10 +177,11 @@ export component HomePage inherits VerticalLayout {
         height: 120px;
         HorizontalLayout {
             VerticalLayout {
-                padding: 16px;
+                padding: 8px;
                 padding-left: 20px;
                 padding-right: 20px;
-                spacing: 6px;
+                // 卡片高度定死，多出一行就挤紧些
+                spacing: Bridge.global-direct ? 2px : 6px;
                 alignment: center;
                 horizontal-stretch: 3;
                 preferred-width: 300px;
@@ -193,6 +197,7 @@ export component HomePage inherits VerticalLayout {
                         Text { text: Bridge.current-delay; color: Theme.level(Bridge.current-level); }
                     }
                 }
+                if Bridge.global-direct: Muted { text: @tr("全局模式现在走直连；点“切换节点”换一个"); color: Theme.warn; overflow: elide; }
                 HorizontalLayout {
                     alignment: start;
                     // 抵消链接内边距，文字和节点名左对齐
@@ -251,13 +256,26 @@ export component HomePage inherits VerticalLayout {
                     Muted { text: Bridge.exit-note; overflow: elide; horizontal-stretch: 1; }
                 }
             }
+            if Bridge.exit-ip != "": VerticalLayout {
+                alignment: center;
+                CopyButton {
+                    label: @tr("复制出口 IP");
+                    changed focused => { root.on-copy = self.focused; }
+                    take => { Bridge.exit-ip }
+                    copied => { Bridge.done(@tr("已复制出口 IP")); }
+                }
+            }
             VerticalLayout {
                 alignment: center;
                 AppButton {
                     text: @tr("查询");
                     label: @tr("查询出口 IP");
                     enabled: Bridge.running && !Bridge.exit-busy;
-                    clicked => { Bridge.look-up-exit(); }
+                    clicked => {
+                        // 重查时旧结果不留，“复制”会消失：焦点在它上面的话先接过来
+                        if (root.on-copy) { root.on-copy = false; self.focus(); }
+                        Bridge.look-up-exit();
+                    }
                 }
             }
         }
@@ -265,7 +283,8 @@ export component HomePage inherits VerticalLayout {
 
     if !root.empty: TrafficCard {
         vertical-stretch: 1;
-        min-height: 130px;
+        // 窗口最矮、横幅里有两行原因时，这么高刚好放得下
+        min-height: 120px;
     }
     if root.empty: Rectangle { vertical-stretch: 1; }
 
@@ -289,8 +308,9 @@ export component HomePage inherits VerticalLayout {
             }
             Muted { text: Bridge.active-sub.usage; vertical-alignment: center; }
             AppButton {
-                text: @tr("更新");
+                text: Bridge.active-sub.busy ? @tr("更新中…") : @tr("更新");
                 label: @tr("更新 {}", Bridge.active-sub.name);
+                enabled: !Bridge.active-sub.busy && !Bridge.updating-all;
                 clicked => { Bridge.update-sub(Bridge.active-sub.id); }
             }
         }

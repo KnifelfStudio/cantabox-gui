@@ -1,7 +1,8 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, ListKeys, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, CopyButton, Label, ListKeys, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
 import { Bridge, LogRow } from "bridge.slint";
+import { CoreDown } from "coredown.slint";
 
 component LogItem inherits VerticalLayout {
     in property <LogRow> line;
@@ -37,23 +38,6 @@ component LogItem inherits VerticalLayout {
     Rectangle { height: 1px; background: Theme.line; }
 }
 
-/// 复制走看不见的输入框的剪贴板操作，不为一个按钮加剪贴板依赖
-component CopyButton inherits HorizontalLayout {
-    hidden := TextInput { width: 0px; visible: false; }
-    AppButton {
-        text: @tr("复制");
-        label: @tr("复制当前显示的日志");
-        clicked => {
-            hidden.text = Bridge.logs-copy();
-            if (hidden.text != "") {
-                hidden.select-all();
-                hidden.copy();
-                hidden.text = "";
-            }
-        }
-    }
-}
-
 component LevelSegment inherits Segment {
     in property <int> level;
     compact: true;
@@ -62,6 +46,7 @@ component LevelSegment inherits Segment {
 }
 
 export component LogsPage inherits VerticalLayout {
+    callback open-subs();
     spacing: 12px;
 
     HorizontalLayout {
@@ -86,10 +71,7 @@ export component LogsPage inherits VerticalLayout {
         }
     }
 
-    if !Bridge.running: VerticalLayout {
-        alignment: start;
-        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
-    }
+    if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
 
     if Bridge.running: HorizontalLayout {
         vertical-stretch: 0;
@@ -107,7 +89,7 @@ export component LogsPage inherits VerticalLayout {
         }
         VerticalLayout {
             alignment: center;
-            CopyButton { }
+            CopyButton { label: @tr("复制当前显示的日志"); take => { Bridge.logs-copy() } }
         }
         Rectangle { width: 8px; }
         VerticalLayout {
@@ -136,5 +118,4 @@ export component LogsPage inherits VerticalLayout {
             }
         }
     }
-    if !Bridge.running: Rectangle { vertical-stretch: 1; }
 }

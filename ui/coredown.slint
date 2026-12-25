@@ -1,0 +1,24 @@
+import { AppButton, Muted, Placeholder } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 内核没跑时，代理、连接、规则、日志四页的内容：为什么、接下来点哪（操作反馈设计 §6）。
+/// 说什么由 `model::core_down` 定
+export component CoreDown inherits Placeholder {
+    callback open-subs();
+    vertical-stretch: 1;
+    text: Bridge.down-text;
+    if Bridge.down-detail != "": Muted { text: Bridge.down-detail; horizontal-alignment: center; wrap: word-wrap; }
+    if Bridge.down-action != 0: HorizontalLayout {
+        alignment: center;
+        AppButton {
+            // 重试时不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡
+            text: Bridge.down-action == 1 ? @tr("添加订阅")
+                : Bridge.down-action == 2 ? @tr("去选一份")
+                : Bridge.retry-busy ? @tr("重试中…") : @tr("重试");
+            primary: Bridge.down-action != 3;
+            clicked => {
+                if (Bridge.down-action == 3) { Bridge.retry(); } else { root.open-subs(); }
+            }
+        }
+    }
+}

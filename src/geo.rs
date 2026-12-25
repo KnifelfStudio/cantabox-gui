@@ -1,8 +1,10 @@
 //! 地理数据更新（7e 设计 §5.6）：查 MetaCubeX 的发布、只下变了的、用真内核试过。换上去和重启内核在引擎。
 //! 来源写死：订阅能指定的话，换掉一个文件就能改变分流结果。
 use crate::kernel::{self, Flavor};
-use crate::update::{self, Release, Source, io_err};
+use crate::update::{self, Release, Source, Stop, Watch, io_err};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::UNIX_EPOCH;
 
 /// 发布里的文件名 → mihomo 认的文件名，同 `scripts/fetch.sh`
@@ -17,8 +19,8 @@ const REPO: &str = "MetaCubeX/meta-rules-dat";
 /// 上游每天覆盖同一个标签，没有别的版本号可比，只能比摘要
 const TAG: &str = "latest";
 
-/// 四个文件最新的下载地址和摘要，按 `FILES` 排
-pub fn latest(src: &Source, proxy: Option<u16>) -> Result<Vec<Release>, String> {
+/// 四个文件最新的下载地址和摘要，按 `FILES` 排。后一个是文件多大，只用来算进度，没说也行
+pub fn latest(src: &Source, proxy: Option<u16>) -> Result<Vec<(Release, Option<u64>)>, String> {
     let json = update::release_json(src, REPO, &format!("tags/{TAG}"), proxy)?;
     let v: serde_json::Value = serde_json::from_str(&json).map_err(|_| {
         tr!(
@@ -29,39 +31,51 @@ pub fn latest(src: &Source, proxy: Option<u16>) -> Result<Vec<Release>, String> 
     FILES
         .iter()
         .map(|(asset, _)| {
-            Ok(Release {
+            let rel = Release {
                 version: TAG.into(),
                 url: format!("{}/{REPO}/releases/download/{TAG}/{asset}", src.web),
                 sha256: update::digest_of(&v, asset)?,
-            })
+            };
+            let mut assets = v["assets"].as_array().into_iter().flatten();
+            let size = assets
+                .find(|a| a["name"] == *asset)
+                .and_then(|a| a["size"].as_u64());
+            Ok((rel, size))
         })
         .collect()
 }
 
 /// 在 `staging` 里备齐四个文件，返回和 `home` 里不一样的那几个的名字
 pub fn fetch(
-    rels: &[Release],
+    rels: &[(Release, Option<u64>)],
     home: &Path,
     staging: &Path,
     proxy: Option<u16>,
-) -> Result<Vec<String>, String> {
+    watch: &Arc<Watch>,
+) -> Result<Vec<String>, Stop> {
     let _ = std::fs::remove_dir_all(staging);
     std::fs::create_dir_all(staging).map_err(io_err)?;
     let mut changed = Vec::new();
-    for (rel, (_, name)) in rels.iter().zip(FILES) {
-        let to = staging.join(name);
+    for ((rel, size), (_, name)) in rels.iter().zip(FILES) {
         // 这几个文件最大也就二十来 MB
         match std::fs::read(home.join(name)) {
             Ok(old) if update::sha256(&old) == rel.sha256 => {
-                std::fs::write(&to, old).map_err(io_err)?;
+                std::fs::write(staging.join(name), old).map_err(io_err)?;
             }
-            _ => {
-                update::download(rel, &to, proxy)?;
-                changed.push(name.to_string());
-            }
+            _ => changed.push((rel, size, name)),
         }
     }
-    Ok(changed)
+    // 几个加起来算，进度只走一遍。有一个没说多大就没有总数，只好一个文件一个文件地算
+    let total: Option<u64> = changed.iter().map(|(_, size, _)| **size).sum();
+    watch.total.store(total.unwrap_or(0), Relaxed);
+    for (rel, _, name) in &changed {
+        if total.is_none() {
+            watch.done.store(0, Relaxed);
+            watch.total.store(0, Relaxed);
+        }
+        update::download(rel, &staging.join(name), proxy, watch)?;
+    }
+    Ok(changed.iter().map(|(.., name)| name.to_string()).collect())
 }
 
 /// 用真内核在 `staging` 里试一遍，四个文件都要读得进去。
@@ -224,6 +238,8 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
 
     /// 打包时放进去的和应用里更新的要是同一批文件
     #[test]
@@ -244,7 +260,7 @@ mod tests {
         install(&home, &files("a.test"));
         assert!(updated_at(&home).is_some());
         let (server, src, published) = publish(files("a.test"), |_| {});
-        let run = || fetch(&latest(&src, None)?, &home, &staging, None);
+        let run = || fetch(&latest(&src, None)?, &home, &staging, None, &Arc::default());
         assert_eq!(run().unwrap(), Vec::<String>::new());
         assert_eq!(server.take().len(), 1, "一样的不下");
 
@@ -264,6 +280,55 @@ mod tests {
         );
         std::fs::remove_file(home.join("ASN.mmdb")).unwrap();
         assert_eq!(run().unwrap(), ["GeoSite.dat", "ASN.mmdb"]);
+    }
+
+    /// 进度按要下的几个加起来算，本机已经有的不算。发布信息没说多大的，一个文件一个文件地算
+    #[test]
+    fn progress_covers_every_file() {
+        for sized in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let all = files("a.test");
+            let size = |i: usize| all[FILES[i].1].len() as u64;
+            std::fs::write(d.path().join(FILES[0].1), &all[FILES[0].1]).unwrap();
+            let mut routes = std::collections::HashMap::new();
+            let assets = FILES.map(|(asset, name)| {
+                let body = &all[name];
+                let path = format!("/{REPO}/releases/download/{TAG}/{asset}");
+                routes.insert(path, body.clone());
+                let digest = format!("sha256:{}", update::sha256(body));
+                let mut a = serde_json::json!({"name": asset, "digest": digest});
+                if sized {
+                    a["size"] = body.len().into();
+                }
+                a
+            });
+            let json = serde_json::json!({ "assets": assets }).to_string();
+            routes.insert(format!("/repos/{REPO}/releases/tags/{TAG}"), json.into());
+
+            // 每个文件开始下的时候，进度走到哪了
+            let (watch, seen) = (Arc::new(Watch::default()), Arc::new(Mutex::default()));
+            let now = |w: &Watch| (w.done.load(Relaxed), w.total.load(Relaxed));
+            let (w, starts) = (watch.clone(), seen.clone());
+            let src = update::testing::serve_with(routes, move |c, body| {
+                let mut starts: std::sync::MutexGuard<Vec<_>> = starts.lock().unwrap();
+                starts.push(now(&w));
+                write!(c, "{}", update::testing::head(Some(body.len())))?;
+                c.write_all(body)
+            });
+            let rels = latest(&src, None).unwrap();
+            let staging = d.path().join("staging");
+            fetch(&rels, d.path(), &staging, None, &watch).unwrap();
+
+            let total = size(1) + size(2) + size(3);
+            let (starts, end) = if sized {
+                let starts = [0, size(1), size(1) + size(2)];
+                (starts.map(|done| (done, total)), (total, total))
+            } else {
+                ([(0, 0); 3], (size(3), size(3)))
+            };
+            assert_eq!(*seen.lock().unwrap(), starts, "说了多大：{sized}");
+            assert_eq!(now(&watch), end, "说了多大：{sized}");
+        }
     }
 
     #[test]
@@ -295,8 +360,11 @@ mod tests {
         for (what, broken) in cases {
             let d = tempfile::tempdir().unwrap();
             let (_server, src, _) = publish(files("a.test"), broken);
-            let r = latest(&src, None).and_then(|r| fetch(&r, d.path(), &d.path().join("s"), None));
-            assert!(!r.unwrap_err().is_empty(), "{what}");
+            let staging = d.path().join("s");
+            let r = latest(&src, None)
+                .map_err(Stop::from)
+                .and_then(|r| fetch(&r, d.path(), &staging, None, &Arc::default()));
+            assert!(!update::testing::why(r).is_empty(), "{what}");
         }
     }
 

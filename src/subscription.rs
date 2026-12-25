@@ -27,38 +27,105 @@ pub fn cantabox_ua() -> String {
     format!("cantabox-gui/{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// 用户填的订阅地址：窗口点“添加”时当场查，引擎再查一遍
+pub fn check_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(tr!(
+            "填订阅地址，或选一个本地文件",
+            "Enter a subscription address or choose a local file"
+        )
+        .into());
+    }
+    if !is_local(url) && host(url).is_none() {
+        return Err(tr!(
+            "地址要以 http:// 或 https:// 开头，或是本地文件的完整路径",
+            "The address must start with http:// or https://, or be the full path of a local file"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `http(s)://` 后面的部分。协议不分大小写
+fn after_scheme(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let known = ["http", "https"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s));
+    known.then_some(rest)
+}
+
+/// 是网址，不是本地文件。别处要判断也用它，免得有的分大小写有的不分
+pub fn is_http(url: &str) -> bool {
+    after_scheme(url).is_some()
+}
+
 /// 不是 http(s) 开头的绝对路径视为本地文件（设计 §4 允许导入本地文件）。
 fn is_local(url: &str) -> bool {
-    !url.starts_with("http://")
-        && !url.starts_with("https://")
-        && std::path::Path::new(url).is_absolute()
+    !is_http(url) && std::path::Path::new(url).is_absolute()
+}
+
+fn host(url: &str) -> Option<String> {
+    let auth = after_scheme(url)?.split(['/', '?', '#']).next()?;
+    let auth = auth.rsplit('@').next()?;
+    let host = if auth.starts_with('[') {
+        format!("{}]", auth.split(']').next()?)
+    } else {
+        auth.split(':').next()?.to_string()
+    };
+    (!host.is_empty() && !host.contains(char::is_whitespace)).then_some(host)
 }
 
 pub fn host_of(url: &str) -> String {
     if is_local(url) {
         return tr!("本地文件", "Local file").into();
     }
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    let Some(rest) = rest else {
-        return "<invalid url>".into();
-    };
-    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let auth = auth.rsplit('@').next().unwrap_or("");
-    let host = if auth.starts_with('[') {
-        auth.split(']')
-            .next()
-            .map(|h| format!("{h}]"))
-            .unwrap_or_default()
-    } else {
-        auth.split(':').next().unwrap_or("").to_string()
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        "<invalid url>".into()
-    } else {
-        host
+    host(url).unwrap_or_else(|| "<invalid url>".into())
+}
+
+/// 一段话里的网址都只留域名：路径和参数里可能就是令牌。
+/// 网址到空白、引号、中文标点为止；前面有引号的只认后一个引号。分不清哪里完的，宁可少显示
+pub fn hide_urls(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find("://") {
+        let scheme = |s: &&str| {
+            let start = at.checked_sub(s.len());
+            let found = start.and_then(|start| rest.get(start..at));
+            found.is_some_and(|found| found.eq_ignore_ascii_case(s))
+        };
+        let Some(scheme) = ["https", "http"].into_iter().find(scheme) else {
+            let (skipped, after) = rest.split_at(at + "://".len());
+            out += skipped;
+            rest = after;
+            continue;
+        };
+        let (before, url) = rest.split_at(at - scheme.len());
+        let quoted = before.ends_with('"');
+        let ends = |c: char| {
+            let mark = c.is_whitespace() || "<>`“”‘’「」，。；：、（）《》".contains(c);
+            c == '"' || !quoted && mark
+        };
+        let url = &url[..url.find(ends).unwrap_or(url.len())];
+        // 紧跟在后面的标点不是网址的；mihomo 日志里的引号前面还有个反斜杠
+        let url = url.trim_end_matches([':', ',', '.', ';', ')', '!', '?', '\'', '\\', '！', '？']);
+        out += before;
+        if after_scheme(url) == Some("") {
+            out += url; // 光是一个 `http://`，说的是地址该怎么写
+        } else {
+            out += &host_of(url);
+        }
+        rest = &rest[before.len() + url.len()..];
     }
+    out + rest
+}
+
+/// 报错里的订阅地址换成域名。空串在每个字符之间都算出现过，不能拿去换
+fn hide(error: &str, url: &str) -> String {
+    if url.trim().is_empty() {
+        return error.into();
+    }
+    error.replace(url, &host_of(url))
 }
 
 type Response = ureq::http::Response<ureq::Body>;
@@ -82,10 +149,7 @@ fn get(
         ));
     }
     let agent: ureq::Agent = b.build().into();
-    agent
-        .get(url)
-        .call()
-        .map_err(|e| e.to_string().replace(url, &host_of(url)))
+    agent.get(url).call().map_err(|e| hide(&e.to_string(), url))
 }
 
 /// 先直连，失败再经本地代理端口重试。内核更新的下载也用它（`timeout` 管到读完应答体）
@@ -95,10 +159,21 @@ pub(crate) fn get_retry(
     proxy_port: Option<u16>,
     timeout: Duration,
 ) -> Result<Response, String> {
+    get_retry_unless(url, ua, proxy_port, timeout, || false)
+}
+
+/// 直连不成时 `stop` 为真就不再试代理：用户已经取消了
+pub(crate) fn get_retry_unless(
+    url: &str,
+    ua: &str,
+    proxy_port: Option<u16>,
+    timeout: Duration,
+    stop: impl Fn() -> bool,
+) -> Result<Response, String> {
     let host = host_of(url);
     match get(url, ua, None, timeout) {
         Ok(r) => Ok(r),
-        Err(e) => match proxy_port {
+        Err(e) => match proxy_port.filter(|_| !stop()) {
             Some(p) => get(url, ua, Some(p), timeout).map_err(|e2| {
                 trf!(
                     "拉取 {host} 失败：{e}；经代理重试也失败：{e2}",
@@ -394,6 +469,20 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    /// 用户取消了，直连不成之后就不再试代理
+    #[test]
+    fn a_cancelled_fetch_does_not_try_the_proxy() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        for stop in [true, false] {
+            let limit = Duration::from_millis(300);
+            let r = get_retry_unless("http://127.0.0.1:1/x", "ua", Some(port), limit, || stop);
+            assert!(r.is_err());
+            assert_eq!(proxy.accept().is_err(), stop, "取消了：{stop}");
+        }
+    }
+
     #[test]
     fn userinfo_parsing() {
         let (used, total, expire) =
@@ -475,6 +564,100 @@ mod tests {
         let e = fetch("http://127.0.0.1:1/x?token=SECRET", "ua", None).unwrap_err();
         assert!(!e.contains("SECRET"), "{e}");
         assert!(e.contains("127.0.0.1"), "{e}");
+    }
+
+    /// 内核的报错里带着规则集、节点集的完整网址，令牌常在里面
+    #[test]
+    fn hide_urls_cases() {
+        for (text, want) in [
+            // sing-box；mihomo 的日志里引号还多一个反斜杠
+            (
+                r#"Get "http://r.example:8080/SECRET?token=SECRET": connection refused"#,
+                r#"Get "r.example": connection refused"#,
+            ),
+            (
+                r#"Get \"http://r.example/SECRET\": EOF"#,
+                r#"Get \"r.example\": EOF"#,
+            ),
+            (
+                "HTTPS://user:SECRET@R.example/SECRET: timeout",
+                "R.example: timeout",
+            ),
+            // 几个网址，后面紧跟着标点
+            (
+                "(https://a.example/SECRET), 'https://b.example/SECRET' https://c.example/SECRET.",
+                "(a.example), 'b.example' c.example.",
+            ),
+            (
+                "拉取 http://a.example/SECRET：连接被拒（“https://b.example/SECRET”，超时）",
+                "拉取 a.example：连接被拒（“b.example”，超时）",
+            ),
+            // 挨在一起的分不开，宁可少显示
+            (
+                "https://a.example/x,https://b.example/SECRET x",
+                "a.example x",
+            ),
+            // 没转义的中文是地址的一部分；引号里的到引号为止，标点也是
+            ("https://a.example/订阅?token=SECRET", "a.example"),
+            (
+                r#""https://a.example/订阅（新），?token=SECRET" 不行"#,
+                r#""a.example" 不行"#,
+            ),
+            ("http://[fd00::1]:80/SECRET", "[fd00::1]"),
+            ("http:///SECRET", "<invalid url>"),
+            // 不是网址的不动
+            (
+                "地址要以 http:// 或 https:// 开头",
+                "地址要以 http:// 或 https:// 开头",
+            ),
+            ("a://b http:/x 香港://", "a://b http:/x 香港://"),
+            ("", ""),
+        ] {
+            assert_eq!(hide_urls(text), want);
+        }
+    }
+
+    /// 报错里要把地址换成域名；地址是空的，照换就会在每个字之间插进东西，成了乱码
+    #[test]
+    fn an_empty_address_does_not_garble_the_reason() {
+        for url in ["", " "] {
+            let e = fetch(url, "ua", None).unwrap_err();
+            assert_eq!(e.matches("<invalid url>").count(), 1, "{e}");
+        }
+    }
+
+    #[test]
+    fn address_rules() {
+        let file = std::env::temp_dir().join("我的 订阅.yaml");
+        for ok in [
+            "https://a.example.com/sub?token=x",
+            "http://127.0.0.1:8080",
+            "http://[fd00::1]/x",
+            "https://u:p@a.example.com/",
+            " https://a.example.com/x\n",
+            // 协议不分大小写，手机键盘爱把头一个字母改成大写
+            "Https://a.example.com/x",
+            file.to_str().unwrap(),
+        ] {
+            assert_eq!(check_url(ok), Ok(()), "{ok:?}");
+        }
+        for (bad, want) in [
+            ("", "填订阅地址"),
+            (" \n\t", "填订阅地址"),
+            ("a.example.com/sub", "http://"),
+            ("ftp://a.example.com/x", "http://"),
+            ("clash://install-config?url=x", "http://"),
+            ("https://", "http://"),
+            ("https:///x", "http://"),
+            ("https://?x", "http://"),
+            ("https:a.example.com", "http://"),
+            ("https://a b/x", "http://"),
+            ("sub.yaml", "http://"),
+            ("./sub.yaml", "http://"),
+        ] {
+            let e = check_url(bad).expect_err(bad);
+            assert!(e.contains(want), "{bad:?}：{e}");
+        }
     }
 
     #[test]

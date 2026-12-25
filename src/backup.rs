@@ -115,7 +115,7 @@ impl Backup {
                     "expire",
                 ],
             );
-            if sub.meta.url.starts_with("http://") || sub.meta.url.starts_with("https://") {
+            if crate::subscription::is_http(&sub.meta.url) {
                 drop(v, &["body"]);
             }
         }
@@ -347,6 +347,7 @@ mod tests {
         old.as_object_mut().unwrap().remove("override");
         for sub in old["subs"].as_array_mut().unwrap() {
             sub.as_object_mut().unwrap().remove("override");
+            sub["meta"].as_object_mut().unwrap().remove("added_at");
         }
         let (_c, to) = dirty();
         write(&to, &parse(&serde_json::to_vec(&old).unwrap()).unwrap()).unwrap();
@@ -381,6 +382,13 @@ mod tests {
     #[test]
     fn backup_roundtrip_replaces_everything() {
         let (_a, from) = filled();
+        // 恢复出来的顺序和原来一样
+        let mut first = sub("b2");
+        first.added_at = 5;
+        from.save_sub(&first, None).unwrap();
+        first.id = "a1".into();
+        first.added_at = 6;
+        from.save_sub(&first, None).unwrap();
         let bytes = export(&from).unwrap();
         let (_b, to) = store();
         to.save_sub(&sub("c3"), Some("body c")).unwrap();
@@ -388,7 +396,7 @@ mod tests {
 
         write(&to, &parse(&bytes).unwrap()).unwrap();
         let ids: Vec<String> = to.list_subs().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["a1", "b2"], "本机多出来的订阅删掉");
+        assert_eq!(ids, ["b2", "a1"], "本机多出来的订阅删掉");
         assert_eq!(to.read_body("b2").unwrap(), "body b");
         assert_eq!(to.list_subs()[0].selected["PROXY"], "b");
         assert_eq!(std::fs::read_to_string(to.script_path()).unwrap(), "X");
@@ -458,6 +466,11 @@ mod tests {
         s.write_override(None, Some("dns: {}\n")).unwrap();
         s.write_override(Some("a1"), Some("hosts: {}\n")).unwrap();
         let mut local = sub("c3");
+        // 协议的大小写不算数，一样能重新拉
+        local.id = "b2".into();
+        local.url = "Https://b.example.com/x".into();
+        s.save_sub(&local, Some("body b")).unwrap();
+        local.id = "c3".into();
         local.url = "/home/u/x.yaml".into();
         s.save_sub(&local, Some("body c")).unwrap();
         local.id = "d4".into();
@@ -480,6 +493,7 @@ mod tests {
             ("/subs/0/meta/expire", json!(9), true),
             // 机场常把剩余流量写成一个节点：能重新拉的正文不算
             ("/subs/0/body", json!("x"), true),
+            ("/subs/1/body", json!("x"), true),
             // 恢复时保持本机现状的
             ("/settings/tun", json!(false), true),
             ("/settings/system_proxy", json!(false), true),

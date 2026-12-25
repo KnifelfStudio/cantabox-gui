@@ -188,6 +188,9 @@ pub struct SubMeta {
     pub kind: String,
     #[serde(default)]
     pub ua: Option<String>,
+    /// 添加的时间，列表按它排；旧文件里没有，算 0
+    #[serde(default)]
+    pub added_at: u64,
     #[serde(default)]
     pub updated_at: u64,
     /// 订阅下发的更新间隔（小时）
@@ -396,7 +399,7 @@ impl Store {
                 m.name = crate::subscription::host_of(&m.url);
             }
         }
-        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v.sort_by(|a, b| (a.added_at, &a.id).cmp(&(b.added_at, &b.id)));
         v
     }
 
@@ -794,6 +797,27 @@ mod tests {
         assert_eq!(s.list_subs()[0].kind, "mihomo");
         s.remove_sub("a1");
         assert_eq!(s.list_subs().len(), 1);
+    }
+
+    /// 按添加的先后排；以前的版本存下的没有时间，排在前面，它们之间照旧按编号
+    #[test]
+    fn subs_are_listed_in_the_order_added() {
+        for (saved, want) in [
+            (&[][..], &[][..]),
+            (&[("b", 0), ("a", 0)], &["a", "b"]),
+            (&[("a", 30), ("b", 10), ("c", 20)], &["b", "c", "a"]),
+            (&[("a", 10), ("z", 0), ("y", 0)], &["y", "z", "a"]),
+            (&[("b", 10), ("a", 10)], &["a", "b"]),
+        ] {
+            let (_d, s) = store();
+            for (id, added_at) in saved {
+                let mut m = sub(id);
+                m.added_at = *added_at;
+                s.save_sub(&m, None).unwrap();
+            }
+            let ids: Vec<String> = s.list_subs().into_iter().map(|m| m.id).collect();
+            assert_eq!(ids, want, "{saved:?}");
+        }
     }
 
     /// 以前存下的、备份带来的、自己填的名字都从这里读出来，界面和菜单不用各自再清

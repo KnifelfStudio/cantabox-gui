@@ -2,7 +2,7 @@
 use super::conns::unix_secs;
 use super::model::relative_time;
 use super::rules::grouped;
-use super::{Link, STATE, live, reload, sync};
+use super::{Link, STATE, live, notice, reload, sync};
 use crate::kernel::Api;
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -139,6 +139,7 @@ fn update(w: &slint::Weak<crate::MainWindow>, l: &Link, kind: &'static str, only
     if names.is_empty() {
         return;
     }
+    notice::clear(&ui);
     if all {
         set_all_busy(&ui.global::<crate::Bridge>(), kind, true);
     }
@@ -172,7 +173,7 @@ fn update(w: &slint::Weak<crate::MainWindow>, l: &Link, kind: &'static str, only
             }
         });
         if kind == NODES {
-            reload(&w, &l, None); // 组里的节点变了
+            reload(&w, &l, |_| ()); // 组里的节点变了
         }
     });
 }

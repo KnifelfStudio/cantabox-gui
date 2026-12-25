@@ -1,11 +1,14 @@
 //! 内核更新（5c 设计 §1）：查官方 Release、下载、校验、解包、就位。只管文件和网络，不碰内核进程。
 use crate::kernel::{Flavor, quiet, version_key};
-use crate::subscription::get_retry;
+use crate::subscription::{get_retry, get_retry_unless};
 use aws_lc_rs::digest;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
 /// 发布信息与文件从哪里取。测试换成本机的假下载源
@@ -258,27 +261,62 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, bytes))
 }
 
-/// 下到 `to`，边下边算摘要
-pub(crate) fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(), String> {
-    // 几十 MB，慢网络也要下得完；卡死的连接靠它结束
-    let resp = get_retry(&rel.url, &user_agent(), proxy, Duration::from_secs(600))?;
-    let mut body = resp
-        .into_body()
-        .into_with_config()
-        .limit(DOWNLOAD_LIMIT)
-        .reader();
+/// 一次下载的进度与取消（操作反馈设计 §11）。别的线程随时能看、能取消
+#[derive(Default, Debug)]
+pub struct Watch {
+    pub done: AtomicU64,
+    /// 0 = 还没连上，或服务器没说有多大
+    pub total: AtomicU64,
+    pub cancel: AtomicBool,
+}
+
+/// 没下成。用户取消的不算出错：不记下来，也不显示成失败
+#[derive(Debug, PartialEq)]
+pub enum Stop {
+    Cancelled,
+    Failed(String),
+}
+
+impl<T: Into<String>> From<T> for Stop {
+    fn from(e: T) -> Stop {
+        Stop::Failed(e.into())
+    }
+}
+
+/// 下到 `to`，边下边算摘要。进度接着 `watch` 里已有的往上加。连接和读应答在另一个线程里：那边可能正堵着，取消时不等它
+pub(crate) fn download(
+    rel: &Release,
+    to: &Path,
+    proxy: Option<u16>,
+    watch: &Arc<Watch>,
+) -> Result<(), Stop> {
+    // 文件由这边开着：Windows 上开着的文件删不掉，取消之后调用方马上要删
     let mut file = std::fs::File::create(to).map_err(io_err)?;
     let mut hash = digest::Context::new(&digest::SHA256);
-    let mut buf = [0u8; 64 << 10];
+    // 有界：写盘慢时不能把几十 MB 都攒在内存里
+    let (tx, blocks) = mpsc::sync_channel(4);
+    let (url, w) = (rel.url.clone(), watch.clone());
+    // ponytail: 取消之后那个线程等到下一块数据才知道，对面一直不说话就要到请求的总时限（10 分钟）。
+    // 反复取消会攒下几个；真成了问题再换能从外面断开的连接
+    std::thread::Builder::new()
+        .spawn(move || {
+            if let Err(e) = feed(&url, proxy, &w, &tx) {
+                let _ = tx.send(Err(e));
+            }
+        })
+        .map_err(|e| trf!("下载中断：{e}", "The download was interrupted: {e}"))?;
     loop {
-        let n = body
-            .read(&mut buf)
-            .map_err(|e| trf!("下载中断：{e}", "The download was interrupted: {e}"))?;
-        if n == 0 {
-            break;
+        if watch.cancel.load(Relaxed) {
+            return Err(Stop::Cancelled);
         }
-        hash.update(&buf[..n]);
-        file.write_all(&buf[..n]).map_err(io_err)?;
+        let block: Vec<u8> = match blocks.recv_timeout(Duration::from_millis(200)) {
+            Ok(block) => block?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        hash.update(&block);
+        file.write_all(&block).map_err(io_err)?;
+        watch.done.fetch_add(block.len() as u64, Relaxed);
     }
     if hex(hash.finish()) != rel.sha256 {
         return Err(tr!(
@@ -288,6 +326,36 @@ pub(crate) fn download(rel: &Release, to: &Path, proxy: Option<u16>) -> Result<(
         .into());
     }
     Ok(())
+}
+
+/// `download` 的另一半：把应答一块一块送过去
+fn feed(
+    url: &str,
+    proxy: Option<u16>,
+    watch: &Watch,
+    blocks: &SyncSender<Result<Vec<u8>, String>>,
+) -> Result<(), String> {
+    // 几十 MB，慢网络也要下得完；卡死的连接靠它结束
+    let limit = Duration::from_secs(600);
+    let cancelled = || watch.cancel.load(Relaxed);
+    let resp = get_retry_unless(url, &user_agent(), proxy, limit, cancelled)?;
+    let body = resp.into_body();
+    // 几个文件一起下的，总数开始前就算好了
+    if let (0, Some(size)) = (watch.total.load(Relaxed), body.content_length()) {
+        watch.total.store(size, Relaxed);
+    }
+    let mut body = body.into_with_config().limit(DOWNLOAD_LIMIT).reader();
+    loop {
+        let mut block = vec![0; 64 << 10];
+        let n = body
+            .read(&mut block)
+            .map_err(|e| trf!("下载中断：{e}", "The download was interrupted: {e}"))?;
+        block.truncate(n);
+        // 送不过去就是那边不要了
+        if n == 0 || blocks.send(Ok(block)).is_err() {
+            return Ok(());
+        }
+    }
 }
 
 /// Windows 用系统目录里那份（10 起自带，能解 zip），不从 PATH 找
@@ -392,11 +460,12 @@ pub fn fetch(
     f: Flavor,
     staging: &Path,
     proxy: Option<u16>,
-) -> Result<Vec<String>, String> {
+    watch: &Arc<Watch>,
+) -> Result<Vec<String>, Stop> {
     let _ = std::fs::remove_dir_all(staging);
     std::fs::create_dir_all(staging).map_err(io_err)?;
     let archive = staging.join(rel.url.rsplit('/').next().unwrap_or("download"));
-    download(rel, &archive, proxy)?;
+    download(rel, &archive, proxy, watch)?;
     let files = unpack(&archive, f, staging)?;
     std::fs::remove_file(&archive).map_err(io_err)?;
     Ok(files)
@@ -480,33 +549,62 @@ pub fn swap(
 }
 
 /// 假下载源与造压缩包的工具，引擎测试也用
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod testing {
     use super::*;
     use std::collections::HashMap;
-    use std::io::{Read, Write};
-    use std::process::Command;
+    use std::net::TcpStream;
 
+    /// 没成的原因
+    pub fn why<T: std::fmt::Debug>(r: Result<T, Stop>) -> String {
+        match r {
+            Err(Stop::Failed(e)) => e,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
     pub fn serve(routes: HashMap<String, Vec<u8>>) -> Source {
+        serve_with(routes, |c, body| {
+            write!(c, "{}", head(Some(body.len())))?;
+            c.write_all(body)
+        })
+    }
+
+    /// 应答头。`length` = None 不说有多大
+    pub fn head(length: Option<usize>) -> String {
+        let length = length.map_or_else(String::new, |n| format!("Content-Length: {n}\r\n"));
+        format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n")
+    }
+
+    /// 发布信息照常答，别的文件由 `send` 连头带内容写出去：可以慢慢吐，也可以什么都不答
+    pub fn serve_with(
+        routes: HashMap<String, Vec<u8>>,
+        send: impl Fn(&mut TcpStream, &[u8]) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Source {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let shared = Arc::new((routes, send));
         std::thread::spawn(move || {
-            for c in l.incoming() {
-                let mut c = c.unwrap();
-                let mut buf = [0u8; 4096];
-                let n = c.read(&mut buf).unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..n]);
-                let path = head.split_whitespace().nth(1).unwrap_or("");
-                let (status, body) = match routes.get(path) {
-                    Some(b) => ("200 OK", b.as_slice()),
-                    None => ("404 Not Found", &b""[..]),
-                };
-                let _ = write!(
-                    c,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = c.write_all(body);
+            for mut c in l.incoming().flatten() {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    let asked = String::from_utf8_lossy(&buf[..n]);
+                    let path = asked.split_whitespace().nth(1).unwrap_or("");
+                    let _ = match shared.0.get(path) {
+                        Some(body) if path.starts_with("/repos/") => {
+                            let mut all = head(Some(body.len())).into_bytes();
+                            all.extend(body);
+                            c.write_all(&all)
+                        }
+                        Some(body) => (shared.1)(&mut c, body),
+                        None => c.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        ),
+                    };
+                });
             }
         });
         Source {
@@ -515,6 +613,12 @@ pub(crate) mod testing {
         }
     }
 
+    /// 占着连接不再说话，直到对面走了
+    pub fn hang(c: &mut TcpStream) -> std::io::Result<()> {
+        c.read(&mut [0]).map(|_| ())
+    }
+
+    #[cfg(unix)]
     pub fn gz(bytes: &[u8]) -> Vec<u8> {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("f"), bytes).unwrap();
@@ -528,6 +632,7 @@ pub(crate) mod testing {
     }
 
     /// 把几个文件打进 `top/` 目录下
+    #[cfg(unix)]
     pub fn tar_gz(top: &str, files: &[(&str, &str)]) -> Vec<u8> {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join(top)).unwrap();
@@ -547,6 +652,7 @@ pub(crate) mod testing {
     }
 
     /// 本平台、`version` 版的一次发布：`latest` 应答与那个文件。`digest` = None 用文件真实的摘要
+    #[cfg(unix)]
     pub fn release(
         f: Flavor,
         version: &str,
@@ -571,6 +677,7 @@ pub(crate) mod testing {
         ])
     }
 
+    #[cfg(unix)]
     pub fn sha256(bytes: &[u8]) -> String {
         let mut h = std::process::Command::new("shasum")
             .args(["-a", "256"])
@@ -723,9 +830,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn pull(src: &Source, staging: &Path) -> Result<Vec<String>, String> {
+    fn pull(src: &Source, staging: &Path) -> Result<Vec<String>, Stop> {
         let rel = latest(src, Flavor::SingBox, None)?;
-        fetch(&rel, Flavor::SingBox, staging, None)
+        fetch(&rel, Flavor::SingBox, staging, None, &Arc::default())
     }
 
     #[cfg(unix)]
@@ -776,9 +883,110 @@ mod tests {
             ("没有可执行文件", release(&no_exe, None), "没有 sing-box"),
             ("文件不在", gone, "404"),
         ] {
-            let e = pull(&testing::serve(routes), &d.path().join("s")).unwrap_err();
+            let e = testing::why(pull(&testing::serve(routes), &d.path().join("s")));
             assert!(e.contains(want), "{case}: {e}");
         }
+    }
+
+    /// 能下的一个文件，`body` 怎么给由 `send` 定
+    fn one_file(
+        body: &[u8],
+        send: impl Fn(&mut std::net::TcpStream, &[u8]) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Release {
+        let routes = std::collections::HashMap::from([("/file".to_string(), body.to_vec())]);
+        Release {
+            version: "1".into(),
+            url: testing::serve_with(routes, send).web + "/file",
+            sha256: sha256(body),
+        }
+    }
+
+    /// 进度只增不减，下完正好是总数；服务器没说多大的，总数一直是 0
+    #[test]
+    fn progress_reaches_the_total() {
+        let body = vec![7u8; 1 << 20];
+        for sized in [true, false] {
+            let rel = one_file(&body, move |c, body| {
+                write!(c, "{}", testing::head(sized.then_some(body.len())))?;
+                for part in body.chunks(64 << 10) {
+                    c.write_all(part)?;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            });
+            let d = tempfile::tempdir().unwrap();
+            let to = d.path().join("f");
+            let (size, watch) = (body.len() as u64, Arc::new(Watch::default()));
+            let total = if sized { size } else { 0 };
+            let what = format!("说了多大：{sized}");
+            std::thread::scope(|s| {
+                let job = s.spawn(|| download(&rel, &to, None, &watch));
+                let mut seen = Vec::new();
+                while !job.is_finished() {
+                    // 先读总数：它比第一块先到
+                    seen.push((watch.total.load(Relaxed), watch.done.load(Relaxed)));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                job.join().unwrap().unwrap();
+                assert!(seen.is_sorted_by_key(|s| s.1), "{what}：{seen:?}");
+                assert!(seen.iter().any(|s| 0 < s.1 && s.1 < size), "{what}");
+                assert!(seen.iter().all(|s| s.0 == 0 || s.0 == total), "{what}");
+            });
+            let last = (watch.done.load(Relaxed), watch.total.load(Relaxed));
+            assert_eq!(last, (size, total), "{what}");
+            assert!(std::fs::read(&to).unwrap() == body, "{what}");
+        }
+    }
+
+    /// 取消马上就回来，不等对面：下到一半对面不动了、连上了不应答，都一样。没下完的文件删得掉
+    #[test]
+    fn cancelling_does_not_wait_for_the_server() {
+        let body = vec![7u8; 1 << 20];
+        for (what, given) in [("下到一半", 100_000), ("连上不应答", 0)] {
+            let (tx, asked) = std::sync::mpsc::channel();
+            let rel = one_file(&body, move |c, body| {
+                if given > 0 {
+                    write!(c, "{}", testing::head(Some(body.len())))?;
+                    c.write_all(&body[..given])?;
+                }
+                let _ = tx.send(());
+                testing::hang(c)
+            });
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("staging");
+            std::fs::create_dir(&dir).unwrap();
+            let watch = Arc::new(Watch::default());
+            std::thread::scope(|s| {
+                let job = s.spawn(|| download(&rel, &dir.join("f"), None, &watch));
+                asked.recv_timeout(Duration::from_secs(10)).expect(what);
+                while watch.done.load(Relaxed) < given as u64 {
+                    assert!(!job.is_finished(), "{what}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let start = std::time::Instant::now();
+                watch.cancel.store(true, Relaxed);
+                assert_eq!(job.join().unwrap(), Err(Stop::Cancelled), "{what}");
+                assert!(start.elapsed() < Duration::from_secs(1), "{what}");
+            });
+            // Windows 上开着的文件删不掉
+            std::fs::remove_dir_all(&dir).expect(what);
+        }
+    }
+
+    /// 超过上限的不收，哪怕对面一直给
+    #[cfg(unix)]
+    #[test]
+    fn an_endless_download_is_cut_off() {
+        let rel = one_file(b"", |c, _| {
+            write!(c, "{}", testing::head(None))?;
+            loop {
+                c.write_all(&[0; 64 << 10])?;
+            }
+        });
+        let watch = Arc::new(Watch::default());
+        // 几百 MB 不真的落盘
+        testing::why(download(&rel, Path::new("/dev/null"), None, &watch));
+        assert_eq!(watch.done.load(Relaxed), DOWNLOAD_LIMIT);
     }
 
     #[test]

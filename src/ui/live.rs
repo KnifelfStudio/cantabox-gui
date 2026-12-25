@@ -1,11 +1,13 @@
 //! 连接、规则、日志三页（4b）的接线：读内核、记住页面状态、把结果写进 `Bridge`。
 //! 判断在 `rules.rs` 等纯函数模块里。
-use super::{conns, logs, rules, sets, sync};
+use super::notice::{self, Shown};
+use super::{Link, STATE, act_then, conns, logs, rules, sets, sync};
 use crate::follow::Follow;
+use crate::ipc::{Req, Resp};
 use crate::kernel::Api;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,6 +78,12 @@ struct View {
     log_debug: bool,
     rules: Rc<VecModel<crate::RuleRow>>,
     all_rules: Vec<rules::Rule>,
+    /// 其中自己加的是哪几行，见 `rules::own_rows`
+    own_rules: HashMap<usize, String>,
+    /// 读规则时用着的订阅
+    rules_sub: String,
+    /// 读规则时还要问托盘哪些是自己加的
+    link: Option<Link>,
     /// 每次发起读取或丢弃结果加一，过期的应答不用
     rules_gen: u64,
     /// 首页的内核内存：首页看得见才连着
@@ -136,9 +144,10 @@ fn show_core(w: &crate::MainWindow, v: &mut View) {
         .set_core_info(info.unwrap_or_default().into());
 }
 
-pub fn wire(w: &crate::MainWindow) {
+pub(super) fn wire(w: &crate::MainWindow, l: &Link) {
     let b = w.global::<crate::Bridge>();
-    VIEW.with_borrow(|v| {
+    VIEW.with_borrow_mut(|v| {
+        v.link = Some(l.clone());
         b.set_rules(ModelRc::from(v.rules.clone()));
         b.set_conns(ModelRc::from(v.conns.clone()));
         b.set_logs(ModelRc::from(v.logs.clone()));
@@ -170,6 +179,7 @@ pub fn wire(w: &crate::MainWindow) {
     let wk = w.as_weak();
     b.on_page_changed(move |page| {
         let Some(w) = wk.upgrade() else { return };
+        notice::page_changed(&w);
         let b = w.global::<crate::Bridge>();
         VIEW.with_borrow_mut(|v| {
             cancel_confirm(&b, v);
@@ -195,9 +205,14 @@ pub fn wire(w: &crate::MainWindow) {
     let wk = w.as_weak();
     b.on_rules_filtered(move || {
         if let Some(w) = wk.upgrade() {
-            VIEW.with_borrow(|v| render_rules(&w.global::<crate::Bridge>(), v));
+            let b = w.global::<crate::Bridge>();
+            // 行会重建，“取消”一出来就抢焦点：不能打着字被它抢走
+            b.set_rules_asked(0);
+            VIEW.with_borrow(|v| render_rules(&b, v));
         }
     });
+    let (wk, l) = (w.as_weak(), l.clone());
+    b.on_remove_rule(move |index| remove_rule(&wk, &l, index));
 }
 
 /// 每次取到状态快照时调用：内核换了控制接口（起来了、重启了、换了种类）就按需重读
@@ -219,11 +234,37 @@ pub fn status(w: &crate::MainWindow, main: Option<Api>, relay: Option<Api>) {
     }
 }
 
-/// 规则集更新过了，正看着规则就重读
+/// 规则或规则集改过了，正看着规则就重读。新的回来之前旧的留着，滚动位置和焦点才不会丢
 pub fn reload_rules(w: &crate::MainWindow) {
     if w.get_page() == RULES_PAGE {
-        fetch_rules(w);
+        read_rules(w);
     }
+}
+
+/// 删自己加的一条（操作反馈设计 §9）。`index` 是行上写的顺序，从 1 起
+fn remove_rule(w: &slint::Weak<crate::MainWindow>, l: &Link, index: i32) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    let req = VIEW.with_borrow(|v| {
+        let line = v.own_rules.get(&usize::try_from(index - 1).ok()?)?;
+        Some(Req::RemoveRule {
+            sub: v.rules_sub.clone(),
+            line: line.clone(),
+        })
+    });
+    let Some(req) = req.filter(|_| b.get_rules_removing() == 0) else {
+        return;
+    };
+    b.set_rules_removing(index);
+    let wk = w.clone();
+    let busy = tr!("正在删除规则…", "Deleting the rule…");
+    let ok = tr!("已删除规则", "Rule deleted");
+    act_then(w, l, req, busy, ok, move |b| {
+        b.set_rules_removing(0);
+        if let Some(w) = wk.upgrade() {
+            reload_rules(&w);
+        }
+    });
 }
 
 /// 几万条规则不常看，离开页面就还掉
@@ -231,21 +272,41 @@ fn drop_rules() {
     VIEW.with_borrow_mut(|v| {
         v.rules_gen += 1;
         v.all_rules = Vec::new();
+        v.own_rules = HashMap::new();
         v.rules.set_vec(Vec::new());
     });
 }
 
 fn fetch_rules(w: &crate::MainWindow) {
     drop_rules();
-    let (api, id) = VIEW.with_borrow(|v| (v.shared.main.lock().unwrap().clone(), v.rules_gen));
     w.global::<crate::Bridge>().set_rules_state(0);
+    read_rules(w);
+}
+
+fn read_rules(w: &crate::MainWindow) {
+    let sub = STATE.with_borrow(|s| s.active.clone()).unwrap_or_default();
+    let (api, link, id) = VIEW.with_borrow_mut(|v| {
+        v.rules_gen += 1;
+        let api = v.shared.main.lock().unwrap().clone();
+        (api, v.link.clone(), v.rules_gen)
+    });
     // 内核没在跑时页面只写“内核未运行”，跑起来后 `status` 会再来
-    let Some(api) = api else { return };
+    let (Some(api), Some(link)) = (api, link) else {
+        return;
+    };
     let w = w.as_weak();
     std::thread::spawn(move || {
         // 条数只是附注，取不到不影响列表
         let providers = api.rule_providers().unwrap_or_default();
-        let result = api.rules().map(|v| rules::parse(&v, &providers));
+        let result = api.rules().map(|v| {
+            let list = rules::parse(&v, &providers);
+            // 问不到就都不给删，规则照样看
+            let own = match link.call(Req::OwnRules) {
+                Ok(Resp::Lines(own)) => rules::own_rows(&list, own),
+                _ => HashMap::new(),
+            };
+            (list, own)
+        });
         let rule_sets = sets::parse(&providers["providers"], sets::now());
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = w.upgrade() else { return };
@@ -256,8 +317,11 @@ fn fetch_rules(w: &crate::MainWindow) {
                 }
                 sets::show(sets::RULES, rule_sets);
                 match result {
-                    Ok(list) => {
+                    Ok((list, own)) => {
                         v.all_rules = list;
+                        v.own_rules = own;
+                        v.rules_sub = sub;
+                        b.set_rules_asked(0);
                         render_rules(&b, v);
                         b.set_rules_state(1);
                     }
@@ -286,6 +350,7 @@ fn render_rules(b: &crate::Bridge<'_>, v: &View) {
             payload: r.payload.as_str().into(),
             count: r.count.as_str().into(),
             target: r.target.as_str().into(),
+            own: v.own_rules.contains_key(&i),
         })
         .collect();
     let total = rules::grouped(v.all_rules.len() as u64);
@@ -448,24 +513,21 @@ fn disconnect(w: &crate::MainWindow, ids: Vec<String>) {
         v.shared.main.lock().unwrap().clone()
     });
     let Some(api) = api else { return };
+    let job = notice::begin(w, "");
     let w = w.as_weak();
     std::thread::spawn(move || {
         let failed: Vec<String> = ids
             .iter()
             .filter_map(|id| api.close_connection(id).err())
             .collect();
-        if let Some(e) = failed.first() {
-            let message = trf!(
+        let result = failed.first().map(|e| {
+            Shown::error(trf!(
                 "有 {} 条没断开：{e}",
                 "Connections not closed: {}. {e}",
                 failed.len()
-            );
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = w.upgrade() {
-                    w.global::<crate::Bridge>().set_message(message.into());
-                }
-            });
-        }
+            ))
+        });
+        let _ = w.upgrade_in_event_loop(move |w| notice::end(&w, job, result));
     });
 }
 
@@ -634,7 +696,8 @@ fn wire_logs(w: &crate::MainWindow) {
         VIEW.with_borrow(|v| {
             let shown: Vec<&logs::Line> = v.shown_logs.iter().collect();
             if !shown.is_empty() {
-                b.set_message(trf!("已复制 {} 行", "Lines copied: {}", shown.len()).into());
+                let text = trf!("已复制 {} 行", "Lines copied: {}", shown.len());
+                notice::show(&w, Shown::ok(text));
             }
             logs::copy_text(&shown, b.get_logs_sources()).into()
         })
@@ -680,6 +743,8 @@ fn render_logs(b: &crate::Bridge<'_>, v: &mut View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::tests::on_screen;
+    use slint::platform::Key;
 
     #[test]
     fn core_info_cases() {
@@ -696,6 +761,146 @@ mod tests {
         }
         assert_eq!(core_info(Some(38797312), 12), "内核内存 37 MB · 连接 12");
         assert_eq!(core_info(None, 0), "连接 0");
+    }
+
+    /// 假的内核：`/rules` 给 `rules`，别的都是空的
+    fn kernel(rules: Arc<Mutex<Vec<[&'static str; 3]>>>) -> Api {
+        use std::io::{Read, Write};
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = web.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in web.incoming().flatten() {
+                let mut head = [0; 4096];
+                let _ = c.read(&mut head);
+                let list = rules.lock().unwrap();
+                let list: Vec<_> = match head.starts_with(b"GET /rules ") {
+                    true => list.iter().copied().collect(),
+                    false => vec![],
+                };
+                let row = |[kind, payload, proxy]: [&str; 3]| serde_json::json!({"type": kind, "payload": payload, "proxy": proxy});
+                let list: Vec<_> = list.into_iter().map(row).collect();
+                let body = serde_json::json!({ "rules": list }).to_string();
+                let head = "HTTP/1.1 200 OK\r\nConnection: close";
+                let _ = write!(c, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        Api {
+            port,
+            secret: String::new(),
+        }
+    }
+
+    /// 规则页：自己加的才能删，问过才删，删的就是点的那一条，筛选过也一样
+    #[test]
+    fn only_own_rules_can_be_removed() {
+        on_screen(|s| {
+            let rules = Arc::new(Mutex::new(vec![
+                ["Domain", "a.example", "PROXY"],
+                ["IPCIDR", "203.0.113.7/32", "PROXY"],
+                ["DomainSuffix", "b.example", "DIRECT"],
+                ["Domain", "a.example", "PROXY"],
+                ["Match", "", "PROXY"],
+            ]));
+            let own = [
+                "DOMAIN,a.example,PROXY",
+                "IP-CIDR,203.0.113.7/32,PROXY,no-resolve",
+                "DOMAIN-SUFFIX,b.example,DIRECT",
+            ];
+            let own = Arc::new(Mutex::new(Vec::from(own.map(String::from))));
+            let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+            let dir = tempfile::tempdir().unwrap();
+            let (kernel_rules, log) = (rules.clone(), sent.clone());
+            crate::ipc::fake(dir.path(), move |req| match req {
+                Req::OwnRules => Resp::Lines(own.lock().unwrap().clone()),
+                Req::RemoveRule { sub, line } => {
+                    log.lock().unwrap().push(format!("{sub} {line}"));
+                    let mut own = own.lock().unwrap();
+                    let Some(at) = own.iter().position(|l| *l == line) else {
+                        return Resp::Err("没有".into());
+                    };
+                    own.remove(at);
+                    kernel_rules.lock().unwrap().remove(at);
+                    Resp::Ok
+                }
+                _ => Resp::Err("假的".into()),
+            });
+            let link = Link {
+                dir: dir.path().into(),
+                token: String::new(),
+            };
+            let sent = || std::mem::take(&mut *sent.lock().unwrap());
+            let b = s.w.global::<crate::Bridge>();
+            notice::wire(&s.w, &link);
+            wire(&s.w, &link);
+            STATE.with_borrow_mut(|s| s.active = Some("甲".into()));
+            status(&s.w, Some(kernel(rules)), None);
+            b.set_running(true);
+            s.open(RULES_PAGE);
+            let rows = || {
+                let rows = b.get_rules();
+                rows.iter().map(|r| (r.index, r.own)).collect::<Vec<_>>()
+            };
+            s.until(|| b.get_rules_state() == 1);
+            // 订阅自己那条一样的在后面，不是我们的
+            let own = [(1, true), (2, true), (3, true), (4, false), (5, false)];
+            assert_eq!(rows(), own);
+
+            // 最后一个能聚焦的是第 3 行的“删除”，往前是第 2 行的
+            s.settle();
+            s.back_and_enter(1);
+            assert_eq!(b.get_rules_asked(), 3);
+            s.enter();
+            assert_eq!(b.get_rules_asked(), 0, "焦点先落在“取消”上");
+            s.back_and_enter(1);
+            assert_eq!(b.get_rules_asked(), 2, "取消之后焦点回到“删除”");
+            assert_eq!(sent(), [""; 0]);
+            s.back_and_enter(1);
+            assert_eq!((b.get_rules_asked(), b.get_rules_removing()), (0, 2));
+            assert_eq!(&*b.get_notice(), "正在删除规则…");
+            b.invoke_remove_rule(1);
+            s.until(|| b.get_rules_removing() == 0 && b.get_rules().row_count() == 4);
+            assert_eq!(
+                sent(),
+                ["甲 IP-CIDR,203.0.113.7/32,PROXY,no-resolve"],
+                "只发一次"
+            );
+            assert_eq!((b.get_notice_kind(), &*b.get_notice()), (2, "已删除规则"));
+
+            // 筛到只剩一行
+            b.set_rules_filter("suffix".into());
+            b.invoke_rules_filtered();
+            assert_eq!(rows(), [(2, true)]);
+            s.settle();
+            // 刚才那行没了，焦点在列表上：往后一个就是第一个“删除”
+            s.press(Key::Tab);
+            s.enter();
+            assert_eq!(b.get_rules_asked(), 2);
+            // 问着的时候改筛选词：不问了
+            b.invoke_rules_filtered();
+            assert_eq!(b.get_rules_asked(), 0);
+            s.settle();
+            s.back_and_enter(1);
+            s.back_and_enter(1);
+            s.until(|| b.get_rules_removing() == 0 && b.get_rules().row_count() == 0);
+            assert_eq!(sent(), ["甲 DOMAIN-SUFFIX,b.example,DIRECT"]);
+            s.settle();
+
+            // 换页就不问了
+            b.set_rules_filter("".into());
+            b.invoke_rules_filtered();
+            s.settle();
+            s.back_and_enter(1);
+            assert_eq!(b.get_rules_asked(), 1);
+            s.open(CONNS_PAGE);
+            s.open(RULES_PAGE);
+            s.until(|| b.get_rules_state() == 1);
+            assert_eq!(b.get_rules_asked(), 0);
+            // 订阅换了，旧列表还在：带上的是列出来时的那份，由托盘拒绝
+            STATE.with_borrow_mut(|s| s.active = Some("乙".into()));
+            b.invoke_remove_rule(1);
+            s.until(|| b.get_rules_removing() == 0);
+            assert_eq!(sent(), ["甲 DOMAIN,a.example,PROXY"]);
+        });
     }
 
     /// 只有正看着首页才去取

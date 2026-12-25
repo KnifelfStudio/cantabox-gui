@@ -289,7 +289,10 @@ impl Dav {
             ),
             413 => trf!("{host} 不收这么大的文件", "{host} refuses files this large"),
             507 => trf!("{host} 上的空间不够", "{host} is out of space"),
-            _ => trf!("{host} 返回了 {status}", "{host} returned {status}"),
+            _ => trf!(
+                "{host} 返回了 {status}",
+                "{host} replied with HTTP {status}"
+            ),
         }
     }
 
@@ -303,9 +306,15 @@ impl Dav {
     ) -> Result<(u16, Vec<u8>), String> {
         let host = self.host();
         let failed = |e: String| trf!("连接 {host} 失败：{e}", "Cannot reach {host}: {e}");
+        let refused = |e: String| {
+            trf!(
+                "{host} 的应答不对：{e}",
+                "Unexpected reply from {host}: {e}"
+            )
+        };
         let first = match self.follow(method, name, body, limit, None) {
             Ok(got) => return Ok(got),
-            Err(Failure::Refused(e)) => return Err(format!("{host}: {e}")),
+            Err(Failure::Refused(e)) => return Err(refused(e)),
             Err(Failure::Net(e)) => e,
         };
         let Some(port) = self.proxy else {
@@ -313,7 +322,7 @@ impl Dav {
         };
         match self.follow(method, name, body, limit, Some(port)) {
             Ok(got) => Ok(got),
-            Err(Failure::Refused(e)) => Err(format!("{host}: {e}")),
+            Err(Failure::Refused(e)) => Err(refused(e)),
             Err(Failure::Net(e)) => Err(failed(trf!(
                 "{first}；经代理重试也失败：{e}",
                 "{first}; retrying through the proxy failed too: {e}"

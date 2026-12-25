@@ -1,6 +1,7 @@
 //! 测试页的接线（5d 设计）。请求和判定在 `probe.rs`，这里记结果、拼文字。结果只在内存里。
 
 use super::model::headline;
+use super::notice::{self, Shown};
 use super::{Link, act, ask, reload, sync};
 use crate::engine::Status;
 use crate::ipc::{Req, Resp};
@@ -193,6 +194,9 @@ fn test_sites(w: &slint::Weak<crate::MainWindow>, name: &str) {
         render(&ui.global::<crate::Bridge>(), p);
         (urls, p.port, p.generation)
     });
+    if !urls.is_empty() {
+        notice::clear(&ui);
+    }
     for url in urls {
         let target = url.clone();
         spawn(
@@ -210,6 +214,9 @@ fn check_unlocks(w: &slint::Weak<crate::MainWindow>, only: i32) {
         render(&ui.global::<crate::Bridge>(), p);
         (jobs, p.port, p.generation)
     });
+    if !jobs.is_empty() {
+        notice::clear(&ui);
+    }
     for (row, service) in jobs {
         spawn(
             w,
@@ -225,20 +232,25 @@ fn check_unlocks(w: &slint::Weak<crate::MainWindow>, only: i32) {
 }
 
 fn add(w: &slint::Weak<crate::MainWindow>, l: &Link, name: String, url: String) {
+    let Some(ui) = w.upgrade() else { return };
+    let id = notice::begin(&ui, "");
     let (wk, link) = (w.clone(), l.clone());
     ask(w, l, Req::AddTestSite { name, url }, move |w, resp| {
-        let message = match resp {
+        let result = match resp {
             Ok(Resp::Ok) => {
                 let b = w.global::<crate::Bridge>();
                 b.set_site_name("".into());
                 b.set_site_url("".into());
-                tr!("已添加", "Added").into()
+                Shown::ok(tr!("已添加", "Added"))
             }
-            Ok(_) => tr!("托盘返回了意外的内容", "Unexpected reply from the tray app").into(),
+            Ok(_) => Shown::error(tr!(
+                "托盘返回了意外的内容",
+                "Unexpected reply from the tray app"
+            )),
             // 填的内容留着，改了再加
-            Err(e) => headline(&e),
+            Err(e) => Shown::error(headline(&e)),
         };
-        reload(&wk, &link, Some(message));
+        reload(&wk, &link, move |w| notice::end(w, id, Some(result)));
     });
 }
 
@@ -258,7 +270,7 @@ pub fn wire(w: &crate::MainWindow, l: &Link) {
     let (wk, link) = (w.as_weak(), l.clone());
     b.on_remove_site(move |name| {
         let req = Req::RemoveTestSite(name.into());
-        act(&wk, &link, req, tr!("已删除", "Deleted"));
+        act(&wk, &link, req, "", tr!("已删除", "Deleted"));
     });
 }
 
@@ -298,6 +310,109 @@ mod tests {
             let (text, level) = verdict_text(&cell);
             assert_eq!((text.as_str(), level), want, "{cell:?}");
         }
+    }
+
+    #[test]
+    fn a_test_clears_the_last_failure() {
+        use crate::ui::tests::{clears_the_last_failure, on_screen};
+        on_screen(|s| {
+            // 端口是 0：请求发不出去
+            PAGE.with_borrow_mut(|p| {
+                p.sites = vec![Site {
+                    name: "a".into(),
+                    url: "http://a.invalid".into(),
+                }];
+            });
+            let nobody = tempfile::tempdir().unwrap();
+            let link = Link {
+                dir: nobody.path().to_path_buf(),
+                token: String::new(),
+            };
+            wire(&s.w, &link);
+            let b = s.w.global::<crate::Bridge>();
+            clears_the_last_failure(s, "延迟", || b.invoke_test_site("".into()));
+            clears_the_last_failure(s, "解锁", || b.invoke_check_unlock(0));
+        });
+    }
+
+    /// 删网站要再点一次确认：焦点先落在“取消”上，取消了回到“删除”；换页就当没问过
+    #[test]
+    fn deleting_a_site_takes_two_clicks() {
+        use slint::platform::Key;
+        crate::ui::tests::on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let row = |name: &str| crate::SiteRow {
+                name: name.into(),
+                host: format!("{name}.example.com").into(),
+                result: "—".into(),
+                ..Default::default()
+            };
+            let rows = Rc::new(VecModel::from(vec![row("a"), row("b")]));
+            b.set_sites(ModelRc::from(rows.clone()));
+            let removed = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = removed.clone();
+            b.on_remove_site(move |name| log.borrow_mut().push(name.into()));
+            s.open(6);
+            let idle = s.shot();
+            // 从最后往回：添加、网址、名称、b 的删除、a 的删除
+            for _ in 0..5 {
+                s.press(Key::Backtab);
+            }
+            let (top, bottom) = s.changed_rows(|| s.enter()).expect("没问");
+            assert!(bottom - top < 47, "行高变了：{top}..{bottom}");
+            s.enter();
+            assert!(removed.borrow().is_empty(), "焦点不在“取消”上");
+            s.enter();
+            s.back_and_enter(1);
+            assert_eq!(removed.take(), ["a"]);
+            // 确认之后还在这一行，后面的挪上来，接着按也只是问
+            sync(&rows, vec![row("b")]);
+            s.settle();
+            s.enter();
+            s.enter();
+            assert!(removed.borrow().is_empty());
+            sync(&rows, vec![row("a"), row("b")]);
+
+            s.enter();
+            assert!(s.shot() != idle);
+            s.open(5);
+            s.open(6);
+            assert!(s.shot() == idle, "换页回来还在问");
+        });
+    }
+
+    /// 删除还没做完又点了一次“删除”：这个网站没了就没什么可问，再加一个同名的不能一上来就在问
+    #[test]
+    fn a_deleted_site_leaves_no_question() {
+        use slint::{Model, platform::Key};
+        crate::ui::tests::on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let site = crate::SiteRow {
+                name: "a".into(),
+                ..Default::default()
+            };
+            let rows = Rc::new(VecModel::from(vec![site.clone()]));
+            b.set_sites(ModelRc::from(rows.clone()));
+            let (list, added) = (rows.clone(), site.clone());
+            b.on_add_site(move |_, _| list.push(added.clone()));
+            s.open(6);
+            // 从最后往回：添加、网址、名称、删除
+            (0..4).for_each(|_| s.press(Key::Backtab));
+            s.settle();
+            let idle = s.shot();
+            for add_from in ["按钮", "回车"] {
+                s.enter();
+                assert!(s.shot() != idle, "没问");
+                sync(&rows, vec![]);
+                s.settle();
+                let back = if add_from == "按钮" { 1 } else { 2 };
+                s.back_and_enter(back);
+                assert_eq!(rows.row_count(), 1, "{add_from}：没加上");
+                (0..4 - back).for_each(|_| s.press(Key::Backtab));
+                s.settle();
+                assert!(s.shot() == idle, "{add_from}：新加的在问");
+            }
+        });
     }
 
     #[test]
