@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "cantabox-gui"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "getrandom 0.4.4",
