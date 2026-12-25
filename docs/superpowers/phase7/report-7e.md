@@ -1,6 +1,6 @@
 # 7e 报告：备份与更新
 
-日期：2026-12-25　开发机：macOS 27.3（M4）　分支：`phase7-verge-parity`　**没有换过 `/Applications` 里的应用，没有连过真的 WebDAV，没有在 TUN 开着时升级过；Windows、Linux 的升级步骤一次都没有跑过。**
+日期：2026-12-25　开发机：macOS 27.3（M4）　分支：`phase7-verge-parity`　**没有换过 `/Applications` 里的应用，没有连过真的 WebDAV，没有在 TUN 开着时升级过；Windows、Linux 的升级步骤一次都没有跑过**（推送后在 CI 上跑通了，见 `report-7f.md` 最后一节）。
 
 设计见 `docs/superpowers/specs/2026-12-24-phase7-verge-parity-design.md` §5，计划见 `docs/superpowers/plans/2026-12-25-phase7e-backup-and-update.md`。
 
