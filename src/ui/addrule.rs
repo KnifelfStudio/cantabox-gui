@@ -98,7 +98,11 @@ fn submit(w: &slint::Weak<crate::MainWindow>, l: &Link) {
                 if here {
                     close(&b);
                 }
-                Some(trf!("已加规则：{line}", "Rule added: {line}"))
+                // 真机上用户加完找不到删的地方：规则页只能看
+                Some(trf!(
+                    "已加规则：{line}。要删就到 订阅 → 编辑 → 编辑覆写，去掉这一行",
+                    "Rule added: {line}. To remove it, delete the line in Subscriptions → Edit → Edit override"
+                ))
             }
             Err(e) if here => {
                 b.set_rule_error(headline(&e).into());
