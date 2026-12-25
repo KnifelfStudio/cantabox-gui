@@ -476,7 +476,7 @@ export component SettingsPage inherits VerticalLayout {
                     VerticalLayout {
                         padding: 1px;
                         SettingRow {
-                            title: @tr("防止被改掉");
+                            title: @tr("锁定系统代理");
                             note: @tr("别的程序改掉系统代理时自动设回来");
                             error: Bridge.proxy-error;
                             focused: keep-proxy.focused;
@@ -484,7 +484,7 @@ export component SettingsPage inherits VerticalLayout {
                             VerticalLayout {
                                 alignment: center;
                                 keep-proxy := Switch {
-                                    label: @tr("防止被改掉");
+                                    label: @tr("锁定系统代理");
                                     checked: Bridge.proxy-guard;
                                     toggled(on) => { Bridge.set-proxy-guard(on); }
                                 }

@@ -311,8 +311,8 @@ msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
 msgid "允许局域网连接"
 msgstr "Allow LAN connections"
 
-msgid "防止被改掉"
-msgstr "Keep it in place"
+msgid "锁定系统代理"
+msgstr "Lock system proxy"
 
 msgid "别的程序改掉系统代理时自动设回来"
 msgstr "Set the system proxy again when another program changes it"
