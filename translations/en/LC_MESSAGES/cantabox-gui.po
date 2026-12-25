@@ -942,8 +942,11 @@ msgstr "Choose one"
 msgid "还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”"
 msgstr "No subscriptions yet. Paste the address from your provider above, or choose a local config file, then click “Add”"
 
-msgid "全局模式现在走直连；点“切换节点”换一个"
-msgstr "Global mode is going direct; click “Change node”"
+msgid "全局模式现在走直连"
+msgstr "Global mode is going direct"
+
+msgid "本次总流量"
+msgstr "Session total"
 
 msgid "点一下单独测速"
 msgstr "Click to test this node"

@@ -30,6 +30,8 @@ struct Shared {
     relay: Mutex<Option<Api>>,
     /// 连接记录和它的版本号
     conns: Mutex<(conns::Book, u64)>,
+    /// 内核启动以来的上传、下载，内核没在跑为 None
+    totals: Mutex<Option<(u64, u64)>>,
     logs: Mutex<logs::Book>,
     /// 日志读取线程的代号：换级别时加一，旧线程读到下一行就退出
     log_readers: AtomicU64,
@@ -109,7 +111,7 @@ fn home_seen(page: i32, minimized: Option<bool>, visible: Option<bool>) -> bool 
     page == HOME_PAGE && minimized != Some(true) && visible != Some(false)
 }
 
-/// 首页标题旁的内核内存与连接数。连接数用连接页本来就在记的那份，不另外问
+/// 首页标题旁的内核内存与连接数，和本次总流量。后两样用连接页本来就在读的那份，不另外问
 fn show_core(w: &crate::MainWindow, v: &mut View) {
     use slint::winit_030::WinitWindowAccessor;
     let ask = |f: fn(&slint::winit_030::winit::window::Window) -> Option<bool>| {
@@ -140,8 +142,12 @@ fn show_core(w: &crate::MainWindow, v: &mut View) {
     let running = v.shared.main.lock().unwrap().is_some();
     let conns = v.shared.conns.lock().unwrap().0.active.len();
     let info = running.then(|| core_info(v.used, conns));
-    w.global::<crate::Bridge>()
-        .set_core_info(info.unwrap_or_default().into());
+    let b = w.global::<crate::Bridge>();
+    b.set_core_info(info.unwrap_or_default().into());
+    let totals = *v.shared.totals.lock().unwrap();
+    let size = |b: Option<u64>| b.map_or("—".into(), |b| conns::size(b).into());
+    b.set_total_up(size(totals.map(|t| t.0)));
+    b.set_total_down(size(totals.map(|t| t.1)));
 }
 
 pub(super) fn wire(w: &crate::MainWindow, l: &Link) {
@@ -378,13 +384,15 @@ fn poll_connections(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         loop {
             let api = shared.main.lock().unwrap().clone();
-            let list = match api {
-                // 取失败不改列表
-                Some(api) => api.connections().ok().map(|v| conns::parse(&v)),
-                // 内核停了，连接自然都断了
-                None => Some(Vec::new()),
+            let read = match api {
+                // 取失败不改
+                Some(api) => api.connections().ok(),
+                // 内核停了，连接自然都断了，总量也归零
+                None => Some(Default::default()),
             };
-            if let Some(list) = list {
+            if let Some(v) = read {
+                *shared.totals.lock().unwrap() = conns::totals(&v);
+                let list = conns::parse(&v);
                 let mut c = shared.conns.lock().unwrap();
                 c.0.update(list, Instant::now(), now_secs());
                 c.1 += 1;
@@ -779,7 +787,12 @@ mod tests {
                 };
                 let row = |[kind, payload, proxy]: [&str; 3]| serde_json::json!({"type": kind, "payload": payload, "proxy": proxy});
                 let list: Vec<_> = list.into_iter().map(row).collect();
-                let body = serde_json::json!({ "rules": list }).to_string();
+                let body = serde_json::json!({
+                    "rules": list,
+                    "uploadTotal": 3 << 20,
+                    "downloadTotal": 5u64 << 30,
+                });
+                let body = body.to_string();
                 let head = "HTTP/1.1 200 OK\r\nConnection: close";
                 let _ = write!(c, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             }
@@ -900,6 +913,25 @@ mod tests {
             b.invoke_remove_rule(1);
             s.until(|| b.get_rules_removing() == 0);
             assert_eq!(sent(), ["甲 DOMAIN,a.example,PROXY"]);
+        });
+    }
+
+    /// 首页的本次总流量：读到了才写数，内核没跑是“—”，不是 0
+    #[test]
+    fn home_shows_what_passed_since_the_core_started() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let shown = || {
+                s.pass(Duration::from_millis(500));
+                (b.get_total_up().to_string(), b.get_total_down().to_string())
+            };
+            let none = || ("—".into(), "—".into());
+            wire(&s.w, &crate::ui::tests::nobody());
+            assert_eq!(shown(), none());
+            status(&s.w, Some(kernel(Default::default())), None);
+            s.until(|| shown() == ("3.0 MB".into(), "5.0 GB".into()));
+            status(&s.w, None, None);
+            s.until(|| shown() == none());
         });
     }
 
