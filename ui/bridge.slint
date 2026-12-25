@@ -89,6 +89,10 @@ export struct RuleRow {
     target: string,
     /// 自己加的（在当前订阅的覆写里），能删
     own: bool,
+    /// 给不给开关：兜底的、和配置对不上的不给
+    switchable: bool,
+    /// 停用着
+    off: bool,
 }
 
 /// 测试页的一行。`level` 是结果的颜色等级，见 `Theme.level`
@@ -349,6 +353,9 @@ export global Bridge {
     /// 列表换了由 Rust 清掉前一个：同一个位置上已经是另一条
     in-out property <int> rules-asked;
     in property <int> rules-removing;
+    /// 正在停用、启用的那一行，0 = 没有
+    in property <int> rules-switching;
+    callback set-rule(int, bool);
     callback remove-rule(int);
 
     /// 测试页（5d）。结果只在内存里

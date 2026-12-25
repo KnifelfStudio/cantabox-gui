@@ -1743,6 +1743,7 @@ mod tests {
                 ..Default::default()
             }])));
             b.set_rules_state(1);
+            b.set_can_add_rules(true);
             b.set_rules(ModelRc::new(VecModel::from(vec![crate::RuleRow {
                 index: 1,
                 own: true,

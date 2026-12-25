@@ -1,10 +1,10 @@
 //! 订阅内容 + 客户端设置 → 内核配置（设计 §4）。纯函数。
 //! 监听面（端口、控制接口、密钥）在订阅内容之后写入，订阅改不了。
 use crate::kernel::Flavor;
-use crate::store::Settings;
+use crate::store::{RuleOff, Settings};
 use serde_json::{Map, Value as J, json};
 use serde_yaml_ng::{Mapping, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Default)]
@@ -209,6 +209,47 @@ pub(crate) fn entries(f: Flavor, config: &str) -> Vec<Entry> {
     }
 }
 
+/// 兼容模式开着 TUN 时我们自己插在最前面的，见 `build_cantabox`
+pub fn relay_rule() -> String {
+    format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe())
+}
+
+/// 逗号两边的空格内核不管
+fn tidy(rule: &str) -> String {
+    let parts: Vec<_> = rule.split(',').map(str::trim).collect();
+    parts.join(",")
+}
+
+pub fn same_rule(a: &str, b: &str) -> bool {
+    tidy(a) == tidy(b)
+}
+
+/// 能不能停用。没有兜底的 `MATCH`，没匹配上的流量会直连；`relay_rule` 防的是中转绕回 TUN
+pub fn can_turn_off(rule: &str) -> bool {
+    let kind = rule.split(',').next().unwrap_or_default().trim();
+    !kind.eq_ignore_ascii_case("MATCH") && !same_rule(rule, &relay_rule())
+}
+
+/// 去掉停用的规则。不用内核的 `PATCH /rules/disable`：它只管到下次重载（实测）。
+/// 不能停用的在这里再挡一次：记录在文件里，可能是手改的
+pub fn without(yaml: String, off: &[RuleOff]) -> Result<String, String> {
+    let off = off.iter().map(|r| &r.line).filter(|l| can_turn_off(l));
+    let off: HashSet<String> = off.map(|l| tidy(l)).collect();
+    if off.is_empty() {
+        return Ok(yaml);
+    }
+    let mut v = parse(&yaml)?;
+    let Some(rules) = v.get_mut("rules").and_then(Value::as_sequence_mut) else {
+        return Ok(yaml);
+    };
+    let before = rules.len();
+    rules.retain(|r| r.as_str().is_none_or(|r| !off.contains(&tidy(r))));
+    if rules.len() == before {
+        return Ok(yaml);
+    }
+    serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
+}
+
 pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, String> {
     let mut v = parse(sub_yaml)?;
     apply_settings(v.as_mapping_mut().expect("parse 已确认是映射"), s, r)?;
@@ -240,8 +281,7 @@ pub fn build_cantabox(
             .entry("rules".into())
             .or_insert_with(|| Value::Sequence(vec![]));
         if let Some(r) = rules.as_sequence_mut() {
-            let rule = format!("PROCESS-NAME,{},DIRECT", Flavor::SingBox.exe());
-            r.insert(0, rule.into());
+            r.insert(0, relay_rule().into());
         }
     }
     Ok(Built {
@@ -762,6 +802,46 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 停用的规则去掉，空格不论；兜底的 `MATCH` 和我们自己插的那条，写在里面也不去
+    #[test]
+    fn without_cases() {
+        let ours = relay_rule();
+        let body = format!(
+            "x: 1\nrules:\n  - DOMAIN,a.example,P\n  - '{ours}'\n  - 'DOMAIN , a.example , P'\n  - DOMAIN,a.example,Q\n  - MATCH,P\n"
+        );
+        let all = [
+            "DOMAIN,a.example,P",
+            &ours,
+            "DOMAIN , a.example , P",
+            "DOMAIN,a.example,Q",
+            "MATCH,P",
+        ];
+        for (off, left) in [
+            (vec![], &[0, 1, 2, 3, 4][..]),
+            // 写了两遍的要都去掉，不然关了等于没关
+            (vec!["DOMAIN,a.example,P"], &[1, 3, 4]),
+            (vec!["DOMAIN,a.example,Q", "没有这条"], &[0, 1, 2, 4]),
+            (vec!["MATCH,P", "match , P", &ours], &[0, 1, 2, 3, 4]),
+        ] {
+            let off: Vec<_> = off
+                .into_iter()
+                .map(|line| RuleOff {
+                    line: line.into(),
+                    at: 0,
+                })
+                .collect();
+            let out = without(body.clone(), &off).unwrap();
+            let v: Value = serde_yaml_ng::from_str(&out).unwrap();
+            let want: Vec<_> = left.iter().map(|i| Value::from(all[*i])).collect();
+            assert_eq!(v["rules"], Value::Sequence(want), "{off:?}");
+            assert_eq!(v["x"], 1);
+        }
+        let off = [RuleOff::default()];
+        for none in ["proxies: []\n", "rules: null\n", "rules: []\n"] {
+            assert_eq!(without(none.into(), &off).unwrap(), none);
+        }
+    }
     use crate::store::Settings;
     use serde_yaml_ng::Value;
 

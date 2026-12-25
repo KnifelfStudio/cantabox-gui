@@ -211,6 +211,19 @@ pub struct SubMeta {
     /// 策略组名 → 节点名。mihomo 缓存只按组名区分，多订阅会互相覆盖，所以由我们按订阅记（设计 §7）
     #[serde(default)]
     pub selected: BTreeMap<String, String>,
+    /// 规则页关掉的规则，sing-box 订阅用不上
+    #[serde(default)]
+    pub rules_off: Vec<RuleOff>,
+}
+
+/// 停用的一条规则
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RuleOff {
+    /// 配置里的原文
+    pub line: String,
+    /// 停用时排在规则页第几行，从 0 起。
+    // ponytail: 之后订阅更新、加了规则，会差几行。要准就得记前后是谁
+    pub at: usize,
 }
 
 /// 一个由我们起的内核进程：pid 与控制接口（接管时凭随机密钥确认就是它）

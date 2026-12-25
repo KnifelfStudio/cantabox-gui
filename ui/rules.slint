@@ -1,8 +1,13 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, ListKeys, Muted, Placeholder, SearchBox } from "widgets.slint";
+import { AppButton, Card, IconButton, Icons, Label, ListKeys, Muted, Placeholder, SearchBox, Switch } from "widgets.slint";
 import { Bridge, RuleRow } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
+
+/// 每行最右边那几个控件一共多宽，表头也要空出来
+global Tools {
+    out property <length> edge: 76px;
+}
 
 /// 表头和数据行用同一套列宽
 component Columns inherits HorizontalLayout {
@@ -13,13 +18,16 @@ component Columns inherits HorizontalLayout {
     in property <string> target;
     /// 表头整行用次要色小字
     in property <bool> header;
+    /// 停用着：文字压暗
+    in property <bool> off;
     /// 在等确认删除：“出站”的位置让给按钮，不然看不清要删的是哪条
     in property <bool> asking;
+    property <float> ink: root.off ? 0.45 : 1;
     padding-left: 14px;
     padding-right: 14px;
     spacing: 12px;
-    Muted { accessible-role: none; text: root.order; width: 40px; horizontal-alignment: right; vertical-alignment: center; }
-    Muted { accessible-role: none; text: root.kind; width: 112px; font-size: root.header ? 12px : 13px; vertical-alignment: center; overflow: elide; }
+    Muted { accessible-role: none; text: root.order; width: 40px; horizontal-alignment: right; vertical-alignment: center; opacity: root.ink; }
+    Muted { accessible-role: none; text: root.kind; width: 112px; font-size: root.header ? 12px : 13px; vertical-alignment: center; overflow: elide; opacity: root.ink; }
     HorizontalLayout {
         horizontal-stretch: 1;
         spacing: 8px;
@@ -31,8 +39,9 @@ component Columns inherits HorizontalLayout {
             font-size: root.header ? 12px : 13px;
             vertical-alignment: center;
             overflow: elide;
+            opacity: root.ink;
         }
-        if root.count != "": Muted { accessible-role: none; text: root.count; vertical-alignment: center; }
+        if root.count != "": Muted { accessible-role: none; text: root.count; vertical-alignment: center; opacity: root.ink; }
     }
     Text {
         accessible-role: none;
@@ -43,35 +52,50 @@ component Columns inherits HorizontalLayout {
         horizontal-alignment: right;
         vertical-alignment: center;
         overflow: elide;
+        opacity: root.ink;
     }
     @children
 }
 
-/// 自己加的那几行最右边的“删除”，点了在行内再问一次
-component RemoveRule inherits VerticalLayout {
+/// 每行最右边：垃圾桶（自己加的才有）和开关，位置都固定。删除点了在行内再问一次
+component RuleTools inherits VerticalLayout {
     in property <RuleRow> rule;
-    /// 取消之后焦点放回哪一行的“删除”，用过即清
+    /// 取消之后焦点放回哪一行的垃圾桶，用过即清
     in-out property <int> back;
     /// 要删的那一行会消失，焦点交给别处
     callback leave();
-    property <bool> asking: Bridge.rules-asked == root.rule.index;
+    property <bool> asking: root.rule.own && Bridge.rules-asked == root.rule.index;
     property <bool> removing: Bridge.rules-removing == root.rule.index;
-    /// “删除”和“取消”一样宽、都在最右：连点两下，第二下点到的是“取消”
-    property <length> edge: 76px;
     alignment: center;
     HorizontalLayout {
         spacing: 8px;
-        if root.removing: Muted { width: root.edge; text: @tr("删除中…"); horizontal-alignment: center; }
-        if !root.removing && !root.asking: AppButton {
-            width: root.edge;
-            height: 28px;
-            text: @tr("删除");
-            label: @tr("删除 {}", root.rule.payload);
-            danger: true;
-            plain: true;
-            enabled: Bridge.rules-removing == 0;
-            init => { if (root.back == root.rule.index) { root.back = 0; self.focus(); } }
-            clicked => { root.back = 0; Bridge.rules-asked = root.rule.index; }
+        if root.removing: Muted { width: Tools.edge; text: @tr("删除中…"); horizontal-alignment: center; }
+        if !root.removing && !root.asking: HorizontalLayout {
+            width: Tools.edge;
+            alignment: end;
+            spacing: 8px;
+            if root.rule.own: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.trash;
+                    icon-size: 16px;
+                    label: @tr("删除 {}", root.rule.payload);
+                    danger: true;
+                    enabled: Bridge.rules-removing == 0;
+                    init => { if (root.back == root.rule.index) { root.back = 0; self.focus(); } }
+                    clicked => { root.back = 0; Bridge.rules-asked = root.rule.index; }
+                }
+            }
+            Rectangle {
+                width: 40px;
+                if root.rule.switchable: Switch {
+                    y: (parent.height - self.height) / 2;
+                    // 先是拨过去的样子，没成再回来；做完之前的重复点击由 Rust 挡
+                    checked: (Bridge.rules-switching == root.rule.index) == root.rule.off;
+                    label: @tr("启用 {}", root.rule.payload);
+                    toggled(on) => { Bridge.set-rule(root.rule.index, on); }
+                }
+            }
         }
         if !root.removing && root.asking: AppButton {
             height: 28px;
@@ -85,11 +109,12 @@ component RemoveRule inherits VerticalLayout {
             }
         }
         if !root.removing && root.asking: AppButton {
-            width: root.edge;
+            // 盖住垃圾桶和开关：连点两下，第二下点到的是“取消”
+            width: Tools.edge;
             height: 28px;
             text: @tr("取消");
             label: @tr("取消删除 {}", root.rule.payload);
-            // “删除”按钮已经销毁，接住焦点
+            // 垃圾桶已经销毁，接住焦点
             init => { self.focus(); }
             clicked => { root.back = root.rule.index; Bridge.rules-asked = 0; }
         }
@@ -101,7 +126,7 @@ export component RulesPage inherits VerticalLayout {
     callback open-sets();
     /// 从规则集返回：焦点放回入口，用过即清
     in-out property <bool> from-sets;
-    /// 见 `RemoveRule.back`
+    /// 见 `RuleTools.back`
     property <int> back;
     spacing: 12px;
 
@@ -143,6 +168,7 @@ export component RulesPage inherits VerticalLayout {
                 kind: @tr("类型");
                 payload: @tr("内容");
                 target: @tr("出站");
+                if Bridge.can-add-rules: Rectangle { width: Tools.edge; }
             }
             Rectangle { height: 1px; background: Theme.line; }
             if Bridge.rules-state == 1 && Bridge.rules.length > 0: keys := ListKeys {
@@ -153,7 +179,8 @@ export component RulesPage inherits VerticalLayout {
                     for r in Bridge.rules: Rectangle {
                         height: 34px;
                         accessible-role: list-item;
-                        accessible-label: r.index + " " + r.kind + " " + r.payload + " " + r.count + " " + r.target;
+                        accessible-label: r.index + " " + r.kind + " " + r.payload + " " + r.count + " " + r.target
+                            + (r.off ? " " + @tr("已停用") : "");
                         Columns {
                             width: 100%;
                             height: parent.height - 1px;
@@ -162,8 +189,10 @@ export component RulesPage inherits VerticalLayout {
                             payload: r.payload;
                             count: r.count;
                             target: r.target;
+                            off: r.off;
                             asking: r.own && Bridge.rules-asked == r.index;
-                            if r.own: RemoveRule {
+                            // sing-box 订阅的规则不过我们的改写，删不了也关不了
+                            if Bridge.can-add-rules: RuleTools {
                                 rule: r;
                                 back <=> root.back;
                                 leave => { keys.focus(); }

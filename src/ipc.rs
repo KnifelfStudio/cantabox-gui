@@ -2,7 +2,8 @@
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
 use crate::backup::File;
 use crate::engine::{
-    Added, ConfigView, Download, Engine, KernelInfo, NewRule, Status, SubEdit, UpdateCheck,
+    Added, ConfigView, Download, Engine, KernelInfo, NewRule, RuleBook, Status, SubEdit,
+    UpdateCheck,
 };
 use crate::store::{PortKind, SubMeta};
 use crate::update::{AppCheck, Stop};
@@ -61,8 +62,15 @@ pub enum Req {
         sub: String,
         line: String,
     },
-    /// 当前订阅的覆写里自己加的规则
-    OwnRules,
+    /// 当前订阅里自己加的、停用的规则，和在用的每一条的原文
+    Rules,
+    /// 停用、启用一条规则，见 `Engine::set_rule`
+    SetRule {
+        sub: String,
+        line: String,
+        on: bool,
+        at: usize,
+    },
     UninstallService,
     /// 用现在的版本重装 TUN 服务，会弹系统授权框
     UpdateService,
@@ -161,8 +169,7 @@ pub enum Resp {
     About(Vec<KernelInfo>),
     Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
     Backups(Vec<File>),
-    /// 自己加的规则，一条一行
-    Lines(Vec<String>),
+    Rules(RuleBook),
     /// 更新地理数据：换了没有，false = 已是最新
     Changed(bool),
     Progress(Option<Download>),
@@ -203,7 +210,7 @@ fn after(req: &Req) -> After {
         | Req::Backup(_)
         | Req::Backups
         | Req::RemoteBackups
-        | Req::OwnRules
+        | Req::Rules
         | Req::Progress
         | Req::CancelDownload => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
@@ -290,7 +297,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::AddRule(new) => unit(e.add_rule(&new)),
         Req::UndoRule(line) => unit(e.undo_rule(&line)),
         Req::RemoveRule { sub, line } => unit(e.remove_rule(&sub, &line)),
-        Req::OwnRules => Resp::Lines(e.own_rules()),
+        Req::Rules => Resp::Rules(e.rule_book()),
+        Req::SetRule { sub, line, on, at } => unit(e.set_rule(&sub, &line, on, at)),
         Req::UninstallService => unit(e.uninstall_service()),
         Req::UpdateService => unit(e.update_service()),
         Req::SetPort(kind, p) => unit(e.set_port(kind, p)),
@@ -576,7 +584,7 @@ mod tests {
             (Req::RestoreBackup("../x".into()), After::Hotkeys),
             (Req::RestoreRemote("../x".into()), After::Hotkeys),
             (Req::RemoteBackups, After::Nothing),
-            (Req::OwnRules, After::Nothing),
+            (Req::Rules, After::Nothing),
             (Req::Progress, After::Nothing),
             (Req::CancelDownload, After::Nothing),
             (Req::UndoRule("MATCH,DIRECT".into()), After::Changed),
@@ -743,8 +751,8 @@ mod tests {
         let text = "prepend-rules:\n  - DOMAIN,a.example,DIRECT\n";
         store.write_override(Some("a1"), Some(text)).unwrap();
         let ask = |req: Req| call(d.path(), &token, &req).unwrap();
-        match ask(Req::OwnRules) {
-            Resp::Lines(lines) => assert_eq!(lines, ["DOMAIN,a.example,DIRECT"]),
+        match ask(Req::Rules) {
+            Resp::Rules(book) => assert_eq!(book.own, ["DOMAIN,a.example,DIRECT"]),
             other => panic!("{other:?}"),
         }
         for (line, want) in [
