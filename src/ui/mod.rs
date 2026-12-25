@@ -1043,6 +1043,8 @@ mod tests {
             }))
             .unwrap();
             let w = crate::MainWindow::new().unwrap();
+            // 建窗口时 Slint 按系统语言选过一次：不管在什么系统上跑都从中文开始
+            slint::select_bundled_translation("").unwrap();
             w.window().set_size(slint::PhysicalSize::new(760, 520));
             w.show().unwrap();
             test(&Screen {
@@ -1360,7 +1362,7 @@ mod tests {
             full_home(&b);
             b.set_global_direct(true);
             b.set_banner_retry(true);
-            for height in [520, 580, 599, 600, 620] {
+            for height in [520, 580, 619, 620, 640] {
                 s.w.window().set_size(slint::PhysicalSize::new(760, height));
                 // 最下面那张卡片：高 50，下面是间隔 12、提示条 20、留白 20
                 let last = |detail: &str| {
@@ -1745,7 +1747,9 @@ mod tests {
                 count.set(count.get() + 1);
                 wk.unwrap().global::<crate::Bridge>().set_rule_open(true);
             });
-            b.on_add_rule(|| panic!("加上了"));
+            let added = Rc::new(Cell::new(false));
+            let flag = added.clone();
+            b.on_add_rule(move || flag.set(true));
             b.set_rule_domain("example.com".into());
             b.set_rule_ip("203.0.113.7".into());
             b.set_rule_preview("DOMAIN,example.com,PROXY".into());
@@ -1761,19 +1765,28 @@ mod tests {
                 slint::select_bundled_translation(lang).unwrap();
                 s.open(3);
                 let closed = open.get();
+                let mut hit = Vec::new();
                 for y in (110..480).step_by(20) {
-                    for x in [666., 690.] {
+                    for x in (650..710).step_by(5) {
                         let before = open.get();
-                        s.click(x, y as f32);
+                        s.click(x as f32, y as f32);
                         if open.get() > before {
+                            hit.push(x);
                             s.shot();
-                            s.click(x, y as f32);
+                            s.click(x as f32, y as f32);
+                            assert!(!added.get(), "“{lang}” {x},{y}：加上了");
                             b.set_rule_open(false);
                             s.shot();
                         }
                     }
                 }
                 assert!(open.get() > closed + 6, "没点到图标");
+                // 图标两边都点出去过，才算哪里都试了
+                let (first, last) = (hit.iter().min(), hit.iter().max());
+                assert!(
+                    first > Some(&650) && last < Some(&705),
+                    "{first:?}..{last:?}"
+                );
             }
         });
     }

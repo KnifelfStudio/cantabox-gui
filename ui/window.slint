@@ -168,7 +168,8 @@ export component MainWindow inherits Window {
                     y: 0;
                     width: 100%;
                     height: 100%;
-                    short: root.height < 600px;
+                    // 首选高度起，行高 1.5 倍的字体也全放得下
+                    short: root.height < 620px;
                     open-proxies => {
                         // 落在首页显示的那个组上：全局模式要换的是 GLOBAL
                         if (Bridge.current-group != "") { Bridge.pick-group(Bridge.current-group); }

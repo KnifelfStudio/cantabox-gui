@@ -62,6 +62,8 @@ component Curve inherits Path {
 }
 
 component TrafficCard inherits Card {
+    /// 地方小：不要中间的刻度和下面的时间，高度留给曲线
+    in property <bool> compact;
     VerticalLayout {
         padding: 12px;
         padding-left: 20px;
@@ -81,7 +83,7 @@ component TrafficCard inherits Card {
                 width: 56px;
                 alignment: space-between;
                 Muted { text: Bridge.axis-top; horizontal-alignment: right; }
-                Muted { text: Bridge.axis-mid; horizontal-alignment: right; }
+                if !root.compact: Muted { text: Bridge.axis-mid; horizontal-alignment: right; }
                 Muted { text: "0"; horizontal-alignment: right; }
             }
             Rectangle {
@@ -94,7 +96,7 @@ component TrafficCard inherits Card {
                 Curve { commands: Bridge.up-line; fill: transparent; stroke: Theme.up; stroke-dash-array: [5px, 4px]; }
             }
         }
-        HorizontalLayout {
+        if !root.compact: HorizontalLayout {
             vertical-stretch: 0;
             padding-left: 64px;
             Muted { text: @tr("60 秒前"); horizontal-stretch: 1; }
@@ -104,8 +106,9 @@ component TrafficCard inherits Card {
 }
 
 export component HomePage inherits VerticalLayout {
-    /// 窗口矮，全放会超出去
+    /// 窗口矮，有横幅时全放会超出去
     in property <bool> short;
+    property <bool> tight: root.short && Bridge.banner-title != "";
     callback open-proxies();
     callback open-subs();
     property <bool> empty: Bridge.loaded && Bridge.subs.length == 0;
@@ -236,7 +239,7 @@ export component HomePage inherits VerticalLayout {
     }
 
     // 窗口最矮时放不下它和横幅：出了错先看错误
-    if !root.empty && !(root.short && Bridge.banner-title != ""): Card {
+    if !root.empty && !root.tight: Card {
         vertical-stretch: 0;
         // 定死：查到之后多一行，不能让下面的卡片跟着动
         height: 54px;
@@ -283,8 +286,9 @@ export component HomePage inherits VerticalLayout {
 
     if !root.empty: TrafficCard {
         vertical-stretch: 1;
-        // 窗口最矮、横幅里有两行原因时，这么高刚好放得下
-        min-height: 120px;
+        compact: root.tight;
+        // 窗口最矮、横幅里有两行原因时，行高 1.5 倍的字体（微软雅黑、Noto 都不到）还剩 110
+        min-height: root.tight ? 100px : 120px;
     }
     if root.empty: Rectangle { vertical-stretch: 1; }
 

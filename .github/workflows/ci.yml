@@ -31,9 +31,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      - name: Linux 编译依赖
+      # 中文字体：镜像里没有，界面单测画出来的中文是空的，“说没说出来”就验不了
+      - name: Linux 编译依赖与字体
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev fonts-noto-cjk
       - name: Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c clippy,rustfmt
       - uses: actions/cache@v6

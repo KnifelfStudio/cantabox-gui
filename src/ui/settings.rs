@@ -1045,8 +1045,10 @@ mod tests {
                 s.press(Key::Backtab);
             }
             s.settle();
-            let (top, bottom) = s.changed_rows(|| s.enter()).expect("没问");
-            assert!(bottom - top < 90, "行高变了：{top}..{bottom}");
+            // 按钮在一行的正中间：换成“取消”之后还在原来的高度，就是行高没变、上下都没动
+            let (_, place) = s.focused_box();
+            s.changed_rows(|| s.enter()).expect("没问");
+            assert_eq!(s.focused_box().1, place, "行高变了");
             let asking = s.shot();
             s.enter();
             assert_eq!(removed.get(), 0, "焦点不在“取消”上");

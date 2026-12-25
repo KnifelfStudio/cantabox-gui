@@ -150,14 +150,15 @@ component RuleForm inherits Card {
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            // “取消”在最右：表单会挤到某一行的“加规则”图标下面，那里连点两下不能加上
+            // 表单会挤到某一行的“加规则”图标下面，那里连点两下不能加上。“取消”在最右，宽到盖过图标那一竖条
+            // （图标左边离表单右边 63）：哪一行、什么字体都一样，“添加”不会在图标正下方
             AppButton {
                 text: Bridge.rule-busy ? @tr("应用中…") : @tr("添加");
                 primary: true;
                 enabled: !Bridge.rule-busy && Bridge.rule-preview != "";
                 clicked => { Bridge.add-rule(); }
             }
-            cancel := AppButton { text: @tr("取消"); clicked => { Bridge.close-rule(); } }
+            cancel := AppButton { text: @tr("取消"); min-width: 80px; clicked => { Bridge.close-rule(); } }
         }
     }
 }
