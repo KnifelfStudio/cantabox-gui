@@ -1,6 +1,7 @@
-export struct TrayNode { name: string, current: bool }
+/// `title` 是截过的，切换时要用完整的 `name`
+export struct TrayNode { title: string, name: string, current: bool }
 export struct TraySub { id: string, name: string, current: bool }
-export struct TrayGroup { name: string, nodes: [TrayNode] }
+export struct TrayGroup { title: string, name: string, nodes: [TrayNode] }
 
 /// 流量现在怎么走
 export enum TrayState { off, proxy, tun }
@@ -11,19 +12,23 @@ export component TrayApp inherits SystemTrayIcon {
         : state == TrayState.proxy ? @image-url("../assets/icon.png")
         : @image-url("../assets/tray-off.png");
     // 每秒会变的都不能在 `Menu {}` 里读：菜单里读到的属性一变，整个菜单就重建，正打开着的会被关掉
-    title: root.speed-title;
     tooltip: root.tip + (root.speed-tip != "" ? "\n" + root.speed-tip : "");
     in property <string> tip: "CantaBox";
-    /// 网速：macOS 写在图标旁边，别的平台只有悬停提示能放
-    in property <string> speed-title;
+    /// 网速，只有放不到图标旁边的平台写在这里（macOS 见 `macos::show_speed`）
     in property <string> speed-tip;
+    /// 流量现在怎么走。主菜单里会变的文字都由 Rust 截短过（`tray::menu_width`）：菜单多宽看最长那一项
     in property <string> status-text: @tr("启动中…");
-    /// 自动检查查到了新版本，空 = 没有
+    /// 出了什么事，空 = 没事；原因可能没有
+    in property <string> trouble;
+    in property <string> trouble-why;
+    /// “订阅 · 名字”
+    in property <string> sub-title: @tr("订阅");
+    /// 自动检查查到了哪些新版本，空 = 没有
     in property <string> update-text;
-    in property <bool> sysproxy;
+    in-out property <bool> sysproxy;
     in property <string> mode: "rule";
     in property <bool> mode-switch: true;
-    in property <bool> tun;
+    in-out property <bool> tun;
     in property <bool> service-installed;
     /// 能手动选节点的组；内核没跑时为空
     in property <[TrayGroup]> groups;
@@ -42,12 +47,35 @@ export component TrayApp inherits SystemTrayIcon {
     callback uninstall-service();
     callback set-mode(string);
     callback update-active();
+    // 左键，只有 Windows、Linux 会来：macOS 上挂着菜单，左右键都出菜单
+    clicked => { root.open-window(); }
     Menu {
         MenuItem { title: root.status-text; enabled: false; }
-        if root.update-text != "": MenuItem { title: root.update-text; activated => { root.open-window(); } }
+        if root.trouble != "" && root.trouble-why == "": MenuItem { title: root.trouble; activated => { root.open-window(); } }
+        if root.trouble != "" && root.trouble-why != "": Menu {
+            title: root.trouble;
+            MenuItem { title: root.trouble-why; activated => { root.open-window(); } }
+        }
+        if root.update-text != "": Menu {
+            title: @tr("有新版本");
+            MenuItem { title: root.update-text; activated => { root.open-window(); } }
+        }
         MenuItem { title: @tr("打开窗口"); activated => { root.open-window(); } }
-        MenuItem { title: (root.sysproxy ? "✓ " : "") + @tr("系统代理"); activated => { root.toggle-sysproxy(); } }
-        MenuItem { title: (root.tun ? "✓ " : "") + @tr("TUN 模式"); activated => { root.toggle-tun(); } }
+        MenuSeparator { }
+        // 点了 Slint 会先自己翻一下对勾，翻回来：开没开成等引擎说（可能还在等授权，也可能被取消）
+        MenuItem {
+            title: @tr("系统代理");
+            checkable: true;
+            checked <=> root.sysproxy;
+            activated => { root.sysproxy = !root.sysproxy; root.toggle-sysproxy(); }
+        }
+        MenuItem {
+            title: @tr("TUN 模式");
+            checkable: true;
+            checked <=> root.tun;
+            activated => { root.tun = !root.tun; root.toggle-tun(); }
+        }
+        MenuSeparator { }
         Menu {
             title: @tr("模式");
             MenuItem { title: (root.mode == "rule" ? "✓ " : "") + @tr("mode" => "规则"); enabled: root.mode-switch; activated => { root.set-mode("rule"); } }
@@ -55,7 +83,7 @@ export component TrayApp inherits SystemTrayIcon {
             MenuItem { title: (root.mode == "direct" ? "✓ " : "") + @tr("直连"); enabled: root.mode-switch; activated => { root.set-mode("direct"); } }
         }
         Menu {
-            title: @tr("订阅");
+            title: root.sub-title;
             enabled: root.subs.length > 0;
             for s in root.subs: MenuItem {
                 title: (s.current ? "✓ " : "") + s.name;
@@ -66,9 +94,9 @@ export component TrayApp inherits SystemTrayIcon {
             title: @tr("节点");
             enabled: root.groups.length > 0;
             for g in root.groups: Menu {
-                title: g.name;
+                title: g.title;
                 for n in g.nodes: MenuItem {
-                    title: (n.current ? "✓ " : "") + n.name;
+                    title: (n.current ? "✓ " : "") + n.title;
                     activated => { root.select-node(g.name, n.name); }
                 }
             }

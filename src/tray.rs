@@ -40,76 +40,112 @@ pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// 菜单放不下长文本：只留一行原因，截到 40 个汉字宽。“仍在用原来的”不用说，前面写着正在跑哪份。
-/// 菜单会被截屏、旁人看到，网址只留域名；完整的到窗口里看，排错要用
-fn brief(e: &str) -> String {
-    let mut width = 0;
-    let fits = |c: &char| {
-        width += columns(*c);
-        width <= 80
-    };
-    let line = hide_urls(&headline(cause(e)));
-    line.chars().take_while(fits).collect()
-}
-
-/// 菜单第一行。后台定时做的事没做成也接在后面：窗口可能好几天不开，原因到窗口里看
-pub fn status_text(s: &Status, active_name: Option<&str>, failed: Option<&str>) -> String {
-    let text = main_status(s, active_name, failed);
-    if s.backup_error.is_some() {
-        return trf!(
-            "{text} · 定时备份没有存成",
-            "{text} · the scheduled backup failed"
-        );
-    }
-    if s.webdav_error.is_some() {
-        return trf!(
-            "{text} · 备份没有传到 WebDAV",
-            "{text} · the backup was not uploaded to WebDAV"
-        );
-    }
-    text
-}
-
-/// 菜单里“有新版本”那一项，空 = 没有
-fn update_text(updates: &[(String, String)]) -> String {
-    if updates.is_empty() {
-        return String::new();
-    }
-    let all: Vec<String> = updates.iter().map(|(n, v)| format!("{n} {v}")).collect();
-    trf!(
-        "有新版本：{}",
-        "Update available: {}",
-        all.join(tr!("、", ", "))
-    )
-}
-
-/// `failed` 是刚才那次菜单动作为什么没成
-fn main_status(s: &Status, active_name: Option<&str>, failed: Option<&str>) -> String {
-    let base = if s.running {
-        trf!("运行中 · {}", "Running · {}", active_name.unwrap_or(""))
-    } else {
-        tr!("未运行", "Not running").into()
-    };
-    if let Some(e) = failed {
-        let e = brief(e);
-        return trf!(
-            "{base} · 上次操作失败：{e}",
-            "{base} · last action failed: {e}"
-        );
-    }
-    match (s.running, &s.error, &s.proxy_error) {
-        // 内核在跑但上一次应用失败（如后台重启中转失败），或系统代理设不回去：不能只显示“运行中”
-        (true, Some(e), _) | (true, None, Some(e)) => {
-            trf!("{base} · 有错误：{}", "{base} · error: {}", brief(e))
-        }
-        (false, Some(e), _) => trf!("未运行：{}", "Not running: {}", brief(e)),
-        (false, None, _) if s.active.is_none() => tr!(
-            "未运行 · 请先在窗口里添加订阅",
-            "Not running · add a subscription in the window"
+/// 主菜单一行最多占几格（汉字两格）。系统菜单没有“最大宽度”，最长那一项多宽它就多宽：
+/// 会变的文字不超过固定的那几项，菜单的宽度就定住了。长的放进子菜单。
+// ponytail: 按字的格数估，全是宽字母（W、M）的名字会宽出几个点。真有人在意再按菜单字体量
+fn menu_width() -> usize {
+    let widest = if cfg!(windows) {
+        tr!(
+            "复制代理环境变量（PowerShell）",
+            "Copy proxy environment variables (PowerShell)"
         )
-        .into(),
-        _ => base,
+    } else {
+        tr!("复制代理环境变量", "Copy proxy environment variables")
+    };
+    widest.chars().map(columns).sum()
+}
+
+/// 子菜单里的名字最多占几格
+const NAME_WIDTH: usize = 28;
+
+/// 从头取，最多占 `width` 格
+fn take(text: impl Iterator<Item = char>, mut width: usize) -> impl Iterator<Item = char> {
+    text.take_while(move |c| {
+        let room = width.checked_sub(columns(*c));
+        width = room.unwrap_or(0);
+        room.is_some()
+    })
+}
+
+/// 超过 `max` 格就截掉中间，最后留 `tail` 格
+fn fit(text: &str, max: usize, tail: usize) -> String {
+    if take(text.chars(), max).eq(text.chars()) {
+        return text.into();
     }
+    let end: Vec<char> = take(text.chars().rev(), tail).collect();
+    let mut out: String = take(text.chars(), max - 1 - tail).collect();
+    out.push('…');
+    out.extend(end.iter().rev());
+    out
+}
+
+/// 子菜单里的名字。两头都留，机场的节点名常常只差在最后几个字。
+/// 是从网上来的，换行和看不见的字符会把菜单弄乱
+fn fit_name(name: &str) -> String {
+    fit(&clean(name, usize::MAX), NAME_WIDTH, 9)
+}
+
+/// 子菜单里的一句原因：只留一行，截到 40 个汉字宽。菜单会被截屏、旁人看到，网址只留域名；
+/// 完整的到窗口里看，排错要用。“仍在用原来的”不用说，菜单里看得到在跑哪份
+fn brief(e: &str) -> String {
+    let line = hide_urls(&headline(cause(e)));
+    take(line.chars(), 80).collect()
+}
+
+/// 流量现在怎么走
+fn way(s: &Status) -> String {
+    let mut on = Vec::new();
+    if s.running && s.tun {
+        on.push("TUN");
+    }
+    if proxy_works(s) {
+        on.push(tr!("系统代理", "System proxy"));
+    }
+    match (s.running, on.is_empty()) {
+        (false, _) => tr!("未运行", "Not running").into(),
+        (_, true) => tr!("运行中", "Running").into(),
+        _ => on.join(" + "),
+    }
+}
+
+/// 出了什么事（主菜单里的一行，空 = 没事）和原因（在它的子菜单里，可能没有）。
+/// 只说一件，要紧的先说。`failed` 是刚才那次菜单动作为什么没成
+fn trouble(s: &Status, failed: Option<&str>) -> (&'static str, String) {
+    // 内核在跑但上一次应用失败（如后台重启中转失败），或系统代理设不回去：不能只显示“运行中”
+    let error = s.error.as_ref().or(s.proxy_error.as_ref());
+    let (title, why) = if let Some(e) = failed {
+        (tr!("上次操作没成", "Last action failed"), e)
+    } else if let Some(e) = error {
+        (tr!("有错误", "Something is wrong"), e.as_str())
+    } else if !s.running && s.active.is_none() {
+        (tr!("请先添加订阅", "Add a subscription first"), "")
+    } else if let Some(e) = &s.backup_error {
+        // 后台定时做的事：窗口可能好几天不开
+        (tr!("备份没存成", "Backup was not saved"), e.as_str())
+    } else if let Some(e) = &s.webdav_error {
+        (tr!("备份没传成", "Backup was not uploaded"), e.as_str())
+    } else {
+        ("", "")
+    };
+    (title, brief(why))
+}
+
+/// “订阅”那一项，带上现在用的是哪份
+fn sub_title(name: &str) -> String {
+    match name {
+        "" => tr!("订阅", "Subscriptions").into(),
+        name => fit(
+            &trf!("订阅 · {name}", "Subscription · {name}"),
+            menu_width(),
+            0,
+        ),
+    }
+}
+
+/// 有哪些新版本，空 = 没有
+fn update_text(updates: &[(String, String)]) -> String {
+    let all: Vec<String> = updates.iter().map(|(n, v)| format!("{n} {v}")).collect();
+    all.join(tr!("、", ", "))
 }
 
 /// 图标说的是流量现在怎么走，不是开关拨到哪：内核没跑、系统代理被改走时不能显示成开着
@@ -127,19 +163,7 @@ fn proxy_works(s: &Status) -> bool {
 
 /// 悬停提示：状态，下一行是当前节点。再下一行的网速由界面接上，给它留着位置：Windows 只放得下 127 个 UTF-16 单元
 pub fn tip_text(s: &Status, node: Option<&str>) -> String {
-    let mut on = Vec::new();
-    if s.running && s.tun {
-        on.push("TUN");
-    }
-    if proxy_works(s) {
-        on.push(tr!("系统代理", "System proxy"));
-    }
-    let state = match (s.running, on.is_empty()) {
-        (false, _) => tr!("未运行", "Not running").to_string(),
-        (_, true) => tr!("运行中", "Running").to_string(),
-        _ => on.join(" + "),
-    };
-    let head = format!("CantaBox · {state}");
+    let head = format!("CantaBox · {}", way(s));
     let node = clean(node.unwrap_or(""), usize::MAX);
     if node.is_empty() {
         return head;
@@ -208,13 +232,10 @@ impl Latest {
     }
 }
 
-/// 菜单里订阅名最多几个字
-const SUB_NAME: usize = 40;
-
-/// 菜单里的订阅。名称是从网上来的，换行和看不见的字符会把菜单弄乱
+/// 菜单里的订阅
 fn sub_items(subs: &[SubMeta], active: Option<&str>) -> Vec<TraySub> {
     let item = |m: &SubMeta| {
-        let name = clean(&m.name, SUB_NAME);
+        let name = fit_name(&m.name);
         TraySub {
             id: m.id.as_str().into(),
             name: if name.is_empty() {
@@ -423,31 +444,28 @@ fn set_subs(t: &crate::TrayApp, subs: Vec<TraySub>) {
     });
 }
 
+/// 菜单里的组和节点。`title` 是显示的，去切的时候要用完整的 `name`
+fn tray_groups(groups: &[Group]) -> Vec<crate::TrayGroup> {
+    let node = |now: &str, n: &String| crate::TrayNode {
+        title: fit_name(n).into(),
+        name: n.as_str().into(),
+        current: *n == now,
+    };
+    let group = |g: &Group| crate::TrayGroup {
+        title: fit_name(&g.name).into(),
+        name: g.name.as_str().into(),
+        nodes: ModelRc::new(VecModel::from_iter(g.all.iter().map(|n| node(&g.now, n)))),
+    };
+    groups.iter().map(group).collect()
+}
+
 /// 变了才换：换一次模型菜单就重建一次，会打断正打开着的菜单
 fn set_groups(t: &crate::TrayApp, groups: Vec<Group>) {
     NODES.with_borrow_mut(|last| {
-        if *last == groups {
-            return;
+        if *last != groups {
+            t.set_groups(ModelRc::new(VecModel::from(tray_groups(&groups))));
+            *last = groups;
         }
-        let model: Vec<crate::TrayGroup> = groups
-            .iter()
-            .map(|g| {
-                let nodes: Vec<crate::TrayNode> = g
-                    .all
-                    .iter()
-                    .map(|n| crate::TrayNode {
-                        name: n.as_str().into(),
-                        current: *n == g.now,
-                    })
-                    .collect();
-                crate::TrayGroup {
-                    name: g.name.as_str().into(),
-                    nodes: ModelRc::new(VecModel::from(nodes)),
-                }
-            })
-            .collect();
-        t.set_groups(ModelRc::new(VecModel::from(model)));
-        *last = groups;
     });
 }
 
@@ -484,9 +502,6 @@ thread_local! {
 
 /// 按设置开关网速。关着时一个 `/traffic` 连接都没有
 fn follow_speed(on: bool, engine: &Arc<Engine>, tray: &crate::TrayApp) {
-    if on {
-        crate::macos::mono_title();
-    }
     let (e, w) = (engine.clone(), tray.as_weak());
     SPEED.with_borrow_mut(|f| {
         f.set(
@@ -511,7 +526,7 @@ fn follow_speed(on: bool, engine: &Arc<Engine>, tray: &crate::TrayApp) {
 fn show_speed(t: &crate::TrayApp, speed: Option<(u64, u64)>) {
     let text = |f: fn(u64, u64) -> String| speed.map_or(String::new(), |(up, down)| f(up, down));
     if crate::platform::SPEED_IN_TITLE {
-        t.set_speed_title(text(meter::title).into());
+        crate::macos::show_speed(&text(meter::title));
     } else {
         t.set_speed_tip(text(meter::tip).into());
     }
@@ -525,7 +540,8 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
         let s = e.status();
         let subs = sub_items(&e.subs(), s.active.as_deref());
         let name = subs.iter().find(|m| m.current).map(|m| m.name.as_str());
-        let text = status_text(&s, name, FAILED.get(Instant::now()).as_deref());
+        let sub_title = sub_title(name.unwrap_or(""));
+        let (trouble, why) = trouble(&s, FAILED.get(Instant::now()).as_deref());
         let (groups, node) = e.groups(effective_mode(&s));
         let (icon, tip) = (icon_state(&s), tip_text(&s, node.as_deref()));
         let _ = slint::invoke_from_event_loop(move || {
@@ -533,7 +549,10 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 && SHOWN.with(|shown| newer(shown, n))
             {
                 crate::i18n::select_ui();
-                t.set_status_text(text.into());
+                t.set_status_text(way(&s).into());
+                t.set_trouble(trouble.into());
+                t.set_trouble_why(why.into());
+                t.set_sub_title(sub_title.into());
                 t.set_state(icon);
                 t.set_tip(tip.into());
                 t.set_running(s.running);
@@ -978,94 +997,140 @@ mod tests {
         }
     }
 
+    /// 出了事另起一行，不和状态挤在一起；要紧的先说
     #[test]
-    fn status_text_cases() {
-        assert_eq!(
-            status_text(&st(true, None, Some("a")), Some("机场"), None),
-            "运行中 · 机场"
-        );
-        assert_eq!(
-            status_text(
-                &st(false, Some("配置自检失败：x\n第二行"), Some("a")),
-                Some("机场"),
-                None
-            ),
-            "未运行：配置自检失败：x"
-        );
+    fn trouble_cases() {
+        let t = |s: &Status, failed: Option<&str>| {
+            let (title, why) = trouble(s, failed);
+            (title.to_string(), why)
+        };
+        let is = |title: &str, why: &str| (title.to_string(), why.to_string());
+        let ran = |error| st(true, error, Some("a"));
+        let stopped = |error| st(false, error, Some("a"));
+        assert_eq!(t(&ran(None), None), is("", ""));
+        assert_eq!(t(&stopped(None), None), is("", ""), "第一行写着未运行");
+        assert_eq!(t(&st(false, None, None), None), is("请先添加订阅", ""));
         // 内核在跑但上一次应用失败（如中转起不来）：不能只显示“运行中”
-        assert_eq!(
-            status_text(
-                &st(true, Some("sing-box 启动失败\n第二行"), Some("a")),
-                Some("机场"),
-                None
-            ),
-            "运行中 · 机场 · 有错误：sing-box 启动失败"
-        );
+        let e = Some("中转没起来\n第二行");
+        assert_eq!(t(&ran(e), None), is("有错误", "中转没起来"));
+        assert_eq!(t(&stopped(e), None), is("有错误", "中转没起来"));
         // 系统代理被别的程序改掉、已经停手：开关看着是开的，要说出来
-        let mut fought = st(true, None, Some("a"));
+        let mut fought = ran(None);
         fought.proxy_error = Some("已停手".into());
-        assert_eq!(
-            status_text(&fought, Some("机场"), None),
-            "运行中 · 机场 · 有错误：已停手"
-        );
-        // 内核自检的输出头一行是时间戳，要挑出原因
-        let check = "配置自检失败：time=\"T\" level=info msg=\"Start\"\n\
-                     time=\"T\" level=error msg=\"proxy [没有的组] not found\"";
-        assert_eq!(
-            status_text(&st(false, Some(check), Some("a")), None, None),
-            "未运行：配置自检失败：proxy [没有的组] not found"
-        );
+        assert_eq!(t(&fought, None), is("有错误", "已停手"));
         // 刚才那次菜单动作没成：比原来就有的错误先说
         assert_eq!(
-            status_text(
-                &st(true, Some("旧的"), Some("a")),
-                Some("机场"),
-                Some("找不到 xclip")
-            ),
-            "运行中 · 机场 · 上次操作失败：找不到 xclip"
+            t(&ran(e), Some("找不到 xclip")),
+            is("上次操作没成", "找不到 xclip")
         );
-        // 原因前面还有“仍在用原来的”：前头已经写着在跑哪份，地方留给原因
+        // 定时备份在后台做，窗口可能好几天不开：托盘里要看得到没存成
+        let mut s = ran(None);
+        s.webdav_error = Some("空间不够".into());
+        assert_eq!(t(&s, None), is("备份没传成", "空间不够"));
+        s.backup_error = Some("磁盘满".into());
+        assert_eq!(t(&s, None), is("备份没存成", "磁盘满"));
+        s.error = Some("中转没起来".into());
+        assert_eq!(t(&s, None), is("有错误", "中转没起来"));
+    }
+
+    #[test]
+    fn brief_cases() {
+        // 内核自检的输出头一行是时间戳，要挑出原因；“仍在用原来的”不用说，菜单里看得到在跑哪份
+        let check = "配置自检失败：time=\"T\" level=info msg=\"Start\"\n\
+                     time=\"T\" level=error msg=\"proxy [没有的组] not found\"";
         for prefix in [
+            "",
             "没有切换，仍在用原来的订阅。原因：",
             "The update has an error; still using the old one. Reason: ",
         ] {
             assert_eq!(
-                status_text(
-                    &st(true, None, Some("a")),
-                    Some("机场"),
-                    Some(&format!("{prefix}{check}"))
-                ),
-                "运行中 · 机场 · 上次操作失败：配置自检失败：proxy [没有的组] not found"
+                brief(&format!("{prefix}{check}")),
+                "配置自检失败：proxy [没有的组] not found"
             );
         }
         // 菜单会被截屏、旁人看到，网址只留域名
-        for (running, error, failed) in [
-            (true, None, Some(RULE_SET)),
-            (true, Some(RULE_SET), None),
-            (false, Some(RULE_SET), None),
-        ] {
-            let text = status_text(&st(running, error, Some("a")), Some("机场"), failed);
-            assert!(
-                text.contains(r#"Get "r.example": EOF"#) && !text.contains("SECRET"),
-                "{text}"
-            );
-        }
+        let text = brief(RULE_SET);
+        assert!(
+            text.contains(r#"Get "r.example": EOF"#) && !text.contains("SECRET"),
+            "{text}"
+        );
         // 按宽度截：英文字窄，多放得下一倍
         for (e, chars) in [("长", 40), ("x", 80), ("长x", 53)] {
             assert_eq!(brief(&e.repeat(100)).chars().count(), chars, "{e}");
         }
-        assert_eq!(
-            status_text(&st(false, None, Some("a")), None, Some("内核未运行")),
-            "未运行 · 上次操作失败：内核未运行"
-        );
-        assert_eq!(
-            status_text(&st(false, None, None), None, None),
-            "未运行 · 请先在窗口里添加订阅"
-        );
-        assert_eq!(
-            status_text(&st(false, None, Some("a")), Some("机场"), None),
-            "未运行"
-        );
+    }
+
+    fn width(s: &str) -> usize {
+        s.chars().map(columns).sum()
+    }
+
+    /// 系统菜单的宽度就是最长那一项：主菜单里会变的那几行都不能比固定的那几项宽
+    #[test]
+    fn the_menu_does_not_get_wider() {
+        let mut all = st(true, None, Some("a"));
+        (all.tun, all.system_proxy) = (true, true);
+        let lines = [
+            way(&all),
+            way(&st(false, None, None)),
+            sub_title("一个名字特别长的机场订阅"),
+            sub_title(&"x".repeat(100)),
+            sub_title(""),
+        ];
+        for line in lines {
+            assert!(width(&line) <= menu_width(), "{line}");
+        }
+        assert_eq!(sub_title("机场"), "订阅 · 机场");
+        assert_eq!(sub_title("一个名字特别长"), if cfg!(windows) { "订阅 · 一个名字特别长" } else { "订阅 · 一个名字…" });
+        assert_eq!(sub_title(""), "订阅");
+        let ran = || st(true, None, Some("a"));
+        let mut broken = [ran(), ran(), ran(), st(false, None, None)];
+        broken[0].error = Some("x".into());
+        broken[1].backup_error = Some("x".into());
+        broken[2].webdav_error = Some("x".into());
+        for s in &broken {
+            for failed in [None, Some("x")] {
+                let title = trouble(s, failed).0;
+                assert!((1..=menu_width()).contains(&width(title)), "{title}");
+            }
+        }
+    }
+
+    /// 子菜单里的名字也有上限，两头都留：机场的节点名常常只差在最后几个字
+    #[test]
+    fn fit_cases() {
+        for text in ["长".repeat(100), "x".repeat(100), "长x🇭🇰".repeat(30)] {
+            for (tail, max) in [(0, 16), (9, 28)] {
+                let cut = fit(&text, max, tail);
+                assert!((max - 2..=max).contains(&width(&cut)), "{cut}");
+                assert!(cut.contains('…'), "{cut}");
+            }
+        }
+        // 正好放得下的一个字不动
+        for text in ["长".repeat(8), "x".repeat(16), String::new()] {
+            assert_eq!(fit(&text, 16, 9), text);
+        }
+        let node = |n: u32| fit_name(&format!("香港 IEPL 专线 · 流媒体解锁 · 倍率 1.5x 0{n}"));
+        assert_eq!(node(1), "香港 IEPL 专线 · … 1.5x 01");
+        assert_ne!(node(1), node(2));
+    }
+
+    /// 显示的名字截短了，点了去切的还是完整的那个
+    #[test]
+    fn tray_groups_keep_the_full_name() {
+        use slint::Model;
+        let long = "香港 IEPL 专线 · 流媒体解锁 · 倍率 1.5x 01";
+        let groups = [Group {
+            name: "节点\n选择".into(),
+            manual: true,
+            now: long.into(),
+            all: vec![long.into(), "日本".into()],
+        }];
+        let got = tray_groups(&groups);
+        assert_eq!((&*got[0].title, &*got[0].name), ("节点选择", "节点\n选择"));
+        let nodes: Vec<_> = got[0].nodes.iter().collect();
+        assert_eq!((&*nodes[0].title, &*nodes[0].name), (&*fit_name(long), long));
+        assert!(nodes[0].current && !nodes[1].current);
+        assert_eq!((&*nodes[1].title, &*nodes[1].name), ("日本", "日本"));
     }
 
     #[test]
@@ -1146,33 +1211,6 @@ mod tests {
         assert!(g.last());
     }
 
-    /// 定时备份在后台做，窗口可能好几天不开：托盘里要看得到没存成。接在后面，不盖住别的
-    #[test]
-    fn failed_backup_shows_in_the_menu() {
-        let mut s = st(true, None, Some("a"));
-        s.backup_error = Some("磁盘满".into());
-        assert_eq!(
-            status_text(&s, Some("机场"), None),
-            "运行中 · 机场 · 定时备份没有存成"
-        );
-        s.error = Some("中转起不来".into());
-        assert_eq!(
-            status_text(&s, Some("机场"), None),
-            "运行中 · 机场 · 有错误：中转起不来 · 定时备份没有存成"
-        );
-        assert_eq!(
-            status_text(&s, Some("机场"), Some("没切成")),
-            "运行中 · 机场 · 上次操作失败：没切成 · 定时备份没有存成"
-        );
-        // 没传成：本地那份还在，两样都坏时先说更要紧的
-        let mut s = st(true, None, Some("a"));
-        s.webdav_error = Some("空间不够".into());
-        assert_eq!(
-            status_text(&s, Some("机场"), None),
-            "运行中 · 机场 · 备份没有传到 WebDAV"
-        );
-    }
-
     #[test]
     fn update_text_cases() {
         let u = |list: &[(&str, &str)]| {
@@ -1183,10 +1221,10 @@ mod tests {
             update_text(&list)
         };
         assert_eq!(u(&[]), "");
-        assert_eq!(u(&[("CantaBox", "0.2.0")]), "有新版本：CantaBox 0.2.0");
+        assert_eq!(u(&[("CantaBox", "0.2.0")]), "CantaBox 0.2.0");
         assert_eq!(
             u(&[("CantaBox", "0.2.0"), ("mihomo", "1.20.0")]),
-            "有新版本：CantaBox 0.2.0、mihomo 1.20.0"
+            "CantaBox 0.2.0、mihomo 1.20.0"
         );
     }
 
@@ -1215,7 +1253,7 @@ mod tests {
                 ("a", "机场甲"),
                 ("b", "机场乙"),
                 ("c", "未命名"),
-                ("d", &long[..40 * 3]),
+                ("d", &*fit_name(&long)),
             ]
             .map(|(id, name)| (id.into(), name.into(), id == current))
             .to_vec()

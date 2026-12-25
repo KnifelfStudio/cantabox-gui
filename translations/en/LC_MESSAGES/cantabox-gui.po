@@ -1004,3 +1004,6 @@ msgstr "Deleting…"
 
 msgid "取消下载"
 msgstr "Cancel the download"
+
+msgid "有新版本"
+msgstr "Update available"
