@@ -652,6 +652,20 @@ fn come_forward_when_told(w: slint::Weak<crate::MainWindow>, l: Link) {
     });
 }
 
+/// 汉字的备用字体先用 `platform::HAN_FONTS`，系统挑的排后面。建好窗口之后、画第一帧之前调
+fn prefer_han_fonts() {
+    use slint::fontique_012::{fontique, shared_collection};
+    let mut fonts = shared_collection();
+    let key = fontique::FallbackKey::new(fontique::Script::from_bytes(*b"Hani"), None);
+    let ours = crate::platform::HAN_FONTS.iter();
+    let mut families: Vec<_> = ours.filter_map(|name| fonts.family_id(name)).collect();
+    if families.is_empty() {
+        return;
+    }
+    families.extend(fonts.fallback_families(key));
+    fonts.set_fallbacks(key, families.into_iter());
+}
+
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
 pub fn run() -> Result<(), Box<dyn Error>> {
     // 软件渲染比 femtovg 省约 70 MB（见 docs/superpowers/phase1/report.md）；SLINT_BACKEND 可覆盖
@@ -671,6 +685,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         dir,
     };
     let w = crate::MainWindow::new()?;
+    prefer_han_fonts();
     crate::i18n::select_ui();
     let bridge = w.global::<crate::Bridge>();
     answer_system_light(&w);
@@ -1043,6 +1058,7 @@ mod tests {
             }))
             .unwrap();
             let w = crate::MainWindow::new().unwrap();
+            super::prefer_han_fonts();
             // 建窗口时 Slint 按系统语言选过一次：不管在什么系统上跑都从中文开始
             slint::select_bundled_translation("").unwrap();
             w.window().set_size(slint::PhysicalSize::new(760, 520));
@@ -1213,6 +1229,27 @@ mod tests {
             assert_eq!(b.get_notice_kind(), 0, "点不到");
             s.settle();
             assert!(s.shot() == clean, "说明留下来了");
+        });
+    }
+
+    /// 简体字要真的画出来：备用字体挑成日文的，有的字就是空的，不报错
+    #[test]
+    fn simplified_characters_are_drawn() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            s.open(1);
+            let show = |text: &str| {
+                b.set_down_text(text.into());
+                s.settle();
+                s.shot()
+            };
+            let blank = show(" ");
+            let missing = |c: &char| show(&c.to_string()) == blank;
+            let missing: String = "页订阅连规则测试设查询换节统网络编辑备认导"
+                .chars()
+                .filter(missing)
+                .collect();
+            assert_eq!(missing, "", "画不出来的字");
         });
     }
 

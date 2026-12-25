@@ -30,6 +30,15 @@ pub const MONO_FONT: &str = if cfg!(target_os = "macos") {
     "DejaVu Sans Mono"
 };
 
+/// 汉字先用这些字体，都没有才听系统的。Windows：Slint 要备用字体时不说是哪种中文，英文系统上给的是日文字体，
+/// 里面没有“页、订、规、则、查、询”这些简体字，画出来是空的（0.2.1 发布前在 CI 的截图上看到）。
+/// 微软雅黑是每个 Windows 都带的
+pub const HAN_FONTS: &[&str] = if cfg!(windows) {
+    &["Microsoft YaHei UI", "Microsoft YaHei"]
+} else {
+    &[]
+};
+
 /// 网速写在托盘图标旁边（菜单栏放得下文字）。别的平台的托盘只有图标，写进悬停提示
 pub const SPEED_IN_TITLE: bool = cfg!(target_os = "macos");
 
