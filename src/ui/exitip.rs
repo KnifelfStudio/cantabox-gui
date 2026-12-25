@@ -2,6 +2,7 @@
 //! 结果是用户真实的出口地址，只留在内存里，不落盘、不进日志。
 
 use super::model::proxy_groups;
+use super::notice;
 use crate::engine::Status;
 use crate::probe::{self, Exit};
 use serde_json::Value;
@@ -121,6 +122,7 @@ pub fn wire(w: &crate::MainWindow) {
             start.then_some(l.port)
         });
         let Some(port) = port else { return };
+        notice::clear(&ui);
         let wk = wk.clone();
         std::thread::spawn(move || {
             let result = probe::exit_ip(&probe::fetcher(port, TIMEOUT, LIMIT));

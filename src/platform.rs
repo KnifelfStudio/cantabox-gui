@@ -4,6 +4,8 @@
 //! 所以在一台 macOS 上就能测 Linux 的安装脚本与 Windows 的 PowerShell 引号；只有真正调系统的几行才用 `cfg`。
 //! 每个平台模块对外只需提供：`SERVICE_SOCKET`、`install(&InstallArgs)`、`uninstall()`、`registered()`。
 //! 其余（找安装者、起服务、把内核绑在服务生命期上）Unix 两个平台共用，写在这里。
+use crate::deeplink::clean;
+use crate::subscription::hide_urls;
 use std::ffi::{OsStr, OsString};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -260,6 +262,29 @@ pub fn open_url(url: &str) -> Result<(), String> {
     launch(&program, args, url.as_ref())
 }
 
+/// 打开目录的程序。资源管理器在系统目录里，不在 System32
+fn file_manager(os: &str) -> PathBuf {
+    match os {
+        "macos" => "/usr/bin/open".into(),
+        "windows" => crate::windows::system_root().join("explorer.exe"),
+        _ => "xdg-open".into(),
+    }
+}
+
+/// 在文件管理器里打开目录
+pub fn open_dir(path: &Path) -> Result<(), String> {
+    open_dir_with(&file_manager(std::env::consts::OS), path)
+}
+
+fn open_dir_with(program: &Path, path: &Path) -> Result<(), String> {
+    // 得自己先看：程序起来之后的事 `launch` 不管，何况资源管理器打开成功也返回非零
+    if !path.is_dir() {
+        let path = path.display();
+        return Err(trf!("目录不存在：{path}", "No such folder: {path}"));
+    }
+    launch(program, &[], path.as_os_str())
+}
+
 /// 从标准输入收文字、放进剪贴板的程序，依次试。Linux 上装了哪个、是 Wayland 还是 X11 都不一定
 fn clipboard(os: &str) -> Vec<(PathBuf, Vec<String>)> {
     let programs: &[(&str, &[&str])] = match os {
@@ -314,6 +339,48 @@ fn copy_with(programs: &[(PathBuf, Vec<String>)], text: &str) -> Result<(), Stri
     ))
 }
 
+/// 通知里最多几个字，再长桌面也不显示
+const NOTICE_MAX: usize = 200;
+
+/// 发一条系统通知就不管了：发不出去只写 stderr，菜单第一行另有失败原因
+pub fn notify(title: &str, body: &str) {
+    // 单测里也不能真的弹出来
+    let dev = dev_instance() || cfg!(test);
+    let Some(command) = notification(dev, std::env::consts::OS, title, body) else {
+        return eprintln!("cantabox-gui: 开发实例，没有发通知（{title}）");
+    };
+    std::thread::spawn(move || {
+        let mut run = std::process::Command::new(&command[0]);
+        run.args(&command[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        // 等它退出：不收的话会一直留着僵尸进程
+        match crate::kernel::quiet(&mut run).status() {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("cantabox-gui: 发通知失败: {s}"),
+            Err(e) => eprintln!("cantabox-gui: 发通知失败: {}: {e}", command[0]),
+        }
+    });
+}
+
+/// 发一条系统通知的命令。开发实例不发。
+/// 锁屏上也看得到，所以网址只留域名。先清理再找网址，看不见的字符藏不住它；最后才截，截断的网址认不全
+fn notification(dev: bool, os: &str, title: &str, body: &str) -> Option<Vec<String>> {
+    if dev {
+        return None;
+    }
+    let [title, body] = [title, body].map(|s| {
+        let words: Vec<&str> = s.split_whitespace().collect();
+        let line = clean(&words.join(" "), usize::MAX);
+        clean(&hide_urls(&line), NOTICE_MAX)
+    });
+    Some(match os {
+        "macos" => crate::macos::notification(&title, &body),
+        "windows" => crate::windows::notification(&title, &body),
+        _ => crate::linux::notification(&title, &body),
+    })
+}
+
 /// 本地时间 `时:分:秒`，日志页用。标准库只给 UTC，时区问系统
 pub fn now_hms() -> String {
     #[cfg(unix)]
@@ -365,6 +432,13 @@ pub fn valid_owner(s: &str) -> bool {
 /// POSIX sh 单引号转义：整串包在 `'…'` 里，内部的 `'` 写成 `'\''`
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// XML 与桌面通知的标记里嵌入任意文本
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// 用户 mihomo 家目录必须是绝对路径且不是根：脚本以管理员身份把它的内容复制进服务目录
@@ -554,7 +628,7 @@ pub fn lan_addrs() -> Vec<Ipv4Addr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 不碰真剪贴板：用脚本扮演那几个程序。`xclip` 之类会留在后台占着剪贴板，不能等它，
@@ -601,6 +675,104 @@ mod tests {
             assert_eq!(got.as_deref(), ok.then_some("代理 a\nb"), "{name}");
         }
         assert!(copy_with(&[], "x").is_err());
+    }
+
+    /// 节点名、订阅名、内核的报错都从网上来，要当命令的一部分交出去。`(原文, 清理后)`
+    pub(crate) fn hostile() -> Vec<(String, String)> {
+        let same = [
+            r#"a"b"#,
+            r"结尾是反斜杠\",
+            r#"\"; do shell script "id"; ""#,
+            r#"" & (do shell script "id") & ""#,
+            "</text></binding><x>&amp;",
+            "$(id) `id` ${HOME} %PATH% $env:PATH",
+            "'); calc; ('",
+            "‘’‚‛“”„",
+            r"\n \u0041 \101",
+            "🇭🇰 香港 01 😀",
+            "-e",
+            "",
+        ];
+        let mut all: Vec<_> = same.map(|s| (s.to_string(), s.to_string())).into();
+        all.push(("a\nb\r\n\tc\u{0}\u{202e}d".into(), "a b cd".into()));
+        all.push(("😀&".repeat(500), "😀&".repeat(100)));
+        // XML 里不许有，Windows 上整条通知都发不出
+        all.push(("a\u{fffe}b\u{ffff}c".into(), "abc".into()));
+        // 锁屏上也看得到，网址只留域名。先换再截：截断的网址认不全。看不见的字符藏不住它
+        for (raw, text) in [
+            (
+                r#"Get "http://r.example/r.srs?token=SECRET": EOF"#,
+                r#"Get "r.example": EOF"#,
+            ),
+            (
+                "https://user:SECRET@r.example:8443/x：超时",
+                "r.example：超时",
+            ),
+            ("ht\u{200b}tps://r.example/SECRET", "r.example"),
+        ] {
+            all.push((raw.into(), text.into()));
+        }
+        let long = format!(
+            "{} https://r.example/{}",
+            "长".repeat(180),
+            "SECRET".repeat(99)
+        );
+        all.push((long, format!("{} r.example", "长".repeat(180))));
+        all
+    }
+
+    /// 三个系统上都是：只有这几个参数，外来的文字不会多出一个参数、一句命令
+    #[test]
+    fn notification_commands() {
+        for (raw, text) in hostile() {
+            let of = |os| notification(false, os, "标题", &raw).unwrap();
+            let mac = of("macos");
+            assert_eq!(mac[..2], ["/usr/bin/osascript", "-e"]);
+            let quoted = crate::macos::applescript_quote(&text);
+            let want = format!("display notification \"{quoted}\" with title \"标题\"");
+            assert_eq!(mac[2..], [want]);
+
+            let linux = of("linux");
+            let head = [
+                "notify-send",
+                "-a",
+                "CantaBox",
+                "-i",
+                "cantabox-gui",
+                "--",
+                "标题",
+            ];
+            assert_eq!(linux[..7], head);
+            // 没有正文就不给：给空的会多一行空白
+            let body = xml_escape(&text).replace('\\', r"\\");
+            let body: Vec<String> = [body].into_iter().filter(|b| !b.is_empty()).collect();
+            assert_eq!(linux[7..], body);
+
+            let windows = of("windows");
+            assert!(windows[0].ends_with("powershell.exe"), "{}", windows[0]);
+            assert_eq!(
+                windows[1..],
+                [
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".into(),
+                    "-EncodedCommand".into(),
+                    crate::windows::encoded_command(&crate::windows::toast_script("标题", &text)),
+                ]
+            );
+            // 命令行上限 32767
+            assert!(windows[4].len() < 20_000, "{}", windows[4].len());
+        }
+        // 标题一样要清理
+        let mac = notification(false, "macos", "a\n\"b", "").unwrap();
+        assert_eq!(mac[2], r#"display notification "" with title "a \"b""#);
+    }
+
+    /// 开发实例不发，起都不起
+    #[test]
+    fn dev_instance_never_notifies() {
+        for os in ["macos", "linux", "windows"] {
+            assert_eq!(notification(true, os, "标题", "正文"), None, "{os}");
+        }
     }
 
     #[test]
@@ -798,6 +970,34 @@ mod tests {
                 .parent()
                 .is_some_and(|p| p.ends_with("System32"))
         );
+    }
+
+    #[test]
+    fn file_manager_is_the_systems_own() {
+        for (os, program) in [
+            ("macos", "/usr/bin/open"),
+            // 不在 System32 里
+            ("windows", "explorer.exe"),
+            ("linux", "xdg-open"),
+        ] {
+            let got = file_manager(os);
+            assert!(got.ends_with(program), "{os}: {}", got.display());
+        }
+        // Windows 不按名字找，理由同上
+        let windows = file_manager("windows");
+        let system32 = crate::windows::system32("x.exe");
+        assert_eq!(windows.parent(), system32.parent().unwrap().parent());
+    }
+
+    /// 打不开要说出来。不真的打开：一个目录不在，一个程序不在
+    #[test]
+    fn a_folder_that_cannot_be_opened() {
+        let d = tempfile::tempdir().unwrap();
+        let gone = d.path().join("没有这个目录");
+        let e = open_dir_with(Path::new("/没有这个程序"), &gone).unwrap_err();
+        assert!(e.contains("目录不存在"), "{e}");
+        let e = open_dir_with(Path::new("/没有这个程序"), d.path()).unwrap_err();
+        assert!(e.contains("没有这个程序"), "{e}");
     }
 
     #[test]

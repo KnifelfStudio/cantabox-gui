@@ -4,12 +4,13 @@
 use crate::deeplink::clean;
 use crate::kernel::quiet;
 use crate::store::{Store, write_private};
-use crate::update::{self, Release, io_err};
+use crate::update::{self, Release, Stop, Watch, io_err};
 use crate::{linux, macos, platform, windows};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 应用是怎么装的，决定下哪个文件、怎么换
@@ -187,16 +188,17 @@ fn swap_dirs(_a: &Path, _b: &Path) -> std::io::Result<()> {
 
 /// 跑一个系统自带的程序，返回标准输出
 fn tool(cmd: &mut Command, what: &str) -> Result<String, String> {
+    let failed = |why: &str| trf!("{what}，系统说：{why}", "{what}. The system says: {why}");
     let out = quiet(cmd)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("{what}: {e}"))?;
+        .map_err(|e| failed(&e.to_string()))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim().into());
     }
     let why = String::from_utf8_lossy(&out.stderr);
     let why = clean(why.trim().lines().last().unwrap_or(""), 200);
-    Err(format!("{what}: {why}"))
+    Err(failed(&why))
 }
 
 /// 挂着的 dmg，离开作用域就卸掉
@@ -351,12 +353,13 @@ pub fn fetch(
     rel: &Release,
     data: &Path,
     proxy: Option<u16>,
-) -> Result<PathBuf, String> {
+    watch: &Arc<Watch>,
+) -> Result<PathBuf, Stop> {
     let work = data.join(WORK);
     fresh(&work)?;
     let name = kind.asset(std::env::consts::ARCH, &rel.version);
     let file = work.join(name.unwrap_or_default());
-    update::download(rel, &file, proxy)?;
+    update::download(rel, &file, proxy, watch)?;
     Ok(file)
 }
 

@@ -6,7 +6,7 @@ Architecture: @ARCH@
 Maintainer: KnifelfStudio <284191044+KnifelfStudio@users.noreply.github.com>
 Homepage: https://github.com/KnifelfStudio/cantabox-gui
 Depends: libc6 (>= 2.35), libfontconfig1, libfreetype6, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0
-Recommends: pkexec | policykit-1
+Recommends: pkexec | policykit-1, libnotify-bin
 Suggests: gnome-shell-extension-appindicator
 Description: Desktop proxy client built on mihomo and sing-box
  Tray application with a separate window process, so closing the window

@@ -104,7 +104,7 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
             .into_iter()
             .find(|s| !s.is_empty())
             .unwrap_or_else(|| o.status.to_string());
-        Err(trf!("{cmd} 失败：{err}", "{cmd} failed: {err}"))
+        Err(trf!("{cmd} 失败：{err}", "Running {cmd} failed: {err}"))
     }
 }
 
@@ -222,7 +222,8 @@ fn macos_set(
         .iter()
         .filter_map(|svc| {
             let r = if on { turn_on(svc) } else { turn_off(svc) };
-            r.err().map(|e| format!("{svc}: {e}"))
+            r.err()
+                .map(|e| trf!("{svc} 没改成：{e}", "{svc} was not changed: {e}"))
         })
         .collect();
     if failed.is_empty() {

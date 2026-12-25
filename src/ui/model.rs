@@ -84,6 +84,23 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
     out
 }
 
+/// 在自动组里点了节点：为什么没反应，要自己选去哪
+pub fn auto_note(group: &str, groups: &[Group], mode: &str) -> String {
+    // GLOBAL 只管全局模式，别的模式里选它没有用
+    let helps = |g: &Group| g.manual && (g.name != "GLOBAL" || mode == "global");
+    if groups.iter().any(helps) {
+        trf!(
+            "“{group}”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组",
+            "“{group}” is an automatic group, so the core picks the node. To choose one yourself, click a group marked “Manual” on the left"
+        )
+    } else {
+        trf!(
+            "“{group}”是自动组，由内核挑节点",
+            "“{group}” is an automatic group, so the core picks the node"
+        )
+    }
+}
+
 /// 加规则时能选的去向：各策略组，再加直连和拒绝
 pub fn rule_targets(v: &Value) -> Vec<String> {
     proxy_groups(v)
@@ -160,6 +177,21 @@ pub fn current_node(v: &Value, mode: &str) -> Option<(String, String)> {
     Some((start, cur))
 }
 
+/// 选的是全局模式，实际却走直连：首页要说出来
+pub fn global_direct(v: &Value, mode: &str) -> bool {
+    let Some((group, node)) = current_node(v, mode) else {
+        return false;
+    };
+    // 别的组名：直连模式，或 sing-box 合成的 GLOBAL，走哪不由它定
+    mode == "global"
+        && group == "GLOBAL"
+        && matches!(
+            v["proxies"][node.as_str()]["type"].as_str(),
+            // 组里一个节点都没有时，mihomo 用 COMPATIBLE 顶上，也是直连
+            Some("Direct" | "Compatible")
+        )
+}
+
 /// 错误压成一行。内核自检失败给的是末尾几行日志，原因在 error/fatal 那行，第一行常是启动提示
 pub fn headline(error: &str) -> String {
     let first = error.lines().next().unwrap_or("");
@@ -175,11 +207,27 @@ pub fn headline(error: &str) -> String {
         .map(|(_, m)| m.trim_end_matches('"'))
         .or_else(|| cause.split_once("] ").map(|(_, m)| m))
         .unwrap_or(cause);
-    // 上下文和原因之间：中文报错用全角冒号，英文用 ": "
-    match first.split_once('：').or_else(|| first.split_once(": ")) {
-        Some((what, _)) => trf!("{what}：{msg}", "{what}: {msg}"),
+    // 上下文和原因之间：中文报错用全角冒号，英文用 ": "。取靠前的那个，后面的可能是日志里的（节点名常带全角冒号）
+    let before = |colon| first.split_once(colon).map(|(what, _)| what);
+    let what = [before("："), before(": ")].into_iter().flatten();
+    match what.min_by_key(|what| what.len()) {
+        Some(what) => trf!("{what}：{msg}", "{what}: {msg}"),
         None => msg.into(),
     }
+}
+
+/// 去掉引擎加在前面的“……仍在用原来的。原因：”，只剩原因
+pub fn cause(error: &str) -> &str {
+    let after = |mark| error.split_once(mark).map(|(_, why)| why);
+    after("。原因：")
+        .or_else(|| after(". Reason: "))
+        .unwrap_or(error)
+}
+
+/// 等宽字体里占几列。
+/// ponytail: 中日韩字与 emoji 按两列估，和实际宽度有出入，只影响能横向滚多远、菜单上截在哪
+pub fn columns(c: char) -> usize {
+    if c >= '\u{2e80}' { 2 } else { 1 }
 }
 
 /// 横幅：(标题, 详情, 能否重试)
@@ -200,12 +248,69 @@ pub fn banner(st: Result<&Status, &str>) -> Option<(&'static str, String, bool)>
         let title = tr!("系统代理没有生效", "The system proxy is not in effect");
         return Some((title, headline(e), false));
     };
-    let title = if st.running {
-        tr!("上次应用失败", "Last apply failed")
-    } else {
-        tr!("内核未运行", "Core is not running")
+    let title = match (st.running, st.bad_config) {
+        (false, _) => tr!("内核未运行", "Core is not running"),
+        (_, true) => tr!(
+            "新的配置有错，仍在用原来的",
+            "The new config has an error; still using the old one"
+        ),
+        (_, false) => tr!(
+            "上次操作没有成功，内核照常在跑",
+            "The last action did not succeed; the core is still running"
+        ),
     };
     Some((title, headline(e), st.active.is_some()))
+}
+
+/// 内核没跑时，代理、连接、规则、日志四页说什么：(出了什么事, 原因或怎么办, 哪个按钮)，
+/// 按钮的编号见 `Bridge.down-action`。`st` 是 None = 连不上托盘
+pub fn core_down(st: Option<&Status>, subs: &[crate::SubRow]) -> (&'static str, String, i32) {
+    let Some(st) = st else {
+        return (
+            tr!("连不上托盘", "Cannot reach the tray app"),
+            // 先关窗口：macOS 上窗口还开着时再点图标，只会把它叫到前面
+            tr!(
+                "托盘程序没在运行。关掉这个窗口，再重新打开 CantaBox",
+                "The tray app is not running. Close this window, then open CantaBox again"
+            )
+            .into(),
+            0,
+        );
+    };
+    if subs.is_empty() {
+        let what = tr!(
+            "还没有订阅，加一份就能用",
+            "No subscriptions yet; add one to get started"
+        );
+        return (what, String::new(), 1);
+    }
+    let reason = st.error.as_deref().map(headline).unwrap_or_default();
+    if subs.iter().any(|r| r.active) {
+        (tr!("内核未运行", "Core is not running"), reason, 3)
+    } else {
+        let what = tr!("还没有选用哪份订阅", "No subscription is in use yet");
+        (what, reason, 2)
+    }
+}
+
+/// 加成一份订阅之后说什么，以及要不要给“设为当前”。`subs` 是刷新过的列表
+pub fn added(id: &str, subs: &[crate::SubRow]) -> (String, bool) {
+    let Some(new) = subs.iter().find(|r| r.id == id) else {
+        return (tr!("已添加订阅", "Subscription added").into(), false);
+    };
+    let name = &new.name;
+    let text = match subs.iter().find(|r| r.active) {
+        Some(now) if now.id == id => {
+            trf!("已添加并启用 {name}", "Added {name}, now in use")
+        }
+        Some(now) => trf!(
+            "已添加 {name}；现在用的还是 {}",
+            "Added {name}. Still using {}",
+            now.name
+        ),
+        None => trf!("已添加 {name}", "Added {name}"),
+    };
+    (text, !new.active)
 }
 
 /// 代理页该选中哪个组。一时取不到节点列表时保持原样
@@ -439,6 +544,30 @@ pub fn kernel_row(k: &KernelInfo, check: Option<&UpdateCheck>, busy: bool) -> cr
     }
 }
 
+/// 正在下载的那一行说什么。`total` = 0 是还不知道有多大
+pub fn download_text(done: u64, total: u64) -> String {
+    let (unit, size) = match done.max(total) >> 30 {
+        0 => ("MB", 1u64 << 20),
+        _ => ("GB", 1 << 30),
+    };
+    let n = |bytes: u64| format!("{:.1}", bytes as f64 / size as f64);
+    let done_text = n(done);
+    if let Some(percent) = (done * 100).checked_div(total) {
+        let (percent, total) = (percent.min(100), n(total));
+        trf!(
+            "下载中 {percent}%（{done_text} / {total} {unit}）",
+            "Downloading {percent}% ({done_text} / {total} {unit})"
+        )
+    } else if done > 0 {
+        trf!(
+            "下载中（已下载 {done_text} {unit}）",
+            "Downloading ({done_text} {unit} so far)"
+        )
+    } else {
+        tr!("正在连接…", "Connecting…").into()
+    }
+}
+
 /// 设置页 CantaBox 那一行。空串 = 不显示
 #[derive(Debug, PartialEq, Default)]
 pub struct AppRow {
@@ -458,8 +587,9 @@ pub fn app_row(
         status: s.into(),
         ..Default::default()
     };
+    // 下载的时候那一行显示的是进度，看不到这句
     if upgrading {
-        return status(tr!("正在下载并安装…", "Downloading and installing…"));
+        return status(tr!("正在安装…", "Installing…"));
     }
     let row = match check {
         None => AppRow::default(),
@@ -531,17 +661,19 @@ pub fn split_bypass(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// 局域网里的设备该填的地址。有线、无线都连着时哪个都行
-pub fn lan_text(addrs: &[std::net::Ipv4Addr], port: u16) -> String {
-    if addrs.is_empty() {
-        return tr!("没有连上局域网", "Not connected to a local network").into();
-    }
+/// 局域网里的设备该填的地址：(说明, 点“复制”拿到的)。有线、无线都连着时哪个都行，复制头一个
+pub fn lan_text(addrs: &[std::net::Ipv4Addr], port: u16) -> (String, String) {
     let all: Vec<String> = addrs.iter().map(|ip| format!("{ip}:{port}")).collect();
-    trf!(
+    let Some(first) = all.first() else {
+        let none = tr!("没有连上局域网", "Not connected to a local network");
+        return (none.into(), String::new());
+    };
+    let text = trf!(
         "其他设备填 {}",
         "On other devices use {}",
         all.join(tr!(" 或 ", " or "))
-    )
+    );
+    (text, first.clone())
 }
 
 /// 端口输入框。和引擎用同一个范围，当场就能说清。`can_close`：空着或填 0 是关掉
@@ -584,13 +716,12 @@ pub fn update_summary(ok: usize, failed: usize) -> String {
     }
 }
 
-/// 配置查看页：按行拆开，并给出最长行占多少列（定横向滚动范围）。
-/// ponytail: 中日韩字与 emoji 按两列估，和等宽字体的实际宽度有出入，只影响能横向滚多远
+/// 配置查看页：按行拆开，并给出最长行占多少列（定横向滚动范围）
 pub fn config_lines(s: &str) -> (Vec<String>, usize) {
     let lines: Vec<String> = s.lines().map(String::from).collect();
     let columns = lines
         .iter()
-        .map(|l| l.chars().map(|c| if c >= '\u{2e80}' { 2 } else { 1 }).sum())
+        .map(|l| l.chars().map(columns).sum())
         .max()
         .unwrap_or(0);
     (lines, columns)
@@ -777,6 +908,35 @@ mod tests {
         assert_eq!(current_node(&sb, "global"), Some(("P".into(), "d".into())));
     }
 
+    #[test]
+    fn global_direct_cases() {
+        for (global, now, mode, want) in [
+            ("Selector", "DIRECT", "global", true),
+            ("Selector", "P", "global", true), // 主策略组自己选着直连
+            ("Selector", "空组", "global", true),
+            ("Selector", "hk", "global", false),
+            ("Selector", "REJECT", "global", false),
+            ("Selector", "没有了", "global", false),
+            ("Selector", "DIRECT", "rule", false),
+            // 用户自己选的直连模式，不用提醒
+            ("Selector", "DIRECT", "direct", false),
+            // sing-box 合成的，走哪不由它定
+            ("Fallback", "DIRECT", "global", false),
+        ] {
+            let m = serde_json::json!({"proxies": {
+                "P": {"type": "Selector", "now": "DIRECT", "all": ["DIRECT", "hk"]},
+                "空组": {"type": "Selector", "now": "COMPATIBLE", "all": ["COMPATIBLE"]},
+                "hk": {"type": "Socks5"},
+                "DIRECT": {"type": "Direct"},
+                "REJECT": {"type": "Reject"},
+                "COMPATIBLE": {"type": "Compatible"},
+                "GLOBAL": {"type": global, "now": now, "all": ["DIRECT", "REJECT", "hk", "P", "空组"]},
+            }});
+            assert_eq!(global_direct(&m, mode), want, "{global} {now} {mode}");
+        }
+        assert!(!global_direct(&Value::Null, "global"), "内核没跑");
+    }
+
     /// 内核不支持切模式时，设置里残留的模式不作数
     #[test]
     fn effective_mode_needs_mode_switch() {
@@ -821,6 +981,7 @@ mod tests {
         Status {
             running,
             error: error.map(Into::into),
+            bad_config: false,
             controller: String::new(),
             secret: String::new(),
             mode: "rule".into(),
@@ -859,6 +1020,7 @@ mod tests {
             upgrading: false,
             upgrade_error: None,
             updates: Vec::new(),
+            download: None,
             geo_at: None,
             node_sort: "default".into(),
             auto_test_min: 0,
@@ -887,11 +1049,45 @@ mod tests {
                  time=\"T\" level=error msg=\"boom\"",
                 "mihomo config check failed：boom",
             ),
+            // 节点名里的全角冒号不是上下文和原因之间的那个
+            (
+                "sing-box config check failed: FATAL[0000] dependency[剩余流量：1 GB] not found",
+                "sing-box config check failed：dependency[剩余流量：1 GB] not found",
+            ),
+            // 前面还有一句话的：那句和原因都要在
+            (
+                "没有切换，仍在用原来的订阅。原因：mihomo 配置自检失败：time=\"T\" level=info msg=\"Start\"\n\
+                 time=\"T\" level=error msg=\"proxy 'x' not found\"",
+                "没有切换，仍在用原来的订阅。原因：proxy 'x' not found",
+            ),
+            (
+                "The update has an error; still using the old one. Reason: sing-box config check failed: FATAL[0000] boom",
+                "The update has an error; still using the old one. Reason：boom",
+            ),
+            (
+                "更新的内容没有换上，仍在用原来的。原因：端口 7890（TCP）用不了：被占用",
+                "更新的内容没有换上，仍在用原来的。原因：端口 7890（TCP）用不了：被占用",
+            ),
             // 认不出的格式照旧取第一行
             ("端口 7890 被占用\n第二行", "端口 7890 被占用"),
             ("", ""),
         ] {
             assert_eq!(headline(error), want, "{error}");
+        }
+    }
+
+    #[test]
+    fn cause_drops_the_opening() {
+        for (error, want) in [
+            ("没有切换，仍在用原来的订阅。原因：甲：乙", "甲：乙"),
+            (
+                "Not switched; still using the previous subscription. Reason: a: b",
+                "a: b",
+            ),
+            ("甲：乙\n第二行", "甲：乙\n第二行"),
+            ("rejected, Reason: a", "rejected, Reason: a"),
+        ] {
+            assert_eq!(cause(error), want);
         }
     }
 
@@ -910,18 +1106,114 @@ mod tests {
         // 系统代理被别的程序改掉、已经停手：开关看着是开的，要说出来；内核的错误更要紧
         for (error, want) in [
             (None, ("系统代理没有生效", "已停手".into(), false)),
-            (Some("出错"), ("上次应用失败", "出错".into(), true)),
+            (
+                Some("出错"),
+                ("上次操作没有成功，内核照常在跑", "出错".into(), true),
+            ),
         ] {
             let mut st = status(true, error, Some("a"));
             st.proxy_error = Some("已停手".into());
             assert_eq!(banner(Ok(&st)), Some(want));
         }
-        // 内核在跑但上一次应用失败（如中转起不来）：不能看起来一切正常
-        assert_eq!(
-            banner(Ok(&status(true, Some("sing-box 启动失败"), Some("a")))),
-            Some(("上次应用失败", "sing-box 启动失败".into(), true))
-        );
+        // 内核在跑但上次操作没成：不能看起来一切正常。自检没过才说是配置有错；别的可能是中转起不来，
+        // 也可能是装服务时没授权，什么都没应用过
+        let check = "sing-box 配置自检失败：FATAL[0000] boom";
+        for (running, error, bad_config, title, detail) in [
+            (
+                true,
+                "sing-box 启动失败",
+                false,
+                "上次操作没有成功，内核照常在跑",
+                "sing-box 启动失败",
+            ),
+            (
+                true,
+                check,
+                true,
+                "新的配置有错，仍在用原来的",
+                "sing-box 配置自检失败：boom",
+            ),
+            (
+                false,
+                check,
+                true,
+                "内核未运行",
+                "sing-box 配置自检失败：boom",
+            ),
+        ] {
+            let mut st = status(running, Some(error), Some("a"));
+            st.bad_config = bad_config;
+            assert_eq!(banner(Ok(&st)), Some((title, detail.into(), true)));
+        }
         assert!(!banner(Ok(&status(false, Some("x"), None))).unwrap().2);
+    }
+
+    fn row(id: &str, name: &str, active: bool) -> crate::SubRow {
+        crate::SubRow {
+            id: id.into(),
+            name: name.into(),
+            active,
+            ..Default::default()
+        }
+    }
+
+    /// 四种没跑的情况各说各的，按钮带去能解决它的地方
+    #[test]
+    fn core_down_cases() {
+        let failed = status(false, Some("端口被占用\n第二行"), Some("a"));
+        let idle = status(false, None, Some("a"));
+        let none = status(false, None, None);
+        let gave_up = status(false, Some("端口被占用"), None);
+        let (cur, other) = ([row("a", "甲", true)], [row("b", "乙", false)]);
+        let offline = "托盘程序没在运行。关掉这个窗口，再重新打开 CantaBox";
+        for (st, subs, want) in [
+            (None, &cur[..], ("连不上托盘", offline, 0)),
+            (None, &[], ("连不上托盘", offline, 0)),
+            (Some(&none), &[], ("还没有订阅，加一份就能用", "", 1)),
+            // 订阅文件都没了，设置里还记着
+            (Some(&failed), &[], ("还没有订阅，加一份就能用", "", 1)),
+            (Some(&none), &other, ("还没有选用哪份订阅", "", 2)),
+            // 头一份加上了但没能启动：没有当前订阅，原因也要说
+            (
+                Some(&gave_up),
+                &other,
+                ("还没有选用哪份订阅", "端口被占用", 2),
+            ),
+            // 当前的那份已经不在列表里，重试也没用
+            (
+                Some(&failed),
+                &other,
+                ("还没有选用哪份订阅", "端口被占用", 2),
+            ),
+            (Some(&failed), &cur, ("内核未运行", "端口被占用", 3)),
+            (Some(&idle), &cur, ("内核未运行", "", 3)),
+        ] {
+            let (what, detail, action) = core_down(st, subs);
+            assert_eq!((what, detail.as_str(), action), want);
+        }
+    }
+
+    /// 没自动切过去的要说清现在用的是哪个，不然以为已经在用新的了
+    #[test]
+    fn added_cases() {
+        let subs = |rows: &[(&str, bool)]| -> Vec<_> {
+            let mut names = ["甲", "乙", "丙"].iter();
+            let mut name = || *names.next().unwrap();
+            rows.iter().map(|(id, on)| row(id, name(), *on)).collect()
+        };
+        for (rows, want) in [
+            (&[("new", true)][..], ("已添加并启用 甲", false)),
+            (
+                &[("a", true), ("b", false), ("new", false)],
+                ("已添加 丙；现在用的还是 甲", true),
+            ),
+            (&[("a", false), ("new", false)], ("已添加 乙", true)),
+            // 列表没刷新成（托盘刚好退出）：不知道名字，也不知道启用没有
+            (&[("a", true)], ("已添加订阅", false)),
+        ] {
+            let (text, offer) = added("new", &subs(rows));
+            assert_eq!((text.as_str(), offer), want, "{rows:?}");
+        }
     }
 
     #[test]
@@ -951,8 +1243,8 @@ mod tests {
         for (check, upgrading, failed, want) in [
             (None, false, None, row("", "", "")),
             (newer(), false, None, row("有新版本 0.2.0", "0.2.0", "")),
-            // 在下的时候没有按钮可点
-            (newer(), true, None, row("正在下载并安装…", "", "")),
+            // 在装的时候没有按钮可点
+            (newer(), true, None, row("正在安装…", "", "")),
             // 没成：还能再试，也能去下载页
             (
                 newer(),
@@ -1065,6 +1357,27 @@ mod tests {
     }
 
     #[test]
+    fn download_text_cases() {
+        const MB: u64 = 1 << 20;
+        for (done, total, want) in [
+            (0, 0, "正在连接…"),
+            (0, 29 * MB, "下载中 0%（0.0 / 29.0 MB）"),
+            (12 * MB + MB / 3, 29 * MB, "下载中 42%（12.3 / 29.0 MB）"),
+            // 差一个字节也不说成下完了
+            (29 * MB - 1, 29 * MB, "下载中 99%（29.0 / 29.0 MB）"),
+            (29 * MB, 29 * MB, "下载中 100%（29.0 / 29.0 MB）"),
+            // 给的比说的多
+            (30 * MB, 29 * MB, "下载中 100%（30.0 / 29.0 MB）"),
+            (1, 0, "下载中（已下载 0.0 MB）"),
+            (12 * MB, 0, "下载中（已下载 12.0 MB）"),
+            (1536 * MB, 0, "下载中（已下载 1.5 GB）"),
+            (512 * MB, 2048 * MB, "下载中 25%（0.5 / 2.0 GB）"),
+        ] {
+            assert_eq!(download_text(done, total), want, "{done} / {total}");
+        }
+    }
+
+    #[test]
     fn kernel_title_cases() {
         assert_eq!(kernel_title("mihomo", "1.19.35"), "mihomo 1.19.35");
         assert_eq!(kernel_title("sing-box", ""), "sing-box · 未找到");
@@ -1116,14 +1429,49 @@ mod tests {
     fn lan_text_cases() {
         let ip = |s: &str| s.parse().unwrap();
         for (addrs, want) in [
-            (vec![], "没有连上局域网"),
-            (vec![ip("192.168.1.5")], "其他设备填 192.168.1.5:7890"),
+            (vec![], ("没有连上局域网", "")),
+            (
+                vec![ip("192.168.1.5")],
+                ("其他设备填 192.168.1.5:7890", "192.168.1.5:7890"),
+            ),
             (
                 vec![ip("192.168.1.5"), ip("10.0.0.2")],
-                "其他设备填 192.168.1.5:7890 或 10.0.0.2:7890",
+                (
+                    "其他设备填 192.168.1.5:7890 或 10.0.0.2:7890",
+                    "192.168.1.5:7890",
+                ),
             ),
         ] {
-            assert_eq!(lan_text(&addrs, 7890), want);
+            let (text, copy) = lan_text(&addrs, 7890);
+            assert_eq!((text.as_str(), copy.as_str()), want);
+        }
+    }
+
+    /// 自动组里点了节点：有能手动选的组才指过去
+    #[test]
+    fn auto_note_points_to_a_group_that_helps() {
+        let group = |name: &str, manual| Group {
+            name: name.into(),
+            manual,
+            now: String::new(),
+            all: vec![],
+        };
+        let auto = "“自动选择”是自动组，由内核挑节点";
+        let pick = "“自动选择”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组";
+        for (other, mode, want) in [
+            (None, "rule", auto),
+            (Some(group("备用", false)), "rule", auto),
+            (Some(group("节点选择", true)), "rule", pick),
+            // GLOBAL 只在全局模式下管用
+            (Some(group("GLOBAL", true)), "rule", auto),
+            (Some(group("GLOBAL", true)), "global", pick),
+        ] {
+            let what = format!("{other:?} {mode}");
+            let groups: Vec<_> = [Some(group("自动选择", false)), other]
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(auto_note("自动选择", &groups, mode), want, "{what}");
         }
     }
 

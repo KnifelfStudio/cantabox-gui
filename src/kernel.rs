@@ -170,8 +170,38 @@ fn tail(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// 配置为什么没应用成
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fault {
+    pub why: String,
+    /// 内核自检说不行，多半是配置写错了；要用的地理数据下不动也会算进来，从退出码分不出。
+    /// 端口被占、中转起不来、内核跑不了或中途被杀都不算
+    pub bad_config: bool,
+}
+
+impl From<String> for Fault {
+    fn from(why: String) -> Self {
+        Fault {
+            why,
+            bad_config: false,
+        }
+    }
+}
+
+impl From<&str> for Fault {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+impl From<Fault> for String {
+    fn from(f: Fault) -> Self {
+        f.why
+    }
+}
+
 /// `mihomo -t` / `sing-box check`：自检失败返回输出末尾几行。
-pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), String> {
+pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), Fault> {
     let mut cmd = Command::new(bin);
     match f {
         Flavor::Mihomo => cmd.arg("-t").arg("-d").arg(home).arg("-f").arg(config),
@@ -195,12 +225,16 @@ pub fn check(f: Flavor, bin: &Path, home: &Path, config: &Path) -> Result<(), St
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    Err(trf!(
-        "{} 配置自检失败：{}",
-        "{} config check failed: {}",
-        f.label(),
-        tail(&text, 3)
-    ))
+    Err(Fault {
+        why: trf!(
+            "{} 配置自检失败：{}",
+            "{} config check failed: {}",
+            f.label(),
+            tail(&text, 3)
+        ),
+        // 没有退出码就是被信号杀掉的
+        bad_config: out.status.code().is_some(),
+    })
 }
 
 /// 取一个 TCP、UDP 都空闲的本机端口。mihomo 的混合端口两个都要占，UDP 被别的程序占着时整个不监听
@@ -267,10 +301,11 @@ pub(crate) fn port_taken(port: u16, udp: bool, lan: bool) -> Option<&'static str
     (udp && UdpSocket::bind(at).is_err()).then_some("UDP")
 }
 
+/// 怎么办由调用处接在后面：正在设置页换端口的人，和点了启动的人，要做的不一样
 pub(crate) fn busy_error(port: u16, proto: &str) -> String {
     trf!(
-        "端口 {port}（{proto}）用不了：被别的程序占用，或被系统保留。退出占用它的程序，或到设置页换一个端口",
-        "Port {port} ({proto}) is unavailable: another program uses it, or the system reserves it. Quit that program, or pick another port in Settings"
+        "端口 {port}（{proto}）用不了：被别的程序占用，或被系统保留",
+        "Port {port} ({proto}) is unavailable: another program uses it, or the system reserves it"
     )
 }
 
@@ -283,7 +318,11 @@ fn wait_entry_free(f: Flavor, config: &Path) -> Result<(), String> {
     for e in crate::config::entries(f, &text) {
         while let Some(proto) = port_taken(e.port, e.udp, e.lan) {
             if Instant::now() >= deadline {
-                return Err(busy_error(e.port, proto));
+                let busy = busy_error(e.port, proto);
+                return Err(trf!(
+                    "{busy}。退出占用它的程序，或到“设置 → 网络”换一个端口",
+                    "{busy}. Quit that program, or pick another port in “Settings → Network”"
+                ));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1034,18 +1073,18 @@ pub(crate) fn wait_port(port: u16) -> bool {
     }
 }
 
-/// 测试用。并行的测试在起子进程时，别的线程刚关掉的套接字在 fork 到 exec 之间还活着，刚探测过的端口
-/// 可能一时绑不上（见 `os_port`）；等到 TCP、UDP 都能绑。真被别的程序占着的端口等多久都绑不上，返回 false
+/// 测试用，占住一个刚有人用过的端口：并行的测试在起子进程时，刚关掉的套接字在 fork 到 exec 之间还活着，
+/// 一时绑不上（见 `os_port`），过一会再试。绑好的直接给出去：先绑了试试、放开再绑，中间又可能碰上一次。
+/// 真被别的程序占着的，等 1 秒后给出错误
 #[cfg(test)]
-pub(crate) fn wait_bindable(port: u16) -> bool {
+pub(crate) fn bind_soon<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     let deadline = Instant::now() + Duration::from_secs(1);
-    while port_taken(port, true, false).is_some() {
-        if Instant::now() >= deadline {
-            return false;
+    loop {
+        match bind() {
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+            done => return done,
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
-    true
 }
 
 /// 测试用。Windows 上不能用 `kill`：runner 上那个是 Git 自带的，不认 Windows 进程号，静默失败
@@ -1081,7 +1120,7 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{RunParams, build};
     use crate::store::Settings;
@@ -1359,8 +1398,28 @@ mod tests {
         assert!(!k.api.alive());
         let bad = home.join("bad.json");
         std::fs::write(&bad, r#"{"outbounds":[{"type":"nope"}]}"#).unwrap();
-        let e = check(Flavor::SingBox, &b, home, &bad).unwrap_err();
+        let e = check(Flavor::SingBox, &b, home, &bad).unwrap_err().why;
         assert!(!e.contains('\x1b'), "报错里不能带 ANSI 颜色码：{e:?}");
+    }
+
+    /// 自检被杀掉（内存不够、注销）说明不了配置对不对
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_check_does_not_blame_the_config() {
+        let d = tempfile::tempdir().unwrap();
+        for (i, (line, bad)) in [("exit 1", true), ("kill -9 $$", false)]
+            .into_iter()
+            .enumerate()
+        {
+            let sh = d.path().join(i.to_string());
+            // 让子进程去写：自己开着写的话，别的测试这时起的子进程会带走一份，Linux 上就执行不了（ETXTBSY）
+            let write = r#"printf '#!/bin/sh\n%s\n' "$1" >"$0" && chmod +x "$0""#;
+            let mut cmd = Command::new("/bin/sh");
+            let wrote = cmd.args(["-c", write]).arg(&sh).arg(line).status();
+            assert!(wrote.unwrap().success());
+            let e = check(Flavor::Mihomo, &sh, d.path(), &sh).unwrap_err();
+            assert_eq!(e.bad_config, bad, "{line}：{e:?}");
+        }
     }
 
     /// 服务（root）起内核时不继承自己的环境，只给 HOME（3a 设计 §4.2）；Linux 另给固定的 PATH（3b）
@@ -1520,8 +1579,10 @@ mod tests {
     }
 
     /// 假内核接口：按顺序回固定应答，把请求行发回给测试
-    fn fake_api(replies: Vec<(u16, &'static str)>) -> (Api, std::sync::mpsc::Receiver<String>) {
-        use std::io::{BufRead, BufReader, Write};
+    pub(crate) fn fake_api(
+        replies: Vec<(u16, &'static str)>,
+    ) -> (Api, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1531,11 +1592,15 @@ mod tests {
                 let mut r = BufReader::new(c.try_clone().unwrap());
                 let mut first = String::new();
                 r.read_line(&mut first).unwrap();
-                // 读完请求头再关，否则对端可能收到 RST
-                let mut h = String::new();
+                // 读完整个请求再关，否则对端可能收到 RST
+                let (mut h, mut body_len) = (String::new(), 0);
                 while r.read_line(&mut h).unwrap() > 2 {
+                    if let Some(n) = h.to_lowercase().strip_prefix("content-length:") {
+                        body_len = n.trim().parse().unwrap();
+                    }
                     h.clear();
                 }
+                r.read_exact(&mut vec![0; body_len]).unwrap();
                 tx.send(first).unwrap();
                 write!(
                     c,
@@ -1942,8 +2007,13 @@ mod tests {
         let _busy: Vec<_> = (0..64)
             .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
             .collect();
-        // 一时绑不上的等一下就好（见 `wait_bindable`）；仍不要求一个都没有：并行的测试可能正好把它占住了
-        let bad = (0..5000).filter(|_| !wait_bindable(os_port())).count();
+        // 一时绑不上的等一下就好（见 `bind_soon`）；仍不要求一个都没有：并行的测试可能正好把它占住了
+        let taken = |port| {
+            let at = ("127.0.0.1", port);
+            bind_soon(|| std::net::TcpListener::bind(at)).is_err()
+                || bind_soon(|| std::net::UdpSocket::bind(at)).is_err()
+        };
+        let bad = (0..5000).filter(|_| taken(os_port())).count();
         assert!(bad < 5, "{bad}");
     }
 

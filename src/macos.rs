@@ -1,4 +1,4 @@
-use crate::platform::{InstallArgs, sh_quote};
+use crate::platform::{InstallArgs, sh_quote, xml_escape};
 
 /// 托盘进程不占 Dock。必须在事件循环启动之后调用（winit 在 didFinishLaunching 里会设回 Regular）。
 #[cfg(target_os = "macos")]
@@ -267,9 +267,20 @@ fn uninstall_prompt() -> &'static str {
 
 /// AppleScript 字符串字面量转义。换行原样保留：`do shell script` 把它当命令分隔符
 /// （`osascript_command_compiles` 与手工验证过多行字面量可用）
-#[cfg(target_os = "macos")]
 pub fn applescript_quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 发系统通知的命令，文字要先压成一行
+// ponytail: 署名和开关都算在系统的“脚本编辑器”头上，不是 CantaBox。要用自己的名字得走 `UNUserNotificationCenter`，
+// 它只认签过名的应用包，等 6a 说的签名做了再换
+pub fn notification(title: &str, body: &str) -> Vec<String> {
+    let source = format!(
+        "display notification \"{}\" with title \"{}\"",
+        applescript_quote(body),
+        applescript_quote(title)
+    );
+    vec!["/usr/bin/osascript".into(), "-e".into(), source]
 }
 
 /// 授权弹框的整段 AppleScript。脚本经命令行内联交给 osascript、不落临时文件：
@@ -330,10 +341,7 @@ pub const AGENT_LABEL: &str = "io.cantabox.gui";
 /// 用户级开机启动项（5b 设计 §1）。`AbandonProcessGroup`：launchd 默认在任务退出时杀掉整个进程组，
 /// 托盘一崩内核就跟着没了。`ProcessType=Interactive`：缺省会限制 CPU 和读写，代理内核吃亏
 pub fn launch_agent(exe: &str) -> String {
-    let exe = exe
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let exe = xml_escape(exe);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -628,10 +636,31 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn applescript_quote_cases() {
         assert_eq!(applescript_quote("a\"b\\c"), "a\\\"b\\\\c");
+    }
+
+    /// 真交给 osascript：文字原样读得回来，没有跑到引号外面去；整条通知命令只编译、不执行，不会弹出来
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notification_text_stays_inside_the_quotes() {
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).args(args).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{args:?}\n{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let compiled = dir.path().join("n.scpt");
+        for (_, text) in crate::platform::tests::hostile() {
+            let source = format!("return \"{}\"", applescript_quote(&text));
+            let said = run("/usr/bin/osascript", &["-e", &source]);
+            assert_eq!(said.strip_suffix('\n'), Some(&*text));
+            let command = notification(&text, &text);
+            let to = compiled.to_str().unwrap();
+            run("/usr/bin/osacompile", &["-o", to, "-e", &command[2]]);
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -1,7 +1,7 @@
 //! `clash://install-config?url=…&name=…`（第七阶段设计 §3.3）。任何网页都能触发，所以这里只认出内容，
 //! 要不要添加由用户在窗口里确认，确认之前不联网。报错里不带链接的内容：订阅地址等同密码。
 
-use crate::subscription::{host_of, percent_decode};
+use crate::subscription::{host_of, is_http, percent_decode};
 
 const SCHEME: &str = "clash://";
 /// 正常的链接几百字节；再长的不是订阅
@@ -80,7 +80,7 @@ fn sub_url(raw: &str) -> Option<String> {
     if !is_http(&url) {
         return None;
     }
-    // `host_of` 只认小写
+    // 协议统一成小写：和手填的同一个地址才比得上（`Engine::same_sub` 按原文比）
     let at = url.find("://")?;
     url[..at].make_ascii_lowercase();
     // 确认框里显示的是 `host_of`，要和真正去连的是同一个
@@ -89,19 +89,13 @@ fn sub_url(raw: &str) -> Option<String> {
     (host == host_of(&url)).then_some(url)
 }
 
-fn is_http(s: &str) -> bool {
-    ["http://", "https://"]
-        .iter()
-        .any(|p| s.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
-}
-
 /// 从网上来的一行文字（链接里的名称、订阅名、节点名、查 IP 的应答）拿去显示之前：
 /// 去掉控制字符、看不见的字符、改变书写方向的字符，它们会让确认框和菜单显示成别的样子；最多 `max` 个字
 pub fn clean(name: &str, max: usize) -> String {
     let odd = |c: char| {
         c.is_control()
             || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' | '\u{e0000}'..='\u{e007f}')
     };
     let clean: String = name.chars().filter(|c| !odd(*c)).collect();
     let clean: String = clean.trim().chars().take(max).collect();

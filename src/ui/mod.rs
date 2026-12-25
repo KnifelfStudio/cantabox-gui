@@ -6,6 +6,7 @@ pub(crate) mod live;
 mod logs;
 // 托盘节点菜单复用 `proxy_groups`
 pub(crate) mod model;
+mod notice;
 mod rules;
 mod sets;
 mod settings;
@@ -20,9 +21,10 @@ use crate::kernel::{Api, TEST_TIMEOUT_MS, test_url};
 use crate::service::ServiceState;
 use model::{
     Delay, Tested, arrange_nodes, banner, current_node, delay_from_history, effective_mode,
-    format_usage, headline, keep_group, kind_id, kind_label, node_detail, proxy_groups,
-    relative_time, set_of, settle, testable, used_ratio,
+    format_usage, headline, keep_group, kind_label, node_detail, proxy_groups, relative_time,
+    set_of, settle, testable, used_ratio,
 };
+use notice::Shown;
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -89,6 +91,7 @@ fn render(b: &crate::Bridge<'_>, s: &mut State) {
     b.set_current_node(node.into());
     b.set_current_delay(delay.into());
     b.set_current_level(level);
+    b.set_global_direct(model::global_direct(&s.proxies, &s.mode));
 }
 
 fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
@@ -171,14 +174,16 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
     let Some((api, group, active, url)) = job else {
         return;
     };
+    let id = notice::begin(&ui, tr!("正在测速…", "Testing delays…"));
     let w = w.clone();
     std::thread::spawn(move || {
         let result = api.group_delay(&group.name, &url, TEST_TIMEOUT_MS);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = w.upgrade() else { return };
             let b = w.global::<crate::Bridge>();
-            STATE.with_borrow_mut(|s| {
+            let failed = STATE.with_borrow_mut(|s| {
                 s.testing = false;
+                let mut failed = None;
                 match result {
                     // 测的过程中换了订阅就丢掉：同名节点不是同一个
                     Ok(map) if s.active == active => {
@@ -188,12 +193,18 @@ fn test_group(w: &slint::Weak<crate::MainWindow>) {
                         }
                     }
                     Ok(_) => {}
-                    Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
+                    Err(e) => failed = Some(test_failed(&e)),
                 }
                 render(&b, s);
+                failed
             });
+            notice::end(&w, id, failed);
         });
     });
+}
+
+fn test_failed(e: &str) -> Shown {
+    Shown::error(trf!("测速失败：{e}", "Delay test failed: {e}"))
 }
 
 /// 只测一个节点，不改选中的
@@ -211,29 +222,41 @@ fn test_node(w: &slint::Weak<crate::MainWindow>, name: String) {
     let Some((api, set, active, url)) = job else {
         return;
     };
+    let id = notice::begin(&ui, tr!("正在测速…", "Testing delays…"));
     let w = w.clone();
     std::thread::spawn(move || {
         let result = api.node_delay(set.as_deref(), &name, &url, TEST_TIMEOUT_MS);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = w.upgrade() else { return };
             let b = w.global::<crate::Bridge>();
-            STATE.with_borrow_mut(|s| {
+            let failed = STATE.with_borrow_mut(|s| {
                 // 测的过程中换了订阅就丢掉：同名节点不是同一个
                 if s.active != active {
-                    return;
+                    return None;
                 }
                 s.testing_nodes.remove(&name);
+                let mut failed = None;
                 match result {
                     Ok(ms) => {
                         let d = ms.map_or(Delay::Timeout, Delay::Ms);
                         s.delays.insert(name, (d, Instant::now()));
                     }
-                    Err(e) => b.set_message(trf!("测速失败：{e}", "Delay test failed: {e}").into()),
+                    Err(e) => failed = Some(test_failed(&e)),
                 }
                 render(&b, s);
+                failed
             });
+            notice::end(&w, id, failed);
         });
     });
+}
+
+/// 自动组里的节点点了不会切，得说为什么
+fn explain_auto(w: &slint::Weak<crate::MainWindow>) {
+    let Some(ui) = w.upgrade() else { return };
+    let note =
+        STATE.with_borrow(|s| model::auto_note(&s.group, &proxy_groups(&s.proxies), &s.mode));
+    notice::show(&ui, Shown::info(note));
 }
 
 /// 原地更新模型：整个换掉会让列表滚回顶部，行数变了也只在末尾增删
@@ -279,8 +302,8 @@ struct Snapshot {
     /// 开始读 `proxies` 的时刻
     read_at: Instant,
     sets: Vec<crate::SetRow>,
-    /// 局域网里的设备该填的地址，没开是空
-    lan: String,
+    /// 局域网里的设备该填的地址，没开是空。见 `model::lan_text`
+    lan: (String, String),
     /// 定时存下来的备份
     backups: Vec<crate::backup::File>,
 }
@@ -300,7 +323,7 @@ fn load(l: &Link) -> Result<Snapshot, String> {
     let (proxies, sets) = nodes.map_or_else(Default::default, |n| (n.proxies, n.sets));
     let now = sets::now();
     let sets = sets::parse(&sets, now);
-    let subs = subs
+    let mut subs: Vec<_> = subs
         .into_iter()
         .map(|m| crate::SubRow {
             ratio: used_ratio(m.used, m.total),
@@ -322,10 +345,12 @@ fn load(l: &Link) -> Result<Snapshot, String> {
             id: m.id.into(),
         })
         .collect();
+    // 当前的放最前，其余照旧
+    subs.sort_by_key(|r| !r.active);
     // 在后台线程里取：Windows 上要解析计算机名
     let lan = match status.allow_lan {
         true => model::lan_text(&crate::platform::lan_addrs(), status.mixed_port),
-        false => String::new(),
+        false => Default::default(),
     };
     Ok(Snapshot {
         backups,
@@ -347,6 +372,11 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_banner_retry(retry);
     // 连不上托盘：别的内容保持上次的样子
     b.set_offline(v.is_err());
+    let rows = v.as_ref().map(|v| &v.subs[..]).unwrap_or_default();
+    let (text, detail, action) = model::core_down(st.ok(), rows);
+    b.set_down_text(text.into());
+    b.set_down_detail(detail.into());
+    b.set_down_action(action);
     let Ok(mut v) = v else {
         return;
     };
@@ -361,7 +391,8 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_http_port(st.http_port.into());
     b.set_socks_port(st.socks_port.into());
     b.set_allow_lan(st.allow_lan);
-    b.set_lan_address(v.lan.into());
+    b.set_lan_address(v.lan.0.into());
+    b.set_lan_copy(v.lan.1.into());
     b.set_proxy_guard(st.proxy_guard);
     b.set_proxy_bypass(st.proxy_bypass.join(", ").into());
     b.set_proxy_error(
@@ -403,13 +434,6 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_service_level(level);
     b.set_service_removable(removable);
     b.set_service_outdated(st.service == ServiceState::Outdated);
-    b.set_active_sub(
-        v.subs
-            .iter()
-            .find(|r| r.active)
-            .cloned()
-            .unwrap_or_default(),
-    );
     STATE.with_borrow_mut(|s| {
         if s.active != st.active {
             s.active = st.active.clone();
@@ -417,6 +441,8 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             s.testing_nodes.clear();
             sets::reset();
             s.group.clear();
+            // 刚做完的事在这之后才给提示（见 `reload`），清不到它
+            notice::sub_changed(w);
         }
         s.api = api_of(&st);
         s.mode = effective_mode(&st).into();
@@ -429,6 +455,8 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         for row in &mut v.subs {
             row.busy = s.updating.contains(&row.id);
         }
+        let active = v.subs.iter().find(|r| r.active);
+        b.set_active_sub(active.cloned().unwrap_or_default());
         sync(&s.subs, v.subs);
         render(&b, s);
     });
@@ -444,27 +472,24 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
 /// 开关 TUN 单独处理：可能一直停在系统授权框上，期间开关要禁用，定时刷新不能把提示清掉
 fn set_tun(w: &slint::Weak<crate::MainWindow>, l: &Link, on: bool) {
     let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if !b.get_tun_pending().is_empty() {
+        return;
+    }
     let ready = STATE.with_borrow(|s| s.service == Some(ServiceState::Ready));
     let pending = if on && !ready {
         tr!("等待管理员授权…", "Waiting for administrator approval…")
     } else {
         tr!("正在切换…", "Switching…")
     };
-    ui.global::<crate::Bridge>().set_tun_pending(pending.into());
-    let (w, l) = (w.clone(), l.clone());
-    std::thread::spawn(move || {
-        let msg = match l.call(Req::SetTun(on)) {
-            Ok(Resp::Err(e)) | Err(e) => headline(&e),
-            Ok(_) if on => tr!("已开启 TUN", "TUN turned on").into(),
-            Ok(_) => tr!("已关闭 TUN", "TUN turned off").into(),
-        };
-        let ui = w.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.global::<crate::Bridge>().set_tun_pending("".into());
-            }
-        });
-        reload(&w, &l, Some(msg));
+    b.set_tun_pending(pending.into());
+    let ok = if on {
+        tr!("已开启 TUN", "TUN turned on")
+    } else {
+        tr!("已关闭 TUN", "TUN turned off")
+    };
+    act_then(w, l, Req::SetTun(on), pending, ok, |b| {
+        b.set_tun_pending("".into());
     });
 }
 
@@ -525,28 +550,60 @@ fn show_traffic(
 }
 
 /// 套接字调用都放后台线程，结果回到 UI 线程再写属性（Slint 的模型不是 Send）。
-fn reload(w: &slint::Weak<crate::MainWindow>, l: &Link, message: Option<String>) {
+/// `then` 在新状态写上之后跑：一件事的结果和它改出来的样子同时出现
+fn reload(
+    w: &slint::Weak<crate::MainWindow>,
+    l: &Link,
+    then: impl FnOnce(&crate::MainWindow) + Send + 'static,
+) {
     let (w, l) = (w.clone(), l.clone());
     std::thread::spawn(move || {
         let v = load(&l);
         let _ = slint::invoke_from_event_loop(move || {
-            let Some(w) = w.upgrade() else { return };
-            if let Some(m) = message {
-                w.global::<crate::Bridge>().set_message(m.into());
+            let Some(ui) = w.upgrade() else { return };
+            let downloading = v.as_ref().is_ok_and(|v| v.status.download.is_some());
+            apply(&ui, v);
+            if downloading {
+                settings::follow_download(&w, &l, Duration::ZERO);
             }
-            apply(&w, v);
+            then(&ui);
         });
     });
 }
 
-fn act(w: &slint::Weak<crate::MainWindow>, l: &Link, req: Req, ok: &'static str) {
+/// `busy` 是进行中的提示，很快的操作给空串；`ok` 是成功的提示，空 = 成了不用说（开关自己动了就是反馈）
+fn act(
+    w: &slint::Weak<crate::MainWindow>,
+    l: &Link,
+    req: Req,
+    busy: &'static str,
+    ok: &'static str,
+) {
+    act_then(w, l, req, busy, ok, |_| ());
+}
+
+/// 同 `act`；`then` 用来清掉“进行中”的标记，成没成、连不连得上托盘都会跑
+fn act_then(
+    w: &slint::Weak<crate::MainWindow>,
+    l: &Link,
+    req: Req,
+    busy: &'static str,
+    ok: &'static str,
+    then: impl FnOnce(&crate::Bridge<'_>) + Send + 'static,
+) {
+    let Some(ui) = w.upgrade() else { return };
+    let id = notice::begin(&ui, busy);
     let (w, l) = (w.clone(), l.clone());
     std::thread::spawn(move || {
-        let msg = match l.call(req) {
-            Ok(Resp::Err(e)) | Err(e) => headline(&e),
-            Ok(_) => ok.to_string(),
+        let result = match l.call(req) {
+            Ok(Resp::Err(e)) | Err(e) => Some(Shown::error(headline(&e))),
+            Ok(_) if ok.is_empty() => None,
+            Ok(_) => Some(Shown::ok(ok)),
         };
-        reload(&w, &l, Some(msg));
+        reload(&w, &l, move |w| {
+            then(&w.global::<crate::Bridge>());
+            notice::end(w, id, result);
+        });
     });
 }
 
@@ -590,7 +647,7 @@ fn come_forward_when_told(w: slint::Weak<crate::MainWindow>, l: Link) {
                     w.focus_window();
                 });
             });
-            reload(&w, &l, None);
+            reload(&w, &l, |_| ());
         }
     });
 }
@@ -636,24 +693,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ($on:ident, |$($a:ident),*| $req:expr, $ok:expr) => {{
             let (wk, l) = (wk.clone(), link.clone());
             w.global::<crate::Bridge>()
-                .$on(move |$($a),*| act(&wk, &l, $req, $ok));
+                .$on(move |$($a),*| act(&wk, &l, $req, "", $ok));
         }};
     }
-    hook!(
-        on_add_sub,
-        |n, u, k| Req::AddSub {
-            name: n.to_string(),
-            url: u.to_string(),
-            kind: kind_id(&k).into(),
-            ua: None
-        },
-        tr!("已添加订阅", "Subscription added")
-    );
-    hook!(
-        on_activate_sub,
-        |id| Req::Activate(id.to_string()),
-        tr!("已切换订阅", "Subscription switched")
-    );
     hook!(
         on_remove_sub,
         |id| Req::RemoveSub(id.to_string()),
@@ -672,21 +714,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 tr!("已关闭系统代理", "System proxy turned off")
             };
-            act(&wk, &l, Req::SetSystemProxy(on), ok);
+            // macOS 上每个网络服务都要起几次外部命令，不是一下就好
+            let busy = tr!("正在设置系统代理…", "Setting the system proxy…");
+            act(&wk, &l, Req::SetSystemProxy(on), busy, ok);
         });
     }
     {
         let (wk, l) = (wk.clone(), link.clone());
         bridge.on_set_tun(move |on| set_tun(&wk, &l, on));
-    }
-    {
-        let (wk, l) = (wk.clone(), link.clone());
-        bridge.on_retry(move || {
-            // 重新应用当前订阅
-            if let Some(id) = STATE.with_borrow(|s| s.active.clone()) {
-                act(&wk, &l, Req::Activate(id), tr!("已重试", "Retried"));
-            }
-        });
     }
     {
         let wk = wk.clone();
@@ -705,7 +740,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 group: STATE.with_borrow(|s| s.group.clone()),
                 name: name.to_string(),
             };
-            act(&wk, &l, req, tr!("已切换节点", "Node switched"));
+            act(&wk, &l, req, "", tr!("已切换节点", "Node switched"));
         });
     }
     {
@@ -715,6 +750,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     {
         let wk = wk.clone();
         bridge.on_test_node(move |name| test_node(&wk, name.into()));
+    }
+    {
+        let wk = wk.clone();
+        bridge.on_explain_auto(move || explain_auto(&wk));
     }
     {
         let wk = wk.clone();
@@ -732,10 +771,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 b.set_node_sort(sort.clone());
                 STATE.with_borrow_mut(|s| render_proxies(&b, s));
             }
-            act(&wk, &l, Req::SetNodeSort(sort.into()), "");
+            act(&wk, &l, Req::SetNodeSort(sort.into()), "", "");
         });
     }
-    live::wire(&w);
+    notice::wire(&w, &link);
+    live::wire(&w, &link);
     addrule::wire(&w, &link);
     sets::wire(&w, &link);
     settings::wire(&w, &link);
@@ -743,7 +783,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     subs::wire(&w, &link);
     testpage::wire(&w, &link);
     exitip::wire(&w);
-    reload(&wk, &link, None);
+    reload(&wk, &link, |_| ());
     watch_traffic(wk.clone(), link.clone());
     let timer = slint::Timer::default();
     {
@@ -751,7 +791,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_secs(5),
-            move || reload(&wk, &l, None),
+            move || reload(&wk, &l, |_| ()),
         );
     }
     {
@@ -796,53 +836,249 @@ fn answer_system_light(w: &crate::MainWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{EventLoopProxy, Key, Platform, WindowAdapter, WindowEvent};
     use slint::private_unstable_api::re_exports;
     use std::cell::Cell;
+    use std::sync::Mutex;
 
-    /// 把真的界面画到内存里（订阅页：自绘的、自带的控件都有），给出最后一步的样子。每一步是（选的外观，系统报告的外观）。
-    /// 第一步设好就画，不转事件循环，也不等：就是打开窗口的第一帧。后面的是运行中切换，等自带控件的颜色过渡完
-    fn drawn(steps: &[(&'static str, re_exports::ColorScheme)]) -> Vec<u8> {
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        struct Screen(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
-        impl slint::platform::Platform for Screen {
-            fn create_window_adapter(
-                &self,
-            ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
-                Ok(self.0.clone())
-            }
-            fn duration_since_start(&self) -> Duration {
-                self.1.get()
+    type Job = Box<dyn FnOnce() + Send>;
+    /// 后台线程投给界面线程的活
+    static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+
+    struct Queue;
+    impl EventLoopProxy for Queue {
+        fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
+            Ok(())
+        }
+        fn invoke_from_event_loop(&self, job: Job) -> Result<(), slint::EventLoopError> {
+            JOBS.lock().unwrap().push(job);
+            Ok(())
+        }
+    }
+
+    struct Memory {
+        window: Rc<MinimalSoftwareWindow>,
+        clock: Rc<Cell<Duration>>,
+        clipboard: Rc<RefCell<String>>,
+        queue: Cell<Option<Queue>>,
+    }
+    impl Platform for Memory {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.window.clone())
+        }
+        fn duration_since_start(&self) -> Duration {
+            self.clock.get()
+        }
+        fn set_clipboard_text(&self, text: &str, _: slint::platform::Clipboard) {
+            self.clipboard.replace(text.into());
+        }
+        fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+            self.queue.take().map(|q| Box::new(q) as _)
+        }
+    }
+
+    /// 真的界面，画在内存里，大小是窗口的最小尺寸
+    pub(super) struct Screen {
+        pub w: crate::MainWindow,
+        clock: Rc<Cell<Duration>>,
+        /// 假的剪贴板
+        pub clipboard: Rc<RefCell<String>>,
+    }
+
+    impl Screen {
+        /// 四个字节一个像素，一行接一行
+        pub fn shot(&self) -> Vec<u8> {
+            self.w.window().take_snapshot().unwrap().as_bytes().to_vec()
+        }
+
+        /// 时钟是假的，不真的等
+        pub fn pass(&self, time: Duration) {
+            self.clock.set(self.clock.get() + time);
+            slint::platform::update_timers_and_animations();
+        }
+
+        /// 跑后台投过来的活，直到 `done`
+        pub fn until(&self, done: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(20), "等不到");
+                let jobs = std::mem::take(&mut *JOBS.lock().unwrap());
+                if jobs.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                jobs.into_iter().for_each(|job| job());
             }
         }
-        let steps = steps.to_vec();
-        // Slint 的平台按线程各有一份，各用各的线程就互不影响
-        std::thread::spawn(move || {
-            let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+
+        fn send(&self, event: WindowEvent) {
+            self.w.window().dispatch_event(event);
+        }
+
+        pub fn point(&self, x: f32, y: f32) {
+            let position = slint::LogicalPosition::new(x, y);
+            self.send(WindowEvent::PointerMoved { position });
+        }
+
+        pub fn click(&self, x: f32, y: f32) {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = slint::platform::PointerEventButton::Left;
+            self.point(x, y);
+            self.send(WindowEvent::PointerPressed { position, button });
+            self.send(WindowEvent::PointerReleased { position, button });
+        }
+
+        /// 打开一页，画过之后按钮才在那里、才能聚焦
+        pub fn open(&self, page: i32) {
+            self.w.set_page(page);
+            self.settle();
+        }
+
+        /// 等过渡完、`changed` 都跑过
+        pub fn settle(&self) {
+            self.pass(Duration::from_secs(1));
+            self.shot();
+        }
+
+        /// 往回走 `n` 个，再按回车。还没有焦点时头一个是最后那个
+        pub fn back_and_enter(&self, n: usize) {
+            (0..n).for_each(|_| self.press(Key::Backtab));
+            self.enter();
+        }
+
+        pub fn enter(&self) {
+            self.press(Key::Return);
+            self.settle();
+        }
+
+        /// `change` 前后，画面上从第几行到第几行不一样
+        pub fn changed_rows(&self, change: impl FnOnce()) -> Option<(usize, usize)> {
+            let before = self.shot();
+            change();
+            self.settle();
+            let after = self.shot();
+            let row = 760 * 4;
+            let moved = |y: &usize| before[y * row..][..row] != after[y * row..][..row];
+            Some(((0..520).find(moved)?, (0..520).rfind(moved)?))
+        }
+
+        /// 有焦点的按钮占的地方：(左, 右), (上, 下)。窗口不在前台时焦点框收起来，差的就是它
+        pub fn focused_box(&self) -> ((f32, f32), (f32, f32)) {
+            let ringed = self.shot();
+            self.send(WindowEvent::WindowActiveChanged(false));
+            let bare = self.shot();
+            self.send(WindowEvent::WindowActiveChanged(true));
+            assert!(self.shot() == ringed, "焦点没回来");
+            let pixels = ringed.chunks(4).zip(bare.chunks(4)).enumerate();
+            let ring = pixels.filter(|(_, (a, b))| a != b).map(|(i, _)| i);
+            let (xs, ys): (Vec<_>, Vec<_>) = ring.map(|i| (i % 760, i / 760)).unzip();
+            let span = |v: Vec<usize>| {
+                let (min, max) = (v.iter().min(), v.iter().max());
+                (*min.expect("没有焦点") as f32, *max.unwrap() as f32)
+            };
+            (span(xs), span(ys))
+        }
+
+        /// 在有焦点的按钮上连点两下，左边、中间各来一次；两下之间界面来得及重画。
+        /// 完了问题是关着的，焦点还在这个按钮上。做没做成由调用处看
+        pub fn double_click(&self) {
+            for part in [0., 0.5] {
+                self.point(1., 1.);
+                // 窗口回到前台时按钮重新得到焦点，页面会再把它滚进视野，有的字体下要挪几像素：先挪完
+                self.send(WindowEvent::WindowActiveChanged(false));
+                self.shot();
+                self.send(WindowEvent::WindowActiveChanged(true));
+                self.settle();
+                let ((left, right), (top, bottom)) = self.focused_box();
+                let (x, y) = (left + 1. + (right - left) * part, (top + bottom) / 2.);
+                self.click(x, y);
+                self.shot();
+                // 够滚动条变完（150 毫秒），不然下面分不清第二下有没有改动画面
+                self.pass(Duration::from_millis(200));
+                self.point(x, y);
+                let asked = self.shot();
+                self.click(x, y);
+                self.settle();
+                // 有的字体下问题多折一行，“取消”挪开了，第二下点在空处：问题还开着，焦点在“取消”上
+                if self.shot() == asked {
+                    self.enter();
+                }
+            }
+            self.point(1., 1.);
+        }
+
+        /// 按一下再松开：一个字符，或 `Key`
+        pub fn press(&self, key: impl Into<SharedString> + Clone) {
+            self.key(key.clone(), true);
+            self.key(key, false);
+        }
+
+        fn key(&self, key: impl Into<SharedString>, down: bool) {
+            let text = key.into();
+            self.send(if down {
+                WindowEvent::KeyPressed { text }
+            } else {
+                WindowEvent::KeyReleased { text }
+            });
+        }
+    }
+
+    /// Slint 的平台按线程各有一份，所以每次用新的线程。但往界面线程投活的通道全进程只有一条，
+    /// 只能设一次，投过来也分不清是给谁的：一次只跑一个
+    pub(super) fn on_screen<T: Send + 'static>(
+        test: impl FnOnce(&Screen) -> T + Send + 'static,
+    ) -> T {
+        static TURN: Mutex<Option<Queue>> = Mutex::new(Some(Queue));
+        let run = move || {
+            let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            JOBS.lock().unwrap().clear();
+            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
             let clock = Rc::new(Cell::new(Duration::ZERO));
-            slint::platform::set_platform(Box::new(Screen(screen, clock.clone()))).unwrap();
+            let clipboard = Rc::new(RefCell::default());
+            slint::platform::set_platform(Box::new(Memory {
+                window,
+                clock: clock.clone(),
+                clipboard: clipboard.clone(),
+                queue: Cell::new(turn.take()),
+            }))
+            .unwrap();
             let w = crate::MainWindow::new().unwrap();
+            // 建窗口时 Slint 按系统语言选过一次：不管在什么系统上跑都从中文开始
+            slint::select_bundled_translation("").unwrap();
             w.window().set_size(slint::PhysicalSize::new(760, 520));
-            w.set_page(2);
-            answer_system_light(&w);
             w.show().unwrap();
-            let shot = || w.window().take_snapshot().unwrap().as_bytes().to_vec();
+            test(&Screen {
+                w,
+                clock,
+                clipboard,
+            })
+        };
+        std::thread::spawn(run)
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// 订阅页的样子（自绘的、自带的控件都有），给出最后一步。每一步是（选的外观，系统报告的外观）。
+    /// 第一步设好就画，不转事件循环，也不等：就是打开窗口的第一帧。后面的是运行中切换，等自带控件的颜色过渡完
+    fn drawn(steps: &[(&'static str, re_exports::ColorScheme)]) -> Vec<u8> {
+        let steps = steps.to_vec();
+        on_screen(move |s| {
+            s.w.set_page(2);
+            answer_system_light(&s.w);
             let mut last = Vec::new();
             for (i, (theme, system)) in steps.into_iter().enumerate() {
-                re_exports::WindowInner::from_pub(w.window())
+                re_exports::WindowInner::from_pub(s.w.window())
                     .context()
                     .set_color_scheme(system);
-                w.global::<crate::Bridge>().set_theme(theme.into());
-                last = shot();
+                s.w.global::<crate::Bridge>().set_theme(theme.into());
+                last = s.shot();
                 if i > 0 {
-                    clock.set(clock.get() + Duration::from_secs(1));
-                    slint::platform::update_timers_and_animations();
-                    last = shot();
+                    s.pass(Duration::from_secs(1));
+                    last = s.shot();
                 }
             }
             last
         })
-        .join()
-        .unwrap()
     }
 
     /// 自绘的颜色和自带控件的颜色一起跟着选的走：选定了就不受系统影响，选跟随就和系统一样，
@@ -873,6 +1109,812 @@ mod tests {
         ] {
             assert!(drawn(steps) == *want, "{steps:?}：应该是{what}的");
         }
+    }
+
+    /// 提示条右边的关闭按钮
+    const CLOSE: (f32, f32) = (726., 490.);
+
+    /// 代理页：选中一个自动组，里面一行两个节点，都能测速
+    fn auto_group(b: &crate::Bridge<'_>) {
+        b.set_running(true);
+        STATE.with_borrow_mut(|s| {
+            s.mode = "rule".into();
+            s.group = "自动选择".into();
+            s.proxies = serde_json::json!({"proxies": {
+                "GLOBAL": {"type": "Selector", "now": "PROXY", "all": ["PROXY", "自动选择"]},
+                "PROXY": {"type": "Selector", "now": "自动选择", "all": ["自动选择", "香港"]},
+                "自动选择": {"type": "URLTest", "now": "香港", "all": ["香港", "日本"]},
+                "香港": {"type": "Vless", "history": [{"delay": 88}]},
+                "日本": {"type": "Vless", "history": [{"delay": 99}]},
+            }});
+            b.set_groups(ModelRc::from(s.groups.clone()));
+            b.set_nodes(ModelRc::from(s.nodes.clone()));
+            render(b, s);
+        });
+    }
+
+    /// 自动组里的节点选不了：点了说清由内核挑、去哪自己选。延迟文字还是单独测速，键盘只停在它上面
+    #[test]
+    fn an_auto_group_says_who_picks() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            auto_group(&b);
+            let wk = s.w.as_weak();
+            b.on_explain_auto(move || explain_auto(&wk));
+            b.on_select_node(|name| panic!("去切了 {name}"));
+            let tested = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = tested.clone();
+            b.on_test_node(move |name| log.borrow_mut().push(name.into()));
+            s.open(1);
+            for x in [440., 620.] {
+                notice::clear(&s.w);
+                s.click(x, 134.);
+                let want = "“自动选择”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组";
+                assert_eq!((b.get_notice_kind(), &*b.get_notice()), (3, want), "{x}");
+            }
+            notice::clear(&s.w);
+            s.click(711., 134.);
+            assert_eq!(b.get_notice_kind(), 0, "点延迟不是选节点");
+            s.back_and_enter(1);
+            s.back_and_enter(1);
+            assert_eq!(tested.take(), ["日本", "日本", "香港"]);
+        });
+    }
+
+    /// 鼠标停半秒出说明，移开就没；出不出都不动别的内容，也不挡点击。最边上的按钮也看得见整句
+    #[test]
+    fn a_tooltip_waits_and_stays_inside() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            notice::wire(&s.w, &nobody());
+            auto_group(&b);
+            for (what, page, (x, y)) in [
+                ("延迟", 1, (711., 134.)),
+                ("首页的关闭提示", 0, CLOSE),
+                ("代理页的关闭提示", 1, CLOSE),
+            ] {
+                notice::show(&s.w, Shown::error("坏了"));
+                s.point(300., 300.);
+                s.open(page);
+                s.point(x, y);
+                s.pass(Duration::from_millis(400));
+                let hovered = s.shot();
+                s.pass(Duration::from_millis(200));
+                let told = s.shot();
+                let pixel = |x: usize, y: usize| &told[(y * 760 + x) * 4..][..4];
+                let old = |x: usize, y: usize| &hovered[(y * 760 + x) * 4..][..4];
+                let all = (0..520).flat_map(|y| (0..760).map(move |x| (x, y)));
+                let changed: Vec<_> = all.filter(|(x, y)| pixel(*x, *y) != old(*x, *y)).collect();
+                assert!(!changed.is_empty(), "{what}：没出来");
+                let range = |v: Vec<usize>| (*v.iter().min().unwrap(), *v.iter().max().unwrap());
+                let (left, right) = range(changed.iter().map(|c| c.0).collect());
+                let (top, bottom) = range(changed.iter().map(|c| c.1).collect());
+                let (mid, half) = ((top + bottom) / 2, (left + right) / 2);
+                // 四边的框都在，就是没被切掉
+                let edge = pixel(left, mid);
+                assert!(edge != pixel(left + 3, mid), "{what}：没有框");
+                for (x, y) in [(right, mid), (half, top), (half, bottom)] {
+                    assert_eq!(pixel(x, y), edge, "{what}：{x},{y} 被切了");
+                }
+                s.point(300., 300.);
+                s.point(x, y);
+                assert!(s.shot() == hovered, "{what}：移开没收起来");
+            }
+            // 说明还开着就点关闭：按钮没了，说明也得走
+            notice::clear(&s.w);
+            s.point(300., 300.);
+            s.settle();
+            let clean = s.shot();
+            notice::show(&s.w, Shown::error("坏了"));
+            s.shot();
+            s.point(CLOSE.0, CLOSE.1);
+            s.settle();
+            s.click(CLOSE.0, CLOSE.1);
+            assert_eq!(b.get_notice_kind(), 0, "点不到");
+            s.settle();
+            assert!(s.shot() == clean, "说明留下来了");
+        });
+    }
+
+    /// 查到了才有“复制”；重查时它会消失，焦点不能跟着丢
+    #[test]
+    fn the_exit_ip_can_be_copied() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            notice::wire(&s.w, &nobody());
+            full_home(&b);
+            let looked = Rc::new(Cell::new(0));
+            let count = looked.clone();
+            b.on_look_up_exit(move || count.set(count.get() + 1));
+            s.open(0);
+            // 从最后往回：订阅的“更新”、“查询”、“复制”
+            b.set_exit_ip("203.0.113.7".into());
+            s.settle();
+            s.back_and_enter(3);
+            assert_eq!(*s.clipboard.borrow(), "203.0.113.7");
+            // 是用户真实的地址，提示里不再写一遍
+            assert_eq!(
+                (b.get_notice_kind(), &*b.get_notice()),
+                (2, "已复制出口 IP")
+            );
+            // 焦点还在“复制”上，用鼠标点“查询”
+            let (top, bottom) = s.changed_rows(|| b.set_exit_busy(true)).unwrap();
+            b.set_exit_busy(false);
+            s.settle();
+            s.click(700., (top + bottom) as f32 / 2.);
+            assert_eq!(looked.get(), 1);
+            b.set_exit_ip("".into());
+            s.settle();
+            s.enter();
+            assert_eq!(looked.get(), 2, "焦点丢了");
+        });
+    }
+
+    /// 日志页的“复制”：`logs-copy` 给了什么就放进剪贴板，没给就不动它。给什么、怎么提示在 `live.rs`
+    #[test]
+    fn copying_logs_fills_the_clipboard() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.set_running(true);
+            s.open(5);
+            s.clipboard.replace("原来的".into());
+            // 从最后往回：清空、复制
+            s.back_and_enter(2);
+            assert_eq!(*s.clipboard.borrow(), "原来的");
+            b.on_logs_copy(|| "一行\n两行".into());
+            s.enter();
+            assert_eq!(*s.clipboard.borrow(), "一行\n两行");
+        });
+    }
+
+    /// 首页放满东西：一份订阅，内核在跑
+    fn full_home(b: &crate::Bridge<'_>) {
+        let sub = crate::SubRow {
+            id: "a".into(),
+            name: "机场".into(),
+            active: true,
+            ..Default::default()
+        };
+        b.set_loaded(true);
+        b.set_running(true);
+        b.set_active_sub(sub.clone());
+        b.set_subs(ModelRc::new(VecModel::from(vec![sub])));
+    }
+
+    /// 提示条出现、换种类、消失，上面的内容一个像素都不动
+    #[test]
+    fn a_notice_does_not_move_the_page() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            for page in 0..8 {
+                s.w.set_page(page);
+                s.pass(Duration::from_secs(1));
+                let empty = s.shot();
+                for (kind, button) in [(1, ""), (2, ""), (3, ""), (4, ""), (2, "设为当前")] {
+                    b.set_notice_kind(kind);
+                    b.set_notice_action(button.into());
+                    b.set_notice("端口 7890（TCP）用不了：被别的程序占用".into());
+                    let shot = s.shot();
+                    assert!(shot != empty, "页 {page} 种类 {kind}：没显示出来");
+                    // 底边留白 20，提示条一行 20；带按钮的也一样高
+                    let above = 760 * 4 * (520 - 40);
+                    assert!(
+                        shot[..above] == empty[..above],
+                        "页 {page} 种类 {kind}：上面的内容动了"
+                    );
+                }
+                b.set_notice_kind(0);
+                b.set_notice("".into());
+                b.set_notice_action("".into());
+                assert!(s.shot() == empty, "页 {page}：消失后没有回到原样");
+            }
+        });
+    }
+
+    /// 全局模式却走直连：用警告色在当前节点那张卡片里说，放得下；卡片外面一个像素都不动，有横幅时也一样
+    #[test]
+    fn global_direct_is_said_inside_the_node_card() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_mode("global".into());
+            b.set_current_group("GLOBAL".into());
+            b.set_current_node("DIRECT".into());
+            b.set_current_delay("直连".into());
+            for banner in ["", "上次应用失败"] {
+                b.set_banner_title(banner.into());
+                b.set_banner_detail(banner.into());
+                b.set_banner_retry(!banner.is_empty());
+                b.set_global_direct(false);
+                s.pass(Duration::from_secs(1));
+                let quiet = s.shot();
+                b.set_global_direct(true);
+                let said = s.shot();
+                // `Theme.warn` 是黄的：绿比蓝多得多。横幅的红、链接的蓝都不是；侧栏的图标里有，不看它
+                let yellow = |shot: &[u8]| {
+                    let pixels = shot.chunks(4).enumerate();
+                    let main = pixels.filter(|(i, _)| i % 760 > 180);
+                    main.filter(|(_, p)| p[1] > p[2].saturating_add(50)).count()
+                };
+                assert_eq!(yellow(&quiet), 0, "横幅“{banner}”");
+                assert!(yellow(&said) > 0, "横幅“{banner}”：没说");
+                let changed = quiet.chunks(4).zip(said.chunks(4)).enumerate();
+                let changed = changed.filter(|(_, (a, b))| a != b).map(|(i, _)| i);
+                let (xs, ys): (Vec<_>, Vec<_>) = changed.map(|i| (i % 760, i / 760)).unzip();
+                let span = |v: &[usize]| (*v.iter().min().unwrap(), *v.iter().max().unwrap());
+                let ((left, right), (top, bottom)) = (span(&xs), span(&ys));
+                // 卡片左半边从 197 到 510；高 120，字的上下各留一点空，动到外面就不止这么高
+                assert!(left > 200 && right < 505, "横幅“{banner}”：{left}..{right}");
+                assert!(
+                    bottom - top < 120 - 2 * 8,
+                    "横幅“{banner}”：{top}..{bottom}"
+                );
+            }
+        });
+    }
+
+    /// 横幅里的原因最多两行，再长也不把最下面那张卡片挤出去
+    #[test]
+    fn a_long_reason_keeps_the_home_page_whole() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_global_direct(true);
+            b.set_banner_retry(true);
+            for height in [520, 580, 619, 620, 640] {
+                s.w.window().set_size(slint::PhysicalSize::new(760, height));
+                // 最下面那张卡片：高 50，下面是间隔 12、提示条 20、留白 20
+                let last = |detail: &str| {
+                    let title = if detail.is_empty() { "" } else { "出错了" };
+                    b.set_banner_title(title.into());
+                    b.set_banner_detail(detail.into());
+                    s.settle();
+                    let end = height as usize - 52;
+                    s.shot()[(end - 50) * 760 * 4..end * 760 * 4].to_vec()
+                };
+                let whole = last("");
+                for times in [1, 2, 9] {
+                    let reason = "proxy group[2]: 自动选择: '香港 01' not found ".repeat(times);
+                    assert!(
+                        last(&reason) == whole,
+                        "窗口高 {height}，原因重复 {times} 遍"
+                    );
+                }
+            }
+        });
+    }
+
+    /// 首页在最小的窗口里让不出好几行：放不下的切掉，不能叠在失败原因上
+    #[test]
+    fn a_long_failure_is_readable_over_a_full_home() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_banner_title("上次应用失败".into());
+            b.set_banner_detail("原因".into());
+            b.set_banner_retry(true);
+            let row = 760 * 4;
+            // 订阅页只有一行，下半截是空的：拿它当“只有提示”的样子
+            s.w.set_page(2);
+            s.pass(Duration::from_secs(1));
+            let empty = s.shot();
+            b.set_notice_kind(4);
+            b.set_notice(
+                "sing-box failed to start: port 7890 in use. "
+                    .repeat(12)
+                    .into(),
+            );
+            let alone = s.shot();
+            let top = (0..520).find(|y| alone[y * row..][..row] != empty[y * row..][..row]);
+            let top = top.unwrap();
+            assert!(top < 520 - 20 - 5 * 12, "至少要有五行：从 {top} 开始");
+            s.w.set_page(0);
+            s.pass(Duration::from_secs(1));
+            assert!(s.shot()[top * row..] == alone[top * row..]);
+        });
+    }
+
+    /// 没有托盘的数据目录：请求都发不出去
+    pub(super) fn nobody() -> Link {
+        Link {
+            dir: tempfile::tempdir().unwrap().path().to_path_buf(),
+            token: String::new(),
+        }
+    }
+
+    /// 上一次没成的提示还挂着，这时点一下别的：要清掉
+    pub(super) fn clears_the_last_failure(s: &Screen, what: &str, click: impl Fn()) {
+        notice::show(&s.w, Shown::error("上一次的"));
+        click();
+        let b = s.w.global::<crate::Bridge>();
+        assert_eq!(b.get_notice_kind(), 0, "{what}");
+    }
+
+    /// 结果写在自己那一块的操作也算“开始新的操作”
+    #[test]
+    fn sets_and_exit_ip_clear_the_last_failure() {
+        on_screen(|s| {
+            // 没有托盘，端口都是 0：请求发不出去，碰不到本机在跑的内核
+            sets::wire(&s.w, &nobody());
+            exitip::wire(&s.w);
+            STATE.with_borrow_mut(|s| {
+                s.api = Some(Api {
+                    port: 0,
+                    secret: String::new(),
+                });
+            });
+            for kind in [sets::NODES, sets::RULES] {
+                let set = |name: &str| crate::SetRow {
+                    name: name.into(),
+                    ..Default::default()
+                };
+                sets::show(kind, vec![set("甲"), set("乙")]);
+            }
+            let b = s.w.global::<crate::Bridge>();
+            clears_the_last_failure(s, "更新一个节点集", || {
+                b.invoke_update_set(sets::NODES.into(), "甲".into());
+            });
+            clears_the_last_failure(s, "更新全部规则集", || {
+                b.invoke_update_sets(sets::RULES.into());
+            });
+            clears_the_last_failure(s, "查出口 IP", || b.invoke_look_up_exit());
+        });
+    }
+
+    /// 成功过 5 秒或切页就走，失败等人关；接线（定时器、切页、关闭按钮）都是真的
+    #[test]
+    fn a_failure_stays_until_dismissed() {
+        on_screen(|s| {
+            notice::wire(&s.w, &nobody());
+            live::wire(&s.w, &nobody());
+            let b = s.w.global::<crate::Bridge>();
+            let say = |result| notice::show(&s.w, result);
+            let secs = |n| s.pass(Duration::from_secs(n));
+
+            say(Shown::ok("一"));
+            secs(3);
+            // 后一条从头算，不跟着前一条走
+            say(Shown::info("二"));
+            secs(3);
+            assert_eq!((b.get_notice_kind(), &*b.get_notice()), (3, "二"));
+            secs(3);
+            assert_eq!((b.get_notice_kind(), &*b.get_notice()), (0, ""));
+
+            say(Shown::ok("好了"));
+            s.w.set_page(1);
+            secs(0);
+            assert_eq!(b.get_notice_kind(), 0, "成功：切页");
+
+            let failed = || {
+                say(Shown::error("坏了"));
+                s.w.set_page(3 - s.w.get_page());
+                secs(60);
+                assert_eq!((b.get_notice_kind(), &*b.get_notice()), (4, "坏了"));
+                s.shot(); // 关闭按钮画过才在那里
+            };
+            failed();
+            s.click(CLOSE.0, CLOSE.1);
+            assert_eq!(b.get_notice_kind(), 0, "点关闭");
+
+            failed();
+            // 它是最后一个能聚焦的
+            s.key(Key::Backtab, true);
+            s.key(Key::Return, true);
+            assert_eq!(b.get_notice_kind(), 0, "键盘关闭");
+        });
+    }
+
+    /// 提示右边的按钮和关闭都点得到，键盘也行；点按钮不等于关闭
+    #[test]
+    fn a_notice_button_can_be_reached() {
+        on_screen(|s| {
+            notice::wire(&s.w, &nobody());
+            let b = s.w.global::<crate::Bridge>();
+            let clicks = Rc::new(Cell::new(0));
+            let count = clicks.clone();
+            b.on_notice_act(move || count.set(count.get() + 1));
+            let done = || {
+                let action = notice::Action::Activate("a".into());
+                notice::show(&s.w, Shown::ok("加了").with(action));
+                s.shot(); // 按钮画过才在那里
+            };
+            done();
+            s.pass(Duration::from_secs(60));
+            assert_eq!(b.get_notice(), "加了", "不按时间消失");
+            // 最后两个能聚焦的：按钮、关闭
+            s.press(Key::Backtab);
+            s.press(Key::Backtab);
+            s.press(Key::Return);
+            assert_eq!((clicks.get(), b.get_notice_kind()), (1, 2));
+            done();
+            // 按过的按钮把焦点留在提示条上：从那里往后还是这两个
+            s.press(Key::Tab);
+            s.press(Key::Tab);
+            s.press(Key::Return);
+            assert_eq!((clicks.get(), b.get_notice_kind()), (1, 0));
+        });
+    }
+
+    /// 内核没跑：四页都说原因，按钮去能解决它的地方；第一份状态回来之前什么都不说
+    #[test]
+    fn pages_say_why_the_core_is_down() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let retries = Rc::new(Cell::new(0));
+            let count = retries.clone();
+            b.on_retry(move || count.set(count.get() + 1));
+            for page in [1, 3, 4, 5] {
+                let open = |text: &str, detail: &str, action| {
+                    b.set_down_text(text.into());
+                    b.set_down_detail(detail.into());
+                    b.set_down_action(action);
+                    s.w.set_page(page);
+                    s.pass(Duration::from_secs(1));
+                    s.shot()
+                };
+                let unknown = open("", "", 0);
+                let said = open("内核未运行", "", 0);
+                assert!(said != unknown, "页 {page}：没说");
+                assert!(
+                    open("内核未运行", "端口被占用", 0) != said,
+                    "页 {page}：没说原因"
+                );
+                for action in [1, 2] {
+                    open("还没有订阅", "", action);
+                    // 它是最后一个能聚焦的
+                    s.press(Key::Backtab);
+                    s.press(Key::Return);
+                    assert_eq!(s.w.get_page(), 2, "页 {page} 按钮 {action}");
+                }
+                retries.set(0);
+                open("内核未运行", "", 3);
+                s.press(Key::Backtab);
+                s.press(Key::Return);
+                assert_eq!((retries.get(), s.w.get_page()), (1, page));
+            }
+        });
+    }
+
+    /// 订阅页没有订阅：说明能加什么。还不知道有没有的时候空着，免得一闪而过
+    #[test]
+    fn an_empty_list_says_what_to_add() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            s.w.set_page(2);
+            let blank = |loaded| {
+                b.set_loaded(loaded);
+                s.pass(Duration::from_secs(1));
+                let shot = s.shot();
+                // 侧栏右边、添加那一行下面，到提示条为止
+                let pixel = |x: usize, y: usize| &shot[(y * 760 + x) * 4..][..4];
+                let mut below = (130..480).flat_map(|y| (200..740).map(move |x| (x, y)));
+                below.all(|(x, y)| pixel(x, y) == pixel(200, 470))
+            };
+            assert!(blank(false), "还不知道就说没有");
+            assert!(!blank(true), "没说");
+        });
+    }
+
+    /// 切完订阅列表会重排：焦点不能留在原来那一行，那里已经是另一份，再按一次回车就切走了
+    #[test]
+    fn a_second_enter_does_not_switch_to_another_subscription() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let row = |id: &str, active| crate::SubRow {
+                id: id.into(),
+                name: id.into(),
+                active,
+                ..Default::default()
+            };
+            let rows = Rc::new(VecModel::from(vec![
+                row("a", true),
+                row("b", false),
+                row("c", false),
+            ]));
+            b.set_subs(ModelRc::from(rows.clone()));
+            let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = asked.clone();
+            b.on_activate_sub(move |id| log.borrow_mut().push(id.into()));
+            let log = asked.clone();
+            b.on_update_sub(move |id| log.borrow_mut().push(format!("更新 {id}")));
+            s.w.set_page(2);
+            s.pass(Duration::from_secs(1));
+            s.shot();
+            // 最后一行从后往前：删除、编辑、更新、设为当前
+            for _ in 0..4 {
+                s.press(Key::Backtab);
+            }
+            let enter = || {
+                s.pass(Duration::from_secs(1));
+                s.shot();
+                s.press(Key::Return);
+                asked.take()
+            };
+            assert_eq!(enter(), ["c"]);
+            // 没切成，列表不动：焦点还在，再按就是再试
+            assert_eq!(enter(), ["c"]);
+            sync(
+                &rows,
+                vec![row("c", true), row("a", false), row("b", false)],
+            );
+            assert!(enter().is_empty(), "切到别的去了");
+            s.press(Key::Tab);
+            assert_eq!(enter(), ["更新 c"], "Tab 从第一行接着走");
+        });
+    }
+
+    /// 行内确认：在原来的按钮上连点两下，点在它的哪里都不能把事情做成。中英文按钮的宽窄不一样，都试
+    #[test]
+    fn a_double_click_confirms_nothing() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let done = Rc::new(RefCell::new(Vec::<&str>::new()));
+            macro_rules! log {
+                ($on:ident($($a:tt)?), $what:literal) => {{
+                    let done = done.clone();
+                    b.$on(move |$($a)?| done.borrow_mut().push($what));
+                }};
+            }
+            log!(on_remove_sub(_), "删订阅");
+            log!(on_remove_site(_), "删网站");
+            log!(on_remove_rule(_), "删规则");
+            log!(on_uninstall_service(), "卸载服务");
+            log!(on_restore_backup(_), "恢复备份");
+            log!(on_remove_backup(_), "删备份");
+            log!(on_remove_webdav(), "移除 WebDAV");
+            log!(on_upgrade(), "升级");
+            let (wk, log) = (s.w.as_weak(), done.clone());
+            let ask = move |n| wk.unwrap().global::<crate::Bridge>().set_conns_confirm(n);
+            let (cancel, confirm) = (ask.clone(), ask.clone());
+            b.on_conns_disconnect(move || ask(3));
+            b.on_conns_cancel(move || cancel(0));
+            b.on_conns_confirm_disconnect(move || {
+                confirm(0);
+                log.borrow_mut().push("断开连接");
+            });
+
+            let sub = |id: &str, active| crate::SubRow {
+                id: id.into(),
+                name: id.into(),
+                active,
+                ..Default::default()
+            };
+            let subs = vec![sub("a", true), sub("b", false)];
+            b.set_subs(ModelRc::new(VecModel::from(subs)));
+            b.set_sites(ModelRc::new(VecModel::from(vec![crate::SiteRow {
+                name: "a".into(),
+                ..Default::default()
+            }])));
+            b.set_backups(ModelRc::new(VecModel::from(vec![crate::BackupRow {
+                name: "a.json".into(),
+                when: "2 小时前".into(),
+                ..Default::default()
+            }])));
+            b.set_rules_state(1);
+            b.set_rules(ModelRc::new(VecModel::from(vec![crate::RuleRow {
+                index: 1,
+                own: true,
+                target: "PROXY".into(),
+                ..Default::default()
+            }])));
+            b.set_webdav_set(true);
+            b.set_service_removable(true);
+            b.set_app_newer("9.9.9".into());
+            b.set_can_upgrade(true);
+            b.set_conns_open_count(123);
+            b.set_conns_filter("a".into());
+
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                // 页、设置页的页签、从最后往回数第几个是要点的那个
+                for (what, page, tab, back) in [
+                    ("删订阅", 2, 0, 1),
+                    ("断开连接", 3, 0, 1),
+                    ("删规则", 4, 0, 1),
+                    ("删网站", 6, 0, 4),
+                    ("卸载服务", 7, 1, 1),
+                    ("移除 WebDAV", 7, 3, 4),
+                    ("删备份", 7, 3, 9),
+                    ("恢复备份", 7, 3, 10),
+                    ("升级", 7, 4, 1),
+                ] {
+                    s.open(0);
+                    b.set_running(page == 3 || page == 4);
+                    s.w.set_settings_tab(tab);
+                    s.open(page);
+                    (0..back).for_each(|_| s.press(Key::Backtab));
+                    s.settle();
+                    s.double_click();
+                    assert_eq!(done.take(), [""; 0], "{what} {lang}");
+                    // 慢慢点就做得成：焦点在“取消”上，前一个是“确认”
+                    s.enter();
+                    s.back_and_enter(1);
+                    assert_eq!(done.take(), [what], "{lang}");
+                }
+            }
+        });
+    }
+
+    /// 连接页的“加规则”：表单挤在列表上面，在哪一行的图标上连点两下都不能点到表单里的“添加”
+    #[test]
+    fn a_double_click_adds_no_rule() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let (wk, open) = (s.w.as_weak(), Rc::new(Cell::new(0)));
+            let count = open.clone();
+            b.on_open_rule(move |_| {
+                count.set(count.get() + 1);
+                wk.unwrap().global::<crate::Bridge>().set_rule_open(true);
+            });
+            let added = Rc::new(Cell::new(false));
+            let flag = added.clone();
+            b.on_add_rule(move || flag.set(true));
+            b.set_rule_domain("example.com".into());
+            b.set_rule_ip("203.0.113.7".into());
+            b.set_rule_preview("DOMAIN,example.com,PROXY".into());
+            b.set_can_add_rules(true);
+            b.set_running(true);
+            let row = |i: i32| crate::ConnRow {
+                id: format!("{i}").into(),
+                can_rule: true,
+                ..Default::default()
+            };
+            b.set_conns(ModelRc::new(VecModel::from_iter((0..6).map(row))));
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                s.open(3);
+                let closed = open.get();
+                let mut hit = Vec::new();
+                for y in (110..480).step_by(20) {
+                    for x in (650..710).step_by(5) {
+                        let before = open.get();
+                        s.click(x as f32, y as f32);
+                        if open.get() > before {
+                            hit.push(x);
+                            s.shot();
+                            s.click(x as f32, y as f32);
+                            assert!(!added.get(), "“{lang}” {x},{y}：加上了");
+                            b.set_rule_open(false);
+                            s.shot();
+                        }
+                    }
+                }
+                assert!(open.get() > closed + 6, "没点到图标");
+                // 图标两边都点出去过，才算哪里都试了
+                let (first, last) = (hit.iter().min(), hit.iter().max());
+                assert!(
+                    first > Some(&650) && last < Some(&705),
+                    "{first:?}..{last:?}"
+                );
+            }
+        });
+    }
+
+    /// 在开始更新的按钮上连点两下，下载马上就开始了，也不能点到冒出来的“取消”
+    #[test]
+    fn a_double_click_cancels_no_download() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.on_cancel_download(|| panic!("取消了"));
+            let started = Rc::new(Cell::new(0));
+            let begin = |what: &'static str| {
+                let (wk, started) = (s.w.as_weak(), started.clone());
+                move || {
+                    let w = wk.unwrap();
+                    let b = w.global::<crate::Bridge>();
+                    started.set(started.get() + 1);
+                    b.set_download_what(what.into());
+                    b.set_download_text("下载中 0%（0.0 / 29.1 MB）".into());
+                    if what == "CantaBox" {
+                        b.set_app_newer("".into());
+                        b.set_app_status("正在安装…".into());
+                    }
+                }
+            };
+            b.on_update_geo(begin("geo"));
+            b.on_upgrade(begin("CantaBox"));
+            let kernels = Rc::new(VecModel::<crate::KernelRow>::default());
+            b.set_kernels(ModelRc::from(kernels.clone()));
+            let row = |action: &str| crate::KernelRow {
+                id: "mihomo".into(),
+                title: "mihomo 1.19.0".into(),
+                action: action.into(),
+                path: "/p/mihomo".into(),
+                ..Default::default()
+            };
+            let (begun, rows, busy) = (begin("mihomo"), kernels.clone(), row("更新中…"));
+            b.on_update_kernel(move |_| {
+                begun();
+                rows.set_row_data(0, busy.clone());
+            });
+            b.set_can_upgrade(true);
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                // 从最后往回数第几个是要点的那个
+                for (what, back) in [("CantaBox", 1), ("geo", 4), ("mihomo", 5)] {
+                    for part in [0., 0.5, 1.] {
+                        b.set_download_what("".into());
+                        b.set_app_status("".into());
+                        b.set_app_newer("9.9.9".into());
+                        kernels.set_vec([row("更新到 1.19.35")]);
+                        s.open(0);
+                        s.w.set_settings_tab(4);
+                        s.open(7);
+                        (0..back).for_each(|_| s.press(Key::Backtab));
+                        if what == "CantaBox" {
+                            // 先问一次，焦点在“取消”上，前一个是“确认安装”
+                            s.enter();
+                            s.press(Key::Backtab);
+                        }
+                        s.settle();
+                        let ((left, right), (top, bottom)) = s.focused_box();
+                        let (x, y) = (left + 1. + (right - left - 2.) * part, (top + bottom) / 2.);
+                        started.set(0);
+                        s.click(x, y);
+                        assert_eq!(started.get(), 1, "{what} {lang}：没点到");
+                        assert_eq!(b.get_download_what(), what);
+                        s.shot();
+                        s.pass(Duration::from_millis(120));
+                        s.click(x, y);
+                    }
+                }
+            }
+        });
+    }
+
+    /// 按着的时候看得出来，松开就恢复；鼠标、键盘一样
+    #[test]
+    fn a_held_control_looks_pressed() {
+        on_screen(|s| {
+            // 侧栏的“首页”：点了还在首页，前后只差按没按着
+            let position = slint::LogicalPosition::new(88., 66.);
+            let button = slint::platform::PointerEventButton::Left;
+            s.send(WindowEvent::PointerMoved { position });
+            let hovered = s.shot();
+            s.send(WindowEvent::PointerPressed { position, button });
+            assert!(s.shot() != hovered, "鼠标按下");
+            s.send(WindowEvent::PointerReleased { position, button });
+            assert!(s.shot() == hovered, "鼠标松开");
+
+            s.send(WindowEvent::PointerExited);
+            let tab = |s: &Screen| s.press(Key::Tab);
+            tab(s);
+            let focused = s.shot();
+            for key in [Key::Space, Key::Return] {
+                s.key(key, true);
+                assert!(s.shot() != focused, "键盘按下");
+                s.key(key, false);
+                assert!(s.shot() == focused, "键盘松开");
+            }
+            // 按着的时候焦点走了，松开的消息就到不了它：回来时不能还是按着的样子
+            s.key(Key::Space, true);
+            tab(s);
+            s.key(Key::Space, false);
+            s.key(Key::Backtab, true);
+            assert!(s.shot() == focused, "焦点走了又回来");
+        });
+    }
+
+    /// 按钮在焦点还留着的时候禁用了（“更新中…”），再按回车不能又点一次
+    #[test]
+    fn a_disabled_button_ignores_keys() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            let clicks = Rc::new(Cell::new(0));
+            let count = clicks.clone();
+            b.on_update_sub(move |_| count.set(count.get() + 1));
+            s.shot();
+            s.key(Key::Backtab, true); // 首页最后一个是订阅的“更新”
+            s.key(Key::Return, true);
+            assert_eq!(clicks.get(), 1);
+            let mut sub = b.get_active_sub();
+            sub.busy = true;
+            b.set_active_sub(sub);
+            s.key(Key::Return, true);
+            assert_eq!(clicks.get(), 1);
+        });
     }
 
     #[test]

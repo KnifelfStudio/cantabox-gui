@@ -1,4 +1,5 @@
 //! 设置页“备份”页签的接线：定时备份、存着的那几份、WebDAV（7e 设计 §5.1、§5.2）。
+use super::notice::{self, Shown};
 use super::{Link, act, ask, model, reload, settings, sync};
 use crate::backup::File;
 use crate::engine::Status;
@@ -52,8 +53,15 @@ fn forget_remote(b: &crate::Bridge<'_>) {
     fill(&REMOTE, &[]);
 }
 
-/// 恢复、删除一份。`done` 是成了之后的提示
-fn run(w: &Window, l: &Link, remote: bool, name: &str, req: Req, done: &'static str) {
+/// 恢复、删除一份。`busy`、`done` 是进行中和成了之后的提示
+fn run(
+    w: &Window,
+    l: &Link,
+    remote: bool,
+    name: &str,
+    req: Req,
+    (busy, done): (&'static str, &'static str),
+) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
     let idle = b.get_backup_busy().is_empty() && b.get_remote_busy().is_empty();
@@ -65,18 +73,19 @@ fn run(w: &Window, l: &Link, remote: bool, name: &str, req: Req, done: &'static 
     } else {
         b.set_backup_busy(name.into());
     }
+    let id = notice::begin(&ui, busy);
     let (wk, link) = (w.clone(), l.clone());
     ask(w, l, req, move |w, resp: Result<Resp, String>| {
         let b = w.global::<crate::Bridge>();
         b.set_backup_busy("".into());
         b.set_remote_busy("".into());
-        let message = resp.map_or_else(|e| headline(&e), |_| done.into());
+        let result = resp.map_or_else(|e| Shown::error(headline(&e)), |_| Shown::ok(done));
         if remote {
             load_remote(&wk, &link);
         }
         // 端口、测速地址这些输入框是进页面时填的，跟着恢复出来的设置重取
         settings::open_settings(&wk, &link);
-        reload(&wk, &link, Some(message));
+        reload(&wk, &link, move |w| notice::end(w, id, Some(result)));
     });
 }
 
@@ -88,11 +97,17 @@ fn load_remote(w: &Window, l: &Link) {
     }
     let before = b.get_remote_state();
     b.set_remote_state(1);
+    let busy = tr!(
+        "正在读取 WebDAV 上的备份…",
+        "Listing the backups on WebDAV…"
+    );
+    let id = notice::begin(&ui, busy);
     ask(w, l, Req::RemoteBackups, move |w, resp| {
         let b = w.global::<crate::Bridge>();
         if b.get_remote_state() != 1 {
-            return; // 等的时候换了服务器
+            return notice::end(w, id, None); // 等的时候换了服务器
         }
+        let mut failed = None;
         match resp {
             Ok(Resp::Backups(files)) => {
                 fill(&REMOTE, &files);
@@ -101,9 +116,10 @@ fn load_remote(w: &Window, l: &Link) {
             Ok(_) => b.set_remote_state(before),
             Err(e) => {
                 b.set_remote_state(before);
-                b.set_message(headline(&e).into());
+                failed = Some(Shown::error(headline(&e)));
             }
         }
+        notice::end(w, id, failed);
     });
 }
 
@@ -115,6 +131,7 @@ fn set_webdav(w: &Window, l: &Link, url: &str, user: &str, auto: bool) {
     }
     b.set_webdav_bad("".into());
     b.set_webdav_saving(true);
+    let id = notice::begin(&ui, tr!("正在连接 WebDAV…", "Connecting to WebDAV…"));
     let new = Config {
         url: url.into(),
         user: Secret(user.trim().into()),
@@ -125,18 +142,21 @@ fn set_webdav(w: &Window, l: &Link, url: &str, user: &str, auto: bool) {
     ask(w, l, Req::SetWebdav(new), move |w, resp| {
         let b = w.global::<crate::Bridge>();
         b.set_webdav_saving(false);
-        let message = match resp {
+        let result = match resp {
             Ok(_) => {
                 b.set_webdav_pass("".into());
                 forget_remote(&b);
-                Some(tr!("已保存 WebDAV 设置", "WebDAV settings saved").into())
+                Some(Shown::ok(tr!(
+                    "已保存 WebDAV 设置",
+                    "WebDAV settings saved"
+                )))
             }
             Err(e) => {
                 b.set_webdav_bad(headline(&e).into());
                 None
             }
         };
-        reload(&wk, &link, message);
+        reload(&wk, &link, move |w| notice::end(w, id, result));
     });
 }
 
@@ -147,17 +167,18 @@ fn upload(w: &Window, l: &Link) {
         return;
     }
     b.set_webdav_uploading(true);
+    let id = notice::begin(&ui, tr!("正在上传备份…", "Uploading the backup…"));
     let (wk, link) = (w.clone(), l.clone());
     ask(w, l, Req::UploadBackup, move |w, resp| {
         w.global::<crate::Bridge>().set_webdav_uploading(false);
-        let message = match resp {
+        let result = match resp {
             Ok(_) => {
                 load_remote(&wk, &link);
-                tr!("已上传", "Uploaded").into()
+                Shown::ok(tr!("已上传", "Uploaded"))
             }
-            Err(e) => headline(&e),
+            Err(e) => Shown::error(headline(&e)),
         };
-        reload(&wk, &link, Some(message));
+        reload(&wk, &link, move |w| notice::end(w, id, Some(result)));
     });
 }
 
@@ -175,25 +196,36 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_backup_every(hours);
         }
-        act(&wk, &l, Req::SetBackupEvery(hours.unsigned_abs()), "");
+        act(&wk, &l, Req::SetBackupEvery(hours.unsigned_abs()), "", "");
     });
-    let restored = || tr!("已恢复备份", "Backup restored");
-    let deleted = || tr!("已删除", "Deleted");
+    // 每次现取：语言可能换过
+    let restore = || {
+        (
+            tr!("正在恢复备份…", "Restoring the backup…"),
+            tr!("已恢复备份", "Backup restored"),
+        )
+    };
+    let delete = || {
+        (
+            tr!("正在删除备份…", "Deleting the backup…"),
+            tr!("已删除", "Deleted"),
+        )
+    };
     hook!(on_restore_backup, |wk, l, name| {
         let req = Req::RestoreBackup(name.to_string());
-        run(&wk, &l, false, &name, req, restored());
+        run(&wk, &l, false, &name, req, restore());
     });
     hook!(on_remove_backup, |wk, l, name| {
         let req = Req::RemoveBackup(name.to_string());
-        run(&wk, &l, false, &name, req, deleted());
+        run(&wk, &l, false, &name, req, delete());
     });
     hook!(on_restore_remote, |wk, l, name| {
         let req = Req::RestoreRemote(name.to_string());
-        run(&wk, &l, true, &name, req, restored());
+        run(&wk, &l, true, &name, req, restore());
     });
     hook!(on_remove_remote, |wk, l, name| {
         let req = Req::RemoveRemote(name.to_string());
-        run(&wk, &l, true, &name, req, deleted());
+        run(&wk, &l, true, &name, req, delete());
     });
     hook!(on_set_webdav, |wk, l, url, user| {
         let auto = wk
@@ -212,11 +244,11 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             pass: Secret::default(),
             auto: on,
         };
-        act(&wk, &l, Req::SetWebdav(new), "");
+        act(&wk, &l, Req::SetWebdav(new), "", "");
     });
     hook!(on_remove_webdav, |wk, l| {
         let done = tr!("已移除 WebDAV 设置", "WebDAV settings removed");
-        act(&wk, &l, Req::RemoveWebdav, done);
+        act(&wk, &l, Req::RemoveWebdav, "", done);
     });
     hook!(on_load_remote, |wk, l| load_remote(&wk, &l));
     hook!(on_upload_backup, |wk, l| upload(&wk, &l));

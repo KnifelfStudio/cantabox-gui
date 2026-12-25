@@ -12,6 +12,7 @@ import { SettingsPage } from "settings.slint";
 import { ConfigPage } from "configview.slint";
 import { TestPage } from "testpage.slint";
 import { SetsPage } from "sets.slint";
+import { NoticeBar } from "notice.slint";
 
 /// 自带控件（输入框、下拉框）跟着主题走。用绑定而不是在 `changed` 里赋值：和自绘的颜色在同一帧里变
 component PaletteSync {
@@ -38,14 +39,15 @@ export component MainWindow inherits Window {
     property <bool> show-sets;
     property <bool> from-sets;
     /// 设置页停在哪个页签
-    property <int> settings-tab;
+    in-out property <int> settings-tab;
     changed page => {
         if (root.show-config) { Bridge.close-config(); }
         root.show-config = false;
         root.from-config = false;
         root.show-sets = false;
         root.from-sets = false;
-        Bridge.editing = { };
+        // 没改过的编辑页不留：之后恢复了备份，它里面还是旧的样子
+        if (!Bridge.edit-dirty && !Bridge.edit-busy) { Bridge.editing = { }; }
         Bridge.close-rule();
         Bridge.rule-conn = "";
         Bridge.page-changed(root.page);
@@ -158,13 +160,16 @@ export component MainWindow inherits Window {
             spacing: 12px;
             if root.page == 0: Rectangle {
                 vertical-stretch: 1;
+                // 窗口最矮、失败原因又占好几行时放不下：切掉最下面，不叠在提示条上
+                clip: true;
                 HomePage {
                     // 首页按窗口高度决定放不放出口 IP。定死位置，窗口的尺寸就不从首页内容算，免得互相依赖
                     x: 0;
                     y: 0;
                     width: 100%;
                     height: 100%;
-                    short: root.height < 580px;
+                    // 首选高度起，行高 1.5 倍的字体也全放得下
+                    short: root.height < 620px;
                     open-proxies => {
                         // 落在首页显示的那个组上：全局模式要换的是 GLOBAL
                         if (Bridge.current-group != "") { Bridge.pick-group(Bridge.current-group); }
@@ -177,6 +182,7 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 from-sets <=> root.from-sets;
                 open-sets => { root.show-sets = true; }
+                open-subs => { root.page = 2; }
             }
             if root.page == 1 && root.show-sets: SetsPage {
                 vertical-stretch: 1;
@@ -188,11 +194,12 @@ export component MainWindow inherits Window {
                 back => { root.from-sets = true; root.show-sets = false; }
             }
             if root.page == 2: SubsPage { vertical-stretch: 1; }
-            if root.page == 3: ConnsPage { vertical-stretch: 1; }
+            if root.page == 3: ConnsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
             if root.page == 4 && !root.show-sets: RulesPage {
                 vertical-stretch: 1;
                 from-sets <=> root.from-sets;
                 open-sets => { root.show-sets = true; }
+                open-subs => { root.page = 2; }
             }
             if root.page == 4 && root.show-sets: SetsPage {
                 vertical-stretch: 1;
@@ -203,7 +210,7 @@ export component MainWindow inherits Window {
                 all-busy: Bridge.rule-sets-busy;
                 back => { root.from-sets = true; root.show-sets = false; }
             }
-            if root.page == 5: LogsPage { vertical-stretch: 1; }
+            if root.page == 5: LogsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
             if root.page == 6: TestPage { vertical-stretch: 1; }
             if root.page == 7 && !root.show-config: SettingsPage {
                 vertical-stretch: 1;
@@ -219,7 +226,7 @@ export component MainWindow inherits Window {
                     root.show-config = false;
                 }
             }
-            Muted { text: Bridge.message; wrap: word-wrap; }
+            NoticeBar { }
         }
     }
 }

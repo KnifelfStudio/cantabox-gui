@@ -19,6 +19,10 @@ component SubItem inherits Rectangle {
     callback confirm-remove();
     callback refocused();
     callback reveal(length, length);
+    /// 焦点在这一行的“设为当前”上时，这一行换成了另一份订阅
+    callback moved();
+    /// 取消删除之后焦点放回“删除”
+    property <bool> back;
     public function show-self() { root.reveal(self.absolute-position.y, self.height); }
 
     VerticalLayout {
@@ -93,9 +97,12 @@ component SubItem inherits Rectangle {
                 alignment: center;
                 if !root.confirming: HorizontalLayout {
                     spacing: 8px;
+                    // 不禁用：禁用会丢键盘焦点，重复点击（点别的行也算）由 Rust 挡
                     if !root.sub.active: AppButton {
-                        text: @tr("设为当前");
+                        text: Bridge.activating == root.sub.id ? @tr("切换中…") : @tr("设为当前");
                         label: @tr("把 {} 设为当前", root.sub.name);
+                        property <string> owner: root.sub.id;
+                        changed owner => { if (self.focused) { root.moved(); } }
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { Bridge.activate-sub(root.sub.id); }
                     }
@@ -121,6 +128,7 @@ component SubItem inherits Rectangle {
                             label: @tr("删除 {}", root.sub.name);
                             danger: true;
                             plain: true;
+                            init => { if (root.back) { root.back = false; self.focus(); } }
                             changed focused => { if (self.focused) { root.show-self(); } }
                             clicked => { root.ask-remove(); }
                         }
@@ -129,19 +137,19 @@ component SubItem inherits Rectangle {
                 if root.confirming: HorizontalLayout {
                     spacing: 8px;
                     AppButton {
-                        text: @tr("取消");
-                        label: @tr("取消删除 {}", root.sub.name);
-                        // “删除”按钮已经销毁，不接住焦点键盘用户就得从头 Tab
-                        init => { self.focus(); }
-                        changed focused => { if (self.focused) { root.show-self(); } }
-                        clicked => { root.cancel-remove(); }
-                    }
-                    AppButton {
                         text: @tr("确认删除");
                         label: @tr("确认删除 {}", root.sub.name);
                         danger: true;
                         changed focused => { if (self.focused) { root.show-self(); } }
                         clicked => { root.confirm-remove(); }
+                    }
+                    AppButton {
+                        text: @tr("取消");
+                        label: @tr("取消删除 {}", root.sub.name);
+                        // “删除”按钮已经销毁，不接住焦点键盘用户就得从头 Tab
+                        init => { self.focus(); }
+                        changed focused => { if (self.focused) { root.show-self(); } }
+                        clicked => { root.back = true; root.cancel-remove(); }
                     }
                 }
             }
@@ -165,6 +173,12 @@ component SubList inherits Card {
         }
     }
 
+    // 切完当前的那份挪到最前，焦点还在原来那一行的话，再按一次回车就切到别的去了：
+    // 交到这里，Tab 从第一行接着走
+    before-first := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
     scroll := ScrollView {
         x: 1px;
         y: 1px;
@@ -190,6 +204,7 @@ component SubList inherits Card {
                     Bridge.remove-sub(s.id);
                 }
                 reveal(y, h) => { root.show(y, h); }
+                moved => { before-first.focus(); }
             }
         }
     }
@@ -238,43 +253,36 @@ component ImportCard inherits Card {
     }
 }
 
-export component SubsPage inherits VerticalLayout {
-    property <string> confirming;
-    property <string> edited;
-    spacing: 12px;
+/// 添加订阅。两个框里的内容在 `Bridge` 里，加成了由 Rust 清空
+component AddForm inherits VerticalLayout {
+    function submit() { Bridge.add-sub(kind.current-value); }
+    spacing: 8px;
 
-    // 编辑页开着时也显示在上面，不冲掉没保存的改动
-    if Bridge.import-open: ImportCard { vertical-stretch: 0; }
-
-    if Bridge.editing.id != "": SubEditor {
-        vertical-stretch: 1;
-    }
-
-    if Bridge.editing.id == "": HorizontalLayout {
-        vertical-stretch: 0;
-        Label { text: @tr("订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; horizontal-stretch: 1; }
-        if Bridge.subs.length > 0: VerticalLayout {
-            alignment: center;
-            AppButton {
-                text: Bridge.updating-all ? @tr("更新中…") : @tr("全部更新");
-                enabled: !Bridge.updating-all;
-                clicked => { Bridge.update-all(); }
-            }
-        }
-    }
-
-    if Bridge.editing.id == "": HorizontalLayout {
+    HorizontalLayout {
         spacing: 8px;
-        vertical-stretch: 0;
         FormItem {
             title: @tr("名称");
             horizontal-stretch: 1;
-            name := Input { min-width: 100px; label: @tr("订阅名称"); placeholder: @tr("可不填"); }
+            Input {
+                min-width: 100px;
+                label: @tr("订阅名称");
+                placeholder: @tr("可不填");
+                text <=> Bridge.add-name;
+                accepted => { root.submit(); }
+            }
         }
         FormItem {
             title: @tr("订阅地址或本地文件");
             horizontal-stretch: 3;
-            url := Input { min-width: 120px; label: @tr("订阅地址或本地文件"); placeholder: "https://…"; text <=> Bridge.add-url; }
+            url := Input {
+                min-width: 120px;
+                label: @tr("订阅地址或本地文件");
+                placeholder: "https://…";
+                text <=> Bridge.add-url;
+                invalid: Bridge.add-error != "";
+                edited => { Bridge.add-edited(); }
+                accepted => { root.submit(); }
+            }
         }
         VerticalLayout {
             alignment: end;
@@ -294,12 +302,71 @@ export component SubsPage inherits VerticalLayout {
         VerticalLayout {
             alignment: end;
             AppButton {
-                text: @tr("添加");
+                // 不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡
+                text: Bridge.add-busy ? @tr("添加中…") : @tr("添加");
                 primary: true;
                 height: 32px;
-                clicked => { Bridge.add-sub(name.text, url.text, kind.current-value); }
+                clicked => { root.submit(); }
             }
         }
+    }
+    if Bridge.add-error != "": HorizontalLayout {
+        spacing: 12px;
+        Text {
+            text: Bridge.add-error;
+            color: Theme.bad;
+            font-size: 12px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+        if Bridge.add-exists != "": VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("更新它");
+                clicked => {
+                    // 按钮会消失：键盘点的就把焦点交给地址框
+                    if (self.focused) { url.focus(); }
+                    Bridge.update-exists();
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+export component SubsPage inherits VerticalLayout {
+    property <string> confirming;
+    property <string> edited;
+    spacing: 12px;
+
+    // 编辑页开着时也显示在上面，不冲掉没保存的改动
+    if Bridge.import-open: ImportCard { vertical-stretch: 0; }
+
+    if Bridge.editing.id != "": SubEditor {
+        vertical-stretch: 1;
+        edited <=> root.edited;
+    }
+
+    if Bridge.editing.id == "": HorizontalLayout {
+        vertical-stretch: 0;
+        Label { text: @tr("订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; horizontal-stretch: 1; }
+        if Bridge.subs.length > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: Bridge.updating-all ? @tr("更新中…") : @tr("全部更新");
+                enabled: !Bridge.updating-all;
+                clicked => { Bridge.update-all(); }
+            }
+        }
+    }
+
+    if Bridge.editing.id == "": AddForm { vertical-stretch: 0; }
+
+    if Bridge.editing.id == "" && Bridge.loaded && Bridge.subs.length == 0: Muted {
+        vertical-stretch: 0;
+        text: @tr("还没有订阅。把机场给的订阅地址粘贴到上面，或选一个本地配置文件，再点“添加”");
+        font-size: 13px;
+        wrap: word-wrap;
     }
 
     if Bridge.editing.id == "" && Bridge.subs.length > 0: SubList {

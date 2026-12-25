@@ -1,7 +1,8 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppButton, Card, Label, ListKeys, Muted, Placeholder, SearchBox } from "widgets.slint";
-import { Bridge } from "bridge.slint";
+import { Bridge, RuleRow } from "bridge.slint";
+import { CoreDown } from "coredown.slint";
 
 /// 表头和数据行用同一套列宽
 component Columns inherits HorizontalLayout {
@@ -12,6 +13,8 @@ component Columns inherits HorizontalLayout {
     in property <string> target;
     /// 表头整行用次要色小字
     in property <bool> header;
+    /// 在等确认删除：“出站”的位置让给按钮，不然看不清要删的是哪条
+    in property <bool> asking;
     padding-left: 14px;
     padding-right: 14px;
     spacing: 12px;
@@ -33,20 +36,73 @@ component Columns inherits HorizontalLayout {
     }
     Text {
         accessible-role: none;
-        text: root.target;
-        width: 128px;
+        text: root.asking ? "" : root.target;
+        width: root.asking ? 0px : 128px;
         color: root.header ? Theme.muted : Theme.fg;
         font-size: root.header ? 12px : 13px;
         horizontal-alignment: right;
         vertical-alignment: center;
         overflow: elide;
     }
+    @children
+}
+
+/// 自己加的那几行最右边的“删除”，点了在行内再问一次
+component RemoveRule inherits VerticalLayout {
+    in property <RuleRow> rule;
+    /// 取消之后焦点放回哪一行的“删除”，用过即清
+    in-out property <int> back;
+    /// 要删的那一行会消失，焦点交给别处
+    callback leave();
+    property <bool> asking: Bridge.rules-asked == root.rule.index;
+    property <bool> removing: Bridge.rules-removing == root.rule.index;
+    /// “删除”和“取消”一样宽、都在最右：连点两下，第二下点到的是“取消”
+    property <length> edge: 76px;
+    alignment: center;
+    HorizontalLayout {
+        spacing: 8px;
+        if root.removing: Muted { width: root.edge; text: @tr("删除中…"); horizontal-alignment: center; }
+        if !root.removing && !root.asking: AppButton {
+            width: root.edge;
+            height: 28px;
+            text: @tr("删除");
+            label: @tr("删除 {}", root.rule.payload);
+            danger: true;
+            plain: true;
+            enabled: Bridge.rules-removing == 0;
+            init => { if (root.back == root.rule.index) { root.back = 0; self.focus(); } }
+            clicked => { root.back = 0; Bridge.rules-asked = root.rule.index; }
+        }
+        if !root.removing && root.asking: AppButton {
+            height: 28px;
+            text: @tr("确认删除");
+            label: @tr("确认删除 {}", root.rule.payload);
+            danger: true;
+            clicked => {
+                root.leave();
+                Bridge.rules-asked = 0;
+                Bridge.remove-rule(root.rule.index);
+            }
+        }
+        if !root.removing && root.asking: AppButton {
+            width: root.edge;
+            height: 28px;
+            text: @tr("取消");
+            label: @tr("取消删除 {}", root.rule.payload);
+            // “删除”按钮已经销毁，接住焦点
+            init => { self.focus(); }
+            clicked => { root.back = root.rule.index; Bridge.rules-asked = 0; }
+        }
+    }
 }
 
 export component RulesPage inherits VerticalLayout {
+    callback open-subs();
     callback open-sets();
     /// 从规则集返回：焦点放回入口，用过即清
     in-out property <bool> from-sets;
+    /// 见 `RemoveRule.back`
+    property <int> back;
     spacing: 12px;
 
     HorizontalLayout {
@@ -65,10 +121,7 @@ export component RulesPage inherits VerticalLayout {
         }
     }
 
-    if !Bridge.running: VerticalLayout {
-        alignment: start;
-        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
-    }
+    if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
 
     if Bridge.running: SearchBox {
         vertical-stretch: 0;
@@ -92,7 +145,7 @@ export component RulesPage inherits VerticalLayout {
                 target: @tr("出站");
             }
             Rectangle { height: 1px; background: Theme.line; }
-            if Bridge.rules-state == 1 && Bridge.rules.length > 0: ListKeys {
+            if Bridge.rules-state == 1 && Bridge.rules.length > 0: keys := ListKeys {
                 offset-y <=> rows.content-y;
                 view-height: rows.visible-height;
                 content-height: rows.content-height;
@@ -109,6 +162,12 @@ export component RulesPage inherits VerticalLayout {
                             payload: r.payload;
                             count: r.count;
                             target: r.target;
+                            asking: r.own && Bridge.rules-asked == r.index;
+                            if r.own: RemoveRule {
+                                rule: r;
+                                back <=> root.back;
+                                leave => { keys.focus(); }
+                            }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
                     }
@@ -127,5 +186,4 @@ export component RulesPage inherits VerticalLayout {
             }
         }
     }
-    if !Bridge.running: Rectangle { vertical-stretch: 1; }
 }

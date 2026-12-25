@@ -7,8 +7,9 @@ use crate::config::{self, Part, RunParams};
 use crate::deeplink::Import;
 use crate::geo;
 use crate::hotkey;
+use crate::i18n::localize;
 use crate::ipc::Secret;
-use crate::kernel::{self, Api, Flavor, Kernel};
+use crate::kernel::{self, Api, Fault, Flavor, Kernel};
 use crate::mask;
 use crate::overlay::{self, Match};
 use crate::relay::RelayParams;
@@ -21,12 +22,13 @@ use crate::store::{
 use crate::subscription;
 use crate::sysproxy;
 use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
-use crate::update::{self, AppCheck, Source};
+use crate::update::{self, AppCheck, Source, Stop, Watch};
 use crate::upgrade;
 use crate::webdav::{self, Dav};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -147,6 +149,35 @@ fn host(store: &Store, dev: bool, proxy: ProxyCtl) -> (ProxyCtl, ServiceCfg) {
     (proxy, svc)
 }
 
+/// 全局模式走 GLOBAL 组，mihomo 缺省给它选 DIRECT，不管的话切到全局就成了全部直连：用户没给这份订阅手选过、
+/// 或选的已经不在了，就让它跟着主策略组。看的是我们存的选择，不是内核现在的：它的缓存按组名记，几份订阅混在一起。
+/// 问不到、选不上都算了，首页会说现在走的是直连。sing-box 的 GLOBAL 是合成的或订阅自己写的，缺省都不是直连，不管
+fn aim_global(k: &Kernel, sub: &SubMeta) {
+    if k.flavor != Flavor::Mihomo {
+        return;
+    }
+    let Ok(proxies) = k.api.proxies() else { return };
+    let groups = proxy_groups(&proxies);
+    // 只有能手动选时才在列表里：订阅可以自己写一个自动的
+    let Some(global) = groups.iter().find(|g| g.name == "GLOBAL") else {
+        return;
+    };
+    let picked = sub.selected.get("GLOBAL");
+    if picked.is_some_and(|name| global.all.contains(name)) {
+        return;
+    }
+    // mihomo 自带的第一个总是 DIRECT；不是就是订阅自己写的，第一个是它的缺省
+    let default = global.all.first().filter(|name| *name != "DIRECT");
+    // 主策略组：第一个手动组，一个都没有就第一个自动组
+    let main = || {
+        let others = groups.iter().filter(|g| g.name != "GLOBAL");
+        others.min_by_key(|g| !g.manual).map(|g| &g.name)
+    };
+    if let Some(name) = default.or_else(main) {
+        let _ = k.api.select("GLOBAL", name);
+    }
+}
+
 /// 断开 `old(chains)` 为真的连接，免得换了节点还走旧的（7a 设计 §1.3）。断不开不算切换失败。
 /// 要逐条发请求，调用时别拿着引擎锁
 fn close_conns(api: &kernel::Api, old: impl Fn(&[&str]) -> bool) -> Result<(), String> {
@@ -199,6 +230,9 @@ fn wait_ready(mut state: impl FnMut() -> ServiceState, timeout: Duration) -> Res
 pub struct Status {
     pub running: bool,
     pub error: Option<String>,
+    /// `error` 是内核自检没过：配置写错了，不是端口、中转这些
+    #[serde(default)]
+    pub bad_config: bool,
     pub controller: String,
     pub secret: String,
     pub mode: String,
@@ -252,6 +286,8 @@ pub struct Status {
     pub upgrade_error: Option<String>,
     /// 自动检查查到的、比现在用的新的版本（名字, 版本）
     pub updates: Vec<(String, String)>,
+    #[serde(default)]
+    pub download: Option<Download>,
     /// 地理数据是什么时候的，Unix 秒
     pub geo_at: Option<u64>,
     pub node_sort: String,
@@ -259,6 +295,16 @@ pub struct Status {
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
     pub hotkey_errors: BTreeMap<String, String>,
+}
+
+/// 正在下载的（操作反馈设计 §11）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Download {
+    /// 内核的名字、`APP` 或 `GEO`
+    pub what: String,
+    pub done: u64,
+    /// 0 = 还不知道
+    pub total: u64,
 }
 
 /// 填过的 WebDAV。密码不给窗口
@@ -310,6 +356,22 @@ pub struct KernelInfo {
     pub path: String,
 }
 
+/// 记下来的错误按现在的语言说
+fn said(e: &Option<String>) -> Option<String> {
+    e.as_deref().map(localize)
+}
+
+fn new_config() -> &'static str {
+    tr!("新的配置", "The new config")
+}
+
+fn override_failed(e: impl std::fmt::Display) -> String {
+    trf!(
+        "没能改这份订阅的覆写：{e}",
+        "Cannot change this subscription's override: {e}"
+    )
+}
+
 /// None = 没有这个文件（脚本：开关关着）；读不了的是原因
 type Text = Option<Result<String, String>>;
 
@@ -338,7 +400,7 @@ struct Inner {
     /// 上次应用时读到的覆写和脚本；`poll_custom` 发现不一样才重新应用
     custom_seen: Custom,
     params: Option<RunParams>,
-    error: Option<String>,
+    error: Option<Fault>,
     /// 我们把系统代理设到了哪个端口，None = 没设（同时落盘在 run.json，托盘崩溃后下次启动据此恢复）。
     /// 关的时候要按它关：设置里的混合端口可能已经改了
     sysproxy_port: Option<u16>,
@@ -353,6 +415,18 @@ struct Inner {
     retry_apply_at: Option<Instant>,
     /// 局域网监听没跟上换了的网络，什么时候可以再试
     retry_lan_at: Option<Instant>,
+    /// 最近一次加的规则
+    undo: Option<Undo>,
+}
+
+/// 撤销一次“加规则”要用的（操作反馈设计 §9）：那份覆写加之前、加之后的样子
+struct Undo {
+    sub: String,
+    /// 加的那条
+    line: String,
+    /// None = 原来没有文件
+    before: Option<String>,
+    after: String,
 }
 
 /// 内核从哪下载。测试换成本机的假下载源
@@ -405,8 +479,10 @@ struct ChoreState {
     upgrade_error: Option<String>,
 }
 
-/// 查更新的结果里应用自己叫什么
-const APP: &str = "CantaBox";
+/// 查更新的结果、下载进度里应用自己叫什么
+pub const APP: &str = "CantaBox";
+/// 下载进度里地理数据叫什么
+pub const GEO: &str = "geo";
 /// 自动检查更新：每天一次；没查成，多久之后再试
 const CHECK_EVERY: u64 = 86400;
 const CHECK_RETRY: Duration = Duration::from_secs(3600);
@@ -426,6 +502,8 @@ pub struct Engine {
     dav_base: OnceLock<ureq::http::Uri>,
     /// 一次只更新一个内核
     updating: Mutex<()>,
+    /// 正在下的东西叫什么、下到哪了。单独一把锁：随时要能看、能取消，不能去等引擎锁
+    download: Mutex<Option<(String, Arc<Watch>)>>,
     store: Store,
     /// 两个内核的位置与版本（按 `Flavor` 排）：更新内核后会变
     bins: Mutex<[Result<PathBuf, String>; 2]>,
@@ -585,6 +663,24 @@ fn check_body(kind: &str, body: &str) -> Result<(), String> {
     }
 }
 
+/// `name` 没人用就是它，有就在后面加编号
+fn unused_name(name: &str, taken: &[String]) -> String {
+    let numbered = (2..).map(|n| format!("{name} {n}"));
+    let mut all = std::iter::once(name.to_string()).chain(numbered);
+    all.find(|name| !taken.contains(name)).unwrap()
+}
+
+/// 加订阅的结果。已经有的只给编号和名称：地址等同密码，窗口不该拿到
+#[derive(Debug, PartialEq)]
+pub enum Added {
+    New(String),
+    /// 同一个地址、同一个类型的已经有了，没有再加
+    Exists {
+        id: String,
+        name: String,
+    },
+}
+
 impl Engine {
     pub fn new(store: Store) -> Arc<Engine> {
         let bin = kernel::find_binary(Flavor::Mihomo, &store);
@@ -626,6 +722,7 @@ impl Engine {
             retry_update_at: BTreeMap::new(),
             retry_apply_at: None,
             retry_lan_at: None,
+            undo: None,
         };
         let chores = ChoreState {
             saved: Chores::load(store.dir()),
@@ -638,6 +735,7 @@ impl Engine {
             #[cfg(test)]
             dav_base: OnceLock::new(),
             updating: Mutex::new(()),
+            download: Mutex::default(),
             store,
             bins: Mutex::new([bin, singbox]),
             versions: Mutex::default(),
@@ -656,7 +754,8 @@ impl Engine {
     }
 
     fn path(&self, f: Flavor) -> Result<PathBuf, String> {
-        self.bins.lock().unwrap_or_else(|e| e.into_inner())[f as usize].clone()
+        let path = self.bins.lock().unwrap_or_else(|e| e.into_inner())[f as usize].clone();
+        path.map_err(|e| localize(&e))
     }
 
     fn set_path(&self, f: Flavor, p: Result<PathBuf, String>) {
@@ -732,7 +831,7 @@ impl Engine {
 
     /// 下载新版、换上、起收尾进程（7e 设计 §5.5）。返回 Ok 之后托盘要马上退出。
     /// 全程不拿引擎锁：下载可能要几分钟，授权框可能一直开着
-    pub fn upgrade(&self) -> Result<(), String> {
+    pub fn upgrade(&self) -> Result<(), Stop> {
         let busy = || {
             tr!(
                 "正在更新内核或应用",
@@ -749,11 +848,63 @@ impl Engine {
         }
         let mut c = self.chores();
         c.upgrading = r.is_ok();
-        c.upgrade_error = r.as_ref().err().cloned();
+        c.upgrade_error = match &r {
+            Err(Stop::Failed(e)) => Some(e.clone()),
+            Ok(()) | Err(Stop::Cancelled) => None,
+        };
         r
     }
 
-    fn fetch_and_swap(&self) -> Result<(), String> {
+    /// `get` 下载的时候，窗口看得到进度、能取消。它一回来就看不到了：之后的自检、替换不能取消
+    fn transfer<T>(
+        &self,
+        what: &str,
+        get: impl FnOnce(&Arc<Watch>) -> Result<T, Stop>,
+    ) -> Result<T, Stop> {
+        struct Done<'a>(&'a Engine);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                *self.0.download() = None;
+            }
+        }
+        let watch = Arc::new(Watch::default());
+        *self.download() = Some((what.into(), watch.clone()));
+        let done = Done(self);
+        let r = get(&watch);
+        drop(done);
+        // 下完最后一块之后才点的取消也算：已经跟用户说了会停
+        if watch.cancel.load(Relaxed) {
+            return Err(Stop::Cancelled);
+        }
+        r
+    }
+
+    fn download(&self) -> MutexGuard<'_, Option<(String, Arc<Watch>)>> {
+        self.download.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 正在下的东西下到哪了
+    pub fn progress(&self) -> Option<Download> {
+        self.download().as_ref().map(|(what, watch)| Download {
+            what: what.clone(),
+            done: watch.done.load(Relaxed),
+            total: watch.total.load(Relaxed),
+        })
+    }
+
+    /// 取消正在下的
+    pub fn cancel_download(&self) -> Result<(), String> {
+        // 锁着设：`transfer` 收走之后就不会再设，说了会停的一定会停
+        let download = self.download();
+        let (_, watch) = download.as_ref().ok_or(tr!(
+            "已经下载完，不能取消了",
+            "The download has finished and can no longer be cancelled"
+        ))?;
+        watch.cancel.store(true, Relaxed);
+        Ok(())
+    }
+
+    fn fetch_and_swap(&self) -> Result<(), Stop> {
         let Some(Some(kind)) = self.kind.get() else {
             return Err(tr!(
                 "这样装的不能自己升级，请从下载页安装",
@@ -765,11 +916,13 @@ impl Engine {
         let asset = |v: &str| kind.asset(std::env::consts::ARCH, v);
         let proxy = self.proxy_port();
         let rel = update::app_release(src, env!("CARGO_PKG_VERSION"), asset, proxy)?;
-        let file = upgrade::fetch(kind, &rel, self.store.dir(), proxy)?;
+        let file = self.transfer(APP, |watch| {
+            upgrade::fetch(kind, &rel, self.store.dir(), proxy, watch)
+        })?;
         // 与开关 TUN、更新服务不能交叠：都可能弹授权框
         let _t = self.toggle_guard()?;
-        upgrade::install(kind, &file, &rel, self.store.dir())
-            .and_then(|job| upgrade::hand_over(&job))
+        let job = upgrade::install(kind, &file, &rel, self.store.dir())?;
+        Ok(upgrade::hand_over(&job)?)
     }
 
     /// 上次升级没成、退回来了：显示在设置页
@@ -843,7 +996,7 @@ impl Engine {
     }
 
     /// 下载并换上最新版（5c 设计 §1）。下载、解包在各种锁外
-    pub fn update_kernel(&self, name: &str) -> Result<(), String> {
+    pub fn update_kernel(&self, name: &str) -> Result<(), Stop> {
         let f = [Flavor::Mihomo, Flavor::SingBox]
             .into_iter()
             .find(|f| f.label() == name)
@@ -858,7 +1011,10 @@ impl Engine {
         }
         let bin = self.store.dir().join("bin");
         let staging = bin.join(".staging");
-        let r = update::fetch(&rel, f, &staging, self.proxy_port()).and_then(|files| {
+        let fetched = self.transfer(name, |watch| {
+            update::fetch(&rel, f, &staging, self.proxy_port(), watch)
+        });
+        let r = fetched.and_then(|files| {
             let exe = staging.join(f.exe());
             let got = kernel::version(f, &exe)?;
             if got != rel.version {
@@ -866,11 +1022,12 @@ impl Engine {
                     "下载的内核自报版本是 {got}，不是 {}",
                     "The downloaded core reports version {got}, not {}",
                     rel.version
-                ));
+                )
+                .into());
             }
             // 换内核与开关 TUN、卸载服务不能交叠：都可能弹授权框
             let _t = self.toggle_guard()?;
-            self.install_kernel(f, &exe, &bin, &staging, &files)
+            Ok(self.install_kernel(f, &exe, &bin, &staging, &files)?)
         });
         let _ = std::fs::remove_dir_all(&staging);
         r
@@ -891,7 +1048,7 @@ impl Engine {
     }
 
     /// 更新地理数据（7e 设计 §5.6）。false = 已是最新，什么都没动。查、下、试都在各种锁外
-    pub fn update_geo(&self) -> Result<bool, String> {
+    pub fn update_geo(&self) -> Result<bool, Stop> {
         let _u = self.updating.try_lock().map_err(|_| {
             tr!(
                 "正在更新内核或地理数据",
@@ -903,17 +1060,21 @@ impl Engine {
         let proxy = self.proxy_port();
         // 不放在 mihomo 的目录里：装服务时整个目录会复制过去
         let staging = self.store.dir().join("geo-staging");
-        let r = geo::latest(src, proxy)
-            .and_then(|rels| geo::fetch(&rels, &self.store.mihomo_dir(), &staging, proxy))
-            .and_then(|changed| {
-                if changed.is_empty() {
-                    return Ok(false);
-                }
-                geo::check(&exe, &staging)?;
-                // 与开关 TUN、更新服务不能交叠：都可能弹授权框
-                let _t = self.toggle_guard()?;
-                self.install_geo(&exe, &staging, &changed).map(|()| true)
-            });
+        let update = || {
+            let rels = geo::latest(src, proxy)?;
+            let changed = self.transfer(GEO, |watch| {
+                geo::fetch(&rels, &self.store.mihomo_dir(), &staging, proxy, watch)
+            })?;
+            if changed.is_empty() {
+                return Ok(false);
+            }
+            geo::check(&exe, &staging)?;
+            // 与开关 TUN、更新服务不能交叠：都可能弹授权框
+            let _t = self.toggle_guard()?;
+            self.install_geo(&exe, &staging, &changed)?;
+            Ok(true)
+        };
+        let r = update();
         let _ = std::fs::remove_dir_all(&staging);
         r
     }
@@ -951,7 +1112,7 @@ impl Engine {
             // 新数据里可能没有正在用的分类
             let good = home.join("good.yaml");
             if good.is_file() {
-                kernel::check(Flavor::Mihomo, exe, staging, &good).map_err(failed)?;
+                kernel::check(Flavor::Mihomo, exe, staging, &good).map_err(|e| failed(e.why))?;
             }
             replace(&mut g, &mut || {
                 swapped = Some(update::swap(staging, &home, files, Some(&keep))?);
@@ -1590,6 +1751,9 @@ impl Engine {
             for (group, name) in &m.selected {
                 let _ = k.api.select(group, name); // 组或节点已不存在是正常的
             }
+            if s.mode == "global" {
+                aim_global(k, &m);
+            }
         }
         if s.system_proxy != g.sysproxy_port.is_some()
             && let Err(e) = self.set_proxy(g, s.system_proxy)
@@ -1723,10 +1887,27 @@ impl Engine {
                 }
             }
         }
-        r
+        r.map_err(Into::into)
     }
 
-    fn try_apply(&self, g: &mut Inner) -> Result<(), String> {
+    /// 没应用成的原因，说给用户听（操作反馈设计 §10）：内核还在跑就先说仍在用原来的。
+    /// `what` 是新的那样东西，只有自检没过才怪它写错了
+    fn blame(g: &mut Inner, what: &str, e: String) -> String {
+        let bad = g.error.as_ref().is_some_and(|e| e.bad_config);
+        match (Self::running(g), bad) {
+            (false, _) => e,
+            (_, true) => trf!(
+                "{what}有错，仍在用原来的。原因：{e}",
+                "{what} has an error; still using the old one. Reason: {e}"
+            ),
+            (_, false) => trf!(
+                "{what}没有换上，仍在用原来的。原因：{e}",
+                "{what} was not applied; still using the old one. Reason: {e}"
+            ),
+        }
+    }
+
+    fn try_apply(&self, g: &mut Inner) -> Result<(), Fault> {
         let s = self.store.load_settings();
         (g.script_error, g.override_error, g.sub_override_error) = (None, None, None);
         let id = s
@@ -1850,7 +2031,7 @@ impl Engine {
                 stop(new_relay);
                 g.relay_spare = None;
                 self.persist_run(g);
-                return Err(e);
+                return Err(e.into());
             }
         } else {
             // 主内核还是 sing-box（刚切换订阅类型）、位置不对（刚开关 TUN）或端口变了：先停旧再起新，腾出端口；
@@ -1869,7 +2050,7 @@ impl Engine {
                     stop(new_relay);
                     g.relay_spare = None;
                     self.persist_run(g);
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         }
@@ -1991,7 +2172,7 @@ impl Engine {
         s: &Settings,
         id: &str,
         body: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Fault> {
         let bin = self.path(Flavor::SingBox).map_err(|e| {
             trf!(
                 "这个订阅需要 sing-box：{e}",
@@ -2143,10 +2324,22 @@ impl Engine {
         url: &str,
         kind: &str,
         ua: Option<String>,
-    ) -> Result<String, String> {
-        let id = self.save_new_sub(name, url, kind, ua)?;
-        self.start_first(&id)?;
-        Ok(id)
+    ) -> Result<Added, String> {
+        let added = self.save_new_sub(name, true, url, kind, ua)?;
+        if let Added::New(id) = &added {
+            self.start_first(id)?;
+        }
+        Ok(added)
+    }
+
+    /// 已经有的那份：地址、类型都一样
+    fn same_sub(&self, url: &str, kind: &str) -> Option<Added> {
+        let mut subs = self.store.list_subs().into_iter();
+        let m = subs.find(|m| m.url.trim() == url && m.kind == kind)?;
+        Some(Added::Exists {
+            id: m.id,
+            name: m.name,
+        })
     }
 
     /// 还没有当前订阅就用刚加的这个
@@ -2162,21 +2355,29 @@ impl Engine {
         })
     }
 
-    /// 拉取、检查、存下，不应用
+    /// 拉取、检查、存下，不应用。已经有的不拉。`typed`：名称是用户自己取的，和别的重了也照用；
+    /// 不是他取的（链接、标题、域名）就加编号，免得列表和菜单里分不出谁是谁
     fn save_new_sub(
         &self,
         name: &str,
+        typed: bool,
         url: &str,
         kind: &str,
         ua: Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<Added, String> {
         check_kind(kind)?;
+        subscription::check_url(url)?;
+        let url = url.trim();
+        if let Some(exists) = self.same_sub(url, kind) {
+            return Ok(exists);
+        }
         let mut m = SubMeta {
             id: random_hex(4),
             name: name.trim().to_string(),
-            url: url.trim().to_string(),
+            url: url.to_string(),
             kind: kind.into(),
             ua,
+            added_at: now(),
             updated_at: now(),
             interval_h: 24,
             interval_set: None,
@@ -2188,6 +2389,7 @@ impl Engine {
         };
         let f = subscription::fetch(&m.url, &self.ua(&m), self.proxy_port())?;
         check_body(&m.kind, &f.body)?;
+        let typed = typed && !m.name.is_empty();
         if m.name.is_empty() {
             m.name = f
                 .title
@@ -2196,10 +2398,20 @@ impl Engine {
         }
         m.interval_h = f.interval_h.unwrap_or(24);
         (m.used, m.total, m.expire) = (f.used, f.total, f.expire);
+        // 拉取期间同一个地址可能已经由另一个请求存下了
+        let _g = self.g();
+        if let Some(exists) = self.same_sub(url, kind) {
+            return Ok(exists);
+        }
+        // 也要在锁里：两个请求一起到，都以为没人用
+        if !typed {
+            let taken: Vec<String> = self.store.list_subs().into_iter().map(|m| m.name).collect();
+            m.name = unused_name(&m.name, &taken);
+        }
         self.store
             .save_sub(&m, Some(&f.body))
             .map_err(|e| trf!("保存订阅失败：{e}", "Cannot save the subscription: {e}"))?;
-        Ok(m.id)
+        Ok(Added::New(m.id))
     }
 
     fn import_slot(&self) -> MutexGuard<'_, ImportSlot> {
@@ -2231,18 +2443,19 @@ impl Engine {
                 id,
                 host: String::new(),
                 name: String::new(),
-                error: Some(e.clone()),
+                error: Some(localize(e)),
             },
         })
     }
 
-    /// 用户在窗口里确认了。名称、类型用窗口里改过的，地址用链接里的
-    pub fn add_import(&self, id: u64, name: &str, kind: &str) -> Result<(), String> {
-        let url = {
+    /// 用户在窗口里确认了。名称、类型用窗口里改过的，地址用链接里的。返回新订阅的编号
+    pub fn add_import(&self, id: u64, name: &str, kind: &str) -> Result<String, String> {
+        let (url, typed) = {
             let mut slot = self.import_slot();
             let current = slot.last_id == id && !slot.adding;
-            let url = match &slot.link {
-                Some(Ok(i)) if current => i.url.clone(),
+            let found = match &slot.link {
+                // 卡片里填好的是链接带的名称，改过才算用户取的
+                Some(Ok(i)) if current => (i.url.clone(), name.trim() != i.name),
                 _ => {
                     return Err(tr!(
                         "这个链接已经处理过，或者被新的换掉了",
@@ -2252,9 +2465,17 @@ impl Engine {
                 }
             };
             slot.adding = true;
-            url
+            found
         };
-        let saved = self.save_new_sub(name, &url, kind, None);
+        let saved = match self.save_new_sub(name, typed, &url, kind, None) {
+            Ok(Added::New(id)) => Ok(id),
+            // 算没加成：链接留着，换个类型还能再加
+            Ok(Added::Exists { name, .. }) => Err(trf!(
+                "已经有这份订阅了：{name}，到列表里更新它就行",
+                "You already have this subscription: {name}. Update it in the list instead"
+            )),
+            Err(e) => Err(e),
+        };
         let mut slot = self.import_slot();
         // 拉取期间可能又来了新的
         if slot.last_id == id {
@@ -2264,7 +2485,9 @@ impl Engine {
             }
         }
         drop(slot);
-        self.start_first(&saved?)
+        let saved = saved?;
+        self.start_first(&saved)?;
+        Ok(saved)
     }
 
     pub fn drop_import(&self, id: u64) {
@@ -2333,7 +2556,7 @@ impl Engine {
             && let Err(e) = self.apply_locked(g)
         {
             let _ = self.store.save_sub(old, old_body.as_deref());
-            return Err(e);
+            return Err(Self::blame(g, tr!("更新的内容", "The update"), e));
         }
         Ok(())
     }
@@ -2346,6 +2569,9 @@ impl Engine {
             .find_sub(id)
             .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
         let (url, ua) = (filled(edit.url), filled(edit.ua));
+        if let Some(url) = &url {
+            subscription::check_url(url)?;
+        }
         let apply_meta = |m: &mut SubMeta| {
             if let Some(name) = filled(Some(edit.name.clone())) {
                 m.name = name;
@@ -2403,18 +2629,28 @@ impl Engine {
         let prev = s.active.replace(id.to_string());
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
         let seen = g.custom_seen.clone();
-        let r = self.apply_locked(&mut g);
-        if r.is_err() {
-            // 换回原订阅：不还原的话 `poll_custom` 会当作它的覆写变了，重新应用一次，把错误冲掉
-            g.custom_seen = seen;
-            g.sub_override_error = None;
-            let s = self.revert_setting(|s| s.active = prev);
-            // 回退时按新订阅的 id 写过节点选择，换回原订阅后重写一次
-            if Self::running(&mut g) {
-                self.after_start(&mut g, &s);
-            }
+        let Err(e) = self.apply_locked(&mut g) else {
+            return Ok(());
+        };
+        // 首页的“重试”也走这里，那不是切换
+        let switching = prev.as_deref().is_some_and(|prev| prev != id);
+        // 换回原订阅：不还原的话 `poll_custom` 会当作它的覆写变了，重新应用一次，把错误冲掉
+        g.custom_seen = seen;
+        g.sub_override_error = None;
+        let s = self.revert_setting(|s| s.active = prev);
+        if !Self::running(&mut g) {
+            return Err(e);
         }
-        r
+        // 回退时按新订阅的 id 写过节点选择，换回原订阅后重写一次
+        self.after_start(&mut g, &s);
+        Err(if switching {
+            trf!(
+                "没有切换，仍在用原来的订阅。原因：{e}",
+                "Not switched; still using the previous subscription. Reason: {e}"
+            )
+        } else {
+            Self::blame(&mut g, new_config(), e)
+        })
     }
 
     pub fn remove_sub(&self, id: &str) -> Result<(), String> {
@@ -2443,6 +2679,12 @@ impl Engine {
             s.mode = mode.to_string();
             self.store.save_settings(&s).map_err(|e| e.to_string())?;
             let Some(k) = &g.kernel else { return Ok(()) };
+            // 先选好再切，反过来中间有一段是直连
+            if mode == "global"
+                && let Some(m) = s.active.as_deref().and_then(|id| self.find_sub(id))
+            {
+                aim_global(k, &m);
+            }
             k.api.set_mode(mode)?;
             // 不认模式的 sing-box 订阅切了没效果，连接还走原来的路
             (changed && g.mode_switch && s.close_on_switch).then(|| k.api.clone())
@@ -2498,7 +2740,11 @@ impl Engine {
         if port != 0
             && let Some(proto) = kernel::port_taken(port, udp, s.allow_lan)
         {
-            return Err(kernel::busy_error(port, proto));
+            let busy = kernel::busy_error(port, proto);
+            return Err(trf!(
+                "{busy}。换一个端口，或先退出占用它的程序",
+                "{busy}. Pick another port, or quit that program first"
+            ));
         }
         s.set_ports(ports);
         self.store.save_settings(&s).map_err(|e| e.to_string())?;
@@ -2660,7 +2906,8 @@ impl Engine {
         if self.customizable(&s).is_none() {
             return Ok(());
         }
-        self.apply_locked(&mut g)
+        let r = self.apply_locked(&mut g);
+        r.map_err(|e| Self::blame(&mut g, new_config(), e))
     }
 
     /// 覆写、脚本的内容和上次应用时不一样就重新应用（5a 设计 §3）。应用过返回 true
@@ -2686,13 +2933,7 @@ impl Engine {
         let line = overlay::rule_line(new.kind, &new.value, &new.target)?;
         let api = {
             let mut g = self.g();
-            let sub = self
-                .customizable(&self.store.load_settings())
-                .filter(|m| m.id == new.sub)
-                .ok_or(tr!(
-                    "用着的订阅已经换了，没有加规则",
-                    "The active subscription has changed; no rule was added"
-                ))?;
+            let old = self.own_override(&new.sub)?;
             if new.kind == Match::Ip && new.value.parse().is_ok_and(|ip| self.is_fake_ip(ip)) {
                 return Err(tr!(
                     "这是内核临时分配的地址（fake-ip），不能用来写规则",
@@ -2700,40 +2941,17 @@ impl Engine {
                 )
                 .into());
             }
-            let own = Some(sub.id.as_str());
-            let fail = |e: String| {
-                trf!(
-                    "没能改这份订阅的覆写：{e}",
-                    "Cannot change this subscription's override: {e}"
-                )
-            };
-            let old = self
-                .store
-                .read_override(own)
-                .map_err(|e| fail(e.to_string()))?;
-            let text =
-                overlay::add_rule(old.as_deref().unwrap_or_default(), &line).map_err(fail)?;
-            let seen = g.custom_seen.clone();
-            let errors = (
-                g.error.clone(),
-                g.script_error.clone(),
-                g.override_error.clone(),
-                g.sub_override_error.clone(),
-            );
-            self.store
-                .write_override(own, Some(&text))
-                .map_err(|e| fail(e.to_string()))?;
-            if let Err(e) = self.apply_locked(&mut g) {
-                // 当作没点过。文件要是放不回去，`poll_custom` 会发现它和 `seen` 不一样，再应用一次把错误显示出来
-                let _ = self.store.write_override(own, old.as_deref());
-                g.custom_seen = seen;
-                (
-                    g.error,
-                    g.script_error,
-                    g.override_error,
-                    g.sub_override_error,
-                ) = errors;
-                return Err(e);
+            let text = overlay::add_rule(old.as_deref().unwrap_or_default(), &line)
+                .map_err(override_failed)?;
+            self.change_override(&mut g, &new.sub, old.as_deref(), Some(&text))?;
+            // 已经在最前面的再加一次，什么都没变：能撤销的还是原来加上它的那次
+            if old.as_ref() != Some(&text) {
+                g.undo = Some(Undo {
+                    sub: new.sub.clone(),
+                    line,
+                    before: old,
+                    after: text,
+                });
             }
             g.kernel.as_ref().map(|k| k.api.clone())
         };
@@ -2742,6 +2960,91 @@ impl Engine {
             let _ = api.close_connection(id);
         }
         Ok(())
+    }
+
+    /// 撤销最近一次加的规则：覆写恢复成加之前的样子。得就是 `line` 那条：
+    /// 两次加的提示叠在一起时，点到的可能是前一次的“撤销”
+    pub fn undo_rule(&self, line: &str) -> Result<(), String> {
+        let mut g = self.g();
+        let undo = g.undo.take().ok_or(tr!(
+            "没有能撤销的了；要删规则到规则页删",
+            "Nothing left to undo; delete the rule on the Rules page"
+        ))?;
+        let r = self.own_override(&undo.sub).and_then(|now| {
+            if undo.line != line || now.as_ref() != Some(&undo.after) {
+                return Err(tr!(
+                    "覆写后来又改过，不能撤销；到规则页删",
+                    "The override has been edited since, so this cannot be undone; delete the rule on the Rules page"
+                )
+                .into());
+            }
+            self.change_override(&mut g, &undo.sub, now.as_deref(), undo.before.as_deref())
+        });
+        if r.is_err() {
+            g.undo = Some(undo);
+        }
+        r
+    }
+
+    /// 规则页的“删除”：从这份订阅的覆写里去掉内容就是 `line` 的那条
+    pub fn remove_rule(&self, sub: &str, line: &str) -> Result<(), String> {
+        let mut g = self.g();
+        let old = self.own_override(sub)?;
+        let old = old.as_deref().unwrap_or_default();
+        let text = overlay::remove_rule(old, line).map_err(override_failed)?;
+        self.change_override(&mut g, sub, Some(old), Some(&text))
+    }
+
+    /// 当前订阅的覆写里自己加的规则。不等引擎锁：正在应用别的东西时规则页也要能读
+    pub fn own_rules(&self) -> Vec<String> {
+        let sub = self.customizable(&self.store.load_settings());
+        let text = sub.and_then(|m| self.store.read_override(Some(&m.id)).ok()?);
+        text.map_or_else(Vec::new, |text| overlay::own_rules(&text))
+    }
+
+    /// 这份订阅自己的覆写，None = 没有文件。它得正用着
+    fn own_override(&self, sub: &str) -> Result<Option<String>, String> {
+        self.customizable(&self.store.load_settings())
+            .filter(|m| m.id == sub)
+            .ok_or(tr!(
+                "用着的订阅已经换了，规则没有改",
+                "The active subscription has changed; no rule was changed"
+            ))?;
+        self.store.read_override(Some(sub)).map_err(override_failed)
+    }
+
+    /// 把这份订阅的覆写从 `old` 换成 `new`，马上应用；不成就当没动过
+    fn change_override(
+        &self,
+        g: &mut Inner,
+        sub: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<(), String> {
+        let seen = g.custom_seen.clone();
+        let errors = (
+            g.error.clone(),
+            g.script_error.clone(),
+            g.override_error.clone(),
+            g.sub_override_error.clone(),
+        );
+        self.store
+            .write_override(Some(sub), new)
+            .map_err(override_failed)?;
+        let mut r = self.apply_locked(g);
+        if let Err(e) = &mut r {
+            *e = Self::blame(g, new_config(), std::mem::take(e));
+            // 文件要是放不回去，`poll_custom` 会发现它和 `seen` 不一样，再应用一次把错误显示出来
+            let _ = self.store.write_override(Some(sub), old);
+            g.custom_seen = seen;
+            (
+                g.error,
+                g.script_error,
+                g.override_error,
+                g.sub_override_error,
+            ) = errors;
+        }
+        r
     }
 
     fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool {
@@ -2896,16 +3199,17 @@ impl Engine {
         let (backup_error, webdav_error, upgrading, upgrade_error) = {
             let c = self.chores();
             (
-                c.backup_error.clone(),
-                c.webdav_error.clone(),
+                said(&c.backup_error),
+                said(&c.webdav_error),
                 c.upgrading,
-                c.upgrade_error.clone(),
+                said(&c.upgrade_error),
             )
         };
         let s = self.store.load_settings();
         Status {
             running,
-            error: g.error.clone(),
+            error: g.error.as_ref().map(|e| localize(&e.why)),
+            bad_config: g.error.as_ref().is_some_and(|e| e.bad_config),
             controller: g
                 .params
                 .as_ref()
@@ -2927,7 +3231,7 @@ impl Engine {
             allow_lan: s.allow_lan,
             proxy_guard: s.proxy_guard,
             proxy_bypass: s.proxy_bypass,
-            proxy_error: g.proxy_error.clone(),
+            proxy_error: said(&g.proxy_error),
             compat: g.compat.clone().filter(|_| running),
             relay: g
                 .relay
@@ -2938,9 +3242,9 @@ impl Engine {
             tun: s.tun,
             service,
             script: s.script,
-            script_error: g.script_error.clone(),
-            override_error: g.override_error.clone(),
-            sub_override_error: g.sub_override_error.clone(),
+            script_error: said(&g.script_error),
+            override_error: said(&g.override_error),
+            sub_override_error: said(&g.sub_override_error),
             import: self.pending_import(),
             theme: s.theme,
             lang: s.lang,
@@ -2962,11 +3266,16 @@ impl Engine {
             upgrading,
             upgrade_error,
             updates,
+            download: self.progress(),
             geo_at: geo::updated_at(&self.store.mihomo_dir()),
             node_sort: s.node_sort,
             auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
-            hotkey_errors: self.hotkey_errors().clone(),
+            hotkey_errors: self
+                .hotkey_errors()
+                .iter()
+                .map(|(action, e)| (action.clone(), localize(e)))
+                .collect(),
         }
     }
 
@@ -2974,7 +3283,7 @@ impl Engine {
     /// 不记下来的话状态头看不到，只剩 stderr（从 Finder/launchd 启动时看不见）。
     /// 设计 §4.3/§4.5 要求“错误可见，不算悄悄退回”。取锁只为这一次赋值，调用时不能还持着引擎锁
     fn note_error(&self, e: String) -> String {
-        self.g().error = Some(e.clone());
+        self.g().error = Some(e.clone().into());
         e
     }
 
@@ -3079,7 +3388,11 @@ impl Engine {
     }
 
     pub fn subs(&self) -> Vec<SubMeta> {
-        self.store.list_subs()
+        let mut subs = self.store.list_subs();
+        for m in &mut subs {
+            m.error = said(&m.error);
+        }
+        subs
     }
 
     /// 托盘每 10 秒调用：看护内核（设计 §6）。
@@ -3164,6 +3477,7 @@ impl Engine {
             let r = self.update_sub(&id);
             let mut g = self.g();
             if let Err(e) = r {
+                let e = subscription::hide_urls(&e);
                 eprintln!("cantabox-gui: 自动更新订阅失败: {e}");
                 let again = Instant::now() + Duration::from_secs(600);
                 g.retry_update_at.insert(id, again);
@@ -3189,9 +3503,10 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::free_port;
-    use crate::kernel::{kill9, pid_alive};
+    use crate::kernel::{bind_soon, free_port, kill9, pid_alive};
     use crate::store::{RunInfo, Settings, Store};
+    #[cfg(unix)]
+    use crate::update::testing::why;
     use crate::webdav::testing::{Disk, Server};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -3215,23 +3530,44 @@ mod tests {
         }
     }
 
+    impl Added {
+        /// 加成了的那份的编号
+        fn id(self) -> String {
+            match self {
+                Added::New(id) => id,
+                exists => panic!("{exists:?}"),
+            }
+        }
+    }
+
     /// 本地假订阅服务：内容可随时替换
     fn serve(body: &str) -> (String, Arc<Mutex<String>>) {
+        serve_hooked(body, || {})
+    }
+
+    /// 每个请求收到之后、应答之前调一次 `hook`
+    fn serve_hooked(
+        body: &str,
+        hook: impl Fn() + Clone + Send + 'static,
+    ) -> (String, Arc<Mutex<String>>) {
         let body = Arc::new(Mutex::new(body.to_string()));
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/sub", l.local_addr().unwrap().port());
         let b = body.clone();
         std::thread::spawn(move || {
             for c in l.incoming() {
-                let mut c = c.unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = c.read(&mut buf);
-                let body = b.lock().unwrap().clone();
-                let _ = write!(
-                    c,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let (mut c, b, hook) = (c.unwrap(), b.clone(), hook.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = c.read(&mut buf);
+                    hook();
+                    let body = b.lock().unwrap().clone();
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
             }
         });
         (url, body)
@@ -3469,6 +3805,9 @@ mod tests {
         assert!(e2.status().running);
         assert!(has_proxy(&e2, "again sub"));
 
+        let e = e2.set_script(true).unwrap_err();
+        let want = "新的配置没有换上，仍在用原来的。原因：";
+        assert!(e.starts_with(want) && e.contains("全局脚本出错"), "{e}");
         e2.set_script(false).unwrap();
         assert!(!has_proxy(&e2, "again sub"));
         assert_eq!(e2.status().script_error, None);
@@ -3504,7 +3843,7 @@ mod tests {
     fn overrides_apply_and_reload_on_change() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("sub", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("sub", &url, "mihomo", None).unwrap().id();
         assert_eq!(rules_of(&t.eng), [">PROXY"]);
         assert!(!t.eng.poll_custom(), "两份都没有就没事可做");
 
@@ -3566,8 +3905,9 @@ mod tests {
     fn overrides_follow_their_subscription() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap();
-        let b = t.eng.add_sub("b", &url, "mihomo", None).unwrap();
+        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap().id();
+        let url_b = format!("{url}?b");
+        let b = t.eng.add_sub("b", &url_b, "mihomo", None).unwrap().id();
         let write = |id: &str, text| t.store.write_override(Some(id), Some(text)).unwrap();
         write(&a, "prepend-rules: ['DOMAIN,a.example,a']\n");
         write(&b, "prepend-rules: ['DOMAIN,b.example,b']\n");
@@ -3597,7 +3937,7 @@ mod tests {
     fn singbox_ignores_overrides() {
         let Some(t) = t2() else { return };
         let (url, _) = serve(SB);
-        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap().id();
         for own in [None, Some(id.as_str())] {
             t.store.write_override(own, Some("nonsense: 1")).unwrap();
         }
@@ -3612,6 +3952,13 @@ mod tests {
         t.store.write_override(Some(&id), None).unwrap();
         assert!(t.eng.add_rule(&rule).is_err());
         assert_eq!(t.store.read_override(Some(&id)).unwrap(), None);
+        // 是 mihomo 时留下的覆写：现在不生效，不列也不改
+        let line = "DOMAIN,a.example,DIRECT";
+        let old = format!("prepend-rules: \n  - {line}\n");
+        t.store.write_override(Some(&id), Some(&old)).unwrap();
+        assert_eq!(t.eng.own_rules(), [""; 0]);
+        assert!(t.eng.remove_rule(&id, line).is_err());
+        assert_eq!(t.store.read_override(Some(&id)).unwrap(), Some(old));
         t.store
             .write_override(Some(&id), Some("nonsense: 1"))
             .unwrap();
@@ -3690,7 +4037,7 @@ mod tests {
     fn tick_backs_off_after_relay_restart_failure() {
         let Some(t) = t2() else { return };
         let (url, _) = serve(SUPERSET);
-        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap().id();
         let sb = relay_pid(&t).unwrap();
         let meta = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
         let bad = SUPERSET.replace(
@@ -3735,7 +4082,7 @@ mod tests {
     fn falls_back_to_last_good_when_candidate_cannot_start() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         let meta = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
         t.store
             .save_sub(&meta, Some("proxies:\n  - {name: n, type: naive}\n"))
@@ -3750,7 +4097,7 @@ mod tests {
     fn falls_back_to_last_good_pair_in_compat_mode() {
         let Some(t) = t2() else { return };
         let (url, _) = serve(SUPERSET);
-        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap().id();
         let meta = t.eng.subs().into_iter().find(|m| m.id == id).unwrap();
         let bad = SUPERSET.replace(
             "password: p}",
@@ -3783,9 +4130,9 @@ mod tests {
         let Some(t) = t() else { return };
         let e = engine_with_sb(&t.store, &t.bin, Err("找不到 sing-box".into()), &t.calls);
         let (u1, _) = serve(GOOD);
-        let id1 = e.add_sub("old", &u1, "mihomo", None).unwrap();
+        let id1 = e.add_sub("old", &u1, "mihomo", None).unwrap().id();
         let (u2, _) = serve(SUPERSET);
-        let id2 = e.add_sub("new", &u2, "cantabox", None).unwrap();
+        let id2 = e.add_sub("new", &u2, "cantabox", None).unwrap().id();
         let err = e.activate(&id2).unwrap_err();
         assert!(err.contains("sing-box"), "{err}");
         assert!(e.status().running, "旧内核继续");
@@ -3799,17 +4146,20 @@ mod tests {
     fn singbox_check_failure_keeps_old() {
         let Some(t) = t2() else { return };
         let (u1, _) = serve(GOOD);
-        let id1 = t.eng.add_sub("old", &u1, "mihomo", None).unwrap();
+        let id1 = t.eng.add_sub("old", &u1, "mihomo", None).unwrap().id();
         // quic 拥塞算法名非法：转换与 mihomo 自检都过，sing-box 自检不过
         let bad = SUPERSET.replace(
             "password: p}",
             "password: p, quic: true, congestion-controller: nonsense}",
         );
         let (u2, _) = serve(&bad);
-        let id2 = t.eng.add_sub("new", &u2, "cantabox", None).unwrap();
+        let id2 = t.eng.add_sub("new", &u2, "cantabox", None).unwrap().id();
         let err = t.eng.activate(&id2).unwrap_err();
-        assert!(err.contains("sing-box"), "{err}");
-        assert!(t.eng.status().running);
+        let want = "没有切换，仍在用原来的订阅。原因：sing-box 配置自检失败：";
+        assert!(err.starts_with(want), "{err}");
+        let st = t.eng.status();
+        assert!(st.running && st.bad_config);
+        assert!(st.error.unwrap().starts_with("sing-box 配置自检失败："));
         assert_eq!(t.eng.status().active.as_deref(), Some(id1.as_str()));
         assert!(t.eng.inner.lock().unwrap().relay.is_none());
         assert!(t.store.load_run().unwrap().relay.is_none());
@@ -3819,7 +4169,7 @@ mod tests {
     fn relay_swapped_on_update_and_stopped_on_switch() {
         let Some(t) = t2() else { return };
         let (url, body) = serve(SUPERSET);
-        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap().id();
         // 节点内容变了才会换 sing-box
         *body.lock().unwrap() = SUPERSET.replace("password: p}", "password: p2}");
         let (old_sb, old_mh) = (
@@ -3847,7 +4197,7 @@ mod tests {
             "旧 sing-box 应已停"
         );
         let (u2, _) = serve(GOOD);
-        let id2 = t.eng.add_sub("plain", &u2, "mihomo", None).unwrap();
+        let id2 = t.eng.add_sub("plain", &u2, "mihomo", None).unwrap().id();
         t.eng.activate(&id2).unwrap();
         assert!(relay_pid(&t).is_none());
         assert_eq!(t.eng.status().compat, None);
@@ -3858,7 +4208,7 @@ mod tests {
     fn unchanged_relay_is_kept_on_update() {
         let Some(t) = t2() else { return };
         let (url, _) = serve(SUPERSET);
-        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap().id();
         let (sb, mh) = (relay_pid(&t).unwrap(), mihomo_pid(&t.eng));
         let (port, pw) = relay_creds(&t);
         t.eng.update_sub(&id).unwrap();
@@ -4003,7 +4353,7 @@ mod tests {
     fn wrong_superset_version_does_not_overwrite() {
         let Some(t) = t() else { return };
         let (url, body) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "cantabox", None).unwrap().id();
         *body.lock().unwrap() = "cantabox: 2\nproxies: []\n".into();
         let e = t.eng.update_sub(&id).unwrap_err();
         assert!(e.contains("请升级客户端"), "{e}");
@@ -4136,7 +4486,6 @@ mod tests {
         assert!(listening(old));
 
         let new = free_port();
-        assert!(crate::kernel::wait_bindable(new));
         t.eng.set_port(PortKind::Mixed, new).unwrap();
         assert_eq!(t.eng.status().mixed_port, new);
         assert!(listening(new) && !listening(old));
@@ -4176,7 +4525,9 @@ mod tests {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let taken = udp.local_addr().unwrap().port();
         let e = t.eng.set_port(PortKind::Socks, taken).unwrap_err();
-        assert!(e.contains("UDP"), "{e}");
+        // 人已经在填端口的地方了，不用再叫他去设置页
+        let want = "（UDP）用不了：被别的程序占用，或被系统保留。换一个端口，或先退出占用它的程序";
+        assert_eq!(e, format!("端口 {taken}{want}"));
         let st = t.eng.status();
         assert!(listening(st.http_port) && listening(st.socks_port));
         t.eng.set_port(PortKind::Http, 0).unwrap();
@@ -4304,12 +4655,13 @@ mod tests {
         t.store.save_settings(&s).unwrap();
         let (mu, _a) = serve(GOOD);
         let (su, _b) = serve(SB);
-        // 并行的测试可能正好临时占着它
-        assert!(crate::kernel::wait_bindable(s.mixed_port));
-        let tcp = TcpListener::bind(("127.0.0.1", s.mixed_port)).unwrap();
+        let (mixed, http) = (("127.0.0.1", s.mixed_port), ("127.0.0.1", s.http_port));
+        let tcp = bind_soon(|| TcpListener::bind(mixed)).unwrap();
         for (url, kind) in [(&mu, "mihomo"), (&su, "singbox")] {
             let e = t.eng.add_sub(kind, url, kind, None).unwrap_err();
-            assert!(e.contains("占用") && e.contains("TCP"), "{kind}: {e}");
+            let port = format!("端口 {}（TCP）用不了", s.mixed_port);
+            assert!(e.contains(&port), "{kind}: {e}");
+            assert!(e.contains("到“设置 → 网络”换一个端口"), "{kind}: {e}");
             // 订阅已经存下了，要说明白，免得用户再加一遍
             assert!(e.contains("已保存"), "{kind}: {e}");
             assert!(!t.eng.status().running, "{kind}");
@@ -4325,7 +4677,7 @@ mod tests {
         };
 
         // mihomo 的混合端口连 UDP 一起要，sing-box 不要
-        let udp = std::net::UdpSocket::bind(("127.0.0.1", s.mixed_port)).unwrap();
+        let udp = bind_soon(|| UdpSocket::bind(mixed)).unwrap();
         let e = t.eng.activate(&id("mihomo")).unwrap_err();
         assert!(e.contains("UDP"), "{e}");
         t.eng.activate(&id("singbox")).unwrap();
@@ -4336,13 +4688,11 @@ mod tests {
         t.eng.shutdown();
 
         // 单独的 HTTP 端口同样要查，只要 TCP
-        let udp = std::net::UdpSocket::bind(("127.0.0.1", s.http_port));
-        assert!(crate::kernel::wait_bindable(s.mixed_port));
+        let udp = bind_soon(|| UdpSocket::bind(http)).unwrap();
         t.eng.activate(&id("mihomo")).unwrap();
         t.eng.shutdown();
         drop(udp);
-        assert!(crate::kernel::wait_bindable(s.http_port));
-        let _tcp = TcpListener::bind(("127.0.0.1", s.http_port)).unwrap();
+        let _tcp = bind_soon(|| TcpListener::bind(http)).unwrap();
         for kind in ["mihomo", "singbox"] {
             let e = t.eng.activate(&id(kind)).unwrap_err();
             assert!(e.contains(&s.http_port.to_string()), "{kind}: {e}");
@@ -4503,6 +4853,203 @@ mod tests {
         }
     }
 
+    /// 不起内核的引擎：已经有当前订阅（不存在的那份），加了新的也不用启动
+    fn idle() -> (tempfile::TempDir, Store, Arc<Engine>) {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        let settings = Settings {
+            active: Some("other".into()),
+            ..Default::default()
+        };
+        store.save_settings(&settings).unwrap();
+        let eng = engine_on(&store, Path::new("/nonexistent"), &Default::default());
+        (d, store, eng)
+    }
+
+    #[test]
+    fn unused_name_cases() {
+        for (taken, want) in [
+            (&[][..], "机场"),
+            (&["别的"], "机场"),
+            (&["机场"], "机场 2"),
+            (&["机场", "机场 2", "机场 4"], "机场 3"),
+            // 删过前面的
+            (&["机场 2"], "机场"),
+        ] {
+            let taken: Vec<String> = taken.iter().map(|s| s.to_string()).collect();
+            assert_eq!(unused_name("机场", &taken), want, "{taken:?}");
+        }
+    }
+
+    /// 不是用户取的名字不能和已有的一样：列表和菜单里分不出谁是谁
+    #[test]
+    fn names_nobody_typed_are_numbered() {
+        let (_d, store, eng) = idle();
+        let (url, _) = serve(GOOD);
+        let mut n = 0;
+        let mut url = || {
+            n += 1;
+            format!("{url}?{n}")
+        };
+        let last = |id: &str| store.list_subs().into_iter().find(|m| m.id == id).unwrap();
+        // 第二列：手填的
+        for (name, want) in [
+            ("", "127.0.0.1"),
+            ("", "127.0.0.1 2"),
+            ("自己取的", "自己取的"),
+            ("自己取的", "自己取的"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("", "127.0.0.1 3"),
+        ] {
+            let id = eng.add_sub(name, &url(), "mihomo", None).unwrap().id();
+            assert_eq!(last(&id).name, want, "{name:?}");
+        }
+        // 链接里带的名称；卡片里改过的算自己取的
+        for (link, typed, want) in [
+            ("自己取的", None, "自己取的 2"),
+            ("链接里的", None, "链接里的"),
+            ("链接里的", None, "链接里的 2"),
+            ("链接里的", Some("自己取的"), "自己取的"),
+            ("链接里的", Some(""), "127.0.0.1 4"),
+            ("", None, "127.0.0.1 5"),
+        ] {
+            eng.open_link(&format!("clash://install-config?name={link}&url={}", url()));
+            let import = eng.pending_import().unwrap();
+            assert_eq!(import.name, link);
+            let name = typed.unwrap_or(link);
+            let id = eng.add_import(import.id, name, "mihomo").unwrap();
+            assert_eq!(last(&id).name, want, "{link:?} {typed:?}");
+        }
+    }
+
+    /// 两个请求一起到：都拉完了才存，也不能撞名
+    #[test]
+    fn names_do_not_clash_when_added_together() {
+        let (_d, store, eng) = idle();
+        // 等到两个都在拉了再应答。最多等 2 秒：并行的测试可能误连到这个端口上，不能一直等下去
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (url, _) = serve_hooked(GOOD, move || {
+            asked.fetch_add(1, Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while asked.load(Relaxed) < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        std::thread::scope(|s| {
+            for n in 0..2 {
+                let (eng, url) = (&eng, format!("{url}?{n}"));
+                s.spawn(move || eng.add_sub("", &url, "mihomo", None).unwrap());
+            }
+        });
+        let mut names: Vec<_> = store.list_subs().into_iter().map(|m| m.name).collect();
+        names.sort();
+        assert_eq!(names, ["127.0.0.1", "127.0.0.1 2"]);
+    }
+
+    /// 不是地址的当场说，不去拉
+    #[test]
+    fn bad_addresses_are_refused() {
+        let (_d, store, eng) = idle();
+        let e = eng.add_sub("", " ", "mihomo", None).unwrap_err();
+        assert!(e.contains("填订阅地址"), "{e}");
+        let e = eng.add_sub("", "a.example.com", "mihomo", None);
+        assert!(e.unwrap_err().contains("开头"));
+        assert!(store.list_subs().is_empty());
+
+        let (url, _) = serve(GOOD);
+        let id = eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let edit = |url: &str| SubEdit {
+            name: "y".into(),
+            url: Some(url.into()),
+            kind: "mihomo".into(),
+            ua: None,
+            interval: None,
+        };
+        let e = eng.edit_sub(&id, edit("a.example.com")).unwrap_err();
+        assert!(e.contains("开头"), "{e}");
+        assert_eq!(store.list_subs()[0].name, "x");
+        // 不填 = 不改
+        eng.edit_sub(&id, edit(" ")).unwrap();
+        assert_eq!(store.list_subs()[0].url, url);
+    }
+
+    /// 同一个地址、同一个类型不再加一份，也不再去拉
+    #[test]
+    fn the_same_address_is_added_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (_d, store, eng) = idle();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let (url, _) = serve_hooked(GOOD, move || {
+            count.fetch_add(1, SeqCst);
+        });
+        let id = eng.add_sub("甲", &url, "mihomo", None).unwrap().id();
+        let spaced = format!(" {url}\n");
+        for again in [&url, &spaced] {
+            let got = eng.add_sub("乙", again, "mihomo", None).unwrap();
+            let name = "甲".into();
+            assert_eq!(
+                got,
+                Added::Exists {
+                    id: id.clone(),
+                    name
+                },
+                "{again:?}"
+            );
+        }
+        assert_eq!((hits.load(SeqCst), store.list_subs().len()), (1, 1));
+        // 类型不同、地址不同的都算另一份
+        eng.add_sub("", &url, "cantabox", None).unwrap().id();
+        let other = format!("{url}?2");
+        eng.add_sub("", &other, "mihomo", None).unwrap().id();
+        assert_eq!((hits.load(SeqCst), store.list_subs().len()), (3, 3));
+    }
+
+    /// 两个请求同时在路上（窗口里点了添加，又从链接导入）：都拉回来了也只存一份
+    #[test]
+    fn two_adds_at_once_save_one() {
+        let (_d, store, eng) = idle();
+        // 两个请求都到了才应答：谁都来不及看到对方存下的
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let (url, _) = serve_hooked(GOOD, move || {
+            both.wait();
+        });
+        let add = || {
+            let (eng, url) = (eng.clone(), url.clone());
+            std::thread::spawn(move || eng.add_sub("x", &url, "mihomo", None).unwrap())
+        };
+        let got = [add(), add()].map(|t| t.join().unwrap());
+        let new = got.iter().filter(|a| matches!(a, Added::New(_))).count();
+        assert_eq!((new, store.list_subs().len()), (1, 1), "{got:?}");
+    }
+
+    /// 列表按添加的时间排：编辑和更新不能让它换位置
+    #[test]
+    fn only_adding_sets_the_added_time() {
+        let (_d, store, eng) = idle();
+        let (url, _) = serve(GOOD);
+        let before = now();
+        let id = eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let mut m = store.list_subs().remove(0);
+        assert!((before..=now()).contains(&m.added_at), "{}", m.added_at);
+        m.added_at = 5;
+        store.save_sub(&m, None).unwrap();
+        let edit = |url: &str| SubEdit {
+            name: "y".into(),
+            url: Some(url.into()),
+            kind: "mihomo".into(),
+            ua: None,
+            interval: None,
+        };
+        let added_at = || store.list_subs()[0].added_at;
+        eng.edit_sub(&id, edit("")).unwrap();
+        assert_eq!(added_at(), 5, "只改名称");
+        eng.edit_sub(&id, edit(&format!("{url}?2"))).unwrap();
+        assert_eq!(added_at(), 5, "换地址");
+        eng.update_sub(&id).unwrap();
+        assert_eq!(added_at(), 5, "更新");
+    }
+
     /// 改成早就过期，下次检查时该更新
     fn expire(t: &T, id: &str) {
         let mut m = t.eng.find_sub(id).unwrap();
@@ -4517,7 +5064,7 @@ mod tests {
         let (urls, bodies): (Vec<_>, Vec<_>) = (0..3).map(|_| serve(GOOD)).unzip();
         let ids: Vec<String> = urls
             .iter()
-            .map(|u| t.eng.add_sub(u, u, "mihomo", None).unwrap())
+            .map(|u| t.eng.add_sub(u, u, "mihomo", None).unwrap().id())
             .collect();
         let saved = |i: usize| t.store.read_body(&ids[i]).unwrap();
         let serve_now = |i: usize, body: &str| *bodies[i].lock().unwrap() = body.into();
@@ -4555,7 +5102,7 @@ mod tests {
     fn tick_does_not_wait_for_updates() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         // 收下连接，不回话
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut m = t.eng.find_sub(&id).unwrap();
@@ -4572,7 +5119,7 @@ mod tests {
     fn update_failure_is_recorded_and_cleared() {
         let Some(t) = t() else { return };
         let (url, body) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         let error = || t.eng.subs()[0].error.clone();
         // 拉回来的类型不对、内核不接受，两种失败都记
         for (bad, want) in [
@@ -4593,7 +5140,7 @@ mod tests {
     fn edit_name_and_interval_without_fetching() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         let mut m = t.eng.subs().remove(0);
         m.url = "http://127.0.0.1:1/sub".into();
         t.store.save_sub(&m, None).unwrap();
@@ -4626,7 +5173,7 @@ mod tests {
     fn edit_url_applies_or_changes_nothing() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         let edit = |url: &str, kind: &str| SubEdit {
             name: "y".into(),
             url: Some(url.into()),
@@ -4668,7 +5215,7 @@ mod tests {
     fn first_sub_activates_and_runs() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("机场", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("机场", &url, "mihomo", None).unwrap().id();
         let s = t.eng.status();
         assert!(s.running, "{:?}", s.error);
         assert_eq!(s.active, Some(id));
@@ -4680,12 +5227,14 @@ mod tests {
     fn wrong_type_does_not_overwrite() {
         let Some(t) = t() else { return };
         let (url, body) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         *body.lock().unwrap() = "{\"outbounds\":[]}".into();
         assert!(t.eng.update_sub(&id).unwrap_err().contains("换订阅类型"));
         assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
         assert!(
-            t.eng.add_sub("y", &url, "mihomo", None).is_err(),
+            t.eng
+                .add_sub("y", &format!("{url}?y"), "mihomo", None)
+                .is_err(),
             "类型不对时不应保存新订阅"
         );
         assert_eq!(t.eng.subs().len(), 1);
@@ -4695,7 +5244,7 @@ mod tests {
     fn bad_candidate_keeps_old_config() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         let good_path = t.store.mihomo_dir().join("good.yaml");
         let before = std::fs::read(&good_path).unwrap();
         let mut m = t.store.list_subs().remove(0);
@@ -4710,13 +5259,96 @@ mod tests {
     fn update_failure_restores_old_body() {
         let Some(t) = t() else { return };
         let (url, body) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         // 合法 Clash 但内核自检不过：策略组引用了不存在的节点
         *body.lock().unwrap() =
             "proxies: []\nproxy-groups:\n  - {name: P, type: select, proxies: [nope]}\n".into();
-        assert!(t.eng.update_sub(&id).is_err());
+        let e = t.eng.update_sub(&id).unwrap_err();
+        let kept = "更新的内容有错，仍在用原来的。原因：mihomo 配置自检失败：";
+        assert!(e.starts_with(kept), "{e}");
         assert_eq!(t.store.read_body(&id).unwrap(), GOOD);
-        assert!(t.eng.status().running);
+        let st = t.eng.status();
+        assert!(st.running && st.bad_config);
+        assert_eq!(t.eng.subs()[0].error, Some(e.clone()));
+
+        // 记下来的错误跟着换语言，内核的原文不动
+        let log = e.strip_prefix(kept).unwrap();
+        assert!(log.contains("nope"), "{log}");
+        let checked = format!("mihomo config check failed: {log}");
+        let en = |s: &str| crate::i18n::translate(s, true);
+        assert_eq!(en(&st.error.unwrap()), checked);
+        let kept = "The update has an error; still using the old one. Reason: ";
+        assert_eq!(en(&e), format!("{kept}{checked}"));
+        assert_eq!(crate::i18n::translate(&en(&e), false), e);
+
+        // 拉取失败的本来就说得清；重试（再“启用”一次当前的）不是没切换
+        *body.lock().unwrap() = "<html>".into();
+        let e = t.eng.update_sub(&id).unwrap_err();
+        assert!(!e.contains("仍在用"), "{e}");
+        let m = t.eng.subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        let e = t.eng.activate(&id).unwrap_err();
+        assert!(e.starts_with("新的配置有错，仍在用原来的。原因："), "{e}");
+    }
+
+    /// 没换上、原来的也没起来：什么都没在用，不能说“仍在用原来的”
+    #[test]
+    fn a_failed_update_with_nothing_running_says_only_why() {
+        let Some(t) = t() else { return };
+        let (url, body) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        kill9(mihomo_pid(&t.eng));
+        std::fs::remove_file(t.store.mihomo_dir().join("good.yaml")).unwrap();
+        *body.lock().unwrap() =
+            "proxies: []\nproxy-groups:\n  - {name: P, type: select, proxies: [nope]}\n".into();
+        let e = t.eng.update_sub(&id).unwrap_err();
+        assert!(e.starts_with("mihomo 配置自检失败："), "{e}");
+        assert!(!t.eng.status().running);
+    }
+
+    /// 每一处记下来的错误都按现在的语言说（测试里一直是中文）；存在订阅文件里的不改
+    #[test]
+    fn recorded_errors_follow_the_language() {
+        let (_d, store, eng) = idle();
+        let zh = tr!("记下来的错误", "a recorded error");
+        let old = || Some("a recorded error".to_string());
+        {
+            let mut g = eng.g();
+            g.error = old().map(Into::into);
+            g.proxy_error = old();
+            g.script_error = old();
+            g.override_error = old();
+            g.sub_override_error = old();
+            let mut c = eng.chores();
+            c.backup_error = old();
+            c.webdav_error = old();
+            c.upgrade_error = old();
+        }
+        eng.set_hotkey_errors([("tun".into(), old().unwrap())].into());
+        eng.import_slot().link = Some(Err(old().unwrap()));
+        eng.set_path(Flavor::Mihomo, Err(old().unwrap()));
+        let meta = serde_json::json!({"id": "a", "name": "x", "url": "x", "error": old()});
+        let meta = serde_json::from_value(meta).unwrap();
+        store.save_sub(&meta, None).unwrap();
+
+        let st = eng.status();
+        for (what, said) in [
+            ("内核", st.error),
+            ("系统代理", st.proxy_error),
+            ("脚本", st.script_error),
+            ("全局覆写", st.override_error),
+            ("订阅覆写", st.sub_override_error),
+            ("备份", st.backup_error),
+            ("WebDAV", st.webdav_error),
+            ("升级", st.upgrade_error),
+            ("热键", st.hotkey_errors.get("tun").cloned()),
+            ("链接", st.import.unwrap().error),
+            ("找不到内核", Some(eng.about().remove(0).path)),
+            ("订阅", eng.subs().remove(0).error),
+        ] {
+            assert_eq!(said.as_deref(), Some(zh), "{what}");
+        }
+        assert_eq!(store.list_subs()[0].error, old());
     }
 
     #[test]
@@ -4724,9 +5356,9 @@ mod tests {
         let Some(t) = t() else { return };
         let (u1, _) = serve(GOOD);
         let (u2, _) = serve(GOOD_BA);
-        let s1 = t.eng.add_sub("one", &u1, "mihomo", None).unwrap();
+        let s1 = t.eng.add_sub("one", &u1, "mihomo", None).unwrap().id();
         t.eng.select("PROXY", "b").unwrap();
-        let s2 = t.eng.add_sub("two", &u2, "mihomo", None).unwrap();
+        let s2 = t.eng.add_sub("two", &u2, "mihomo", None).unwrap().id();
         t.eng.activate(&s2).unwrap();
         assert_eq!(now_of(&t, "PROXY"), "b", "订阅二默认第一项是 b");
         t.eng.select("PROXY", "a").unwrap();
@@ -4805,6 +5437,160 @@ mod tests {
         assert!(alive().is_empty(), "{:?}", alive());
     }
 
+    /// mihomo 的 GLOBAL 缺省选 DIRECT，切到全局就成了全部直连：没手选过的跟着第一个手动组
+    #[test]
+    fn global_mode_follows_the_main_group_unless_picked() {
+        let Some(t) = t() else { return };
+        let full = GOOD.replace(
+            "rules:",
+            "  - {name: 二组, type: select, proxies: [b]}\nrules:",
+        );
+        let (url, body) = serve(&full);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let global = || now_of(&t, "GLOBAL");
+        t.eng.set_mode("rule").unwrap();
+        assert_eq!(global(), "DIRECT", "用不着就不动它");
+        t.eng.set_mode("global").unwrap();
+        assert_eq!(global(), "PROXY");
+        assert!(
+            t.eng.find_sub(&id).unwrap().selected.is_empty(),
+            "不是用户选的，不能记成用户选的"
+        );
+
+        t.eng.select("GLOBAL", "DIRECT").unwrap();
+        t.eng.set_mode("rule").unwrap();
+        t.eng.set_mode("global").unwrap();
+        assert_eq!(global(), "DIRECT", "手选的直连照用户的");
+
+        t.eng.select("GLOBAL", "b").unwrap();
+        t.eng.set_mode("rule").unwrap();
+        *body.lock().unwrap() = GOOD
+            .replace("  - {name: b, type: direct}\n", "")
+            .replace("[a, b]", "[a]");
+        t.eng.update_sub(&id).unwrap();
+        t.eng.set_mode("global").unwrap();
+        assert_eq!(global(), "PROXY", "手选的节点没了");
+    }
+
+    /// 内核刚起来、换订阅、更新订阅之后也一样。mihomo 自己的缓存按组名记，几份订阅混在一起，不能靠它
+    #[test]
+    fn global_mode_follows_the_main_group_after_a_start() {
+        let Some(t) = t() else { return };
+        t.eng.set_mode("global").unwrap();
+        let (url, body) = serve(GOOD);
+        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap().id();
+        assert_eq!(now_of(&t, "GLOBAL"), "PROXY", "头一次起来");
+
+        t.eng.select("GLOBAL", "DIRECT").unwrap();
+        let (url, _) = serve(&GOOD.replace("PROXY", "节点"));
+        let b = t.eng.add_sub("b", &url, "mihomo", None).unwrap().id();
+        t.eng.activate(&b).unwrap();
+        assert_eq!(now_of(&t, "GLOBAL"), "节点", "上一份手选的直连不带过来");
+        t.eng.activate(&a).unwrap();
+        assert_eq!(now_of(&t, "GLOBAL"), "DIRECT", "换回来还是手选的");
+
+        t.eng.select("GLOBAL", "b").unwrap();
+        *body.lock().unwrap() = GOOD
+            .replace("  - {name: b, type: direct}\n", "")
+            .replace("[a, b]", "[a]");
+        t.eng.update_sub(&a).unwrap();
+        assert_eq!(now_of(&t, "GLOBAL"), "PROXY", "手选的节点没了");
+
+        t.eng.shutdown();
+        let cache = t.store.mihomo_dir().join("cache.db");
+        std::fs::remove_file(cache).unwrap();
+        t.eng.start().unwrap();
+        assert_eq!(now_of(&t, "GLOBAL"), "PROXY", "停了再起");
+    }
+
+    /// 订阅自己写了 `GLOBAL` 组的照它的缺省；一个手动组都没有的跟第一个自动组
+    #[test]
+    fn global_mode_default_depends_on_the_groups() {
+        let Some(t) = t() else { return };
+        t.eng.set_mode("global").unwrap();
+        let (url, body) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let auto = |name: &str| {
+            format!(
+                "  - {{name: {name}, type: url-test, proxies: [a], url: \"http://127.0.0.1:9/\", interval: 3600}}\n"
+            )
+        };
+        let two = auto("AUTO") + "  - {name: P, type: select, proxies: [a]}\n";
+        let own =
+            |list: &str| format!("{two}  - {{name: GLOBAL, type: select, proxies: [{list}]}}\n");
+        for (groups, want) in [
+            (two.clone(), "P"),
+            (own("AUTO, P, a"), "AUTO"),
+            (own("a, P"), "a"),
+            // 自己写的缺省也是直连：和没写一样
+            (own("DIRECT, AUTO, P"), "P"),
+            (auto("AUTO") + &auto("B"), "AUTO"),
+        ] {
+            *body.lock().unwrap() = format!(
+                "proxies:\n  - {{name: a, type: direct}}\nproxy-groups:\n{groups}rules: ['MATCH,a']\n"
+            );
+            t.eng.update_sub(&id).unwrap();
+            assert_eq!(now_of(&t, "GLOBAL"), want, "{groups}");
+        }
+    }
+
+    /// sing-box 订阅自己写的 `GLOBAL` 不归我们管：它没有缺省直连这回事
+    #[test]
+    fn global_mode_leaves_a_singbox_global_alone() {
+        let Some(t) = t2() else { return };
+        let body = SB
+            .replace(
+                r#"{"outbounds":["#,
+                r#"{"outbounds":[
+                {"type":"selector","tag":"GLOBAL","outbounds":["a","PROXY","b"],"default":"b"},"#,
+            )
+            .replace(
+                r#""route":{"#,
+                r#""route":{"rules":[{"clash_mode":"global","outbound":"GLOBAL"}],"#,
+            );
+        let (url, _) = serve(&body);
+        t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        t.eng.set_mode("global").unwrap();
+        assert_eq!(now_of(&t, "GLOBAL"), "b", "切模式");
+        t.eng.shutdown();
+        t.eng.start().unwrap();
+        assert_eq!(now_of(&t, "GLOBAL"), "b", "重新起来");
+    }
+
+    /// 先选好再切，反过来中间有一段是直连；问不到、选不上也不耽误切模式
+    #[test]
+    fn set_mode_aims_global_first() {
+        const PROXIES: &str = r#"{"proxies":{"P":{"type":"Selector","now":"a","all":["a"]},
+            "GLOBAL":{"type":"Selector","now":"DIRECT","all":["DIRECT","a","P"]}}}"#;
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let (get, put, patch) = ("GET /proxies ", "PUT /proxies/GLOBAL ", "PATCH /configs ");
+        for (mode, replies, want) in [
+            (
+                "global",
+                vec![(200, PROXIES), (204, ""), (204, "")],
+                vec![get, put, patch],
+            ),
+            (
+                "global",
+                vec![(200, PROXIES), (400, ""), (204, "")],
+                vec![get, put, patch],
+            ),
+            ("global", vec![(500, ""), (204, "")], vec![get, patch]),
+            ("rule", vec![(204, "")], vec![patch]),
+        ] {
+            let (api, seen) = crate::kernel::tests::fake_api(replies);
+            t.eng.g().kernel.as_mut().unwrap().api = api;
+            t.eng.set_mode(mode).unwrap();
+            let seen: Vec<String> = seen.try_iter().collect();
+            assert_eq!(seen.len(), want.len(), "{seen:?}");
+            for (line, want) in seen.iter().zip(want) {
+                assert!(line.starts_with(want), "{seen:?}");
+            }
+        }
+    }
+
     /// 经混合端口开一条 TCP、一条 UDP，都挂着。返回的东西丢掉连接就断
     fn hold_both(mixed: u16, to: u16) -> (TcpStream, TcpStream, UdpSocket) {
         assert!(crate::kernel::wait_port(mixed));
@@ -4863,7 +5649,7 @@ mod tests {
         );
         for (kind, body) in [("mihomo", GOOD), ("singbox", SB), ("cantabox", &snell)] {
             let (url, _) = serve(body);
-            let id = t.eng.add_sub(kind, &url, kind, None).unwrap();
+            let id = t.eng.add_sub(kind, &url, kind, None).unwrap().id();
             t.eng.activate(&id).unwrap();
             let _held = hold_both(t.store.load_settings().mixed_port, port);
             let api = t.eng.api().unwrap();
@@ -4917,7 +5703,7 @@ mod tests {
              proxies:\n  - {name: a, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a]}\n\
              \x20 - {name: OTHER, type: select, proxies: [a]}\nrules: ['MATCH,PROXY']\n",
         );
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         let mixed = t.store.load_settings().mixed_port;
         assert!(crate::kernel::wait_port(mixed));
         let api = t.eng.g().kernel.as_ref().unwrap().api.clone();
@@ -5007,6 +5793,176 @@ mod tests {
         let st = t.eng.status();
         assert!(st.error.is_some() && st.override_error.is_some());
         assert!(!t.eng.poll_custom());
+    }
+
+    /// 给当前订阅加一条域名规则
+    fn add_domain(t: &T, sub: &str, value: &str, target: &str) -> Result<(), String> {
+        t.eng.add_rule(&NewRule {
+            sub: sub.into(),
+            kind: Match::Domain,
+            value: value.into(),
+            target: target.into(),
+            conn: None,
+        })
+    }
+
+    /// 撤销：文件回到加之前，一字不差，内核里的规则也跟着回去；只能撤销最近一次
+    #[test]
+    fn undo_puts_the_override_back() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let file = || t.store.read_override(Some(&id)).unwrap();
+        let (a, b) = ("DOMAIN,a.example,PROXY", "DOMAIN,b.example,PROXY");
+        assert!(t.eng.undo_rule(a).is_err(), "还没加过");
+        let mine = "# 我的\r\nprepend-rules: # c\r\n    - 'DOMAIN,b.example,DIRECT'  # 记一笔\r\n\r\n    - DOMAIN,a.example,DIRECT";
+        for (what, before, added, undone) in [
+            (
+                "原来没有文件",
+                None,
+                &["a.example>PROXY", ">PROXY"][..],
+                &[">PROXY"][..],
+            ),
+            (
+                "换掉了旧去向",
+                Some(mine),
+                &["a.example>PROXY", "b.example>DIRECT", ">PROXY"],
+                &["b.example>DIRECT", "a.example>DIRECT", ">PROXY"],
+            ),
+        ] {
+            t.store.write_override(Some(&id), before).unwrap();
+            t.eng.poll_custom();
+            add_domain(&t, &id, "a.example", "PROXY").unwrap();
+            assert_eq!(rules_of(&t.eng), added, "{what}");
+            t.eng.undo_rule(a).unwrap();
+            assert_eq!(file().as_deref(), before, "{what}");
+            assert_eq!(rules_of(&t.eng), undone, "{what}");
+            assert!(!t.eng.poll_custom(), "{what}：已经应用过了");
+            assert!(t.eng.undo_rule(a).is_err(), "{what}：撤销过了");
+            assert_eq!(file().as_deref(), before, "{what}");
+        }
+
+        // 又加了一条：只撤销后一条，要撤的是前一条就不动
+        t.store.write_override(Some(&id), None).unwrap();
+        add_domain(&t, &id, "a.example", "PROXY").unwrap();
+        let one = file();
+        add_domain(&t, &id, "b.example", "PROXY").unwrap();
+        let two = file();
+        let e = t.eng.undo_rule(a).unwrap_err();
+        assert!(e.contains("后来又改过"), "{e}");
+        assert_eq!(file(), two);
+        t.eng.undo_rule(b).unwrap();
+        assert_eq!(file(), one);
+        assert!(t.eng.undo_rule(b).is_err());
+        assert_eq!(file(), one);
+
+        // 没加成的不算“最近一次”；再加一遍已经在最前面的，什么都没变，撤销的还是加上它的那次
+        t.store.write_override(Some(&id), None).unwrap();
+        add_domain(&t, &id, "a.example", "PROXY").unwrap();
+        let e = add_domain(&t, &id, "b.example", "没有").unwrap_err();
+        assert!(e.starts_with("新的配置有错，仍在用原来的。原因："), "{e}");
+        assert_eq!(t.eng.status().error, None);
+        add_domain(&t, &id, "a.example", "PROXY").unwrap();
+        t.eng.undo_rule(a).unwrap();
+        assert_eq!(file(), None);
+    }
+
+    /// 加完之后文件又被改过、订阅换了：不能撤销，文件不动
+    #[test]
+    fn undo_refuses_what_has_changed_since() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let file = || t.store.read_override(Some(&id)).unwrap();
+        add_domain(&t, &id, "a.example", "PROXY").unwrap();
+        let added = file().unwrap();
+        let line = "DOMAIN,a.example,PROXY";
+        for edited in [Some(added.clone() + "# 又写了点\n"), None] {
+            t.store
+                .write_override(Some(&id), edited.as_deref())
+                .unwrap();
+            let e = t.eng.undo_rule(line).unwrap_err();
+            assert!(e.contains("后来又改过"), "{e}");
+            assert_eq!(file(), edited);
+        }
+
+        t.store.write_override(Some(&id), Some(&added)).unwrap();
+        let (url, _) = serve(GOOD);
+        let other = t.eng.add_sub("y", &url, "mihomo", None).unwrap().id();
+        t.eng.activate(&other).unwrap();
+        for (what, r) in [
+            ("撤销", t.eng.undo_rule(line)),
+            ("删除", t.eng.remove_rule(&id, line)),
+        ] {
+            let e = r.unwrap_err();
+            assert!(e.contains("订阅已经换了"), "{what}：{e}");
+        }
+        assert_eq!(file().as_ref(), Some(&added));
+        assert_eq!(t.eng.own_rules(), [""; 0], "是另一份的");
+        t.eng.activate(&id).unwrap();
+        assert_eq!(t.eng.own_rules(), [line]);
+    }
+
+    /// 正在应用别的东西（拿着引擎锁）时，规则页也读得到自己加的规则
+    #[test]
+    fn own_rules_do_not_wait_for_the_engine() {
+        let (_d, eng) = bare(ServiceCfg::noop("/nonexistent/cantabox-test.sock".into()));
+        let m = serde_json::json!({"id": "a1", "name": "n", "url": "https://h.example/"});
+        let m = serde_json::from_value(m).unwrap();
+        eng.store.save_sub(&m, Some("proxies: []")).unwrap();
+        let mut s = eng.store.load_settings();
+        s.active = Some("a1".into());
+        eng.store.save_settings(&s).unwrap();
+        let text = "prepend-rules:\n  - DOMAIN,a.example,DIRECT\n";
+        eng.store.write_override(Some("a1"), Some(text)).unwrap();
+        let _busy = eng.inner.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e = eng.clone();
+        std::thread::spawn(move || tx.send(e.own_rules()));
+        let got = rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(got.expect("在等锁"), ["DOMAIN,a.example,DIRECT"]);
+    }
+
+    /// 删自己加的规则：只少那一行，马上生效；不成就当没点过
+    #[test]
+    fn remove_rule_applies_or_leaves_no_trace() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let file = || t.store.read_override(Some(&id)).unwrap().unwrap();
+        let mine = "# 我的\nprepend-rules:\n  - DOMAIN,a.example,DIRECT # 甲\n  - DOMAIN,b.example,DIRECT # 乙\n";
+        t.store.write_override(Some(&id), Some(mine)).unwrap();
+        t.eng.poll_custom();
+        let line = "DOMAIN,a.example,DIRECT";
+        assert_eq!(t.eng.own_rules(), [line, "DOMAIN,b.example,DIRECT"]);
+
+        // 不是已经有的那条，删不了，更写不进别的
+        for line in ["MATCH,PROXY", "DOMAIN,a.example,DIRECT\n  - MATCH,DIRECT"] {
+            let e = t.eng.remove_rule(&id, line).unwrap_err();
+            assert!(e.contains("没有这条规则"), "{e}");
+            assert_eq!(file(), mine);
+        }
+
+        // 全局覆写刚改坏，还没轮到看：应用不成。文件放回去，错误照原来的样子，过会儿照样发现它坏了
+        t.store.write_override(None, Some("nonsense: 1")).unwrap();
+        assert!(t.eng.remove_rule(&id, line).is_err());
+        assert_eq!(file(), mine);
+        let st = t.eng.status();
+        assert_eq!((st.error, st.override_error), (None, None));
+        assert!(t.eng.poll_custom());
+        assert!(t.eng.status().override_error.is_some());
+        t.store.write_override(None, None).unwrap();
+        t.eng.poll_custom();
+
+        t.eng.remove_rule(&id, line).unwrap();
+        let left = mine.replace("  - DOMAIN,a.example,DIRECT # 甲\n", "");
+        assert_eq!(file(), left);
+        assert_eq!(rules_of(&t.eng), ["b.example>DIRECT", ">PROXY"]);
+        assert!(!t.eng.poll_custom(), "已经应用过了");
+        // 删空
+        t.eng.remove_rule(&id, "DOMAIN,b.example,DIRECT").unwrap();
+        assert_eq!(rules_of(&t.eng), [">PROXY"]);
+        assert_eq!(file(), "# 我的\nprepend-rules:\n");
     }
 
     /// 定时测的是正在用的那个节点，结果进内核历史，窗口从那里读（7a 设计 §1.5）
@@ -5226,11 +6182,15 @@ mod tests {
     fn singbox_sub_runs_selects_and_has_no_mode_switch() {
         let Some(t) = t2() else { return };
         let (url, _) = serve(SB);
-        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap().id();
         let st = t.eng.status();
         assert!(st.running, "{:?}", st.error);
         assert_eq!(main_of(&t.eng).1, Flavor::SingBox);
         assert!(!st.mode_switch, "没有 clash_mode 规则");
+        // 菜单项是灰的，热键还按得下去：说一声，设置也不改
+        let e = crate::tray::switch_mode(&t.eng, "global").unwrap_err();
+        assert_eq!(e, "当前订阅不支持切换模式");
+        assert_eq!(t.store.load_settings().mode, "rule");
         assert!(st.compat.is_none());
         assert!(port_open(&t));
         t.eng.select("PROXY", "b").unwrap();
@@ -5256,15 +6216,16 @@ mod tests {
             g.kernel.as_ref().unwrap().api.configs().unwrap()["mode"].clone()
         };
         assert_eq!(mode(), "Direct", "启动后写回设置里的模式");
-        t.eng.set_mode("global").unwrap();
-        assert_eq!(mode(), "global");
+        let now = crate::tray::switch_mode(&t.eng, "global").unwrap();
+        assert_eq!((mode(), &*now), ("global".into(), "现在走：a"));
+        assert_eq!(crate::tray::switch_mode(&t.eng, "direct").unwrap(), "");
     }
 
     #[test]
     fn singbox_update_restarts_only_when_changed() {
         let Some(t) = t2() else { return };
         let (url, body) = serve(SB);
-        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap().id();
         t.eng.select("PROXY", "b").unwrap();
         let (pid, _) = main_of(&t.eng);
         t.eng.update_sub(&id).unwrap();
@@ -5288,7 +6249,7 @@ mod tests {
     fn singbox_bad_update_keeps_or_restores_previous() {
         let Some(t) = t2() else { return };
         let (url, body) = serve(SB);
-        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap().id();
         let (pid, _) = main_of(&t.eng);
         // 自检不过：旧进程原样继续
         *body.lock().unwrap() = r#"{"outbounds":[{"type":"nonsense"}]}"#.into();
@@ -5297,8 +6258,10 @@ mod tests {
         // 自检过而起不来：停过旧进程，要换回上一份
         *body.lock().unwrap() = sb_unstartable();
         let e = t.eng.update_sub(&id).unwrap_err();
-        assert!(e.contains("启动失败"), "{e}");
-        assert!(t.eng.status().running);
+        let want = "更新的内容没有换上，仍在用原来的。原因：sing-box 启动失败";
+        assert!(e.starts_with(want), "{e}");
+        let st = t.eng.status();
+        assert!(st.running && !st.bad_config, "起不来不一定是配置写错了");
         assert!(port_open(&t));
         assert!(!t.store.read_body(&id).unwrap().contains("rule_set"));
     }
@@ -5307,11 +6270,11 @@ mod tests {
     fn switches_between_main_kernels() {
         let Some(t) = t2() else { return };
         let (u1, _) = serve(SUPERSET);
-        let mh = t.eng.add_sub("m", &u1, "cantabox", None).unwrap();
+        let mh = t.eng.add_sub("m", &u1, "cantabox", None).unwrap().id();
         let (mh_pid, _) = main_of(&t.eng);
         let relay = relay_pid(&t).unwrap();
         let (u2, _) = serve(SB);
-        let sb = t.eng.add_sub("s", &u2, "singbox", None).unwrap();
+        let sb = t.eng.add_sub("s", &u2, "singbox", None).unwrap().id();
         t.eng.activate(&sb).unwrap();
         assert_eq!(main_of(&t.eng).1, Flavor::SingBox);
         assert!(!pid_alive(mh_pid) && !pid_alive(relay), "两个旧进程都要停");
@@ -5330,10 +6293,10 @@ mod tests {
     fn switching_to_unstartable_singbox_restores_mihomo() {
         let Some(t) = t2() else { return };
         let (u1, _) = serve(GOOD);
-        let mh = t.eng.add_sub("m", &u1, "mihomo", None).unwrap();
+        let mh = t.eng.add_sub("m", &u1, "mihomo", None).unwrap().id();
         t.eng.select("PROXY", "b").unwrap();
         let (u2, _) = serve(&sb_unstartable());
-        let sb = t.eng.add_sub("s", &u2, "singbox", None).unwrap();
+        let sb = t.eng.add_sub("s", &u2, "singbox", None).unwrap().id();
         assert!(t.eng.activate(&sb).is_err());
         assert_eq!(t.eng.status().active.as_deref(), Some(mh.as_str()));
         assert!(t.eng.status().running);
@@ -5496,7 +6459,7 @@ mod tests {
         let Some(t) = t_svc() else { return };
         tun_setting(&t, true);
         let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
         let pid = mihomo_pid(&t.eng);
         assert!(main_in_service(&t.eng));
         assert_eq!(now_of(&t, "PROXY"), "a");
@@ -6471,7 +7434,7 @@ mod tests {
             t.eng.add_sub("x", &url, "mihomo", None).unwrap();
             publish(&t.eng, Flavor::Mihomo, &new_mihomo(&t, rest));
             let (before, old) = (main_pid(&t.eng), version_of(&t.eng, 0));
-            let e = t.eng.update_kernel("mihomo").unwrap_err();
+            let e = why(t.eng.update_kernel("mihomo"));
             assert!(e.contains(want), "{case}: {e}");
             assert!(t.eng.status().running, "{case}");
             assert_eq!(version_of(&t.eng, 0), old, "{case}");
@@ -6479,6 +7442,70 @@ mod tests {
             assert!(!t.store.dir().join("bin").join("mihomo").exists(), "{case}");
             assert_eq!(main_pid(&t.eng) == before, untouched, "{case}");
         }
+    }
+
+    /// 等到下载进度是 `want` 的样子，取消，给出多久之后停下来
+    fn cancel_when(e: &Engine, want: impl Fn(&Download) -> bool) -> Instant {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !e.status().download.as_ref().is_some_and(&want) {
+            assert!(Instant::now() < deadline, "{:?}", e.progress());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        e.cancel_download().unwrap();
+        Instant::now()
+    }
+
+    /// 内核下到一半、还没连上时取消：原来的照跑，什么都没留下；马上再更新就能成
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_kernel_update_changes_nothing() {
+        use crate::update::testing::{gz, hang, head, release, serve_with};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let archive = gz(new_mihomo(&t, "REAL").as_bytes());
+        let size = archive.len();
+        // 给到第几个字节就不动了；0 是连头都不给
+        let given = Arc::new(AtomicUsize::new(0));
+        let g = given.clone();
+        let routes = release(Flavor::Mihomo, "9.9.9", archive, None);
+        let source = serve_with(routes, move |c, body| {
+            let given = g.load(SeqCst);
+            if given > 0 {
+                write!(c, "{}", head(Some(body.len())))?;
+                c.write_all(&body[..given])?;
+            }
+            if given < body.len() {
+                hang(c)?;
+            }
+            Ok(())
+        });
+        let pinned = [false; 2];
+        assert!(t.eng.releases.set(Releases { source, pinned }).is_ok());
+        let now = || (main_pid(&t.eng), version_of(&t.eng, 0));
+        let before = now();
+        for (what, half, total) in [("没连上", 0, 0), ("下到一半", size / 2, size)] {
+            given.store(half, SeqCst);
+            let want = Download {
+                what: "mihomo".into(),
+                done: half as u64,
+                total: total as u64,
+            };
+            std::thread::scope(|s| {
+                let job = s.spawn(|| t.eng.update_kernel("mihomo"));
+                let start = cancel_when(&t.eng, |d| *d == want);
+                assert_eq!(job.join().unwrap(), Err(Stop::Cancelled), "{what}");
+                assert!(start.elapsed() < Duration::from_secs(1), "{what}");
+            });
+            assert_eq!(now(), before, "{what}");
+            assert!(!t.store.dir().join("bin/.staging").exists(), "{what}");
+            let s = t.eng.status();
+            assert_eq!((s.download, s.error, s.running), (None, None, true));
+        }
+        given.store(size, SeqCst);
+        t.eng.update_kernel("mihomo").unwrap();
+        assert_eq!(version_of(&t.eng, 0), "9.9.9");
     }
 
     /// 装了 TUN 服务的要重装服务；取消授权则整个更新撤销
@@ -6512,7 +7539,8 @@ mod tests {
             assert_eq!(r.is_ok(), allow, "{r:?}");
             assert_eq!(main_pid(&t.eng) == before, !allow);
             assert_eq!(t.store.dir().join("bin").join("mihomo").exists(), allow);
-            if let Err(e) = r {
+            if r.is_err() {
+                let e = why(r);
                 assert!(e.contains("授权"), "{e}");
             }
         }
@@ -6588,7 +7616,7 @@ mod tests {
         let source = crate::update::testing::serve(Default::default());
         let pinned = [true, false];
         assert!(t.eng.releases.set(Releases { source, pinned }).is_ok());
-        let e = t.eng.update_kernel("mihomo").unwrap_err();
+        let e = why(t.eng.update_kernel("mihomo"));
         assert!(e.contains("CANTABOX_MIHOMO"), "{e}");
         let c = t.eng.check_updates();
         assert!(c[0].error.as_deref().unwrap().contains("CANTABOX_MIHOMO"));
@@ -6612,7 +7640,7 @@ mod tests {
     fn restore_replaces_data_and_applies_it() {
         let Some(t) = t() else { return };
         let (url, _) = serve(GOOD);
-        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap();
+        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap().id();
         t.eng.select("PROXY", "b").unwrap();
         let port = t.store.load_settings().mixed_port;
         let file = t.store.dir().join("x.json");
@@ -6625,7 +7653,7 @@ mod tests {
         }
 
         let (url_b, _) = serve(GOOD_BA);
-        let b = t.eng.add_sub("b", &url_b, "mihomo", None).unwrap();
+        let b = t.eng.add_sub("b", &url_b, "mihomo", None).unwrap().id();
         t.eng.activate(&b).unwrap();
         move_port(&t);
         t.eng.set_system_proxy(true).unwrap();
@@ -6658,7 +7686,7 @@ mod tests {
         t.eng.backup(&file).unwrap();
         let mine = move_port(&t);
         t.eng.set_mode("global").unwrap();
-        let _other = TcpListener::bind(("127.0.0.1", taken)).unwrap();
+        let _other = bind_soon(|| TcpListener::bind(("127.0.0.1", taken))).unwrap();
         let e = t.eng.restore(&file).unwrap_err();
         assert!(e.contains(&taken.to_string()), "{e}");
         let st = t.eng.status();
@@ -6677,8 +7705,7 @@ mod tests {
         t.eng.backup(&file).unwrap();
         t.eng.set_port(PortKind::Socks, 0).unwrap();
         let mine = move_port(&t);
-        assert!(crate::kernel::wait_bindable(taken));
-        let _other = std::net::UdpSocket::bind(("127.0.0.1", taken)).unwrap();
+        let _other = bind_soon(|| UdpSocket::bind(("127.0.0.1", taken))).unwrap();
         let e = t.eng.restore(&file).unwrap_err();
         assert!(e.contains(&taken.to_string()), "{e}");
         assert_eq!(t.store.load_settings().ports(), [mine, 0, 0]);
@@ -6890,7 +7917,7 @@ mod tests {
         both.extend(geosite("ADS", "ads.test"));
         std::fs::write(t.store.mihomo_dir().join("GeoSite.dat"), both).unwrap();
         let (url, _) = serve("proxies: []\nrules:\n  - GEOSITE,ads,REJECT\n  - MATCH,DIRECT\n");
-        let id = t.eng.add_sub("ads", &url, "mihomo", None).unwrap();
+        let id = t.eng.add_sub("ads", &url, "mihomo", None).unwrap().id();
         t.eng.activate(&id).unwrap();
         let (pid, before) = (mihomo_pid(&t.eng), geo_now(&t));
         assert!(t.eng.update_geo().is_err());
@@ -6927,7 +7954,7 @@ mod tests {
         let before = geo_now(&ts.t);
         cancel.store(true, Ordering::SeqCst);
         // TUN 关着，内核在自己这边：先换上重启过，取消之后要换回来
-        let e = ts.eng.update_geo().unwrap_err();
+        let e = why(ts.eng.update_geo());
         assert!(e.contains("用户取消"), "{e}");
         assert_eq!(geo_now(&ts.t), before);
         assert!(!reaches(&ts.t, site), "内核也得是读着旧数据的");
@@ -7038,7 +8065,7 @@ sleep 1"#;
             ("不能自己升级", "echo ready", b"new", false, 0),
         ] {
             let u = up(helper, digest, kind);
-            let e = u.eng.upgrade().unwrap_err();
+            let e = why(u.eng.upgrade());
             assert!(!e.is_empty(), "{what}");
             let now = std::fs::read_to_string(&u.target).unwrap();
             assert!(now.contains(helper), "{what}");
@@ -7050,6 +8077,95 @@ sleep 1"#;
                 assert!(!u.d.path().join(left).exists(), "{what}: {left}");
             }
         }
+    }
+
+    /// 应用和地理数据下载时取消：不算出错，下到一半的清掉，应用没动过
+    #[test]
+    fn a_cancelled_download_is_not_an_error() {
+        use crate::update::testing::{hang, serve_with};
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf()).unwrap();
+        store.save_settings(&Settings::default()).unwrap();
+        let eng = Engine::with(
+            store,
+            Ok("用不到".into()),
+            Err("测试里没有 sing-box".into()),
+            ProxyCtl::fake(|_, _| Ok(())),
+            no_service(),
+        );
+        let target = d.path().join("My App.AppImage");
+        std::fs::write(&target, "old").unwrap();
+        let kind = upgrade::Kind::AppImage(target.clone());
+        let app = kind.asset(std::env::consts::ARCH, "99.0.0").unwrap();
+        eng.kind.set(Some(kind)).unwrap();
+        let info = |tag: &str, names: &[&str]| {
+            let digest = format!("sha256:{}", "a".repeat(64));
+            let assets = names
+                .iter()
+                .map(|n| serde_json::json!({"name": n, "digest": digest}));
+            let v = serde_json::json!({"tag_name": tag, "assets": assets.collect::<Vec<_>>()});
+            v.to_string().into_bytes()
+        };
+        let data = [
+            "geoip.metadb",
+            "geosite.dat",
+            "geoip.dat",
+            "GeoLite2-ASN.mmdb",
+        ];
+        let (ours, geo) = ("KnifelfStudio/cantabox-gui", "MetaCubeX/meta-rules-dat");
+        let routes = [
+            (
+                format!("/repos/{ours}/releases/latest"),
+                info("v99.0.0", &[&app]),
+            ),
+            (format!("/{ours}/releases/download/v99.0.0/{app}"), vec![]),
+            (
+                format!("/repos/{geo}/releases/tags/latest"),
+                info("latest", &data),
+            ),
+            (
+                format!("/{geo}/releases/download/latest/{}", data[0]),
+                vec![],
+            ),
+        ];
+        let source = serve_with(routes.into(), |c, _| hang(c));
+        let pinned = [true; 2];
+        assert!(eng.releases.set(Releases { source, pinned }).is_ok());
+        eng.note_failed_upgrade("上一次的".into());
+        type Run<'a> = &'a (dyn Fn() -> Result<(), Stop> + Sync);
+        let update: [(&str, &str, Run<'_>); 2] = [
+            (APP, "upgrade", &|| eng.upgrade()),
+            (GEO, "geo-staging", &|| eng.update_geo().map(|_| ())),
+        ];
+        for (what, work, run) in update {
+            std::thread::scope(|s| {
+                let job = s.spawn(run);
+                cancel_when(&eng, |p| p.what == what && d.path().join(work).exists());
+                assert_eq!(job.join().unwrap(), Err(Stop::Cancelled), "{what}");
+            });
+            assert!(!d.path().join(work).exists(), "{what}");
+            let s = eng.status();
+            assert_eq!((s.upgrading, s.upgrade_error), (false, None), "{what}");
+            assert_eq!((s.download, s.error), (None, None), "{what}");
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+    }
+
+    /// 说了能取消就一定停：下完最后一块之后才点的也算。收走之后再点就说已经下载完
+    #[test]
+    fn a_late_cancel_still_counts() {
+        let (_d, eng) = bare(no_service());
+        let r = eng.transfer("x", |_| {
+            eng.cancel_download().unwrap();
+            Ok(())
+        });
+        assert_eq!(r, Err(Stop::Cancelled));
+        assert_eq!(
+            eng.transfer("x", |_| Err::<(), _>("坏了".into())),
+            Err("坏了".into())
+        );
+        assert_eq!(eng.progress(), None);
+        assert!(eng.cancel_download().unwrap_err().contains("已经下载完"));
     }
 
     /// 升级是“退出、换、再打开”：系统代理和 TUN 都要按原来的设置自己回来，旧内核一个不留

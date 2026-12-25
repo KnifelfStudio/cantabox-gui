@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, Muted, Segment, Segmented, Input, Switch } from "widgets.slint";
+import { AppButton, Card, CopyButton, Label, Muted, Segment, Segmented, Input, Switch } from "widgets.slint";
 import { Bridge, BackupRow } from "bridge.slint";
 
 /// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野
@@ -13,7 +13,17 @@ component SettingRow inherits Rectangle {
     /// 字段下面的红字
     in property <string> error;
     in property <bool> focused;
+    /// 至少这么高。说明临时换成一句短的时，用它留住原来的高度，下面的内容不跳
+    in property <length> at-least;
+    /// 说明说的是正在进行的事
+    in property <bool> busy;
     callback reveal(length, length);
+    /// 行内确认时“取消”至少这么宽：盖住刚点的按钮，同一处连点两下才不会点到“确认”
+    out property <length> cover;
+    /// `left` 是刚点的按钮的左边在窗口里的横坐标；控件都靠右，离内边距多远就盖多宽
+    public function cover-from(left: length) {
+        root.cover = root.absolute-position.x + root.width - 16px - left;
+    }
     public function show-self() { root.reveal(self.absolute-position.y, self.height); }
     changed focused => { if (self.focused) { self.show-self(); } }
 
@@ -37,6 +47,7 @@ component SettingRow inherits Rectangle {
             }
             if root.note != "": Muted {
                 text: root.note;
+                color: root.busy ? Theme.primary : Theme.muted;
                 wrap: word-wrap;
                 font-family: root.mono-note ? Bridge.mono-font : "";
             }
@@ -59,6 +70,7 @@ component SettingRow inherits Rectangle {
             }
         }
     }
+    VerticalLayout { Rectangle { min-height: root.at-least; } }
 }
 
 /// 一个入口端口。三个用同一套应用中、报错状态，`kind` 说是谁的
@@ -85,6 +97,36 @@ component PortRow inherits SettingRow {
         enabled: !Bridge.port-busy;
         clicked => { Bridge.set-port(root.kind, edit.text); }
     }
+}
+
+/// 能下载东西的一行。下载时说明换成进度，按钮左边多一个“取消”：放在左边，在“更新”上连点两下才不会点到它
+component DownloadRow inherits SettingRow {
+    /// 在 `Bridge.download-what` 里叫什么
+    in property <string> what;
+    /// 平时的说明
+    in property <string> usual;
+    out property <bool> loading: Bridge.download-what == self.what;
+    property <length> kept;
+    property <bool> on-cancel;
+    /// “取消”有焦点的时候没了：交给别处
+    callback leave();
+    /// 点了更新，随时会变成下载中的样子：记住现在多高。有红字的不算，再来一次它就没了
+    public function started() { root.kept = root.error == "" ? root.height : 0px; }
+    changed loading => { if (!self.loading && self.on-cancel) { self.on-cancel = false; root.leave(); } }
+    note: self.loading ? Bridge.download-text : self.usual;
+    busy: self.loading;
+    at-least: self.loading ? self.kept : 0px;
+    if root.loading: AppButton {
+        height: 32px;
+        text: @tr("取消");
+        label: @tr("取消下载");
+        changed focused => {
+            root.on-cancel = self.focused;
+            if (self.focused) { root.show-self(); }
+        }
+        clicked => { Bridge.cancel-download(); }
+    }
+    @children
 }
 
 component Divider inherits Rectangle { height: 1px; background: Theme.line; }
@@ -126,7 +168,7 @@ component BackupList inherits VerticalLayout {
                 label: @tr("恢复{}的备份", f.when);
                 init => { if (root.back == f.name && !root.deleting) { root.back = ""; self.focus(); } }
                 changed focused => { if (self.focused) { row.show-self(); } }
-                clicked => { root.ask(f.name, false); }
+                clicked => { row.cover-from(self.absolute-position.x); root.ask(f.name, false); }
             }
             if !row.waiting: AppButton {
                 height: 32px;
@@ -136,15 +178,7 @@ component BackupList inherits VerticalLayout {
                 plain: true;
                 init => { if (root.back == f.name && root.deleting) { root.back = ""; self.focus(); } }
                 changed focused => { if (self.focused) { row.show-self(); } }
-                clicked => { root.ask(f.name, true); }
-            }
-            if row.waiting: AppButton {
-                height: 32px;
-                text: @tr("取消");
-                label: root.deleting ? @tr("取消删除备份") : @tr("取消恢复备份");
-                init => { self.focus(); }
-                changed focused => { if (self.focused) { row.show-self(); } }
-                clicked => { root.back = f.name; root.asked = ""; }
+                clicked => { row.cover-from(self.absolute-position.x); root.ask(f.name, true); }
             }
             if row.waiting: AppButton {
                 height: 32px;
@@ -161,6 +195,15 @@ component BackupList inherits VerticalLayout {
                     }
                     root.asked = "";
                 }
+            }
+            if row.waiting: AppButton {
+                height: 32px;
+                text: @tr("取消");
+                label: root.deleting ? @tr("取消删除备份") : @tr("取消恢复备份");
+                min-width: row.cover;
+                init => { self.focus(); }
+                changed focused => { if (self.focused) { row.show-self(); } }
+                clicked => { root.back = f.name; root.asked = ""; }
             }
         }
     }
@@ -181,6 +224,9 @@ export component SettingsPage inherits VerticalLayout {
     /// 正在等升级确认；取消之后焦点放回“下载并安装”
     property <bool> asking-upgrade;
     property <bool> refocus-upgrade;
+    /// 正在等确认移除 WebDAV；之后焦点放回：1 “移除”、2 “保存”
+    property <bool> asking-dav;
+    property <int> refocus-dav;
     spacing: 12px;
 
     init => { Bridge.open-settings(); }
@@ -191,6 +237,8 @@ export component SettingsPage inherits VerticalLayout {
         self.refocus-restore = false;
         self.asking-upgrade = false;
         self.refocus-upgrade = false;
+        self.asking-dav = false;
+        self.refocus-dav = 0;
         scroll.content-y = 0px;
         Bridge.open-settings();
     }
@@ -385,18 +433,39 @@ export component SettingsPage inherits VerticalLayout {
                             reveal(y, h) => { root.show(y, h); }
                         }
                         Divider { }
-                        SettingRow {
+                        lan-row := SettingRow {
+                            property <length> kept;
+                            property <bool> can-copy: Bridge.lan-copy != "";
+                            property <bool> on-copy;
+                            // 关掉或断了网，“复制”会消失：焦点在它上面的话交给开关
+                            changed can-copy => { if (!self.can-copy && self.on-copy) { self.on-copy = false; lan.focus(); } }
                             title: @tr("允许局域网连接");
-                            note: @tr("同一网络里的设备都能用你的代理，没有密码")
+                            note: Bridge.lan-busy ? @tr("正在应用…")
+                                : @tr("同一网络里的设备都能用你的代理，没有密码")
+                                + "\n" + @tr("开关它会重启内核，现有连接会断开")
                                 + (Bridge.lan-address != "" ? "\n" + Bridge.lan-address : "");
+                            busy: Bridge.lan-busy;
+                            at-least: Bridge.lan-busy ? self.kept : 0px;
                             focused: lan.focused;
                             reveal(y, h) => { root.show(y, h); }
+                            if self.can-copy: CopyButton {
+                                label: @tr("复制局域网地址");
+                                changed focused => {
+                                    lan-row.on-copy = self.focused;
+                                    if (self.focused) { lan-row.show-self(); }
+                                }
+                                take => { Bridge.lan-copy }
+                                copied => { Bridge.done(@tr("已复制 {}", Bridge.lan-copy)); }
+                            }
                             VerticalLayout {
                                 alignment: center;
                                 lan := Switch {
                                     label: @tr("允许局域网连接");
                                     checked: Bridge.allow-lan;
-                                    toggled(on) => { Bridge.set-allow-lan(on); }
+                                    toggled(on) => {
+                                        if (!Bridge.lan-busy) { lan-row.kept = lan-row.height; }
+                                        Bridge.set-allow-lan(on);
+                                    }
                                 }
                             }
                         }
@@ -552,15 +621,7 @@ export component SettingsPage inherits VerticalLayout {
                                 plain: true;
                                 init => { if (root.refocus) { root.refocus = false; self.focus(); } }
                                 changed focused => { if (self.focused) { tun.show-self(); } }
-                                clicked => { root.confirming = true; }
-                            }
-                            if root.confirming: AppButton {
-                                text: @tr("取消");
-                                label: @tr("取消卸载服务");
-                                // “卸载服务”已经销毁，不接住焦点键盘用户就得从头 Tab
-                                init => { self.focus(); }
-                                changed focused => { if (self.focused) { tun.show-self(); } }
-                                clicked => { root.refocus = true; root.confirming = false; }
+                                clicked => { tun.cover-from(self.absolute-position.x); root.confirming = true; }
                             }
                             if root.confirming: AppButton {
                                 text: @tr("确认卸载");
@@ -570,6 +631,15 @@ export component SettingsPage inherits VerticalLayout {
                                     root.confirming = false;
                                     Bridge.uninstall-service();
                                 }
+                            }
+                            if root.confirming: AppButton {
+                                text: @tr("取消");
+                                label: @tr("取消卸载服务");
+                                min-width: tun.cover;
+                                // “卸载服务”已经销毁，不接住焦点键盘用户就得从头 Tab
+                                init => { self.focus(); }
+                                changed focused => { if (self.focused) { tun.show-self(); } }
+                                clicked => { root.refocus = true; root.confirming = false; }
                             }
                         }
                     }
@@ -656,6 +726,15 @@ export component SettingsPage inherits VerticalLayout {
                                 clicked => { Bridge.pick-restore(); }
                             }
                             if restore-row.waiting: AppButton {
+                                text: @tr("确认恢复");
+                                danger: true;
+                                changed focused => { if (self.focused) { restore-row.show-self(); } }
+                                clicked => {
+                                    root.refocus-restore = true;
+                                    Bridge.restore();
+                                }
+                            }
+                            if restore-row.waiting: AppButton {
                                 text: @tr("取消");
                                 label: @tr("取消恢复备份");
                                 // “选择文件”已经销毁，接住焦点
@@ -664,15 +743,6 @@ export component SettingsPage inherits VerticalLayout {
                                 clicked => {
                                     root.refocus-restore = true;
                                     Bridge.restore-file = "";
-                                }
-                            }
-                            if restore-row.waiting: AppButton {
-                                text: @tr("确认恢复");
-                                danger: true;
-                                changed focused => { if (self.focused) { restore-row.show-self(); } }
-                                clicked => {
-                                    root.refocus-restore = true;
-                                    Bridge.restore();
                                 }
                             }
                         }
@@ -744,35 +814,77 @@ export component SettingsPage inherits VerticalLayout {
                         }
                         Divider { }
                         dav := SettingRow {
+                            property <bool> waiting: root.asking-dav && Bridge.webdav-set;
+                            property <bool> set: Bridge.webdav-set;
+                            // 移除了才清，不在点的时候清：可能移除不成。输入过的框不再跟着 `Bridge` 变，要自己动手
+                            changed set => {
+                                if (!self.set) {
+                                    dav-url.text = "";
+                                    dav-user.text = "";
+                                    Bridge.webdav-pass = "";
+                                }
+                            }
+                            property <length> kept;
                             title: @tr("密码");
-                            note: @tr("明文存在数据目录里，只有你能读；网盘有应用密码的，用应用密码");
+                            note: self.waiting ? @tr("地址、用户名、密码都会清掉；网盘里存着的备份不动")
+                                : @tr("明文存在数据目录里，只有你能读；网盘有应用密码的，用应用密码");
+                            at-least: self.waiting ? self.kept : 0px;
                             error: Bridge.webdav-bad;
-                            focused: dav-pass.focused || dav-save.focused;
                             reveal(y, h) => { root.show(y, h); }
-                            dav-pass := Input {
+                            if !dav.waiting: Input {
                                 label: @tr("WebDAV 密码");
                                 text <=> Bridge.webdav-pass;
                                 secret: true;
                                 placeholder: Bridge.webdav-set ? @tr("已保存，不改就留空") : "";
                                 width: 200px;
                                 enabled: !Bridge.webdav-saving;
+                                changed focused => { if (self.focused) { dav.show-self(); } }
                                 accepted => { Bridge.set-webdav(dav-url.text, dav-user.text); }
                             }
-                            dav-save := AppButton {
+                            if !dav.waiting: AppButton {
                                 height: 32px;
                                 text: Bridge.webdav-saving ? @tr("连接中…") : @tr("保存");
                                 label: @tr("保存 WebDAV 设置");
+                                init => { if (root.refocus-dav == 2) { root.refocus-dav = 0; self.focus(); } }
+                                changed focused => { if (self.focused) { dav.show-self(); } }
                                 clicked => { Bridge.set-webdav(dav-url.text, dav-user.text); }
                             }
-                            if Bridge.webdav-set: AppButton {
+                            if Bridge.webdav-set && !dav.waiting: AppButton {
                                 height: 32px;
                                 text: @tr("移除");
                                 label: @tr("移除 WebDAV 设置");
                                 danger: true;
                                 plain: true;
+                                init => { if (root.refocus-dav == 1) { root.refocus-dav = 0; self.focus(); } }
                                 changed focused => { if (self.focused) { dav.show-self(); } }
-                                // 这个按钮会消失，先把焦点放到留得住的地方
-                                clicked => { dav-save.focus(); Bridge.remove-webdav(); }
+                                clicked => {
+                                    dav.kept = dav.height;
+                                    dav.cover-from(self.absolute-position.x);
+                                    root.asking-dav = true;
+                                }
+                            }
+                            if dav.waiting: AppButton {
+                                height: 32px;
+                                text: @tr("确认移除");
+                                label: @tr("确认移除 WebDAV 设置");
+                                danger: true;
+                                changed focused => { if (self.focused) { dav.show-self(); } }
+                                clicked => {
+                                    // “移除”不会再有，焦点放到留得住的“保存”上
+                                    root.refocus-dav = 2;
+                                    root.asking-dav = false;
+                                    Bridge.remove-webdav();
+                                }
+                            }
+                            if dav.waiting: AppButton {
+                                height: 32px;
+                                text: @tr("取消");
+                                label: @tr("取消移除 WebDAV 设置");
+                                min-width: dav.cover;
+                                // “移除”已经销毁，接住焦点
+                                init => { self.focus(); }
+                                changed focused => { if (self.focused) { dav.show-self(); } }
+                                clicked => { root.refocus-dav = 1; root.asking-dav = false; }
                             }
                         }
                         if Bridge.webdav-set: VerticalLayout {
@@ -871,54 +983,81 @@ export component SettingsPage inherits VerticalLayout {
                         }
                         for k in Bridge.kernels: VerticalLayout {
                             Divider { }
-                            kernel := SettingRow {
+                            kernel := DownloadRow {
                                 property <bool> offering: k.action != "";
                                 property <bool> had-focus;
                                 // 更新完按钮会消失：焦点交给“检查更新”，否则键盘用户得从头 Tab
                                 changed offering => { if (!self.offering && self.had-focus) { check.focus(); } }
                                 title: k.title;
-                                note: k.path;
-                                mono-note: true;
+                                what: k.id;
+                                usual: k.path;
+                                mono-note: !self.loading;
+                                leave => { check.focus(); }
                                 error: k.error;
                                 reveal(y, h) => { root.show(y, h); }
                                 if k.status != "": Muted { text: k.status; vertical-alignment: center; }
                                 // 更新中不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡掉
                                 if k.action != "": AppButton {
                                     height: 32px;
+                                    // “更新中…”更短：缩了的话，原来的左半边会换成“取消”
+                                    min-width: kernel.cover;
                                     text: k.action;
                                     label: k.title + " " + k.action;
                                     changed focused => {
                                         kernel.had-focus = self.focused;
                                         if (self.focused) { kernel.show-self(); }
                                     }
-                                    clicked => { Bridge.update-kernel(k.id); }
+                                    clicked => {
+                                        kernel.started();
+                                        kernel.cover-from(self.absolute-position.x);
+                                        Bridge.update-kernel(k.id);
+                                    }
                                 }
                             }
                         }
                         Divider { }
-                        geo := SettingRow {
+                        geo := DownloadRow {
                             title: @tr("地理数据");
-                            note: Bridge.geo-note;
+                            what: "geo";
+                            usual: Bridge.geo-note;
+                            leave => { check.focus(); }
                             error: Bridge.geo-error;
                             reveal(y, h) => { root.show(y, h); }
                             AppButton {
                                 height: 32px;
-                                text: Bridge.geo-busy ? @tr("更新中…") : @tr("更新");
+                                text: Bridge.geo-busy || geo.loading ? @tr("更新中…") : @tr("更新");
                                 label: @tr("地理数据") + " " + self.text;
                                 changed focused => { if (self.focused) { geo.show-self(); } }
-                                clicked => { Bridge.update-geo(); }
+                                clicked => {
+                                    geo.started();
+                                    Bridge.update-geo();
+                                }
                             }
                         }
                         Divider { }
-                        SettingRow { title: @tr("数据目录"); note: Bridge.data-dir; mono-note: true; }
+                        data-row := SettingRow {
+                            title: @tr("数据目录");
+                            note: Bridge.data-dir;
+                            mono-note: true;
+                            reveal(y, h) => { root.show(y, h); }
+                            AppButton {
+                                height: 32px;
+                                text: @tr("打开");
+                                label: @tr("打开数据目录");
+                                changed focused => { if (self.focused) { data-row.show-self(); } }
+                                clicked => { Bridge.open-data-dir(); }
+                            }
+                        }
                         Divider { }
-                        cantabox := SettingRow {
+                        cantabox := DownloadRow {
                             property <bool> asking: root.asking-upgrade && Bridge.app-newer != "";
                             title: "CantaBox " + Bridge.app-version;
-                            note: self.asking ? Bridge.upgrade-note : "GPL-3.0";
+                            what: "CantaBox";
+                            leave => { check.focus(); }
+                            usual: self.asking ? Bridge.upgrade-note : "GPL-3.0";
                             error: Bridge.app-error;
                             reveal(y, h) => { root.show(y, h); }
-                            if Bridge.app-status != "" && !cantabox.asking: Muted { text: Bridge.app-status; vertical-alignment: center; }
+                            if Bridge.app-status != "" && !cantabox.asking && !cantabox.loading: Muted { text: Bridge.app-status; vertical-alignment: center; }
                             if Bridge.app-newer != "" && !cantabox.asking: AppButton {
                                 height: 32px;
                                 text: @tr("打开下载页");
@@ -930,15 +1069,7 @@ export component SettingsPage inherits VerticalLayout {
                                 text: @tr("下载并安装");
                                 init => { if (root.refocus-upgrade) { root.refocus-upgrade = false; self.focus(); } }
                                 changed focused => { if (self.focused) { cantabox.show-self(); } }
-                                clicked => { root.asking-upgrade = true; }
-                            }
-                            if cantabox.asking: AppButton {
-                                height: 32px;
-                                text: @tr("取消");
-                                label: @tr("取消安装新版本");
-                                init => { self.focus(); }
-                                changed focused => { if (self.focused) { cantabox.show-self(); } }
-                                clicked => { root.refocus-upgrade = true; root.asking-upgrade = false; }
+                                clicked => { cantabox.cover-from(self.absolute-position.x); root.asking-upgrade = true; }
                             }
                             if cantabox.asking: AppButton {
                                 height: 32px;
@@ -950,6 +1081,15 @@ export component SettingsPage inherits VerticalLayout {
                                     root.asking-upgrade = false;
                                     Bridge.upgrade();
                                 }
+                            }
+                            if cantabox.asking: AppButton {
+                                height: 32px;
+                                text: @tr("取消");
+                                label: @tr("取消安装新版本");
+                                min-width: cantabox.cover;
+                                init => { self.focus(); }
+                                changed focused => { if (self.focused) { cantabox.show-self(); } }
+                                clicked => { root.refocus-upgrade = true; root.asking-upgrade = false; }
                             }
                         }
                     }

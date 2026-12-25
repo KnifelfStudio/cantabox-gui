@@ -60,6 +60,9 @@ component SectionHead inherits HorizontalLayout {
 export component TestPage inherits VerticalLayout {
     /// 内核在跑才能发请求；增删网站只要连得上托盘
     property <bool> ready: Bridge.running && !Bridge.offline;
+    /// 在等确认删除的网站；取消或确认之后焦点放回谁的“删除”。换页时整页重建，不用另外清
+    property <string> asked;
+    property <string> back;
     spacing: 12px;
 
     /// `top` 是控件在窗口里的纵坐标；在视野外就滚过去
@@ -69,6 +72,12 @@ export component TestPage inherits VerticalLayout {
         } else if (top + height > scroll.absolute-position.y + scroll.visible-height) {
             scroll.content-y -= top + height - scroll.absolute-position.y - scroll.visible-height;
         }
+    }
+
+    function add() {
+        // 问着的那个可能已经删掉了（删除还没做完时又点了一次）：再加一个同名的，不能一上来就在问
+        root.asked = "";
+        Bridge.add-site(Bridge.site-name, Bridge.site-url);
     }
 
     HorizontalLayout {
@@ -110,7 +119,8 @@ export component TestPage inherits VerticalLayout {
                         level: s.level;
                         divider: i > 0;
                         reveal(y, h) => { root.show(y, h); }
-                        VerticalLayout {
+                        property <bool> waiting: root.asked == s.name;
+                        if !site.waiting: VerticalLayout {
                             alignment: center;
                             AppButton {
                                 text: @tr("测试");
@@ -120,7 +130,7 @@ export component TestPage inherits VerticalLayout {
                                 clicked => { Bridge.test-site(s.name); }
                             }
                         }
-                        VerticalLayout {
+                        if !site.waiting: VerticalLayout {
                             alignment: center;
                             AppButton {
                                 text: @tr("删除");
@@ -128,12 +138,36 @@ export component TestPage inherits VerticalLayout {
                                 danger: true;
                                 plain: true;
                                 enabled: !Bridge.offline;
+                                init => { if (root.back == s.name) { root.back = ""; self.focus(); } }
+                                changed focused => { if (self.focused) { site.show-self(); } }
+                                clicked => { root.back = ""; root.asked = s.name; }
+                            }
+                        }
+                        if site.waiting: VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: @tr("确认删除");
+                                label: @tr("确认删除 {}", s.name);
+                                danger: true;
                                 changed focused => { if (self.focused) { site.show-self(); } }
                                 clicked => {
-                                    // 删的是最后一行时这个按钮会跟着销毁，先把焦点接走
+                                    // 删的是最后一行时整行会跟着销毁，焦点交给别处；不是的话下一个网站挪上来
                                     if (i == Bridge.sites.length - 1) { site-name.focus(); }
+                                    else { root.back = s.name; }
+                                    root.asked = "";
                                     Bridge.remove-site(s.name);
                                 }
+                            }
+                        }
+                        if site.waiting: VerticalLayout {
+                            alignment: center;
+                            AppButton {
+                                text: @tr("取消");
+                                label: @tr("取消删除 {}", s.name);
+                                // “删除”按钮已经销毁，接住焦点
+                                init => { self.focus(); }
+                                changed focused => { if (self.focused) { site.show-self(); } }
+                                clicked => { root.back = s.name; root.asked = ""; }
                             }
                         }
                     }
@@ -159,7 +193,7 @@ export component TestPage inherits VerticalLayout {
                             placeholder: "https://…";
                             text <=> Bridge.site-url;
                             changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
-                            accepted => { Bridge.add-site(Bridge.site-name, Bridge.site-url); }
+                            accepted => { root.add(); }
                         }
                         AppButton {
                             text: @tr("添加");
@@ -167,7 +201,7 @@ export component TestPage inherits VerticalLayout {
                             height: 32px;
                             enabled: !Bridge.offline;
                             changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
-                            clicked => { Bridge.add-site(Bridge.site-name, Bridge.site-url); }
+                            clicked => { root.add(); }
                         }
                     }
                 }

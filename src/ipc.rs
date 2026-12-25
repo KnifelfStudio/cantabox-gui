@@ -1,9 +1,11 @@
 //! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
 use crate::backup::File;
-use crate::engine::{ConfigView, Engine, KernelInfo, NewRule, Status, SubEdit, UpdateCheck};
+use crate::engine::{
+    Added, ConfigView, Download, Engine, KernelInfo, NewRule, Status, SubEdit, UpdateCheck,
+};
 use crate::store::{PortKind, SubMeta};
-use crate::update::AppCheck;
+use crate::update::{AppCheck, Stop};
 use crate::webdav;
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
@@ -50,6 +52,15 @@ pub enum Req {
     SetTun(bool),
     SetScript(bool),
     AddRule(NewRule),
+    /// 撤销最近一次加的规则，它得还是这一条
+    UndoRule(String),
+    /// 从这份订阅的覆写里删掉和 `line` 一样的那条
+    RemoveRule {
+        sub: String,
+        line: String,
+    },
+    /// 当前订阅的覆写里自己加的规则
+    OwnRules,
     UninstallService,
     /// 用现在的版本重装 TUN 服务，会弹系统授权框
     UpdateService,
@@ -101,6 +112,9 @@ pub enum Req {
     UpdateGeo,
     /// 下载并换上新版。成了托盘就退出，由收尾进程打开新版
     Upgrade,
+    /// 上面三样正在下的下到哪了。下载时每半秒问一次，所以不走 `Status`
+    Progress,
+    CancelDownload,
     /// 备份导出到这个路径
     Backup(PathBuf),
     /// 用这个备份整个覆盖本机数据
@@ -133,13 +147,33 @@ pub enum Resp {
     Err(String),
     Status(Status),
     Subs(Vec<SubMeta>),
+    /// 新加的订阅
     Id(String),
+    /// 要加的订阅已经有了。只有编号和名称，不带地址
+    Exists {
+        id: String,
+        name: String,
+    },
     Config(ConfigView),
     About(Vec<KernelInfo>),
     Updates(Vec<UpdateCheck>, Result<AppCheck, String>),
     Backups(Vec<File>),
+    /// 自己加的规则，一条一行
+    Lines(Vec<String>),
     /// 更新地理数据：换了没有，false = 已是最新
     Changed(bool),
+    Progress(Option<Download>),
+    /// 下载被用户取消了，什么都没换
+    Cancelled,
+}
+
+impl From<Stop> for Resp {
+    fn from(s: Stop) -> Resp {
+        match s {
+            Stop::Cancelled => Resp::Cancelled,
+            Stop::Failed(e) => Resp::Err(e),
+        }
+    }
 }
 
 /// 请求处理完托盘还要做什么
@@ -164,13 +198,25 @@ fn after(req: &Req) -> After {
         | Req::CheckUpdates
         | Req::Backup(_)
         | Req::Backups
-        | Req::RemoteBackups => After::Nothing,
+        | Req::RemoteBackups
+        | Req::OwnRules
+        | Req::Progress
+        | Req::CancelDownload => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
         Req::Upgrade => After::Quit,
         Req::SetHotkey { .. } | Req::Restore(_) | Req::RestoreBackup(_) | Req::RestoreRemote(_) => {
             After::Hotkeys
         }
         _ => After::Changed,
+    }
+}
+
+/// 没升级成（出错、取消了下载）就不能退出
+fn settled(then: After, resp: &Resp) -> After {
+    match (then, resp) {
+        (After::Quit, Resp::Ok) => After::Quit,
+        (After::Quit, _) => After::Changed,
+        (then, _) => then,
     }
 }
 
@@ -221,9 +267,11 @@ fn handle(e: &Engine, req: Req) -> Resp {
             url,
             kind,
             ua,
-        } => e
-            .add_sub(&name, &url, &kind, ua)
-            .map_or_else(Resp::Err, Resp::Id),
+        } => match e.add_sub(&name, &url, &kind, ua) {
+            Ok(Added::New(id)) => Resp::Id(id),
+            Ok(Added::Exists { id, name }) => Resp::Exists { id, name },
+            Err(e) => Resp::Err(e),
+        },
         Req::UpdateSub(id) => unit(e.update_sub(&id)),
         Req::EditSub { id, edit } => unit(e.edit_sub(&id, edit)),
         Req::Activate(id) => unit(e.activate(&id)),
@@ -233,6 +281,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetTun(on) => unit(e.set_tun(on)),
         Req::SetScript(on) => unit(e.set_script(on)),
         Req::AddRule(new) => unit(e.add_rule(&new)),
+        Req::UndoRule(line) => unit(e.undo_rule(&line)),
+        Req::RemoveRule { sub, line } => unit(e.remove_rule(&sub, &line)),
+        Req::OwnRules => Resp::Lines(e.own_rules()),
         Req::UninstallService => unit(e.uninstall_service()),
         Req::UpdateService => unit(e.update_service()),
         Req::SetPort(kind, p) => unit(e.set_port(kind, p)),
@@ -253,7 +304,9 @@ fn handle(e: &Engine, req: Req) -> Resp {
             e.open_link(&link.0);
             Resp::Ok
         }
-        Req::AddImport { id, name, kind } => unit(e.add_import(id, &name, &kind)),
+        Req::AddImport { id, name, kind } => e
+            .add_import(id, &name, &kind)
+            .map_or_else(Resp::Err, Resp::Id),
         Req::DropImport(id) => {
             e.drop_import(id);
             Resp::Ok
@@ -267,9 +320,13 @@ fn handle(e: &Engine, req: Req) -> Resp {
         // ponytail: 三项串行查，断网时最坏约 90 秒按钮才回来；嫌慢就并行
         Req::CheckUpdates => Resp::Updates(e.check_updates(), e.check_app_update()),
         Req::SetAutoCheck(on) => unit(e.set_auto_check(on)),
-        Req::UpdateKernel(name) => unit(e.update_kernel(&name)),
-        Req::Upgrade => unit(e.upgrade()),
-        Req::UpdateGeo => e.update_geo().map_or_else(Resp::Err, Resp::Changed),
+        Req::UpdateKernel(name) => e
+            .update_kernel(&name)
+            .map_or_else(Resp::from, |()| Resp::Ok),
+        Req::Upgrade => e.upgrade().map_or_else(Resp::from, |()| Resp::Ok),
+        Req::UpdateGeo => e.update_geo().map_or_else(Resp::from, Resp::Changed),
+        Req::Progress => Resp::Progress(e.progress()),
+        Req::CancelDownload => unit(e.cancel_download()),
         Req::Backup(path) => unit(e.backup(&path)),
         Req::Restore(path) => restored(e, e.restore(&path)),
         Req::RestoreBackup(name) => restored(e, e.restore_backup(&name)),
@@ -305,10 +362,7 @@ fn serve_conn(
     }
     let then = after(&env.req);
     let resp = handle(engine, env.req);
-    let then = match (then, &resp) {
-        (After::Quit, Resp::Err(_)) => After::Changed,
-        (then, _) => then,
-    };
+    let then = settled(then, &resp);
     // 退出要放在应答之后，不然窗口还没读到就断了；写不出去也得退，收尾进程在等
     if then != After::Quit {
         on_after(then);
@@ -364,6 +418,22 @@ pub fn serve(
     Ok(())
 }
 
+/// 假的托盘，应答由测试给。令牌不看
+#[cfg(test)]
+pub fn fake(dir: &Path, reply: impl Fn(Req) -> Resp + Send + Sync + 'static) {
+    let name = name(dir).unwrap();
+    let listener = ListenerOptions::new().name(name).create_sync().unwrap();
+    std::thread::spawn(move || {
+        serve_each(listener.incoming(), move |conn: Stream| {
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            let env: Envelope = serde_json::from_str(&line).unwrap();
+            let resp = serde_json::to_string(&reply(env.req)).unwrap();
+            let _ = (&conn).write_all((resp + "\n").as_bytes());
+        });
+    });
+}
+
 /// 窗口进程用。ponytail: 没有读超时，托盘卡死时调用方的线程会一直挂着；窗口里这类调用都在后台线程。
 pub fn call(dir: &Path, token: &str, req: &Req) -> Result<Resp, String> {
     let conn = Stream::connect(name(dir).map_err(|e| e.to_string())?)
@@ -417,6 +487,28 @@ mod tests {
         (d, store, eng, token)
     }
 
+    /// Linux 上装了新包、托盘还没重启时，新窗口问的是旧托盘。这两份是 0.2.0 发来的样子，以后也不改：
+    /// 新加的字段没有缺省值就在这里读不出来
+    #[test]
+    fn replies_from_an_older_tray_still_parse() {
+        for old in [
+            r#"{"Status":{"running":false,"error":null,"controller":"","secret":"","mode":"rule","system_proxy":false,
+            "active":null,"mixed_port":7890,"http_port":0,"socks_port":0,"allow_lan":false,"proxy_guard":true,
+            "proxy_bypass":[],"proxy_error":null,"compat":null,"relay":null,"mode_switch":true,"tun":false,
+            "service":"NotInstalled","script":false,"script_error":null,"override_error":null,
+            "sub_override_error":null,"import":null,"theme":"dark","lang":"zh","test_url":"","test_sites":[],
+            "silent_start":false,"close_on_switch":true,"tray_speed":false,"backup_every_h":0,"backup_error":null,
+            "webdav":null,"webdav_error":null,"auto_check":true,"can_upgrade":false,"upgrading":false,
+            "upgrade_error":null,"updates":[],"geo_at":null,"node_sort":"default","auto_test_min":0,
+            "hotkeys":{},"hotkey_errors":{}}}"#,
+            r#"{"Subs":[{"id":"a1","name":"n","url":"h.example","kind":"mihomo","ua":null,"updated_at":1,
+            "interval_h":24,"interval_set":null,"used":null,"total":null,"expire":null,"error":null,"selected":{}}]}"#,
+        ] {
+            let got = serde_json::from_str::<Resp>(old);
+            assert!(got.is_ok(), "{got:?}");
+        }
+    }
+
     /// Windows 的命名管道名是整机共用的：要和 Unix 的套接字文件一样，一个数据目录一个
     #[test]
     fn pipe_name_is_per_user_and_data_dir() {
@@ -450,6 +542,13 @@ mod tests {
         assert_eq!(after(&Req::UpdateKernel("mihomo".into())), After::Changed);
         assert_eq!(after(&Req::Backup("x".into())), After::Nothing);
         assert_eq!(after(&Req::Upgrade), After::Quit);
+        for (resp, want) in [
+            (Resp::Ok, After::Quit),
+            (Resp::Err("".into()), After::Changed),
+            (Resp::Cancelled, After::Changed),
+        ] {
+            assert_eq!(settled(After::Quit, &resp), want, "{resp:?}");
+        }
         // 恢复会换掉热键
         assert_eq!(after(&Req::Restore("x".into())), After::Hotkeys);
     }
@@ -470,6 +569,17 @@ mod tests {
             (Req::RestoreBackup("../x".into()), After::Hotkeys),
             (Req::RestoreRemote("../x".into()), After::Hotkeys),
             (Req::RemoteBackups, After::Nothing),
+            (Req::OwnRules, After::Nothing),
+            (Req::Progress, After::Nothing),
+            (Req::CancelDownload, After::Nothing),
+            (Req::UndoRule("MATCH,DIRECT".into()), After::Changed),
+            (
+                Req::RemoveRule {
+                    sub: "a".into(),
+                    line: "MATCH,DIRECT".into(),
+                },
+                After::Changed,
+            ),
             (Req::UploadBackup, After::Changed),
             // 没升级成就不能退出
             (Req::Upgrade, After::Changed),
@@ -565,6 +675,40 @@ mod tests {
         assert_eq!(pending(), None);
         assert!(matches!(ask(add(second.id)), Resp::Err(_)), "不能加两次");
 
+        // 已经有的不再拉、不再加，说清是哪一份；链接留着，换个类型还能加
+        let fetched = hits();
+        open(&format!("http://127.0.0.1:{port}/SECRET"));
+        let same = pending().unwrap();
+        let Resp::Err(e) = ask(add(same.id)) else {
+            panic!("加了两份")
+        };
+        assert!(e.contains("已经有这份订阅了：改过"), "{e}");
+        assert!(pending().is_some());
+        let req = Req::AddSub {
+            name: "".into(),
+            url: format!("http://127.0.0.1:{port}/SECRET"),
+            kind: "mihomo".into(),
+            ua: None,
+        };
+        let resp = ask(req);
+        assert!(!format!("{resp:?}").contains("SECRET"), "{resp:?}");
+        let id = store.list_subs().remove(0).id;
+        match resp {
+            Resp::Exists { id: i, name } => assert_eq!((i, name), (id.clone(), "改过".into())),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((hits(), store.list_subs().len()), (fetched, 1));
+
+        // 有当前订阅时加成了，应答里是新的那份的编号
+        let mut settings = store.load_settings();
+        settings.active = Some(id.clone());
+        store.save_settings(&settings).unwrap();
+        open(&format!("http://127.0.0.1:{port}/SECRET2"));
+        match ask(add(pending().unwrap().id)) {
+            Resp::Id(new) => assert!(new != id && store.list_subs().iter().any(|m| m.id == new)),
+            other => panic!("{other:?}"),
+        }
+
         open("https://third.example/SECRET");
         ask(Req::DropImport(pending().unwrap().id));
         assert_eq!(pending(), None);
@@ -574,6 +718,46 @@ mod tests {
         let bad = pending().unwrap();
         assert!(bad.error.is_some() && bad.host.is_empty() && bad.name.is_empty());
         assert!(matches!(ask(add(bad.id)), Resp::Err(_)));
+    }
+
+    /// 读的是当前订阅的那份；删的必须是里面有的
+    #[test]
+    fn own_rules_over_ipc() {
+        let (d, store, _e, token) = setup();
+        let m: SubMeta =
+            serde_json::from_str(r#"{"id":"a1","name":"n","url":"https://h.example/"}"#).unwrap();
+        store.save_sub(&m, Some("proxies: []")).unwrap();
+        store
+            .save_settings(&Settings {
+                active: Some("a1".into()),
+                ..store.load_settings()
+            })
+            .unwrap();
+        let text = "prepend-rules:\n  - DOMAIN,a.example,DIRECT\n";
+        store.write_override(Some("a1"), Some(text)).unwrap();
+        let ask = |req: Req| call(d.path(), &token, &req).unwrap();
+        match ask(Req::OwnRules) {
+            Resp::Lines(lines) => assert_eq!(lines, ["DOMAIN,a.example,DIRECT"]),
+            other => panic!("{other:?}"),
+        }
+        for (line, want) in [
+            ("DOMAIN,b.example,DIRECT", "没有这条规则"),
+            // 找到了，只是没有内核，应用不了
+            ("DOMAIN,a.example,DIRECT", "没有内核"),
+        ] {
+            let req = Req::RemoveRule {
+                sub: "a1".into(),
+                line: line.into(),
+            };
+            match ask(req) {
+                Resp::Err(e) => assert!(e.contains(want), "{e}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            store.read_override(Some("a1")).unwrap().as_deref(),
+            Some(text)
+        );
     }
 
     /// 令牌在请求里，读完整行才看得到：没令牌的程序不能靠一行发不完的内容吃光托盘的内存

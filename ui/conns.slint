@@ -2,6 +2,7 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppButton, Card, FormItem, IconButton, Label, Muted, Placeholder, SearchBox, Segment, Segmented, Select } from "widgets.slint";
 import { Bridge, ConnRow } from "bridge.slint";
+import { CoreDown } from "coredown.slint";
 
 /// 定宽的速度列，只给箭头上色
 component Speed inherits HorizontalLayout {
@@ -149,21 +150,26 @@ component RuleForm inherits Card {
         HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            cancel := AppButton { text: @tr("取消"); clicked => { Bridge.close-rule(); } }
+            // 表单会挤到某一行的“加规则”图标下面，那里连点两下不能加上。“取消”在最右，宽到盖过图标那一竖条
+            // （图标左边离表单右边 63）：哪一行、什么字体都一样，“添加”不会在图标正下方
             AppButton {
                 text: Bridge.rule-busy ? @tr("应用中…") : @tr("添加");
                 primary: true;
                 enabled: !Bridge.rule-busy && Bridge.rule-preview != "";
                 clicked => { Bridge.add-rule(); }
             }
+            cancel := AppButton { text: @tr("取消"); min-width: 80px; clicked => { Bridge.close-rule(); } }
         }
     }
 }
 
 export component ConnsPage inherits VerticalLayout {
+    callback open-subs();
     spacing: 12px;
     /// 确认或取消之后焦点交还给重新出现的断开按钮，不然键盘要从头走
     property <bool> refocus;
+    /// 刚点的断开按钮有多宽：“取消”要整个盖住它，连点两下才不会点到“确认”
+    property <length> cover;
 
     HorizontalLayout {
         height: 36px;
@@ -198,10 +204,7 @@ export component ConnsPage inherits VerticalLayout {
         }
     }
 
-    if !Bridge.running: VerticalLayout {
-        alignment: start;
-        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
-    }
+    if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
 
     if Bridge.running: HorizontalLayout {
         vertical-stretch: 0;
@@ -227,15 +230,7 @@ export component ConnsPage inherits VerticalLayout {
                 text: Bridge.conns-filter != "" || Bridge.conns-paused
                     ? @tr("断开这 {} 条", Bridge.conns-open-count) : @tr("全部断开");
                 init => { if (root.refocus) { self.focus(); root.refocus = false; } }
-                clicked => { Bridge.conns-disconnect(); }
-            }
-        }
-        if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
-            alignment: center;
-            AppButton {
-                text: @tr("取消");
-                init => { self.focus(); }
-                clicked => { root.refocus = true; Bridge.conns-cancel(); }
+                clicked => { root.cover = self.width; Bridge.conns-disconnect(); }
             }
         }
         if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
@@ -244,6 +239,15 @@ export component ConnsPage inherits VerticalLayout {
                 danger: true;
                 text: @tr("确认断开 {} 条", Bridge.conns-confirm);
                 clicked => { root.refocus = true; Bridge.conns-confirm-disconnect(); }
+            }
+        }
+        if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("取消");
+                min-width: root.cover;
+                init => { self.focus(); }
+                clicked => { root.refocus = true; Bridge.conns-cancel(); }
             }
         }
         if Bridge.conns-closed-tab: VerticalLayout {
@@ -273,5 +277,4 @@ export component ConnsPage inherits VerticalLayout {
             }
         }
     }
-    if !Bridge.running: Rectangle { vertical-stretch: 1; }
 }

@@ -6,8 +6,9 @@ use crate::ipc::{After, Req, Secret};
 use crate::meter;
 use crate::service::ServiceState;
 use crate::store::{Store, SubMeta};
+use crate::subscription::hide_urls;
 use crate::sysproxy::{Syntax, proxy_env};
-use crate::ui::model::{Group, effective_mode, headline};
+use crate::ui::model::{Group, cause, columns, effective_mode, headline};
 use crate::ui::traffic;
 use crate::{TrayState, TraySub};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -39,9 +40,16 @@ pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// 错误只取一行并截断，菜单放不下长文本。
+/// 菜单放不下长文本：只留一行原因，截到 40 个汉字宽。“仍在用原来的”不用说，前面写着正在跑哪份。
+/// 菜单会被截屏、旁人看到，网址只留域名；完整的到窗口里看，排错要用
 fn brief(e: &str) -> String {
-    headline(e).chars().take(40).collect()
+    let mut width = 0;
+    let fits = |c: &char| {
+        width += columns(*c);
+        width <= 80
+    };
+    let line = hide_urls(&headline(cause(e)));
+    line.chars().take_while(fits).collect()
 }
 
 /// 菜单第一行。后台定时做的事没做成也接在后面：窗口可能好几天不开，原因到窗口里看
@@ -160,13 +168,13 @@ fn service_installed(s: ServiceState) -> bool {
 /// 失败原因在菜单里留多久。之后可能已经在窗口里改好了，再挂着就是误导
 const SHOW_FAILED: Duration = Duration::from_secs(60);
 
-/// 最近一次菜单动作的失败原因。从 Finder、launchd 起的托盘没有 stderr 可看，托盘也弹不出提示。
-/// 不写进引擎的 `error`：那个会让首页出“上次应用失败”的横幅，复制失败之类不是那回事
+/// 最近一次菜单动作的失败原因。做完发过系统通知，但用户可能关了通知、也可能没看见，菜单里再留一会。
+/// 不写进引擎的 `error`：那个会让首页出横幅、给“重试”（重新应用订阅），复制失败之类用不着
 #[derive(Default)]
 struct Failed(Mutex<Option<(String, Instant)>>);
 
 impl Failed {
-    fn set(&self, r: &Result<(), String>, now: Instant) {
+    fn set(&self, r: &Result<String, String>, now: Instant) {
         let failed = r.as_ref().err().map(|e| (e.clone(), now));
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = failed;
     }
@@ -174,7 +182,7 @@ impl Failed {
     fn get(&self, now: Instant) -> Option<String> {
         let failed = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (e, at) = failed.as_ref()?;
-        (now.duration_since(*at) <= SHOW_FAILED).then(|| e.clone())
+        (now.duration_since(*at) <= SHOW_FAILED).then(|| crate::i18n::localize(e))
     }
 }
 
@@ -220,6 +228,14 @@ fn sub_items(subs: &[SubMeta], active: Option<&str>) -> Vec<TraySub> {
     subs.iter().map(item).collect()
 }
 
+/// 通知里说的订阅名，和菜单里的一样
+fn sub_name(subs: &[SubMeta], id: &str) -> String {
+    let mut items = sub_items(subs, Some(id)).into_iter();
+    items
+        .find(|s| s.current)
+        .map_or_else(String::new, |s| s.name.into())
+}
+
 /// 记录托盘拉起的窗口进程，已在运行就不重复拉起。
 pub struct WindowHandle {
     cmd: Vec<OsString>,
@@ -257,7 +273,127 @@ impl WindowHandle {
     }
 }
 
-type Action = Box<dyn FnOnce(&Engine) -> Result<(), String> + Send>;
+/// 成了给出要紧的结果，写在通知正文里；没有就是空的
+type Action = Box<dyn FnOnce(&Engine) -> Result<String, String> + Send>;
+
+/// 菜单和热键做的事
+enum Did {
+    Proxy(bool),
+    Tun(bool),
+    Mode(String),
+    Sub,
+    Node,
+    Update,
+    CloseAll,
+    CopyEnv,
+    Uninstall,
+}
+
+/// 做完的系统通知：标题说做了什么，正文是要紧的结果或没成的原因
+fn said(did: &Did, r: &Result<String, String>) -> (&'static str, String) {
+    let (ok, failed) = match did {
+        Did::Proxy(true) => (
+            tr!("已开启系统代理", "System proxy turned on"),
+            tr!("没能开启系统代理", "Could not turn on the system proxy"),
+        ),
+        Did::Proxy(false) => (
+            tr!("已关闭系统代理", "System proxy turned off"),
+            tr!("没能关闭系统代理", "Could not turn off the system proxy"),
+        ),
+        Did::Tun(true) => (
+            tr!("已开启 TUN", "TUN turned on"),
+            tr!("没能开启 TUN", "Could not turn on TUN"),
+        ),
+        Did::Tun(false) => (
+            tr!("已关闭 TUN", "TUN turned off"),
+            tr!("没能关闭 TUN", "Could not turn off TUN"),
+        ),
+        Did::Mode(mode) => (
+            match mode.as_str() {
+                "rule" => tr!("已切到规则模式", "Switched to rule mode"),
+                "global" => tr!("已切到全局模式", "Switched to global mode"),
+                _ => tr!("已切到直连模式", "Switched to direct mode"),
+            },
+            tr!("没能切换模式", "Could not switch the mode"),
+        ),
+        Did::Sub => (
+            tr!("已切换订阅", "Subscription switched"),
+            tr!("没能切换订阅", "Could not switch the subscription"),
+        ),
+        Did::Node => (
+            tr!("已切换节点", "Node switched"),
+            tr!("没能切换节点", "Could not switch the node"),
+        ),
+        Did::Update => (
+            tr!("已更新订阅", "Subscription updated"),
+            tr!("没能更新订阅", "Could not update the subscription"),
+        ),
+        Did::CloseAll => (
+            tr!("已断开全部连接", "All connections closed"),
+            tr!("没能断开全部连接", "Could not close all connections"),
+        ),
+        Did::CopyEnv => (
+            tr!("已复制代理环境变量", "Proxy environment variables copied"),
+            tr!(
+                "没能复制代理环境变量",
+                "Could not copy the proxy environment variables"
+            ),
+        ),
+        Did::Uninstall => (
+            tr!("已卸载 TUN 服务", "TUN service uninstalled"),
+            tr!("没能卸载 TUN 服务", "Could not uninstall the TUN service"),
+        ),
+    };
+    match r {
+        Ok(result) => (ok, result.clone()),
+        Err(e) => (failed, headline(cause(e))),
+    }
+}
+
+/// 切模式。给出切完之后实际怎么样
+pub fn switch_mode(e: &Engine, mode: &str) -> Result<String, String> {
+    // sing-box 订阅没写 clash_mode 规则时切了没效果。菜单项那时是灰的，热键还按得下去
+    if !e.status().mode_switch {
+        return Err(tr!(
+            "当前订阅不支持切换模式",
+            "The current subscription does not support switching modes"
+        )
+        .into());
+    }
+    e.set_mode(mode)?;
+    // 直连没有节点可说
+    let node = e.groups(mode).1.filter(|_| mode != "direct");
+    Ok(effect(e.api().is_some(), node.as_deref()))
+}
+
+/// 开关拨了、模式换了之后，现在实际怎么样
+fn effect(running: bool, node: Option<&str>) -> String {
+    match node {
+        _ if !running => tr!(
+            "内核未运行，启动后生效",
+            "The core is not running; this takes effect once it starts"
+        )
+        .into(),
+        Some(node) => trf!("现在走：{node}", "Now using: {node}"),
+        None => String::new(),
+    }
+}
+
+/// 同一个菜单项还有几次没做完。连着点的时候只说最后做完的那次。
+/// 数的是没做完的，不是第几次点的：等 TUN 授权时又点一下，后点的那次马上被拒绝，要说的还是先点的那次的结果
+#[derive(Default)]
+struct Going(AtomicU64);
+
+impl Going {
+    fn start(&self) {
+        self.0.fetch_add(1, Relaxed);
+    }
+
+    /// 做完一次；返回 true = 没有别的还在做
+    fn last(&self) -> bool {
+        self.0.fetch_sub(1, Relaxed) == 1
+    }
+}
 
 thread_local! {
     /// 菜单里现在这份节点，只在 UI 线程上用
@@ -336,9 +472,8 @@ fn press(t: &crate::TrayApp, id: u32) {
         Some("window") => t.invoke_open_window(),
         Some("sysproxy") => t.invoke_toggle_sysproxy(),
         Some("tun") => t.invoke_toggle_tun(),
-        // sing-box 订阅没写 clash_mode 规则时切模式没效果，和菜单项一样不做
-        Some(mode) if t.get_mode_switch() => t.invoke_set_mode(mode.into()),
-        _ => {}
+        Some(mode) => t.invoke_set_mode(mode.into()),
+        None => {}
     }
 }
 
@@ -526,7 +661,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
         let (e, w, data) = (engine.clone(), weak.clone(), dir.clone());
         std::thread::spawn(move || {
             if let Err(err) = e.start() {
-                eprintln!("cantabox-gui: 启动内核失败: {err}");
+                eprintln!("cantabox-gui: 启动内核失败: {}", hide_urls(&err));
             }
             // 走到这里就算新版起来了。内核没起来不算：多半是订阅的事，换回旧版也一样
             if upgraded.upgraded {
@@ -587,46 +722,66 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     tray.on_open_window(move || {
         if let Err(e) = w.borrow_mut().ensure_open() {
             eprintln!("cantabox-gui: 打开窗口失败: {e}");
+            let title = tr!("没能打开窗口", "Could not open the window");
+            crate::platform::notify(title, &e.to_string());
         }
     });
     // 静默启动关着：顺带开窗（5b 设计 §2）。有链接等着确认、刚升级完（点升级时窗口是开着的）就一定要开
     if link.is_some() || came_back || !store.load_settings().silent_start {
         tray.invoke_open_window();
     }
-    // 动作在线程里做，做完刷新菜单
-    let action = move |f: Action| {
-        let (e, w) = (engine.clone(), weak.clone());
-        std::thread::spawn(move || {
-            let r = f(&e);
-            if let Err(err) = &r {
-                eprintln!("cantabox-gui: {err}");
-            }
-            FAILED.set(&r, Instant::now());
-            refresh(&e, &w);
-        });
+    // 动作在线程里做，做完刷新菜单、发通知。每个菜单项各取一份，各数各的：等 TUN 授权时切了模式，两样的结果都要说
+    let action = || {
+        let (engine, weak) = (engine.clone(), weak.clone());
+        let going = Arc::new(Going::default());
+        move |did: Did, f: Action| {
+            let (e, w, going) = (engine.clone(), weak.clone(), going.clone());
+            going.start();
+            std::thread::spawn(move || {
+                let r = f(&e);
+                if let Err(err) = &r {
+                    eprintln!("cantabox-gui: {}", hide_urls(err));
+                }
+                FAILED.set(&r, Instant::now());
+                refresh(&e, &w);
+                if going.last() {
+                    let (title, body) = said(&did, &r);
+                    crate::platform::notify(title, &body);
+                }
+            });
+        }
     };
-    let a = action.clone();
+    let a = action();
     tray.on_toggle_sysproxy({
         let t = tray.as_weak();
         move || {
             let on = !t.upgrade().is_some_and(|t| t.get_sysproxy());
-            a(Box::new(move |e| e.set_system_proxy(on)));
+            let f = move |e: &Engine| {
+                e.set_system_proxy(on)?;
+                Ok(effect(!on || e.api().is_some(), None))
+            };
+            a(Did::Proxy(on), Box::new(f));
         }
     });
     // 开 TUN 可能要装服务、卸载也要授权：系统授权框会一直阻塞到用户回应，所以必须走 action 的线程
-    let a = action.clone();
+    let a = action();
     tray.on_toggle_tun({
         let t = tray.as_weak();
         move || {
             let on = !t.upgrade().is_some_and(|t| t.get_tun());
-            a(Box::new(move |e| e.set_tun(on)));
+            let f = move |e: &Engine| {
+                e.set_tun(on)?;
+                Ok(effect(!on || e.api().is_some(), None))
+            };
+            a(Did::Tun(on), Box::new(f));
         }
     });
-    let a = action.clone();
+    let a = action();
     tray.on_uninstall_service(move || {
-        a(Box::new(|e| e.uninstall_service()));
+        let f = |e: &Engine| e.uninstall_service().map(|()| String::new());
+        a(Did::Uninstall, Box::new(f));
     });
-    let a = action.clone();
+    let a = action();
     tray.on_copy_env(move |shell| {
         let syntax = match shell.as_str() {
             "powershell" => Syntax::PowerShell,
@@ -634,42 +789,58 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             _ => Syntax::Unix,
         };
         // 端口点的时候才取：可能刚改过
-        a(Box::new(move |e| {
-            crate::platform::copy_text(&proxy_env(syntax, e.status().mixed_port))
-        }));
+        let f = move |e: &Engine| {
+            crate::platform::copy_text(&proxy_env(syntax, e.status().mixed_port))?;
+            Ok(tr!("到终端里粘贴执行", "Paste it into a terminal and run it").into())
+        };
+        a(Did::CopyEnv, Box::new(f));
     });
-    let a = action.clone();
-    tray.on_close_all(move || a(Box::new(|e| e.close_all())));
-    let a = action.clone();
+    let a = action();
+    tray.on_close_all(move || {
+        let f = |e: &Engine| e.close_all().map(|()| String::new());
+        a(Did::CloseAll, Box::new(f));
+    });
+    let a = action();
     let queue = Arc::new(Latest::default());
     tray.on_select_sub(move |id| {
         if !queue.push(id.into()) {
             return;
         }
         let queue = queue.clone();
-        a(Box::new(move |e| {
-            let mut r = Ok(());
+        let f = move |e: &Engine| {
+            let mut r = Ok(String::new());
             while let Some(id) = queue.next() {
-                r = e.activate(&id);
+                r = e.activate(&id).map(|()| sub_name(&e.subs(), &id));
             }
             r
-        }));
+        };
+        a(Did::Sub, Box::new(f));
     });
-    let a = action.clone();
+    let a = action();
     tray.on_select_node(move |group, name| {
-        let (group, name) = (group.to_string(), name.to_string());
-        a(Box::new(move |e| e.select(&group, &name)));
+        let f = move |e: &Engine| {
+            e.select(&group, &name)?;
+            Ok(format!("{group} → {name}"))
+        };
+        a(Did::Node, Box::new(f));
     });
-    let a = action.clone();
+    let a = action();
     tray.on_set_mode(move |m| {
-        let m = m.to_string();
-        a(Box::new(move |e| e.set_mode(&m)));
+        let mode = m.to_string();
+        a(
+            Did::Mode(m.into()),
+            Box::new(move |e| switch_mode(e, &mode)),
+        );
     });
+    let a = action();
     tray.on_update_active(move || {
-        action(Box::new(|e| match e.status().active {
-            Some(id) => e.update_sub(&id),
-            None => Err(tr!("没有激活的订阅", "No active subscription").into()),
-        }));
+        let f = |e: &Engine| {
+            let id = e.status().active;
+            let id = id.ok_or(tr!("没有激活的订阅", "No active subscription"))?;
+            e.update_sub(&id)?;
+            Ok(sub_name(&e.subs(), &id))
+        };
+        a(Did::Update, Box::new(f));
     });
     slint::run_event_loop_until_quit()?;
     Ok(())
@@ -759,6 +930,7 @@ mod tests {
         crate::engine::Status {
             running,
             error: error.map(Into::into),
+            bad_config: false,
             controller: String::new(),
             secret: String::new(),
             mode: "rule".into(),
@@ -797,6 +969,7 @@ mod tests {
             upgrading: false,
             upgrade_error: None,
             updates: Vec::new(),
+            download: None,
             geo_at: None,
             node_sort: "default".into(),
             auto_test_min: 0,
@@ -851,6 +1024,36 @@ mod tests {
             ),
             "运行中 · 机场 · 上次操作失败：找不到 xclip"
         );
+        // 原因前面还有“仍在用原来的”：前头已经写着在跑哪份，地方留给原因
+        for prefix in [
+            "没有切换，仍在用原来的订阅。原因：",
+            "The update has an error; still using the old one. Reason: ",
+        ] {
+            assert_eq!(
+                status_text(
+                    &st(true, None, Some("a")),
+                    Some("机场"),
+                    Some(&format!("{prefix}{check}"))
+                ),
+                "运行中 · 机场 · 上次操作失败：配置自检失败：proxy [没有的组] not found"
+            );
+        }
+        // 菜单会被截屏、旁人看到，网址只留域名
+        for (running, error, failed) in [
+            (true, None, Some(RULE_SET)),
+            (true, Some(RULE_SET), None),
+            (false, Some(RULE_SET), None),
+        ] {
+            let text = status_text(&st(running, error, Some("a")), Some("机场"), failed);
+            assert!(
+                text.contains(r#"Get "r.example": EOF"#) && !text.contains("SECRET"),
+                "{text}"
+            );
+        }
+        // 按宽度截：英文字窄，多放得下一倍
+        for (e, chars) in [("长", 40), ("x", 80), ("长x", 53)] {
+            assert_eq!(brief(&e.repeat(100)).chars().count(), chars, "{e}");
+        }
         assert_eq!(
             status_text(&st(false, None, Some("a")), None, Some("内核未运行")),
             "未运行 · 上次操作失败：内核未运行"
@@ -863,12 +1066,6 @@ mod tests {
             status_text(&st(false, None, Some("a")), Some("机场"), None),
             "未运行"
         );
-        assert!(
-            status_text(&st(false, Some(&"长".repeat(100)), None), None, None)
-                .chars()
-                .count()
-                < 50
-        );
     }
 
     #[test]
@@ -879,8 +1076,74 @@ mod tests {
         assert_eq!(f.get(t + SHOW_FAILED).as_deref(), Some("甲"));
         assert_eq!(f.get(t + SHOW_FAILED + Duration::from_secs(1)), None);
         f.set(&Err("乙".into()), t);
-        f.set(&Ok(()), t);
+        f.set(&Ok(String::new()), t);
         assert_eq!(f.get(t), None, "下一次成了就不再说");
+        // 没成之后换了语言
+        let zh = tr!("菜单动作没成", "the menu action failed");
+        f.set(&Err("the menu action failed".into()), t);
+        assert_eq!(f.get(t).as_deref(), Some(zh));
+    }
+
+    #[test]
+    fn what_a_notification_says() {
+        use Did::*;
+        let mode = |m: &str| Mode(m.into());
+        for (did, ok, failed) in [
+            (Proxy(true), "已开启系统代理", "没能开启系统代理"),
+            (Proxy(false), "已关闭系统代理", "没能关闭系统代理"),
+            (Tun(true), "已开启 TUN", "没能开启 TUN"),
+            (Tun(false), "已关闭 TUN", "没能关闭 TUN"),
+            (mode("rule"), "已切到规则模式", "没能切换模式"),
+            (mode("global"), "已切到全局模式", "没能切换模式"),
+            (mode("direct"), "已切到直连模式", "没能切换模式"),
+            (Sub, "已切换订阅", "没能切换订阅"),
+            (Node, "已切换节点", "没能切换节点"),
+            (Update, "已更新订阅", "没能更新订阅"),
+            (CloseAll, "已断开全部连接", "没能断开全部连接"),
+            (CopyEnv, "已复制代理环境变量", "没能复制代理环境变量"),
+            (Uninstall, "已卸载 TUN 服务", "没能卸载 TUN 服务"),
+        ] {
+            assert_eq!(said(&did, &Ok("结果".into())), (ok, "结果".into()));
+            assert_eq!(said(&did, &Ok(String::new())), (ok, String::new()));
+            assert_eq!(said(&did, &Err("为什么".into())), (failed, "为什么".into()));
+        }
+        // 标题说了没切成，正文只要原因；内核的日志挑出要紧的那行
+        let e = "没有切换，仍在用原来的订阅。原因：mihomo 配置自检失败：level=info msg=\"Start\"\n\
+                 level=error msg=\"proxy [没有的组] not found\"\nfile test failed";
+        assert_eq!(
+            said(&Sub, &Err(e.into())).1,
+            "mihomo 配置自检失败：proxy [没有的组] not found"
+        );
+    }
+
+    /// sing-box 下不到远程规则集
+    const RULE_SET: &str =
+        "sing-box 启动失败：FATAL[0010] Get \"http://r.example/SECRET?token=SECRET\": EOF";
+
+    #[test]
+    fn effect_cases() {
+        for (running, node, want) in [
+            (true, Some("香港 01"), "现在走：香港 01"),
+            (true, None, ""),
+            // 开关存下了，但什么都没变
+            (false, None, "内核未运行，启动后生效"),
+        ] {
+            assert_eq!(effect(running, node), want);
+        }
+    }
+
+    /// 连着点几次只说最后做完的那次：前面的已经被盖过了
+    #[test]
+    fn only_the_last_of_quick_clicks_is_told() {
+        let g = Going::default();
+        g.start();
+        assert!(g.last(), "只点了一次");
+        g.start();
+        g.start();
+        assert!(!g.last(), "后面那次还没做完");
+        g.start();
+        assert!(!g.last());
+        assert!(g.last());
     }
 
     /// 定时备份在后台做，窗口可能好几天不开：托盘里要看得到没存成。接在后面，不盖住别的

@@ -1,7 +1,8 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Icon, Label, Muted, Placeholder, Pressable, SearchBox, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, Icon, Label, Muted, Placeholder, Pressable, SearchBox, Segment, Segmented, Tip } from "widgets.slint";
 import { Bridge, Node } from "bridge.slint";
+import { CoreDown } from "coredown.slint";
 
 component NodeCard inherits Rectangle {
     in property <Node> node;
@@ -54,6 +55,8 @@ component NodeCard inherits Rectangle {
             }
         }
     }
+    // 自动组的节点点了要说为什么不行。看起来还是不能点的：指针不变，也没有键盘焦点
+    if !root.selectable: TouchArea { clicked => { Bridge.explain-auto(); } }
     // 盖在延迟文字上的测速按钮。自动组选不了节点，但照样能测；
     // 测速中不禁用：禁用会丢掉键盘焦点，重复点由 Rust 挡
     if root.node.testable: Rectangle {
@@ -69,10 +72,12 @@ component NodeCard inherits Rectangle {
             border-radius: 6px;
             background: self.hovered ? Theme.primary.with-alpha(0.14) : transparent;
         }
+        Tooltip { Tip { text: @tr("点一下单独测速"); } }
     }
 }
 
 export component ProxiesPage inherits VerticalLayout {
+    callback open-subs();
     callback open-sets();
     /// 从节点集返回：焦点放回入口，用过即清
     in-out property <bool> from-sets;
@@ -109,10 +114,7 @@ export component ProxiesPage inherits VerticalLayout {
         }
     }
 
-    if !Bridge.running: VerticalLayout {
-        alignment: start;
-        Muted { text: Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"); }
-    }
+    if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
 
     if Bridge.running: SearchBox {
         vertical-stretch: 0;
@@ -183,5 +185,4 @@ export component ProxiesPage inherits VerticalLayout {
             }
         }
     }
-    if !Bridge.running: Rectangle { vertical-stretch: 1; }
 }

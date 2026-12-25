@@ -3,7 +3,7 @@
 //! **没有在真机上跑过**：开发机是 macOS。脚本、SDDL、Base64 等纯函数有单测并在所有平台编译；
 //! 调系统的部分（`cfg(windows)`）只通过了 `cargo check --target x86_64-pc-windows-msvc`（`scripts/check-cross.sh`）。
 //! 每一项未验证的内容见 `docs/superpowers/phase3/report-3b.md`。
-use crate::platform::{InstallArgs, is_sid};
+use crate::platform::{InstallArgs, is_sid, xml_escape};
 #[cfg(windows)]
 use std::path::Path;
 
@@ -297,7 +297,7 @@ pub(crate) fn b64(data: &[u8]) -> String {
 }
 
 /// `-EncodedCommand` 要的是 UTF-16LE 再 Base64
-fn encoded_command(script: &str) -> String {
+pub(crate) fn encoded_command(script: &str) -> String {
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     b64(&bytes)
 }
@@ -578,12 +578,50 @@ pub fn powershell(launcher: &str) -> Vec<String> {
     all
 }
 
+fn toast_xml(title: &str, body: &str) -> String {
+    let lines = [title, body].into_iter().filter(|s| !s.is_empty());
+    let lines: String = lines
+        .map(|s| format!("<text>{}</text>", xml_escape(s)))
+        .collect();
+    format!(r#"<toast><visual><binding template="ToastGeneric">{lines}</binding></visual></toast>"#)
+}
+
+// ponytail: 借用 PowerShell 的应用标识，通知的署名是 Windows PowerShell。升级路径：安装时给开始菜单的快捷方式
+// 设上自己的 AppUserModelID，这里换成它
+pub(crate) fn toast_script(title: &str, body: &str) -> String {
+    let xml = ps_str(&toast_xml(title, body));
+    format!(
+        r"{PS_HEAD}  [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+  [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+  $xml.LoadXml({xml})
+  $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+  $from = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\WindowsPowerShell\v1.0\powershell.exe'
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($from).Show($toast)
+{PS_TAIL}"
+    )
+}
+
+/// 发系统通知的命令
+pub fn notification(title: &str, body: &str) -> Vec<String> {
+    let exe = system32(r"WindowsPowerShell\v1.0\powershell.exe");
+    vec![
+        exe.to_string_lossy().into_owned(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-EncodedCommand".into(),
+        encoded_command(&toast_script(title, body)),
+    ]
+}
+
 /// 提权脚本的退出码 → 给托盘看的文字（`steps` 是脚本里 `$s` 各值对应的步骤名，从 1 数起）
 pub fn exit_error(code: i32, steps: &[&str], what: &str) -> String {
-    let hint = tr!(
-        "（详情见事件查看器 → Windows 日志 → 应用程序，来源 CantaBox）",
-        " (see Event Viewer → Windows Logs → Application, source CantaBox)"
-    );
+    let see_log = |e: String| {
+        trf!(
+            "{e}（详情见事件查看器 → Windows 日志 → 应用程序，来源 CantaBox）",
+            "{e} (see Event Viewer → Windows Logs → Application, source CantaBox)"
+        )
+    };
     match code {
         1223 => tr!("用户取消了授权", "Authorization was cancelled").into(),
         2 => tr!(
@@ -596,17 +634,10 @@ pub fn exit_error(code: i32, steps: &[&str], what: &str) -> String {
             "PowerShell cannot parse the script (incompatible version?)"
         )
         .into(),
-        c if (101..=109).contains(&c) => match steps.get((c - 101) as usize) {
-            Some(step) => trf!(
-                "{what}失败：{step}{hint}",
-                "{what} failed while {step}{hint}"
-            ),
-            None => trf!(
-                "{what}失败（步骤 {}）{hint}",
-                "{what} failed (step {}){hint}",
-                c - 100
-            ),
-        },
+        c if (101..=109).contains(&c) => see_log(match steps.get((c - 101) as usize) {
+            Some(step) => trf!("{what}失败：{step}", "{what} failed while {step}"),
+            None => trf!("{what}失败（步骤 {}）", "{what} failed (step {})", c - 100),
+        }),
         0 => tr!("（成功）", "(succeeded)").into(),
         c => trf!("{what}失败（退出码 {c}）", "{what} failed (exit code {c})"),
     }
@@ -659,8 +690,13 @@ pub fn store_apps(_allow: bool) -> Result<(), String> {
 
 /// 系统目录里的程序，不从 PATH 或程序目录找
 pub(crate) fn system32(exe: &str) -> std::path::PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    std::path::Path::new(&root).join("System32").join(exe)
+    system_root().join("System32").join(exe)
+}
+
+pub(crate) fn system_root() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .unwrap_or_else(|| r"C:\Windows".into())
+        .into()
 }
 
 #[cfg(windows)]
@@ -1221,6 +1257,49 @@ mod tests {
         assert_eq!((run(PS_HEAD), run(without)), (Some(0), Some(7)));
     }
 
+    /// 文字只在 `<text>` 里，整段 XML 又只以 Base64 出现在脚本里
+    #[test]
+    fn toast_text_stays_inside() {
+        for (_, text) in crate::platform::tests::hostile() {
+            let xml = toast_xml("标题", &text);
+            let inside = xml
+                .strip_prefix(
+                    r#"<toast><visual><binding template="ToastGeneric"><text>标题</text>"#,
+                )
+                .and_then(|rest| rest.strip_suffix("</binding></visual></toast>"))
+                .unwrap_or_else(|| panic!("{xml}"));
+            // 没有正文就没有第二行
+            let body = match text.is_empty() {
+                true => inside,
+                false => inside
+                    .strip_prefix("<text>")
+                    .and_then(|rest| rest.strip_suffix("</text>"))
+                    .unwrap_or_else(|| panic!("{xml}")),
+            };
+            assert!(!body.contains(['<', '>']), "{xml}");
+            let read = body.replace("&lt;", "<").replace("&gt;", ">");
+            assert_eq!(read.replace("&amp;", "&"), text);
+
+            let script = toast_script("标题", &text);
+            assert_eq!(script.matches(&ps_str(&xml)).count(), 1, "{script}");
+            // 去掉它就是固定的脚本
+            assert_eq!(
+                script.replace(&ps_str(&xml), ""),
+                toast_script("", "").replace(&ps_str(&toast_xml("", "")), "")
+            );
+        }
+        let script = toast_script("a", "b");
+        for part in [
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]",
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]",
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe",
+            ".LoadXml(",
+            ".Show(",
+        ] {
+            assert!(script.contains(part), "缺 {part}\n{script}");
+        }
+    }
+
     #[test]
     fn launcher_embeds_encoded_script_without_double_quotes() {
         let inner = "Write-Output 'hi'";
@@ -1271,6 +1350,7 @@ mod tests {
             ("upgrade", upgrade_script(r"C:\x", &"a".repeat(64), 1)),
             ("store apps", store_apps_script(SID, true)),
             ("ready", ready_launcher(&inner)),
+            ("toast", toast_script("标题", "正文")),
         ] {
             // 纯 ASCII：脚本文本不依赖任何编码/区域设置（路径都在 Base64 里）
             assert!(script.is_ascii(), "{name} 含非 ASCII 字符");

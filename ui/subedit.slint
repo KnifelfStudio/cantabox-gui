@@ -2,22 +2,78 @@ import { Theme } from "theme.slint";
 import { AppButton, Card, FormItem, IconButton, Label, Input, Select } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
-/// 编辑一份订阅。打开时的值来自 `Bridge.editing`；地址框留空表示不改（完整地址不发给窗口）
+/// 有改动没保存就要走：在刚点的按钮那里问一次
+component AskLeave inherits HorizontalLayout {
+    /// “继续编辑”在最右，至少这么宽：盖住刚点的按钮，同一处连点两下丢不了草稿
+    in property <length> cover;
+    callback stay();
+    callback discard();
+    spacing: 8px;
+    alignment: end;
+    Label { text: @tr("有改动没保存"); vertical-alignment: center; }
+    AppButton { text: @tr("放弃改动"); danger: true; clicked => { root.discard(); } }
+    AppButton {
+        text: @tr("继续编辑");
+        min-width: root.cover;
+        init => { self.focus(); }
+        clicked => { root.stay(); }
+    }
+}
+
+/// 编辑一份订阅。打开时的值在 `Bridge.editing`，草稿在 `Bridge.edit-*`；地址框留空表示不改（完整地址不发给窗口）
 export component SubEditor inherits VerticalLayout {
+    /// 从列表点开的是哪一份；空 = 切走之后又回来
+    in-out property <string> edited;
+    /// 正在哪个按钮那里问：1 “返回订阅”、2 “取消”；`refocus` 是继续编辑之后焦点放回哪个
+    property <int> asking;
+    property <int> refocus;
+    property <length> cover;
     spacing: 12px;
     function save() {
-        Bridge.save-sub(Bridge.editing.id, name.text, url.text, kind.current-value, ua.text, interval.text);
+        root.asking = 0;
+        Bridge.save-sub();
     }
-    function back() { Bridge.editing = { }; }
+    /// `left` 是点的那个按钮的左边在窗口里的横坐标
+    function back(button: int, left: length) {
+        // 保存中不问：已经说了要保存，“放弃改动”也撤不回来
+        if (Bridge.edit-dirty && !Bridge.edit-busy) {
+            root.cover = root.absolute-position.x + root.width - left;
+            root.asking = button;
+        } else {
+            root.close();
+        }
+    }
+    function stay() {
+        root.refocus = root.asking;
+        root.asking = 0;
+    }
+    function close() {
+        Bridge.edit-url = "";
+        Bridge.editing = { };
+    }
 
-    init => { name.focus(); }
+    init => {
+        // 切页回来的不抢焦点：在侧栏上多按一下回车，会从名称框把草稿存了
+        if (root.edited != "") { name.focus(); }
+        // 关掉之后列表据此把焦点放回“编辑”
+        root.edited = Bridge.editing.id;
+    }
 
     HorizontalLayout {
         vertical-stretch: 0;
         Label { text: @tr("编辑订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; horizontal-stretch: 1; }
         VerticalLayout {
             alignment: center;
-            AppButton { text: @tr("返回订阅"); clicked => { root.back(); } }
+            if root.asking != 1: AppButton {
+                text: @tr("返回订阅");
+                init => { if (root.refocus == 1) { root.refocus = 0; self.focus(); } }
+                clicked => { root.back(1, self.absolute-position.x); }
+            }
+            if root.asking == 1: AskLeave {
+                cover: root.cover;
+                stay => { root.stay(); }
+                discard => { root.close(); }
+            }
         }
     }
 
@@ -37,7 +93,7 @@ export component SubEditor inherits VerticalLayout {
                 title: @tr("名称");
                 name := Input {
                     label: @tr("订阅名称");
-                    text: Bridge.editing.name;
+                    text <=> Bridge.edit-name;
                     accepted => { root.save(); }
                 }
             }
@@ -45,7 +101,7 @@ export component SubEditor inherits VerticalLayout {
                 title: @tr("订阅地址或本地文件（留空不改）");
                 HorizontalLayout {
                     spacing: 8px;
-                    url := Input {
+                    Input {
                         horizontal-stretch: 1;
                         label: @tr("订阅地址或本地文件");
                         placeholder: @tr("现为：{}", Bridge.editing.host);
@@ -66,27 +122,27 @@ export component SubEditor inherits VerticalLayout {
                 spacing: 8px;
                 FormItem {
                     title: @tr("类型");
-                    kind := Select {
+                    Select {
                         label: @tr("订阅类型");
                         model: ["mihomo", "sing-box", "CantaBox"];
-                        current-value: Bridge.editing.kind;
+                        current-value <=> Bridge.edit-kind;
                     }
                 }
                 FormItem {
                     title: @tr("User-Agent（留空用默认）");
                     horizontal-stretch: 1;
-                    ua := Input {
+                    Input {
                         label: "User-Agent";
-                        text: Bridge.editing.ua;
+                        text <=> Bridge.edit-ua;
                         accepted => { root.save(); }
                     }
                 }
             }
             FormItem {
                 title: @tr("更新间隔（小时）");
-                interval := Input {
+                Input {
                     label: @tr("更新间隔（小时）");
-                    text: Bridge.editing.interval;
+                    text <=> Bridge.edit-interval;
                     placeholder: @tr("留空 = 跟随订阅（现为 {}）；0 = 不自动更新", Bridge.editing.interval-default);
                     accepted => { root.save(); }
                 }
@@ -100,7 +156,7 @@ export component SubEditor inherits VerticalLayout {
                     Label { text: @tr("加规则、节点、策略组，改 DNS；保存后自动生效"); vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
                     AppButton { height: 32px; text: @tr("编辑覆写"); clicked => { Bridge.edit-override(Bridge.editing.id); } }
                 }
-                if Bridge.editing.active && Bridge.sub-override-error != "": Text { text: Bridge.sub-override-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+                if Bridge.active-sub.id == Bridge.editing.id && Bridge.sub-override-error != "": Text { text: Bridge.sub-override-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
             }
         }
     }
@@ -111,12 +167,21 @@ export component SubEditor inherits VerticalLayout {
         spacing: 8px;
         alignment: end;
         vertical-stretch: 0;
-        AppButton { text: @tr("取消"); clicked => { root.back(); } }
-        AppButton {
+        if root.asking != 2: AppButton {
+            text: @tr("取消");
+            init => { if (root.refocus == 2) { root.refocus = 0; self.focus(); } }
+            clicked => { root.back(2, self.absolute-position.x); }
+        }
+        if root.asking != 2: AppButton {
             text: Bridge.edit-busy ? @tr("保存中…") : @tr("保存");
             primary: true;
             enabled: !Bridge.edit-busy;
             clicked => { root.save(); }
+        }
+        if root.asking == 2: AskLeave {
+            cover: root.cover;
+            stay => { root.stay(); }
+            discard => { root.close(); }
         }
     }
     Rectangle { vertical-stretch: 1; }

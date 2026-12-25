@@ -1,5 +1,6 @@
 //! 规则页：内核 `/rules` → 表格行。纯函数。
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rule {
@@ -53,6 +54,43 @@ pub fn parse(v: &Value, providers: &Value) -> Vec<Rule> {
             }
         })
         .collect()
+}
+
+/// 自己加的规则各是哪一行：行号 → 覆写里的写法。每条最多对上一行，从上往下第一个还没被对上的；
+/// 对不上的（没生效的、内核换了种写法的）不在里面
+pub fn own_rows(rules: &[Rule], own: Vec<String>) -> HashMap<usize, String> {
+    let mut rows = HashMap::new();
+    for line in own {
+        let free = |i: &usize| !rows.contains_key(i);
+        if let Some(i) = matching(&line, rules).and_then(|mut found| found.find(free)) {
+            rows.insert(i, line);
+        }
+    }
+    rows
+}
+
+/// 写法是 `line` 的规则在内核里可能是哪几行。内核给的类型没有连字符、IPv6 的也叫 `IPCIDR`，
+/// 内容转成了小写，`no-resolve` 这样的参数不给
+fn matching<'a>(line: &'a str, rules: &'a [Rule]) -> Option<impl Iterator<Item = usize> + 'a> {
+    let mut parts = line.split(',').map(str::trim);
+    let mut kind = parts.next()?.replace('-', "").to_lowercase();
+    if kind == "ipcidr6" {
+        kind = "ipcidr".into();
+    }
+    // `MATCH` 没有内容这一段，表里那一格是我们写的说明
+    let payload = match kind.as_str() {
+        "match" => None,
+        _ => Some(parts.next()?.to_lowercase()),
+    };
+    let target = parts.next()?;
+    let same = move |r: &Rule| {
+        r.target == target
+            && r.kind.eq_ignore_ascii_case(&kind)
+            && payload
+                .as_ref()
+                .is_none_or(|p| r.payload.to_lowercase() == *p)
+    };
+    Some((0..rules.len()).filter(move |i| same(&rules[*i])))
 }
 
 /// 千分位
@@ -123,6 +161,93 @@ mod tests {
         );
         for empty in [r#"{}"#, r#"{"rules":null}"#, r#"{"rules":[]}"#, "null"] {
             assert!(rules(empty).is_empty(), "{empty}");
+        }
+    }
+
+    /// 内核给的写法是实测的（mihomo 1.19.35）
+    #[test]
+    fn own_rows_cases() {
+        let kernel = |rows: &[(&str, &str, &str)]| {
+            let rules = rows.iter().map(|(kind, payload, proxy)| {
+                serde_json::json!({"type": kind, "payload": payload, "proxy": proxy, "size": -1})
+            });
+            let rules: Vec<_> = rules.collect();
+            parse(&serde_json::json!({ "rules": rules }), &Value::Null)
+        };
+        for (line, row) in [
+            (
+                "DOMAIN-SUFFIX,Example.COM,节点 选择",
+                ("DomainSuffix", "example.com", "节点 选择"),
+            ),
+            (
+                "domain , WWW.x.com , DIRECT",
+                ("Domain", "www.x.com", "DIRECT"),
+            ),
+            (
+                "DOMAIN-SUFFIX,例子.中国,DIRECT",
+                ("DomainSuffix", "例子.中国", "DIRECT"),
+            ),
+            (
+                "IP-CIDR,1.2.3.4/32,PROXY,no-resolve",
+                ("IPCIDR", "1.2.3.4/32", "PROXY"),
+            ),
+            (
+                "IP-CIDR6,2001:DB8::1/128,PROXY",
+                ("IPCIDR", "2001:db8::1/128", "PROXY"),
+            ),
+            (
+                "SRC-IP-CIDR,192.168.1.0/24,PROXY",
+                ("SrcIPCIDR", "192.168.1.0/24", "PROXY"),
+            ),
+            ("PROCESS-NAME,Curl,PROXY", ("ProcessName", "Curl", "PROXY")),
+            ("Match , PROXY", ("Match", "", "PROXY")),
+        ] {
+            let rules = kernel(&[("Domain", "other.example", "PROXY"), row]);
+            let got = own_rows(&rules, vec![line.into()]);
+            assert_eq!(got, HashMap::from([(1, line.into())]), "{line}");
+        }
+
+        let rules = kernel(&[
+            ("Domain", "a.example", "PROXY"),
+            ("Domain", "a.example", "PROXY"),
+            ("Domain", "a.example", "PROXY"),
+            ("DomainSuffix", "a.example", "proxy"),
+            ("Match", "", "PROXY"),
+        ]);
+        let a = "DOMAIN,a.example,PROXY";
+        for (what, own, want) in [
+            ("没有自己的", &[][..], &[][..]),
+            ("只对第一行", &[a], &[(0, a)]),
+            (
+                "自己写了两遍",
+                &[a, "domain,A.example,PROXY"],
+                &[(0, a), (1, "domain,A.example,PROXY")],
+            ),
+            (
+                "去向、类型、内容差一点都不算",
+                &[
+                    "DOMAIN,a.example,DIRECT",
+                    "DOMAIN-SUFFIX,a.example,PROXY",
+                    "DOMAIN-KEYWORD,a.example,PROXY",
+                    "DOMAIN,b.example,PROXY",
+                    "MATCH,DIRECT",
+                ],
+                &[],
+            ),
+            (
+                "缺一段、写成逻辑规则的认不出",
+                &[
+                    "",
+                    "MATCH",
+                    "DOMAIN,a.example",
+                    "AND,((DOMAIN,a.example)),PROXY",
+                ],
+                &[],
+            ),
+        ] {
+            let own = own.iter().map(|s| s.to_string()).collect();
+            let want = want.iter().map(|(i, s)| (*i, s.to_string())).collect();
+            assert_eq!(own_rows(&rules, own), want, "{what}");
         }
     }
 

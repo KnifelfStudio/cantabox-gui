@@ -857,7 +857,7 @@ proxies: []
                 .join(format!("{f:?}-{}.cfg", name.replace(' ', "_")));
             std::fs::write(&cfg, harden(f, &input, PORT, SECRET, &LAN).unwrap()).unwrap();
             crate::kernel::check(f, bin, dir.path(), &cfg)
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                .unwrap_or_else(|e| panic!("{name}: {}", e.why));
         }
     }
 

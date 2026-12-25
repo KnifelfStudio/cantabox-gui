@@ -1,12 +1,14 @@
 //! 订阅页的接线：更新、全部更新、编辑（4c 设计 §4）。判断在 `model.rs` 里。
-use super::{Link, STATE, ask, model, reload};
+use super::notice::{self, Action, Shown};
+use super::{Link, STATE, act, act_then, ask, model, reload};
 use crate::engine::{PendingImport, SubEdit};
 use crate::ipc::{Req, Resp};
 use model::headline;
 use slint::{ComponentHandle, Model, SharedString};
 
 /// 记下哪些订阅正在更新并反映到行上；定时刷新按这份记录重画
-fn mark(ids: &[SharedString], on: bool) {
+fn mark(w: &crate::MainWindow, ids: &[SharedString], on: bool) {
+    let b = w.global::<crate::Bridge>();
     STATE.with_borrow_mut(|s| {
         for id in ids {
             if on {
@@ -24,28 +26,55 @@ fn mark(ids: &[SharedString], on: bool) {
                 }
             }
         }
+        // 首页上的那个“更新”
+        let mut active = b.get_active_sub();
+        active.busy = s.updating.contains(&active.id);
+        b.set_active_sub(active);
     });
 }
 
+fn updating() -> &'static str {
+    tr!("正在更新订阅…", "Updating the subscription…")
+}
+
 fn update_one(w: &slint::Weak<crate::MainWindow>, l: &Link, id: SharedString) {
-    mark(std::slice::from_ref(&id), true);
+    let Some(ui) = w.upgrade() else { return };
+    if STATE.with_borrow(|s| s.updating.contains(&id)) {
+        return;
+    }
+    mark(&ui, std::slice::from_ref(&id), true);
+    let job = notice::begin(&ui, updating());
     let (wk, link) = (w.clone(), l.clone());
     ask(w, l, Req::UpdateSub(id.to_string()), move |_, resp| {
-        mark(&[id], false);
-        let message = match resp {
-            Ok(_) => tr!("已更新", "Updated").into(),
-            Err(e) => headline(&e),
+        let result = match resp {
+            Ok(_) => Shown::ok(tr!("已更新", "Updated")),
+            Err(e) => Shown::error(headline(&e)),
         };
-        reload(&wk, &link, Some(message));
+        reload(&wk, &link, move |w| {
+            mark(w, &[id], false);
+            notice::end(w, job, Some(result));
+        });
     });
 }
 
 /// 逐个调现有的更新请求：一个失败不耽误后面的，失败原因记在各自的订阅上
 fn update_all(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let Some(ui) = w.upgrade() else { return };
-    let ids: Vec<SharedString> = STATE.with_borrow(|s| s.subs.iter().map(|r| r.id).collect());
-    ui.global::<crate::Bridge>().set_updating_all(true);
-    mark(&ids, true);
+    let b = ui.global::<crate::Bridge>();
+    if b.get_updating_all() {
+        return;
+    }
+    // 正在单独更新的不重复发
+    let ids: Vec<SharedString> = STATE.with_borrow(|s| {
+        let ids = s.subs.iter().map(|r| r.id);
+        ids.filter(|id| !s.updating.contains(id)).collect()
+    });
+    if ids.is_empty() {
+        return;
+    }
+    b.set_updating_all(true);
+    mark(&ui, &ids, true);
+    let job = notice::begin(&ui, updating());
     let (w, l) = (w.clone(), l.clone());
     std::thread::spawn(move || {
         let (mut ok, mut failed) = (0, 0);
@@ -54,16 +83,171 @@ fn update_all(w: &slint::Weak<crate::MainWindow>, l: &Link) {
                 Ok(Resp::Err(_)) | Err(_) => failed += 1,
                 Ok(_) => ok += 1,
             }
-            let _ = slint::invoke_from_event_loop(move || mark(&[id], false));
-            reload(&w, &l, None);
+            reload(&w, &l, move |w| mark(w, &[id], false));
         }
-        let ui = w.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.global::<crate::Bridge>().set_updating_all(false);
-            }
+        let text = model::update_summary(ok, failed);
+        // 有一个没成就算失败：成了的那些自己看得到，没成的不能过几秒就不说了
+        let result = if failed == 0 {
+            Shown::ok(text)
+        } else {
+            Shown::error(text)
+        };
+        reload(&w, &l, move |w| {
+            w.global::<crate::Bridge>().set_updating_all(false);
+            notice::end(w, job, Some(result));
         });
-        reload(&w, &l, Some(model::update_summary(ok, failed)));
+    });
+}
+
+/// 地址框下面的红字；`exists` 是已经有的那份的编号，有它就给“更新它”
+fn add_error(b: &crate::Bridge<'_>, error: &str, exists: &str) {
+    b.set_add_error(error.into());
+    b.set_add_exists(exists.into());
+}
+
+/// 换语言时清掉这一页的红字，理由同 `settings::drop_errors`
+pub(super) fn drop_errors(b: &crate::Bridge<'_>) {
+    add_error(b, "", "");
+    b.set_import_error("".into());
+    b.set_edit_error("".into());
+    b.set_interval_error("".into());
+}
+
+fn empty_form(b: &crate::Bridge<'_>) {
+    b.set_add_name("".into());
+    b.set_add_url("".into());
+    add_error(b, "", "");
+}
+
+/// 加成了。要在列表刷新之后调：名称、现在用的是哪份都从那里来
+fn added(id: &str) -> Shown {
+    let subs: Vec<_> = STATE.with_borrow(|s| s.subs.iter().collect());
+    let (text, offer) = model::added(id, &subs);
+    let shown = Shown::ok(text);
+    if offer {
+        shown.with(Action::Activate(id.into()))
+    } else {
+        shown
+    }
+}
+
+fn ids() -> Vec<SharedString> {
+    STATE.with_borrow(|s| s.subs.iter().map(|r| r.id).collect())
+}
+
+fn unexpected() -> Shown {
+    Shown::error(tr!(
+        "托盘返回了意外的内容",
+        "Unexpected reply from the tray app"
+    ))
+}
+
+fn add(w: &slint::Weak<crate::MainWindow>, l: &Link, kind: &str) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if b.get_add_busy() {
+        return;
+    }
+    let url = b.get_add_url();
+    add_error(&b, "", "");
+    if let Err(e) = crate::subscription::check_url(&url) {
+        notice::clear(&ui);
+        return add_error(&b, &e, "");
+    }
+    b.set_add_busy(true);
+    let job = notice::begin(&ui, adding());
+    let before = b.get_loaded().then(ids);
+    let req = Req::AddSub {
+        name: b.get_add_name().into(),
+        url: url.to_string(),
+        kind: model::kind_id(kind).into(),
+        ua: None,
+    };
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, req, move |_, resp| {
+        reload(&wk, &link, move |w| {
+            let b = w.global::<crate::Bridge>();
+            b.set_add_busy(false);
+            // 等应答期间可能已经在填下一个：不清它，红字也不是说它的
+            let here = b.get_add_url() == url;
+            // 存下了但没能启动也是 `Err`，列表里多了一份才看得出
+            let saved = match &resp {
+                Ok(Resp::Id(_)) => true,
+                Err(_) => before.is_some_and(|old| ids().iter().any(|id| !old.contains(id))),
+                _ => false,
+            };
+            if here && saved {
+                empty_form(&b);
+            }
+            let result = match resp {
+                Ok(Resp::Id(id)) => Some(added(&id)),
+                Ok(Resp::Exists { id, name }) => {
+                    let text = trf!(
+                        "已经有这份订阅了：{name}",
+                        "You already have this subscription: {name}"
+                    );
+                    if here {
+                        add_error(&b, &text, &id);
+                        None
+                    } else {
+                        Some(Shown::error(text))
+                    }
+                }
+                Ok(_) => Some(unexpected()),
+                Err(e) => Some(Shown::error(headline(&e))),
+            };
+            notice::end(w, job, result);
+        });
+    });
+}
+
+/// 要加的已经有了：改成更新它
+fn update_exists(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    let id = b.get_add_exists();
+    empty_form(&b);
+    let running = STATE.with_borrow(|s| {
+        let row = s.subs.iter().find(|r| r.id == id)?;
+        s.updating.contains(&id).then_some(row.name)
+    });
+    if let Some(name) = running {
+        let text = trf!("已经在更新了：{name}", "Already updating: {name}");
+        return notice::show(&ui, Shown::info(text));
+    }
+    update_one(w, l, id);
+}
+
+pub(super) fn activate(w: &slint::Weak<crate::MainWindow>, l: &Link, id: SharedString) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    if !b.get_activating().is_empty() {
+        return;
+    }
+    b.set_activating(id.clone());
+    let busy = tr!("正在切换订阅…", "Switching the subscription…");
+    let ok = tr!("已切换订阅", "Subscription switched");
+    act_then(w, l, Req::Activate(id.into()), busy, ok, |b| {
+        b.set_activating("".into());
+    });
+}
+
+/// 首页横幅的“重试”：重新应用当前订阅。正在切换就不发：这里的“当前”还是旧的那份，会把切换撤回去。
+/// 反过来重试时能切换：切换排在后面，最后是它算数
+fn retry(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let b = ui.global::<crate::Bridge>();
+    let Some(id) = STATE
+        .with_borrow(|s| s.active.clone())
+        .filter(|_| !b.get_retry_busy() && b.get_activating().is_empty())
+    else {
+        return;
+    };
+    b.set_retry_busy(true);
+    let busy = tr!("正在重试…", "Retrying…");
+    let ok = tr!("已重试", "Retried");
+    act_then(w, l, Req::Activate(id), busy, ok, |b| {
+        b.set_retry_busy(false)
     });
 }
 
@@ -73,15 +257,36 @@ fn open_edit(w: &slint::Weak<crate::MainWindow>, row: crate::SubRow) {
     b.set_edit_error("".into());
     b.set_interval_error("".into());
     b.set_edit_busy(false);
+    b.set_edit_name(row.name.clone());
     b.set_edit_url("".into());
+    b.set_edit_kind(row.kind.clone());
+    b.set_edit_ua(row.ua.clone());
+    b.set_edit_interval(row.interval.clone());
     b.set_editing(row);
 }
 
-fn save(w: &slint::Weak<crate::MainWindow>, l: &Link, id: SharedString, edit: SubEdit) {
+fn save(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let Some(ui) = w.upgrade() else { return };
     let b = ui.global::<crate::Bridge>();
+    if b.get_edit_busy() {
+        return;
+    }
+    let interval = match model::parse_interval(&b.get_edit_interval()) {
+        Ok(v) => v,
+        Err(e) => return b.set_interval_error(e.into()),
+    };
+    b.set_interval_error("".into());
+    let id = b.get_editing().id;
+    let edit = SubEdit {
+        name: b.get_edit_name().into(),
+        url: Some(b.get_edit_url().into()),
+        kind: model::kind_id(&b.get_edit_kind()).into(),
+        ua: Some(b.get_edit_ua().into()),
+        interval,
+    };
     b.set_edit_error("".into());
     b.set_edit_busy(true);
+    let job = notice::begin(&ui, tr!("正在保存…", "Saving…"));
     let (wk, link) = (w.clone(), l.clone());
     let req = Req::EditSub {
         id: id.to_string(),
@@ -89,25 +294,29 @@ fn save(w: &slint::Weak<crate::MainWindow>, l: &Link, id: SharedString, edit: Su
     };
     ask(w, l, req, move |w, resp| {
         let b = w.global::<crate::Bridge>();
-        // 等应答期间用户可能已经离开或在改另一份，别动那一页
-        let here = b.get_editing().id == id;
+        // 等应答期间用户可能已经离开、在改另一份，或又打开了这一份（打开时清掉了 `edit-busy`），别动那一页
+        let here = b.get_editing().id == id && b.get_edit_busy();
         if here {
             b.set_edit_busy(false);
         }
-        let message = match resp {
+        let result = match resp {
             Ok(_) => {
                 if here {
+                    b.set_edit_url("".into());
                     b.set_editing(Default::default());
                 }
-                Some(tr!("已保存", "Saved").into())
+                Some(Shown::ok(tr!("已保存", "Saved")))
             }
-            Err(e) if here => {
-                b.set_edit_error(headline(&e).into());
-                None
+            Err(e) => {
+                let e = headline(&e);
+                if here {
+                    b.set_edit_error(e.as_str().into());
+                }
+                // 切到了别的页就看不到编辑页上的红字
+                (!here || w.get_page() != 2).then(|| Shown::error(e))
             }
-            Err(e) => Some(headline(&e)),
         };
-        reload(&wk, &link, message);
+        reload(&wk, &link, move |w| notice::end(w, job, result));
     });
 }
 
@@ -128,22 +337,27 @@ fn pick_file(w: &slint::Weak<crate::MainWindow>, edit: bool) {
             b.set_edit_url(path);
         } else {
             b.set_add_url(path);
+            add_error(&b, "", "");
         }
     });
 }
 
 /// 有新的 `clash://` 链接等着确认就跳到订阅页；处理掉了就收起来
 pub(super) fn show_import(w: &crate::MainWindow, import: Option<PendingImport>) {
+    let b = w.global::<crate::Bridge>();
     let id = import.as_ref().map(|i| i.id);
+    if let Some(i) = &import {
+        // 会跟着换语言
+        b.set_import_bad(i.error.clone().unwrap_or_default().into());
+    }
     // 同一个不重填：定时刷新不能把用户改过的名称、类型冲掉
     if STATE.with_borrow_mut(|s| std::mem::replace(&mut s.import, id) == id) {
         return;
     }
-    let b = w.global::<crate::Bridge>();
     // 订阅加上了、只是没能启动：卡片收起来了，原因挪到页脚
     let error = b.get_import_error();
     if id.is_none() && !error.is_empty() {
-        b.set_message(error);
+        notice::show(w, Shown::error(error));
     }
     b.set_import_open(id.is_some());
     b.set_import_busy(false);
@@ -152,8 +366,11 @@ pub(super) fn show_import(w: &crate::MainWindow, import: Option<PendingImport>) 
     b.set_import_host(i.host.into());
     b.set_import_name(i.name.into());
     b.set_import_kind(model::kind_label("mihomo").into());
-    b.set_import_bad(i.error.unwrap_or_default().into());
     w.set_page(2);
+}
+
+fn adding() -> &'static str {
+    tr!("正在添加订阅…", "Adding the subscription…")
 }
 
 fn accept_import(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -166,6 +383,7 @@ fn accept_import(w: &slint::Weak<crate::MainWindow>, l: &Link) {
         return;
     };
     b.set_import_busy(true);
+    let job = notice::begin(&ui, adding());
     b.set_import_error("".into());
     let req = Req::AddImport {
         id,
@@ -180,21 +398,48 @@ fn accept_import(w: &slint::Weak<crate::MainWindow>, l: &Link) {
         if here {
             b.set_import_busy(false);
         }
-        let message = match resp {
-            Ok(_) => Some(tr!("已添加订阅", "Subscription added").into()),
-            // 没加成的话卡片还留着，可以改了类型再试
-            Err(e) if here => {
-                b.set_import_error(headline(&e).into());
-                None
-            }
-            Err(e) => Some(headline(&e)),
-        };
-        reload(&wk, &link, message);
+        // 没加成的话卡片还留着，可以改了类型再试
+        if here && let Err(e) = &resp {
+            b.set_import_error(headline(e).into());
+        }
+        reload(&wk, &link, move |w| {
+            let result = match resp {
+                Ok(Resp::Id(new)) => Some(added(&new)),
+                Ok(_) => Some(unexpected()),
+                Err(_) if here => None,
+                Err(e) => Some(Shown::error(headline(&e))),
+            };
+            notice::end(w, job, result);
+        });
     });
 }
 
 pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     let b = w.global::<crate::Bridge>();
+    {
+        let (wk, l) = (w.as_weak(), link.clone());
+        b.on_add_sub(move |kind| add(&wk, &l, &kind));
+    }
+    {
+        let wk = w.as_weak();
+        b.on_add_edited(move || {
+            if let Some(w) = wk.upgrade() {
+                add_error(&w.global::<crate::Bridge>(), "", "");
+            }
+        });
+    }
+    {
+        let (wk, l) = (w.as_weak(), link.clone());
+        b.on_update_exists(move || update_exists(&wk, &l));
+    }
+    {
+        let (wk, l) = (w.as_weak(), link.clone());
+        b.on_activate_sub(move |id| activate(&wk, &l, id));
+    }
+    {
+        let (wk, l) = (w.as_weak(), link.clone());
+        b.on_retry(move || retry(&wk, &l));
+    }
     {
         let (wk, l) = (w.as_weak(), link.clone());
         b.on_accept_import(move || accept_import(&wk, &l));
@@ -206,7 +451,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
                 w.global::<crate::Bridge>().set_import_error("".into());
             }
             if let Some(id) = STATE.with_borrow(|s| s.import) {
-                super::act(&wk, &l, Req::DropImport(id), "");
+                act(&wk, &l, Req::DropImport(id), "", "");
             }
         });
     }
@@ -227,24 +472,680 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         b.on_edit_sub(move |row| open_edit(&wk, row));
     }
     let (wk, l) = (w.as_weak(), link.clone());
-    b.on_save_sub(move |id, name, url, kind, ua, interval| {
-        let Some(ui) = wk.upgrade() else { return };
-        let b = ui.global::<crate::Bridge>();
-        if b.get_edit_busy() {
-            return;
+    b.on_save_sub(move || save(&wk, &l));
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::engine::{Engine, ProxyCtl, ServiceCfg};
+    use crate::store::{Settings, Store};
+    use crate::ui::tests::{Screen, on_screen};
+    use slint::platform::Key;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// 真的托盘那一头，只是没有内核：订阅存得下，启动不了
+    pub struct Tray {
+        dir: tempfile::TempDir,
+        store: Store,
+        engine: Arc<Engine>,
+        /// 收到过几次要改东西的请求
+        pub sent: Arc<AtomicUsize>,
+    }
+
+    impl Tray {
+        pub fn new() -> Tray {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path().to_path_buf()).unwrap();
+            store.save_settings(&Settings::default()).unwrap();
+            let engine = Engine::with(
+                store.clone(),
+                Err("测试里没有内核".into()),
+                Err("测试里没有 sing-box".into()),
+                ProxyCtl::fake(|_, _| Ok(())),
+                ServiceCfg::noop(dir.path().join("no-service.sock")),
+            );
+            let sent = Arc::new(AtomicUsize::new(0));
+            let count = sent.clone();
+            let token = store.token().unwrap();
+            crate::ipc::serve(engine.clone(), dir.path(), token, move |after| {
+                if after == crate::ipc::After::Changed {
+                    count.fetch_add(1, SeqCst);
+                }
+            })
+            .unwrap();
+            Tray {
+                dir,
+                store,
+                engine,
+                sent,
+            }
         }
-        let interval = match model::parse_interval(&interval) {
-            Ok(v) => v,
-            Err(e) => return b.set_interval_error(e.into()),
-        };
-        b.set_interval_error("".into());
-        let edit = SubEdit {
-            name: name.into(),
-            url: Some(url.into()),
-            kind: model::kind_id(&kind).into(),
-            ua: Some(ua.into()),
-            interval,
-        };
-        save(&wk, &l, id, edit);
-    });
+
+        pub fn link(&self) -> Link {
+            Link {
+                dir: self.dir.path().to_path_buf(),
+                token: self.store.token().unwrap(),
+            }
+        }
+
+        pub fn status(&self) -> crate::engine::Status {
+            self.engine.status()
+        }
+
+        /// 一份能加的本地文件，给出路径
+        fn file(&self, name: &str) -> SharedString {
+            let path = self.dir.path().join(name);
+            std::fs::write(&path, "proxies: []\n").unwrap();
+            path.to_str().unwrap().into()
+        }
+
+        /// 已经在列表里的一份。地址马上就连不上，不用等解析域名
+        pub fn have(&self, id: &str, name: &str, added_at: u64) {
+            let m = serde_json::json!({
+                "id": id, "name": name, "added_at": added_at,
+                "url": format!("http://127.0.0.1:1/{id}/SECRET"),
+            });
+            let m = serde_json::from_value(m).unwrap();
+            self.store.save_sub(&m, Some("proxies: []\n")).unwrap();
+        }
+
+        pub fn use_sub(&self, id: Option<&str>) {
+            let mut settings = self.store.load_settings();
+            settings.active = id.map(Into::into);
+            self.store.save_settings(&settings).unwrap();
+        }
+    }
+
+    fn fill(b: &crate::Bridge<'_>, name: &str, url: &str) {
+        b.set_add_name(name.into());
+        b.set_add_url(url.into());
+    }
+
+    fn boxes(b: &crate::Bridge<'_>) -> (String, String) {
+        (b.get_add_name().into(), b.get_add_url().into())
+    }
+
+    /// 点添加，等到做完
+    fn add_and_wait(s: &Screen) {
+        let b = s.w.global::<crate::Bridge>();
+        b.invoke_add_sub("mihomo".into());
+        s.until(|| !b.get_add_busy());
+    }
+
+    /// 地址不对的当场说，不发请求；一改地址就不说了。框里按回车等于点“添加”
+    #[test]
+    fn a_bad_address_is_told_on_the_spot() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            let b = s.w.global::<crate::Bridge>();
+            wire(&s.w, &tray.link());
+            s.w.set_page(2);
+            s.shot();
+            // 侧栏八个，然后是名称、地址
+            for _ in 0..10 {
+                s.press(Key::Tab);
+            }
+            let refused = |want: &str| {
+                assert!(b.get_add_error().contains(want), "{}", b.get_add_error());
+                assert!(!b.get_add_busy(), "发出去了");
+            };
+            s.press(Key::Return);
+            refused("填订阅地址");
+            s.press('x');
+            assert_eq!(b.get_add_url(), "x");
+            assert_eq!(b.get_add_error(), "", "改了地址还在说");
+            s.press(Key::Return);
+            refused("开头");
+            // 名称框里的回车也算
+            b.invoke_add_edited();
+            s.press(Key::Backtab);
+            s.press(Key::Return);
+            refused("开头");
+            crate::ui::tests::clears_the_last_failure(s, "地址不对", || {
+                b.invoke_add_sub("mihomo".into());
+            });
+            assert_eq!(tray.sent.load(SeqCst), 0);
+        });
+    }
+
+    /// 链接用不了的原因跟着换语言；名称可能已经改过，不重填
+    #[test]
+    fn a_bad_link_keeps_up_with_the_language() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let link = |error: &str| PendingImport {
+                id: 1,
+                host: "a.example".into(),
+                name: "甲".into(),
+                error: Some(error.into()),
+            };
+            show_import(&s.w, Some(link("Bad link")));
+            b.set_import_name("乙".into());
+            show_import(&s.w, Some(link("链接不对")));
+            assert_eq!(
+                (&*b.get_import_bad(), &*b.get_import_name()),
+                ("链接不对", "乙")
+            );
+        });
+    }
+
+    /// 加成了：两个框都清空（地址等同密码），说清现在用的是哪一份
+    #[test]
+    fn an_added_subscription_empties_the_form() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            tray.have("z", "早的", 1);
+            tray.have("a", "在用的", 2);
+            tray.use_sub(Some("a"));
+            let b = s.w.global::<crate::Bridge>();
+            let l = tray.link();
+            wire(&s.w, &l);
+            notice::wire(&s.w, &l);
+            let names = || -> Vec<String> {
+                STATE.with_borrow(|s| s.subs.iter().map(|r| r.name.into()).collect())
+            };
+            let notice = || (b.get_notice_kind(), String::from(b.get_notice()));
+
+            // 没加成的留着，改了再试
+            fill(&b, "新的", "/没有这个文件.yaml");
+            #[cfg(windows)]
+            fill(&b, "新的", r"C:\没有这个文件.yaml");
+            let before = boxes(&b);
+            add_and_wait(s);
+            assert_eq!(notice().0, 4);
+            assert_eq!(boxes(&b), before);
+
+            let file = tray.file("a.yaml");
+            fill(&b, "新的", &file);
+            add_and_wait(s);
+            assert_eq!(boxes(&b), Default::default());
+            assert_eq!(notice(), (2, "已添加 新的；现在用的还是 在用的".into()));
+            // 当前的在最前，其余按添加的先后
+            assert_eq!(names(), ["在用的", "早的", "新的"]);
+
+            // 从托盘换了当前订阅：“现在用的还是”已经不对了
+            let from_tray = |id: &str| {
+                tray.use_sub(Some(id));
+                reload(&s.w.as_weak(), &l, |_| ());
+                s.until(|| b.get_active_sub().id == id);
+            };
+            from_tray("z");
+            assert_eq!(notice(), (0, String::new()));
+            from_tray("a");
+            fill(&b, "又一份", &tray.file("a2.yaml"));
+            add_and_wait(s);
+
+            // 提示上的按钮：切过去（这里没有内核，切不成）
+            assert_eq!(b.get_notice_action(), "设为当前");
+            let new = STATE.with_borrow(|s| s.subs.iter().find(|r| r.name == "又一份"));
+            let new = new.unwrap().id;
+            b.invoke_notice_act();
+            assert_eq!(b.get_activating(), new);
+            assert_eq!((b.get_notice_kind(), &*b.get_notice_action()), (1, ""));
+            s.until(|| b.get_activating().is_empty());
+
+            // 等应答时又改了地址：框里的不是刚加的那个，不能清
+            fill(&b, "", &tray.file("b.yaml"));
+            b.invoke_add_sub("mihomo".into());
+            fill(&b, "下一个", "https://next.invalid/");
+            s.until(|| !b.get_add_busy());
+            assert_eq!(notice().0, 2);
+            assert_eq!(boxes(&b), ("下一个".into(), "https://next.invalid/".into()));
+
+            // 存下了、没能启动：说的是引擎的原话，地址同样不该留着
+            tray.use_sub(None);
+            fill(&b, "", &tray.file("c.yaml"));
+            add_and_wait(s);
+            let (kind, text) = notice();
+            assert!(kind == 4 && text.contains("已保存"), "{text}");
+            assert_eq!(boxes(&b), Default::default());
+        });
+    }
+
+    /// 已经有的不再加一份：在框下面说是哪一份，给“更新它”
+    #[test]
+    fn an_existing_subscription_offers_an_update() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            tray.have("a", "机场", 1);
+            tray.use_sub(Some("a"));
+            let b = s.w.global::<crate::Bridge>();
+            let l = tray.link();
+            wire(&s.w, &l);
+            reload(&s.w.as_weak(), &l, |_| ());
+            s.until(|| b.get_loaded());
+
+            let url = "http://127.0.0.1:1/a/SECRET";
+            let told = |error: &str, id: &str| {
+                assert_eq!((&*b.get_add_error(), &*b.get_add_exists()), (error, id));
+            };
+            fill(&b, "又一份", url);
+            add_and_wait(s);
+            told("已经有这份订阅了：机场", "a");
+            assert_eq!(b.get_notice_kind(), 0, "已经在框下面说了");
+            assert_eq!(boxes(&b), ("又一份".into(), url.into()));
+            b.invoke_add_edited();
+            told("", "");
+
+            // 等应答时改了地址：红字说的就不是框里的那个了，挪到提示条
+            b.invoke_add_sub("mihomo".into());
+            fill(&b, "", "https://b.invalid/");
+            s.until(|| !b.get_add_busy());
+            told("", "");
+            assert_eq!(b.get_notice_kind(), 4);
+            assert!(b.get_notice().contains("机场"), "{}", b.get_notice());
+
+            fill(&b, "又一份", url);
+            add_and_wait(s);
+            tray.sent.store(0, SeqCst);
+            b.invoke_update_exists();
+            told("", "");
+            assert_eq!(boxes(&b), Default::default());
+            let busy = || STATE.with_borrow(|s| s.subs.row_data(0).unwrap().busy);
+            assert!(busy(), "没去更新");
+            // 地址连不上，更新不成；只看它真的去更新了
+            s.until(|| !busy());
+            assert_eq!(tray.sent.load(SeqCst), 1);
+
+            // 它正好在更新：不再发一次，但要说一声，不然像是没点到
+            mark(&s.w, &["a".into()], true);
+            b.set_add_exists("a".into());
+            b.invoke_update_exists();
+            assert_eq!(b.get_notice(), "已经在更新了：机场");
+            assert_eq!(tray.sent.load(SeqCst), 1);
+        });
+    }
+
+    /// 从链接导入的加成了，和自己填地址加的说法一样
+    #[test]
+    fn an_import_says_what_is_in_use() {
+        use std::io::{Read, Write};
+        on_screen(|s| {
+            let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", web.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut c, _) = web.accept().unwrap();
+                let _ = c.read(&mut [0; 4096]);
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close";
+                let _ = write!(c, "{head}\r\n\r\nproxies: []");
+            });
+            let tray = Tray::new();
+            tray.have("a", "在用的", 1);
+            tray.use_sub(Some("a"));
+            let b = s.w.global::<crate::Bridge>();
+            let l = tray.link();
+            wire(&s.w, &l);
+            let link = format!("clash://install-config?name=新的&url={url}");
+            tray.engine.open_link(&link);
+            reload(&s.w.as_weak(), &l, |_| ());
+            s.until(|| b.get_import_open());
+            b.invoke_accept_import();
+            s.until(|| b.get_notice_kind() != 1);
+            assert_eq!(b.get_notice(), "已添加 新的；现在用的还是 在用的");
+            assert_eq!(b.get_notice_action(), "设为当前");
+            assert!(!b.get_import_open());
+        });
+    }
+
+    /// 连点两下只发一次请求，做完之前按钮是“…中”；没成、连不上托盘也要变回来
+    #[test]
+    fn a_second_click_waits_for_the_first() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            let (store, sent) = (&tray.store, &tray.sent);
+            let b = s.w.global::<crate::Bridge>();
+            wire(&s.w, &tray.link());
+            // 做到一半的样子、做完的样子，和这中间发了几次请求
+            let twice = |what: &str, click: &dyn Fn(), busy: &dyn Fn() -> bool, requests| {
+                sent.store(0, SeqCst);
+                click();
+                assert!(busy(), "{what}：点了没反应");
+                assert_eq!(b.get_notice_kind(), 1, "{what}");
+                click();
+                s.until(|| b.get_notice_kind() != 1);
+                assert!(!busy(), "{what}：做完了没变回来");
+                assert_eq!(sent.load(SeqCst), requests, "{what}：请求次数");
+                assert_eq!(b.get_notice_kind(), 4, "{what}：{}", b.get_notice());
+            };
+
+            let file = tray.file("a.yaml");
+            let add = || {
+                fill(&b, "甲", &file);
+                b.invoke_add_sub("mihomo".into());
+            };
+            twice("添加", &add, &|| b.get_add_busy(), 1);
+
+            // 让它成为当前订阅，首页才有“更新”和“重试”
+            let id = store.list_subs().remove(0).id;
+            tray.use_sub(Some(&id));
+            reload(&s.w.as_weak(), &tray.link(), |_| ());
+            s.until(|| b.get_active_sub().id == id.as_str());
+            assert_eq!(b.get_notice_kind(), 4, "定时刷新不能冲掉提示");
+
+            let update = || b.invoke_update_sub(id.as_str().into());
+            let row_busy = || STATE.with_borrow(|s| s.subs.row_data(0).unwrap().busy);
+            twice("首页的更新", &update, &|| b.get_active_sub().busy, 1);
+            twice("订阅行的更新", &update, &row_busy, 1);
+            let all = || b.invoke_update_all();
+            twice("全部更新", &all, &|| b.get_updating_all(), 1);
+            twice("重试", &|| b.invoke_retry(), &|| b.get_retry_busy(), 1);
+            let activate = || b.invoke_activate_sub(id.as_str().into());
+            let activating = || b.get_activating() == id.as_str();
+            twice("设为当前", &activate, &activating, 1);
+
+            // 切换还没完时重试：重试的是旧的那份，会把刚切的撤回去
+            let settle = |requests, what: &str| {
+                s.until(|| {
+                    let one = STATE.with_borrow(|s| s.updating.is_empty());
+                    let all = !b.get_updating_all() && !b.get_add_busy();
+                    one && all && !b.get_retry_busy() && b.get_activating().is_empty()
+                });
+                assert_eq!(sent.swap(0, SeqCst), requests, "{what}");
+            };
+            sent.store(0, SeqCst);
+            activate();
+            b.invoke_retry();
+            assert!(!b.get_retry_busy(), "切换中不重试");
+            settle(1, "切换中不重试");
+            // 反过来可以：切换排在后面，最后是它算数
+            b.invoke_retry();
+            activate();
+            assert!(activating(), "重试中能切换");
+            settle(2, "重试中能切换");
+
+            // 一份在单独更新，全部更新就只管剩下的
+            update();
+            b.invoke_update_all();
+            assert!(!b.get_updating_all(), "没有剩下的");
+            settle(1, "没有剩下的");
+            fill(&b, "乙", &tray.file("b.yaml"));
+            b.invoke_add_sub("mihomo".into());
+            settle(1, "加第二份");
+            update();
+            b.invoke_update_all();
+            assert!(b.get_updating_all(), "还有一份");
+            settle(2, "每份各一次");
+
+            // 成了的：说成功，或者什么都不说
+            for (ok, want) in [("已改", (2, "已改")), ("", (0, ""))] {
+                let req = Req::SetSilentStart(true);
+                act(&s.w.as_weak(), &tray.link(), req, "正在改", ok);
+                s.until(|| b.get_notice_kind() != 1);
+                assert_eq!((b.get_notice_kind(), &*b.get_notice()), want);
+            }
+
+            // 托盘没了
+            let nobody = tempfile::tempdir().unwrap();
+            let gone = Link {
+                dir: nobody.path().to_path_buf(),
+                ..tray.link()
+            };
+            wire(&s.w, &gone);
+            twice("添加", &add, &|| b.get_add_busy(), 0);
+            twice("首页的更新", &update, &|| b.get_active_sub().busy, 0);
+            twice("全部更新", &all, &|| b.get_updating_all(), 0);
+            twice("重试", &|| b.invoke_retry(), &|| b.get_retry_busy(), 0);
+            twice("设为当前", &activate, &activating, 0);
+            assert!(b.get_offline());
+        });
+    }
+
+    /// 从列表点“编辑”进去，焦点在名称框里。只有一份订阅，是当前的就没有“删除”
+    fn edit(s: &Screen, last: usize) {
+        s.open(0);
+        s.open(2);
+        s.back_and_enter(last);
+        let b = s.w.global::<crate::Bridge>();
+        assert_eq!(b.get_editing().id, "a", "没打开");
+    }
+
+    /// 有一份在用的订阅，窗口接好了线、取过一次状态
+    fn with_one(s: &Screen, tray: &Tray) {
+        tray.have("a", "机场", 1);
+        tray.use_sub(Some("a"));
+        let b = s.w.global::<crate::Bridge>();
+        let l = tray.link();
+        wire(&s.w, &l);
+        notice::wire(&s.w, &l);
+        STATE.with_borrow(|s| b.set_subs(slint::ModelRc::from(s.subs.clone())));
+        reload(&s.w.as_weak(), &l, |_| ());
+        s.until(|| b.get_loaded());
+    }
+
+    /// 名称、地址、类型、UA、更新间隔
+    fn draft(b: &crate::Bridge<'_>) -> [SharedString; 5] {
+        [
+            b.get_edit_name(),
+            b.get_edit_url(),
+            b.get_edit_kind(),
+            b.get_edit_ua(),
+            b.get_edit_interval(),
+        ]
+    }
+
+    /// 没保存就切走，回来还在编辑页，草稿一个字不差；定时刷新、再点一次侧栏的“订阅”也动不了它
+    #[test]
+    fn a_draft_survives_leaving_the_page() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            edit(s, 1);
+            assert_eq!(draft(&b), ["机场", "", "mihomo", "", ""]);
+            s.press('x');
+            b.set_edit_url("https://b.invalid/SECRET".into());
+            b.set_edit_kind("CantaBox".into());
+            b.set_edit_ua("ua".into());
+            b.set_edit_interval("6".into());
+            s.settle();
+            let typed = draft(&b);
+            assert!(typed[0].contains('x'), "{typed:?}");
+            let opened = b.get_editing();
+            let kept = |what: &str| {
+                s.settle();
+                assert_eq!(draft(&b), typed, "{what}");
+                assert_eq!(b.get_editing(), opened, "{what}");
+            };
+            s.click(88., 146.);
+            kept("点侧栏的“订阅”");
+            s.click(88., 66.);
+            assert_eq!(s.w.get_page(), 0);
+            kept("切走");
+            s.click(88., 146.);
+            assert_eq!(s.w.get_page(), 2);
+            kept("回来");
+            // 焦点留在侧栏那边：连按两下回车打开订阅页，第二下不能把草稿存了
+            s.press('y');
+            kept("回来就抢了焦点");
+
+            // 别处改了它，刷新带回来新的样子
+            tray.have("a", "托盘那边改了名", 1);
+            reload(&s.w.as_weak(), &tray.link(), |_| ());
+            s.until(|| b.get_active_sub().name == "托盘那边改了名");
+            kept("定时刷新");
+
+            // 从最后往回：保存、取消。放弃了回列表，焦点在它的“编辑”上
+            s.back_and_enter(2);
+            s.back_and_enter(1);
+            assert_eq!(b.get_editing().id, "");
+            s.enter();
+            assert_eq!(b.get_editing().id, "a", "焦点丢了");
+        });
+    }
+
+    /// 没改过就切走的不留着：之后恢复了备份，回来还是旧的样子，只改间隔一存，名称也写了回去
+    #[test]
+    fn an_untouched_editor_closes_on_leaving() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            edit(s, 1);
+            s.open(7);
+            assert_eq!(b.get_editing().id, "");
+            // 保存中的要等结果
+            edit(s, 1);
+            b.invoke_save_sub();
+            s.open(0);
+            assert_eq!(b.get_editing().id, "a");
+            s.until(|| b.get_notice_kind() != 1);
+        });
+    }
+
+    /// 编辑页开着时从托盘换了当前订阅：覆写的错误说的是新的那份，不能显示在这一份下面
+    #[test]
+    fn an_override_error_belongs_to_the_active_subscription() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            edit(s, 1);
+            let quiet = s.shot();
+            b.set_sub_override_error("第 3 行写错了".into());
+            s.settle();
+            assert!(s.shot() != quiet, "没说");
+            b.set_active_sub(Default::default());
+            s.settle();
+            assert!(s.shot() == quiet, "别的订阅的错误");
+        });
+    }
+
+    /// 改过才问，五个框改哪个都算；“继续编辑”什么都不丢，“放弃改动”回列表，填过的地址不留着
+    #[test]
+    fn leaving_asks_only_about_changes() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            let change = |i: usize| match i {
+                0 => b.set_edit_name("新的".into()),
+                1 => b.set_edit_url("https://b.invalid/SECRET".into()),
+                2 => b.set_edit_kind("sing-box".into()),
+                3 => b.set_edit_ua("ua".into()),
+                4 => b.set_edit_interval("0".into()),
+                _ => {}
+            };
+            // 从名称框往回一个；往后是地址、选文件、类型、UA、间隔、编辑覆写、取消
+            for (button, key, n) in [("返回订阅", Key::Backtab, 1), ("取消", Key::Tab, 7)] {
+                let press = || (0..n).for_each(|_| s.press(key));
+                edit(s, 1);
+                press();
+                s.enter();
+                assert_eq!(b.get_editing().id, "", "{button}：没改过也问");
+                for i in 0..5 {
+                    let what = format!("{button}，第 {i} 个框");
+                    // 焦点回到了列表里的“编辑”
+                    s.enter();
+                    assert_eq!(draft(&b), ["机场", "", "mihomo", "", ""], "{what}");
+                    change(i);
+                    press();
+                    s.settle();
+                    let typed = draft(&b);
+                    if i == 0 {
+                        s.double_click();
+                        assert_eq!(b.get_editing().id, "a", "{what}：连点两下就走了");
+                    }
+                    s.enter();
+                    assert_eq!(b.get_editing().id, "a", "{what}：没问");
+                    s.enter();
+                    assert_eq!(draft(&b), typed, "{what}：继续编辑");
+                    s.enter();
+                    s.back_and_enter(1);
+                    assert_eq!(b.get_editing().id, "", "{what}：放弃");
+                    assert_eq!(b.get_edit_url(), "", "{what}");
+                }
+            }
+            assert_eq!(tray.sent.load(SeqCst), 0);
+
+            // 正问着又改了主意，在框里按回车存：不再问，原来那里又是“取消”，不是“放弃改动”
+            b.on_save_sub(|| ());
+            s.enter();
+            b.set_edit_name("新的".into());
+            (0..7).for_each(|_| s.press(Key::Tab));
+            s.enter();
+            // 从“继续编辑”往回：放弃改动、编辑覆写、间隔
+            (0..3).for_each(|_| s.press(Key::Backtab));
+            s.enter();
+            (0..2).for_each(|_| s.press(Key::Tab));
+            s.enter();
+            assert_eq!(b.get_editing().id, "a", "还在问");
+        });
+    }
+
+    /// 保存中切走：没成的话草稿留着，在别的页也看得到原因；成了才关掉编辑页，地址清空
+    #[test]
+    fn a_save_keeps_the_draft_until_it_works() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            let l = tray.link();
+            let save = |page| {
+                notice::clear(&s.w);
+                b.invoke_save_sub();
+                assert!(b.get_edit_busy());
+                s.open(page);
+                s.until(|| b.get_notice_kind() != 1);
+                assert!(!b.get_edit_busy());
+            };
+            edit(s, 1);
+            b.set_edit_name("新的".into());
+            b.set_edit_url("/没有这个文件.yaml".into());
+            #[cfg(windows)]
+            b.set_edit_url(r"C:\没有这个文件.yaml".into());
+            let typed = draft(&b);
+            for (page, kind) in [(2, 0), (0, 4)] {
+                save(page);
+                assert_eq!(b.get_notice_kind(), kind, "页 {page}");
+                assert!(!b.get_edit_error().is_empty(), "页 {page}");
+                assert_eq!(draft(&b), typed, "页 {page}");
+                assert_eq!(b.get_editing().id, "a", "页 {page}");
+            }
+
+            // 不是当前的，存下就算成
+            tray.use_sub(None);
+            b.set_edit_url(tray.file("a.yaml"));
+            save(0);
+            assert_eq!((b.get_notice_kind(), &*b.get_notice()), (2, "已保存"));
+            assert_eq!((&*b.get_editing().id, &*b.get_edit_url()), ("", ""));
+            assert_eq!(tray.store.list_subs()[0].name, "新的");
+
+            // 在别处删掉了：说清楚，能回列表
+            edit(s, 2);
+            b.set_edit_name("再改".into());
+            tray.store.remove_sub("a");
+            reload(&s.w.as_weak(), &l, |_| ());
+            s.until(|| STATE.with_borrow(|s| s.subs.row_count() == 0));
+            s.open(0);
+            save(2);
+            assert_eq!(b.get_edit_error(), "订阅不存在");
+            // 从最后往回：保存、取消
+            s.back_and_enter(2);
+            s.back_and_enter(1);
+            assert_eq!(b.get_editing().id, "");
+        });
+    }
+
+    /// 保存中离开：已经说了要保存，不再问。之后又打开同一份，先前那次的结果不能把它关掉
+    #[test]
+    fn leaving_while_saving_does_not_ask() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            edit(s, 1);
+            b.set_edit_name("新的".into());
+            b.invoke_save_sub();
+            s.back_and_enter(1);
+            assert_eq!(b.get_editing().id, "", "问了");
+            s.enter();
+            assert_eq!(b.get_editing().id, "a");
+            b.set_edit_ua("ua".into());
+            s.until(|| b.get_notice_kind() == 2);
+            assert_eq!(b.get_editing().id, "a", "被先前那次关掉了");
+            assert_eq!(b.get_edit_ua(), "ua");
+        });
+    }
 }

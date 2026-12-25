@@ -3,7 +3,7 @@
 //!
 //! **没有在真机上跑过**：开发机是 macOS（3b 设计开头）。脚本与 unit 的生成逻辑有单测、脚本过了 `sh -n`，
 //! 但 systemd、polkit 的实际行为一项都没验证，见 `docs/superpowers/phase3/report-3b.md`。
-use crate::platform::{InstallArgs, sh_quote};
+use crate::platform::{InstallArgs, sh_quote, xml_escape};
 use std::path::Path;
 
 /// 服务目录：`bin/` 放 cantabox-gui、mihomo、sing-box（与 sing-box 同目录的 libcronet），
@@ -31,6 +31,26 @@ RestartSec=1
 WantedBy=multi-user.target
 "
     )
+}
+
+/// 发系统通知的命令（libnotify 的 `notify-send`，没装就发不了）。图标是 deb 装进图标主题的那个。
+/// 正文桌面会当标记解析，所以要转义；`notify-send` 自己又先把正文里的反斜杠当转义（`g_strcompress`），
+/// 所以要写两个。标题两样都不认
+pub fn notification(title: &str, body: &str) -> Vec<String> {
+    let mut command = vec![
+        "notify-send",
+        "-a",
+        "CantaBox",
+        "-i",
+        "cantabox-gui",
+        "--",
+        title,
+    ];
+    let body = xml_escape(body).replace('\\', r"\\");
+    if !body.is_empty() {
+        command.push(&body);
+    }
+    command.into_iter().map(String::from).collect()
 }
 
 /// 桌面项规范：Exec 的参数先按引号规则转义（`" \` $ \\` 前加反斜杠，`%` 写两个），

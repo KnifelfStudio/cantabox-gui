@@ -1,0 +1,71 @@
+import { Theme } from "theme.slint";
+import { AppButton, Icon, IconButton } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 窗口底部的提示条（操作反馈设计 §1）。显示什么由 `src/ui/notice.rs` 定。
+/// 没有提示时也占着一行，出现和消失就不会让上面的内容跳；长的失败原因可以多占几行
+export component NoticeBar inherits FocusScope {
+    property <bool> failed: Bridge.notice-kind == 4;
+    property <length> line: 20px;
+    // 只用来接住右边两个按钮的焦点，平时 Tab 不停在这里
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        spacing: 6px;
+        if Bridge.notice-kind >= 2: VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 14px;
+                height: root.line;
+                Icon {
+                    width: 14px;
+                    height: 14px;
+                    commands: Bridge.notice-kind == 2 ? "M5 12L10 17L19 6"
+                        : root.failed ? "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5M12 8V13M12 16V16.1"
+                        : "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5M12 11V16M12 8V8.1";
+                    tint: Bridge.notice-kind == 2 ? Theme.ok : root.failed ? Theme.bad : Theme.primary;
+                }
+            }
+        }
+        Text {
+            // 空着的时候也在：读屏只念已经在场的区域里的变化
+            accessible-live-region: polite;
+            min-height: root.line;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            text: Bridge.notice;
+            color: root.failed ? Theme.bad : Bridge.notice-kind == 1 ? Theme.muted : Theme.fg;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        // 两个按钮都比一行高：上下伸进留白里，不撑高提示条
+        if Bridge.notice-action != "": Rectangle {
+            width: act.preferred-width;
+            act := AppButton {
+                y: (root.line - self.height) / 2;
+                text: Bridge.notice-action;
+                link: true;
+                height: 28px;
+                clicked => {
+                    // 按钮会消失：键盘点的就把焦点留在原地，Tab 从这里接着走
+                    if (self.focused) { root.focus(); }
+                    Bridge.notice-act();
+                }
+            }
+        }
+        if root.failed || Bridge.notice-action != "": Rectangle {
+            width: 28px;
+            close := IconButton {
+                y: (root.line - self.height) / 2;
+                label: @tr("关闭提示");
+                icon: "M6 6L18 18M18 6L6 18";
+                clicked => {
+                    if (self.focused) { root.focus(); }
+                    Bridge.dismiss-notice();
+                }
+            }
+        }
+    }
+}
