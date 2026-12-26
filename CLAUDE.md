@@ -6,9 +6,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 用 Rust + Slint 写的桌面代理客户端，双内核（mihomo 为主；sing-box 跑 sing-box 订阅，并给 naive/snell 等 mihomo 不支持的节点做本地中转），目标平台 Windows / Linux / macOS，GPL-3.0。起因是 Clash Verge 的 WebView 占内存大，所以**关窗后内存必须全部还给系统**是第一约束。
 
-设计文档是唯一的需求来源：`docs/superpowers/specs/2026-12-21-cantabox-gui-design.md`（标记：**[定]** 用户定的、**[提]** 提议可改、**[验]** 待验证）。动手前先读对应章节；实现与设计冲突时改文档并说明，不要悄悄偏离。阶段计划在 `docs/superpowers/plans/`，实测结论在 `docs/superpowers/phase1/report.md`（里面有会推翻设计的实测，如 `udp: false` 会泄漏真实 IP）。
+开发过程中的设计文档、实施计划、实测报告和真机清单已于 2026-12-26 从仓库删除，需要时从 git 历史取：`git show baa43c6:docs/superpowers/<路径>`（列目录用 `git ls-tree -r --name-only baa43c6 docs/superpowers`）。代码注释里的“设计 §x”指其中的 `specs/2026-12-21-cantabox-gui-design.md`，“phase1 报告”“3a 报告”等指 `phase<N>/report*.md`。CantaBox 订阅格式见 `docs/subscription-format.md`。
 
-当前进度：第一阶段（托盘 + 窗口双进程骨架、内存实测、兼容模式验证）与第二阶段 2a（mihomo 订阅、内核、系统代理、最简订阅页）已在 macOS 完成，报告见 `docs/superpowers/phase2/report.md`；Windows/Linux 未测。2b-A（CantaBox 订阅类型与兼容模式：naive/snell 节点经 sing-box 中转）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-a.md`。2b-B（sing-box 订阅类型，sing-box 当主内核）已在 macOS 完成，报告见 `docs/superpowers/phase2/report-2b-b.md`。3a（TUN 服务，macOS：LaunchDaemon 常驻、托盘经 Unix 套接字让它启动内核）已在 macOS 完成，报告见 `docs/superpowers/phase3/report-3a.md`（含真机验证、未验证项与欠账）。3b（Linux：systemd + pkexec；Windows：SCM + 命名管道 ACL + UAC）已写完，报告见 `docs/superpowers/phase3/report-3b.md`：**开发机只有 macOS，Linux/Windows 的服务代码只通过了三平台编译、脚本生成逻辑的单测与 Linux 安装脚本的带桩运行，没有在真机上跑过**，未验证清单在报告里；改这些代码时别把“能编译”当成“能用”。第四阶段拆成 4a（外壳、首页、代理页、订阅页）、4b（连接、日志、规则）、4c（设置页与订阅页补全）。4a 已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4a.md`（新界面上的系统代理开关没点过，Windows/Linux 界面没看过）。4b 已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4b.md`（Windows/Linux 没看过）。4c（设置页、订阅页补全、亮色主题、英文、控制接口过滤代理）已在 macOS 完成，报告见 `docs/superpowers/phase4/report-4c.md`（TUN 下经过滤代理可用、从设置页卸载服务，由用户在本机确认；未验证项在报告里）。第五阶段拆成 5a（全局脚本）、5b（开机启动、静默启动、托盘切节点、热键）、5c（内核更新、备份恢复）、5d（测试页）。5a 已在 macOS 完成，报告见 `docs/superpowers/phase5/report-5a.md`（TUN 下、Windows/Linux 没试过）。5b（开机启动、静默启动、托盘切节点、热键）已在 macOS 完成，报告见 `docs/superpowers/phase5/report-5b.md`（热键触发、开机启动、设置页开关由用户在本机确认；窗口内存没量；Windows/Linux 没跑过）。5c（内核更新、备份恢复）已在 macOS 完成，报告见 `docs/superpowers/phase5/report-5c.md`（装了 TUN 服务时的内核更新没试过；Windows/Linux 没跑过）。5d（测试页：网站延迟、六项解锁检测）已在 macOS 完成，报告见 `docs/superpowers/phase5/report-5d.md`（只在直连模式、加拿大出口下跑过；Windows/Linux 没跑过）。第六阶段拆成 6a（macOS 安装包）、6b（GitHub 仓库与 Actions，Windows、Linux 包）、6c（应用内检查更新）。6a 已完成，报告见 `docs/superpowers/phase6/report-6a.md`（从包里装 TUN 服务、下载后首次打开没试过）。6b（GitHub 仓库与 Actions、Windows 与 Linux 安装包）已完成，报告见 `docs/superpowers/phase6/report-6b.md`（仓库公开在 `KnifelfStudio/cantabox-gui`，历史改写过：测试服务器 IP 换成 `203.0.113.1`，提交邮箱用匿名邮箱；Linux、Windows 的单测、装包、起应用、卸载在 Actions 上跑过，TUN 授权、系统代理、界面外观仍没在真机看过）。6c（应用检查更新，以及更换 TUN 服务里的旧副本）已完成，报告见 `docs/superpowers/phase6/report-6c.md`（真机上重装服务、打开下载页、真实窗口里点新按钮都没试过）。最终审计的问题已修完（端口被占时 mihomo 假启动、注销关机不关系统代理、provider 覆盖配置等），报告见 `docs/superpowers/phase6/report-audit-fixes.md`（三平台 CI 通过，Windows 没在真机上用过；装过 TUN 服务的要重装一次）。二次审计的问题也已修完（EasyTier 节点与 wireguard 端点能让订阅方反向连进来、订阅能换掉共用的地理数据、关系统代理时误关别人的等），报告见 `docs/superpowers/phase6/report-audit2-fixes.md`（三平台 CI 通过，Windows、Linux 没在真机上用过；TUN 服务又要重装一次）。第七阶段（补齐与 Clash Verge Rev 对照出的缺口，随 0.2.0 发布）的 7a–7f 都已完成，设计见 `docs/superpowers/specs/2026-12-24-phase7-verge-parity-design.md`，各阶段做了什么、没验证什么见 `docs/superpowers/phase7/report-7a.md` 到 `report-7f.md`。三平台 CI 和六个安装包的打包、冒烟都通过了（见 `report-7f.md` 最后一节），真机在一台 Mac 上过了主要部分，结果和跳过的见 `docs/superpowers/phase7/report-machine.md`；完整的检查按顺序排在 `docs/superpowers/phase7/machine-checklist.md`，Windows、Linux 的单独在后面。`service::PROTO` 是 6、备份格式是 2（后来升到 3），都是这一阶段加的；装过 TUN 服务的要重装一次。按用户视角做了一轮易用性整改，随 0.2.1 发布（19 条：提示条、进行中状态、添加订阅、全局模式不再等于直连、空状态、编辑草稿、撤销规则、下载进度与取消、托盘操作发系统通知等），设计见 `docs/superpowers/specs/2026-12-25-ux-feedback-design.md`（和前面几份说法不同的以它为准），报告见 `docs/superpowers/phase7/report-ux-feedback.md`（在离屏窗口里走过一遍；真实窗口、真的系统通知、Windows/Linux 没看过）。用过 0.2.1 之后又提了 13 条整改，随 0.2.2 发布（首页总流量、托盘两行网速、看订阅地址、规则开关、多个全局脚本、`cantabox://`、Windows 选装位置等），设计见 `docs/superpowers/specs/2026-12-25-wantfix-design.md`（和前面几份说法不同的以它为准），报告见 `docs/superpowers/phase7/report-wantfix.md`（安装程序在 CI 上跑过；真实窗口、Windows/Linux 的界面没看过）。备份格式升到 3，`service::PROTO` 没变。改了升级、安装包或提权脚本，要在分支上手动跑一次 `release.yml`（它们的冒烟脚本只在那里跑，不打标签不会发布）。下一步：做清单第六节（从真的 0.2.0 发布升级）；有机器时补 3b 的真机验证。后续阶段见设计文档 §12。
+当前进度：第一到第七阶段都已完成，已发布到 0.2.2。验证情况：
+
+- 开发机只有 macOS。**Linux（systemd + pkexec）、Windows（SCM + 命名管道 ACL + UAC）的服务代码只通过了三平台编译、脚本生成逻辑的单测与 Linux 安装脚本的带桩运行，没有在真机上跑过**；改这些代码时别把“能编译”当成“能用”。
+- Linux、Windows 只在 CI 上跑过单测、装包、起应用、应用内升级、卸载；TUN 授权、系统代理、界面外观没在真机看过。
+- macOS 真机上还没做的：从真的 0.2.0 发布做应用内升级；0.2.1、0.2.2 两轮整改的检查（系统通知、下载取消、托盘两行网速、规则启停、多个全局脚本、`cantabox://` 等）。
+- `service::PROTO` 是 6、备份格式是 3。
+- 改了升级、安装包或提权脚本，要在分支上手动跑一次 `release.yml`（它们的冒烟脚本只在那里跑，不打标签不会发布）。
+
+下一步：做上面那次真的升级；有机器时补 Windows/Linux 真机验证。
 
 ## 命令
 
@@ -34,7 +42,7 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 
 ## 架构（需要跨文件才能看懂的部分）
 
-**一个可执行文件，按参数分四种运行方式**（设计 §7）：
+**一个可执行文件，按参数分四种运行方式**：
 
 | 参数 | 进程 | 说明 |
 |---|---|---|
@@ -54,18 +62,18 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 - 窗口进程强制 `winit` + `software` 渲染器（比 femtovg 省约 70 MB），环境变量 `SLINT_BACKEND` 可覆盖；改渲染器要重新量内存。
 - macOS：托盘进程要 `Accessory`（不占 Dock），**必须在事件循环启动后**用 `Timer::single_shot(ZERO, …)` 设置，否则被 winit 改回 Regular。平台专有代码放 `src/<platform>.rs`，用 `cfg` 提供其他平台的空实现，调用处不写 `cfg`。
 
-**后续阶段的核心设计约束**（实现时容易违背，详见设计文档）：
+**核心约束**（实现时容易违背）：
 
 - 订阅处理流程单一入口：拉取 → 解析 → 覆写 → 全局脚本 → 写入客户端设置 → 拆出中转节点 → 内核自检 → 启动/重载；失败换回上一份可用配置。端口、TUN、控制接口、密钥在脚本之后写入，脚本改不了。
-- 兼容模式：哪些节点交给 sing-box 由**一张表**决定（§6），加协议就加一行。mihomo 里中转节点换成同名 socks5 且**一律 `udp: true`**（`udp: false` 在规则模式会直连泄漏）；sing-box 用 `auto_detect_interface`，不写死网卡名。
-- 超集订阅格式（§5）里 `cantabox` 键交给 mihomo 前要去掉；订阅 UA 对 mihomo/sing-box 类型不能含 `cantabox`。
-- 安全（§8）：服务只信安装它的用户，会写文件/对外监听的字段由服务再次强制覆盖；订阅 URL 等同密码，日志里只显示域名。
+- 兼容模式：哪些节点交给 sing-box 由**一张表**决定，加协议就加一行。mihomo 里中转节点换成同名 socks5 且**一律 `udp: true`**（`udp: false` 在规则模式会直连，泄漏真实 IP，实测过）；sing-box 用 `auto_detect_interface`，不写死网卡名。
+- 超集订阅格式（`docs/subscription-format.md`）里 `cantabox` 键交给 mihomo 前要去掉；订阅 UA 对 mihomo/sing-box 类型不能含 `cantabox`。
+- 安全：服务只信安装它的用户，会写文件/对外监听的字段由服务再次强制覆盖；订阅 URL 等同密码，日志里只显示域名。
 - 持久化：设置一个文件、订阅各一个文件，不用数据库；不拆 workspace，单 crate 按模块划分。
 
 ## 代码风格
 
 - 给用户看的文字要有中英两份：Rust 里用 `tr!("中文", "English")`、`trf!`，`.slint` 里用 `@tr("中文")` 并在 `translations/en/LC_MESSAGES/cantabox-gui.po` 加英文（`every_tr_string_has_english` 会查 `.slint` 的缺漏，Rust 侧没有检查）。`tr!` 不能放进 `const`。
-- 注释与文档用中文，写“为什么”（平台坑、实测结论），不复述代码。引用实测依据时指向 `docs/superpowers/phase1/report.md`。
+- 注释与文档用中文，写“为什么”（平台坑、实测结论），不复述代码。
 - 刻意的简化必须留 `// ponytail:` 注释，写明上限与升级路径（例：`tray.rs` 的临时锁目录，第二阶段换正式数据目录）。要找债务：`grep -rn "ponytail:" src`。
 - 单测写在同文件 `#[cfg(test)] mod tests`；涉及进程/文件锁的行为要测“被外部杀掉/锁释放”的边界，不只测正常路径。
 - 新依赖要有理由：先看 Slint 与标准库（如 `File::try_lock`）能否解决。

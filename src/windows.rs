@@ -2,7 +2,7 @@
 //!
 //! **没有在真机上跑过**：开发机是 macOS。脚本、SDDL、Base64 等纯函数有单测并在所有平台编译；
 //! 调系统的部分（`cfg(windows)`）只通过了 `cargo check --target x86_64-pc-windows-msvc`（`scripts/check-cross.sh`）。
-//! 每一项未验证的内容见 `docs/superpowers/phase3/report-3b.md`。
+//! 每一项未验证的内容见 3b 报告（`git show baa43c6:docs/superpowers/phase3/report-3b.md`）。
 use crate::platform::{InstallArgs, is_sid, xml_escape};
 #[cfg(windows)]
 use std::path::Path;

@@ -2,7 +2,7 @@
 //! 服务进程本身与 macOS 共用（`service.rs`，Unix 套接字 + `SO_PEERCRED` 核对），这里只管“怎么装上、怎么卸掉”。
 //!
 //! **没有在真机上跑过**：开发机是 macOS（3b 设计开头）。脚本与 unit 的生成逻辑有单测、脚本过了 `sh -n`，
-//! 但 systemd、polkit 的实际行为一项都没验证，见 `docs/superpowers/phase3/report-3b.md`。
+//! 但 systemd、polkit 的实际行为一项都没验证，见 3b 报告（`git show baa43c6:docs/superpowers/phase3/report-3b.md`）。
 use crate::platform::{InstallArgs, sh_quote, xml_escape};
 use std::path::Path;
 

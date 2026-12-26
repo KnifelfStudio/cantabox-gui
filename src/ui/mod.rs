@@ -667,7 +667,7 @@ fn prefer_han_fonts() {
 
 /// 窗口进程：关窗后事件循环退出，进程随之退出。
 pub fn run() -> Result<(), Box<dyn Error>> {
-    // 软件渲染比 femtovg 省约 70 MB（见 docs/superpowers/phase1/report.md）；SLINT_BACKEND 可覆盖
+    // 软件渲染比 femtovg 省约 70 MB（phase1 报告实测）；SLINT_BACKEND 可覆盖
     if std::env::var_os("SLINT_BACKEND").is_none() {
         slint::BackendSelector::new()
             .backend_name("winit".into())

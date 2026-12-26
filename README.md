@@ -41,7 +41,7 @@
 | --- | --- | --- |
 | mihomo | Clash 配置 | mihomo |
 | sing-box | sing-box 配置 | sing-box |
-| CantaBox | Clash 配置的超集，可以多写 naive、带 `userkey` 的 snell 节点（[格式说明](docs/superpowers/specs/2026-12-21-cantabox-gui-design.md)第 5 节） | mihomo，需要时加 sing-box 中转 |
+| CantaBox | Clash 配置的超集，可以多写 naive、带 `userkey` 的 snell 节点（[格式说明](docs/subscription-format.md)） | mihomo，需要时加 sing-box 中转 |
 
 订阅地址和本地配置文件都能导入。
 
@@ -83,11 +83,6 @@ cargo test
 cargo clippy --all-targets
 scripts/check-cross.sh   # 对 Linux、Windows 目标做类型检查
 ```
-
-## 文档
-
-- [设计文档](docs/superpowers/specs/2026-12-21-cantabox-gui-design.md)
-- 各阶段的实测报告在 [`docs/superpowers/`](docs/superpowers) 下，记着哪些验证过、哪些没有。
 
 ## 许可证与致谢
 
