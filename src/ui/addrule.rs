@@ -1,9 +1,9 @@
 //! 连接页“加规则”的小表单（第七阶段设计 §3.2）。那一行怎么写由 `overlay` 定，写文件、应用都在托盘。
 use super::notice::{self, Action, Shown};
 use super::{Link, STATE, act_then, ask, live, model, reload};
+use crate::config::overlay::{Match, rule_line};
 use crate::engine::NewRule;
 use crate::ipc::Req;
-use crate::overlay::{Match, rule_line};
 use model::headline;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;

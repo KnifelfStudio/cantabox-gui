@@ -1,10 +1,10 @@
 //! 首页的出口 IP（7d 设计 §4）：点了“查询”才发，经混合端口走用户现在的规则。
 //! 结果是用户真实的出口地址，只留在内存里，不落盘、不进日志。
 
-use super::model::proxy_groups;
 use super::notice;
 use crate::engine::Status;
-use crate::probe::{self, Exit};
+use crate::kernel::groups::proxy_groups;
+use crate::ui::probe::{self, Exit};
 use serde_json::Value;
 use slint::ComponentHandle;
 use std::cell::RefCell;

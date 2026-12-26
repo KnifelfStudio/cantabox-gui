@@ -1,5 +1,5 @@
 //! Linux 的 TUN 服务安装与卸载（3b 设计 §4）：systemd 常驻 + `pkexec` 提权。
-//! 服务进程本身与 macOS 共用（`service.rs`，Unix 套接字 + `SO_PEERCRED` 核对），这里只管“怎么装上、怎么卸掉”。
+//! 服务进程本身与 macOS 共用（`service`，Unix 套接字 + `SO_PEERCRED` 核对），这里只管“怎么装上、怎么卸掉”。
 //!
 //! **没有在真机上跑过**：开发机是 macOS（3b 设计开头）。脚本与 unit 的生成逻辑有单测、脚本过了 `sh -n`，
 //! 但 systemd、polkit 的实际行为一项都没验证，见 3b 报告（`git show baa43c6:docs/superpowers/phase3/report-3b.md`）。
@@ -405,7 +405,7 @@ pub fn uninstall() -> Result<(), String> {
 
 /// 服务不改系统 DNS
 // ponytail: TUN 下发往局域网 DNS 的查询在 Linux 上是否绕过 TUN 没验证过，有机器时测（macOS 上会，见 `sysdns`）
-pub fn dns_tool() -> Option<crate::sysdns::Run> {
+pub fn dns_tool() -> Option<crate::service::sysdns::Run> {
     None
 }
 
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(text, old.replace("handler/clash", "handler/cantabox"));
         assert!(!desktop_entry("/x").contains("%u"), "开机启动项不带参数");
 
-        let packaged = include_str!("../packaging/linux/cantabox-gui.desktop");
+        let packaged = include_str!("../../packaging/linux/cantabox-gui.desktop");
         for line in [
             "Exec=cantabox-gui %u",
             "MimeType=x-scheme-handler/clash;x-scheme-handler/sing-box;x-scheme-handler/singbox;x-scheme-handler/cantabox;",
@@ -598,7 +598,7 @@ mod tests {
     /// 卸载 deb 时跑的是静态脚本，不能和设置页的卸载各说各话
     #[test]
     fn deb_prerm_does_what_uninstall_does() {
-        let prerm = include_str!("../packaging/linux/prerm");
+        let prerm = include_str!("../../packaging/linux/prerm");
         for line in uninstall_script().lines() {
             assert!(prerm.lines().any(|l| l.trim() == line), "prerm 缺: {line}");
         }

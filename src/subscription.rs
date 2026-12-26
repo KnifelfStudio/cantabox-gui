@@ -84,6 +84,19 @@ pub fn host_of(url: &str) -> String {
     host(url).unwrap_or_else(|| "<invalid url>".into())
 }
 
+/// 从网上来的一行文字（链接里的名称、订阅名、节点名、查 IP 的应答）拿去显示之前：
+/// 去掉控制字符、看不见的字符、改变书写方向的字符，它们会让确认框和菜单显示成别的样子；最多 `max` 个字
+pub fn clean(name: &str, max: usize) -> String {
+    let odd = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' | '\u{e0000}'..='\u{e007f}')
+    };
+    let clean: String = name.chars().filter(|c| !odd(*c)).collect();
+    let clean: String = clean.trim().chars().take(max).collect();
+    clean.trim_end().into()
+}
+
 /// 一段话里的网址都只留域名：路径和参数里可能就是令牌。
 /// 网址到空白、引号、中文标点为止；前面有引号的只认后一个引号。分不清哪里完的，宁可少显示
 pub fn hide_urls(text: &str) -> String {
@@ -304,7 +317,7 @@ pub fn parse_title(
     content_disposition: Option<&str>,
     profile_title: Option<&str>,
 ) -> Option<String> {
-    let clean = |t: String| Some(crate::deeplink::clean(&t, usize::MAX)).filter(|t| !t.is_empty());
+    let clean = |t: String| Some(self::clean(&t, usize::MAX)).filter(|t| !t.is_empty());
     let title = profile_title.map(str::trim).map(|t| {
         match t.strip_prefix("base64:").and_then(b64_decode) {
             Some(b) => String::from_utf8_lossy(&b).into_owned(),

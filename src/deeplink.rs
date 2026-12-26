@@ -3,7 +3,7 @@
 //! 任何网页都能触发，所以这里只认出内容，
 //! 要不要添加由用户在窗口里确认，确认之前不联网。报错里不带链接的内容：订阅地址等同密码。
 
-use crate::subscription::{host_of, is_http, percent_decode};
+use crate::subscription::{clean, host_of, is_http, percent_decode};
 
 /// 认得的链接：（协议, 导入时先选好的订阅类型）。界面上、系统里各登记各的
 pub const SCHEMES: [(&str, &str); 4] = [
@@ -109,19 +109,6 @@ fn sub_url(raw: &str) -> Option<String> {
     let uri: ureq::http::Uri = url.parse().ok()?;
     let host = uri.host().filter(|h| !h.is_empty())?;
     (host == host_of(&url)).then_some(url)
-}
-
-/// 从网上来的一行文字（链接里的名称、订阅名、节点名、查 IP 的应答）拿去显示之前：
-/// 去掉控制字符、看不见的字符、改变书写方向的字符，它们会让确认框和菜单显示成别的样子；最多 `max` 个字
-pub fn clean(name: &str, max: usize) -> String {
-    let odd = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' | '\u{e0000}'..='\u{e007f}')
-    };
-    let clean: String = name.chars().filter(|c| !odd(*c)).collect();
-    let clean: String = clean.trim().chars().take(max).collect();
-    clean.trim_end().into()
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! 测试页的请求（5d 设计 §2–§4）：窗口进程直接经本地混合端口发，和平时的应用走同一套规则。
 //! 域名原样交给代理解析（ureq 走 HTTP 代理时的缺省），域名规则才能命中。
 
-use crate::deeplink::clean;
+use crate::subscription::clean;
 use std::time::{Duration, Instant};
 
 /// 有些网站按 UA 给不同页面，用桌面 Chrome 的（和 Clash Verge Rev 一样）

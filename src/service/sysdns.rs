@@ -1,8 +1,8 @@
 //! TUN 开着时的系统 DNS（macOS）。系统 DNS 是路由器这类局域网地址时，查询按直连路由走物理网卡，
 //! 进不了 TUN，`dns-hijack` 收不到，应用拿到的是污染结果。所以开 TUN 时把它换成一个公网地址
 //! （查询走 TUN 默认路由、被内核劫持），关掉时还原。由 TUN 服务（root）调用。
+use crate::platform::sysproxy::macos_services;
 use crate::store::write_private;
-use crate::sysproxy::macos_services;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;

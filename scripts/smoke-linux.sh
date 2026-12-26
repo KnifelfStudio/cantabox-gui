@@ -63,7 +63,7 @@ upgrade() { # 种类 安装包 版本 装着的那个文件（只有 AppImage �
   env -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$5" PATH="$tmp/stubs:$PATH" \
     SMOKE_KIND="$1" SMOKE_FILE="$2" SMOKE_VERSION="$3" SMOKE_TARGET="$4" \
     xvfb-run -a dbus-run-session -- bash -c '
-    "$1" --ignored --exact upgrade::tests::smoke_upgrade --nocapture || exit 1
+    "$1" --ignored --exact update::upgrade::tests::smoke_upgrade --nocapture || exit 1
     for _ in $(seq 60); do
       pgrep -f "cantabox-gui[ ]ui" >/dev/null && break
       sleep 1

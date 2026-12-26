@@ -1,10 +1,10 @@
 //! 把备份放到用户自己的 WebDAV 上（7e 设计 §5.2）：只会存、取、列、删我们自己命名的文件。
 //! 备份是明文，密码能打开整个网盘，应答又来自外面：重定向、报错、列表里的名字都按不可信处理。
 use crate::backup::{self, File};
-use crate::ipc::Secret;
+use crate::platform::windows::b64;
+use crate::store::Secret;
 use crate::store::write_private;
 use crate::subscription::{cantabox_ua, percent_decode};
-use crate::windows::b64;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;

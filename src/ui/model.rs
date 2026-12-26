@@ -1,6 +1,8 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
-use crate::backup::File;
+use crate::TrayState;
+use crate::backup::{File, ymd};
 use crate::engine::{KernelInfo, Status, UpdateCheck};
+use crate::kernel::groups::{Group, current_node, proxy_groups};
 use crate::service::ServiceState;
 use crate::update::AppCheck;
 use serde_json::Value;
@@ -9,19 +11,6 @@ use std::time::Instant;
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
-}
-
-/// 秒 → `YYYY-MM-DD`（UTC）。不为一个日期格式引入日期库。
-pub fn ymd(secs: u64) -> String {
-    let z = (secs / 86400) as i64 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
 
 /// 订阅的用量和到期。`level` 是文字的颜色等级（`Theme.level`），`bar` 是流量条的：条只说流量，过期了不变红
@@ -70,52 +59,6 @@ pub fn usage(used: Option<u64>, total: Option<u64>, expire: Option<u64>, now: u6
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Group {
-    pub name: String,
-    /// 能不能手动选节点
-    pub manual: bool,
-    pub now: String,
-    pub all: Vec<String>,
-}
-
-/// 顺序跟 GLOBAL 组里的列表一致（即配置文件里的顺序）。GLOBAL 只有能手动选时才列（mihomo），排最后
-pub fn proxy_groups(v: &Value) -> Vec<Group> {
-    let Some(all) = v.get("proxies").and_then(|p| p.as_object()) else {
-        return vec![];
-    };
-    let group = |name: &str| {
-        let g = all.get(name)?;
-        let manual = match g["type"].as_str()? {
-            "Selector" => true,
-            "URLTest" | "Fallback" | "LoadBalance" => false,
-            _ => return None,
-        };
-        let members = g["all"]
-            .as_array()?
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect();
-        Some(Group {
-            name: name.into(),
-            manual,
-            now: g["now"].as_str().unwrap_or("").into(),
-            all: members,
-        })
-    };
-    let mut out: Vec<Group> = all
-        .get("GLOBAL")
-        .and_then(|g| g["all"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n.as_str())
-        .filter(|n| *n != "GLOBAL")
-        .filter_map(group)
-        .collect();
-    out.extend(group("GLOBAL").filter(|g| g.manual));
-    out
-}
-
 /// 在自动组里点了节点：为什么没反应，要自己选去哪
 pub fn auto_note(group: &str, groups: &[Group], mode: &str) -> String {
     // GLOBAL 只管全局模式，别的模式里选它没有用
@@ -139,7 +82,7 @@ pub fn rule_targets(v: &Value) -> Vec<String> {
         .into_iter()
         .map(|g| g.name)
         // GLOBAL 是全局模式用的
-        .filter(|n| n != "GLOBAL" && crate::overlay::usable_target(n))
+        .filter(|n| n != "GLOBAL" && crate::config::overlay::usable_target(n))
         .chain(["DIRECT", "REJECT"].map(String::from))
         .collect()
 }
@@ -179,34 +122,22 @@ pub fn hotkey_rows(
         .collect()
 }
 
+/// 图标说的是流量现在怎么走，不是开关拨到哪：内核没跑、系统代理被改走时不能显示成开着
+pub fn icon_state(s: &Status) -> TrayState {
+    match (s.running && s.tun, proxy_works(s)) {
+        (true, _) => TrayState::Tun,
+        (_, true) => TrayState::Proxy,
+        _ => TrayState::Off,
+    }
+}
+
+pub fn proxy_works(s: &Status) -> bool {
+    s.running && s.system_proxy && s.proxy_error.is_none()
+}
+
 /// 内核不支持切模式（sing-box 订阅没有 clash_mode 规则）时，设置里残留的模式不作数
 pub fn effective_mode(st: &Status) -> &str {
     if st.mode_switch { &st.mode } else { "rule" }
-}
-
-/// (组名, 节点名)。规则模式取第一个手动组，全局模式走 GLOBAL，沿 `now` 走到叶子（限 16 层防环）。
-/// sing-box 的 GLOBAL 是合成的，全局模式实际走哪由 clash_mode 规则定，这种按规则模式显示
-pub fn current_node(v: &Value, mode: &str) -> Option<(String, String)> {
-    let groups = proxy_groups(v);
-    let start = match mode {
-        "direct" => return Some((String::new(), tr!("直连", "Direct").into())),
-        // GLOBAL 只有能手动选时才在列表里
-        "global" if groups.iter().any(|g| g.name == "GLOBAL") => "GLOBAL".to_string(),
-        _ => {
-            groups
-                .into_iter()
-                .find(|g| g.manual && g.name != "GLOBAL")?
-                .name
-        }
-    };
-    let mut cur = start.clone();
-    for _ in 0..16 {
-        match v["proxies"][cur.as_str()]["now"].as_str() {
-            Some(n) if !n.is_empty() => cur = n.into(),
-            _ => break,
-        }
-    }
-    Some((start, cur))
 }
 
 /// 选的是全局模式，实际却走直连：首页要说出来
@@ -398,15 +329,6 @@ pub fn node_detail(proxy: &Value, delay: Delay) -> (String, i32) {
     }
 }
 
-/// 能单独测速的节点，也就是 `node_detail` 显示延迟的那些
-pub fn testable(proxy: &Value) -> bool {
-    proxy["now"].as_str().is_none_or(str::is_empty)
-        && !matches!(
-            proxy["type"].as_str(),
-            None | Some("Direct" | "Reject" | "RejectDrop")
-        )
-}
-
 /// 代理页的搜索与排序（取值见 `store::NODE_SORTS`）。没有延迟可比的排最后，其余一样的保持配置里的先后
 /// ponytail: 名称按字符编码比，中文不是拼音顺序、“2”排在“10”后面；要讲究就得引排序库
 pub fn arrange_nodes(nodes: &mut Vec<(String, Delay)>, filter: &str, sort: &str) {
@@ -428,11 +350,6 @@ pub fn settle(tested: &mut Tested, proxies: &Value, read_at: Instant) {
     tested.retain(|name, (_, at)| {
         *at > read_at || delay_from_history(&proxies["proxies"][name.as_str()]) == Delay::Unknown
     });
-}
-
-/// 节点所在的节点集；不在集里的为 None
-pub fn set_of(proxy: &Value) -> Option<&str> {
-    proxy["provider-name"].as_str().filter(|s| !s.is_empty())
 }
 
 /// 订阅类型：（存盘用的名字, 界面上的名字）；下拉框的选项在 .slint 里
@@ -783,36 +700,6 @@ mod tests {
     }
 
     #[test]
-    fn proxy_groups_order_and_kinds() {
-        let m = v(r#"{"proxies":{
-          "Z组":{"type":"Selector","now":"b","all":["a","b"]},
-          "A组":{"type":"Selector","now":"x","all":["x"]},
-          "自动":{"type":"URLTest","now":"a","all":["a","b"]},
-          "a":{"type":"Direct"},
-          "GLOBAL":{"type":"Selector","now":"Z组","all":["Z组","A组","自动","a"]}}}"#);
-        let g = proxy_groups(&m);
-        assert_eq!(
-            g.iter()
-                .map(|g| (g.name.as_str(), g.manual))
-                .collect::<Vec<_>>(),
-            [
-                ("Z组", true),
-                ("A组", true),
-                ("自动", false),
-                ("GLOBAL", true)
-            ]
-        );
-        assert_eq!((g[0].now.as_str(), g[0].all.len()), ("b", 2));
-        // sing-box 的 GLOBAL 是合成的 Fallback，不列
-        let sb = v(
-            r#"{"proxies":{"P":{"type":"Selector","now":"d","all":["d"]},
-          "GLOBAL":{"type":"Fallback","now":"P","all":["P"]}}}"#,
-        );
-        assert_eq!(proxy_groups(&sb).len(), 1);
-        assert!(proxy_groups(&Value::Null).is_empty());
-    }
-
-    #[test]
     fn delay_from_history_cases() {
         for (json, want) in [
             (r#"{}"#, Delay::Unknown),
@@ -837,22 +724,6 @@ mod tests {
         ] {
             let (text, level) = node_detail(&v(json), delay);
             assert_eq!((text.as_str(), level), want, "{json} {delay:?}");
-        }
-    }
-
-    #[test]
-    fn testable_cases() {
-        for (json, want) in [
-            (r#"{"type":"Socks5"}"#, true),
-            (r#"{"type":"Socks5","now":""}"#, true),
-            // 卡片上显示的不是延迟：测了也没地方看
-            (r#"{"type":"URLTest","now":"hk"}"#, false),
-            (r#"{"type":"Direct"}"#, false),
-            (r#"{"type":"RejectDrop"}"#, false),
-            // 组里有、内核没给的（比如节点集刚换过）
-            ("null", false),
-        ] {
-            assert_eq!(testable(&v(json)), want, "{json}");
         }
     }
 
@@ -904,40 +775,6 @@ mod tests {
             let got: Vec<&str> = nodes.iter().map(|n| n.0.as_str()).collect();
             assert_eq!(got.join(","), want, "{filter:?} {sort}");
         }
-    }
-
-    #[test]
-    fn current_node_follows_now() {
-        let m = v(r#"{"proxies":{
-          "P":{"type":"Selector","now":"自动","all":["自动"]},
-          "自动":{"type":"URLTest","now":"hk","all":["hk"]},
-          "hk":{"type":"Socks5"},
-          "GLOBAL":{"type":"Selector","now":"hk","all":["P","自动","hk"]}}}"#);
-        let c = |mode| current_node(&m, mode).map(|(g, n)| format!("{g}/{n}"));
-        assert_eq!(c("rule"), Some("P/hk".into()));
-        assert_eq!(c("global"), Some("GLOBAL/hk".into()));
-        assert_eq!(c("direct"), Some("/直连".into()));
-        assert_eq!(current_node(&Value::Null, "rule"), None);
-        assert_eq!(current_node(&Value::Null, "global"), None);
-        // 组指向自己也要能结束
-        let ring = v(
-            r#"{"proxies":{"环":{"type":"Selector","now":"环","all":["环"]},
-          "GLOBAL":{"type":"Selector","now":"环","all":["环"]}}}"#,
-        );
-        assert_eq!(
-            current_node(&ring, "rule"),
-            Some(("环".into(), "环".into()))
-        );
-    }
-
-    /// sing-box 合成的 GLOBAL 反映不了全局模式的实际出站，按规则模式显示
-    #[test]
-    fn current_node_ignores_a_synthetic_global() {
-        let sb = v(
-            r#"{"proxies":{"P":{"type":"Selector","now":"d","all":["d"]},
-          "GLOBAL":{"type":"Fallback","now":"x","all":["P"]}}}"#,
-        );
-        assert_eq!(current_node(&sb, "global"), Some(("P".into(), "d".into())));
     }
 
     #[test]

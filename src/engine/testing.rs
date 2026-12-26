@@ -1,0 +1,434 @@
+//! 引擎各模块的单测共用的：假订阅服务、起真内核的引擎、读内核状态。
+use super::{Added, Engine, ProxyCtl, ServiceCfg};
+use crate::kernel::{Flavor, free_port};
+#[cfg(unix)]
+use crate::service;
+use crate::store::{PortKind, Settings, Store};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub(super) const GOOD: &str = "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a, b]}\nrules:\n  - MATCH,PROXY\n";
+pub(super) const GOOD_BA: &str = "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [b, a]}\nrules:\n  - MATCH,PROXY\n";
+pub(super) const NAIVE: &str = "proxies:\n  - {name: n, type: naive}\n";
+
+fn test_bin() -> Option<PathBuf> {
+    let p = std::env::var_os("CANTABOX_MIHOMO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/mihomo")
+        });
+    if p.exists() {
+        Some(p)
+    } else {
+        eprintln!("跳过：找不到 mihomo");
+        None
+    }
+}
+
+impl Added {
+    /// 加成了的那份的编号
+    pub(super) fn id(self) -> String {
+        match self {
+            Added::New(id) => id,
+            exists => panic!("{exists:?}"),
+        }
+    }
+}
+
+/// 本地假订阅服务：内容可随时替换
+pub(super) fn serve(body: &str) -> (String, Arc<Mutex<String>>) {
+    serve_hooked(body, || {})
+}
+
+/// 每个请求收到之后、应答之前调一次 `hook`
+pub(super) fn serve_hooked(
+    body: &str,
+    hook: impl Fn() + Clone + Send + 'static,
+) -> (String, Arc<Mutex<String>>) {
+    let body = Arc::new(Mutex::new(body.to_string()));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/sub", l.local_addr().unwrap().port());
+    let b = body.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let (mut c, b, hook) = (c.unwrap(), b.clone(), hook.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                hook();
+                let body = b.lock().unwrap().clone();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (url, body)
+}
+
+pub(super) type Calls = Arc<Mutex<Vec<(u16, bool)>>>;
+
+pub(super) struct T {
+    _d: tempfile::TempDir,
+    pub(super) store: Store,
+    pub(super) eng: Arc<Engine>,
+    pub(super) calls: Calls,
+    pub(super) bin: PathBuf,
+}
+impl Drop for T {
+    fn drop(&mut self) {
+        self.eng.shutdown();
+    }
+}
+
+pub(super) fn test_singbox() -> Option<PathBuf> {
+    let p = std::env::var_os("CANTABOX_SINGBOX")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spikes/relay/bin/sing-box")
+        });
+    p.exists().then_some(p)
+}
+
+pub(super) fn engine_on(store: &Store, bin: &Path, calls: &Calls) -> Arc<Engine> {
+    engine_with_sb(
+        store,
+        bin,
+        test_singbox().ok_or_else(|| "测试里没有 sing-box".to_string()),
+        calls,
+    )
+}
+
+/// 不开 TUN 的测试：套接字指向不存在的文件（= 服务未安装）
+pub(super) fn engine_with_sb(
+    store: &Store,
+    bin: &Path,
+    sb: Result<PathBuf, String>,
+    calls: &Calls,
+) -> Arc<Engine> {
+    let socket = store.dir().join("no-service.sock");
+    engine_at(store, bin, sb, calls, ServiceCfg::noop(socket))
+}
+
+pub(super) fn engine_at(
+    store: &Store,
+    bin: &Path,
+    sb: Result<PathBuf, String>,
+    calls: &Calls,
+    svc: ServiceCfg,
+) -> Arc<Engine> {
+    let c = calls.clone();
+    Engine::with(
+        store.clone(),
+        Ok(bin.to_path_buf()),
+        sb,
+        ProxyCtl::fake(move |p, on| {
+            c.lock().unwrap().push((p, on));
+            Ok(())
+        }),
+        svc,
+    )
+}
+
+pub(super) fn t() -> Option<T> {
+    let bin = test_bin()?;
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(d.path().to_path_buf()).unwrap();
+    store
+        .save_settings(&Settings {
+            mixed_port: free_port(),
+            ..Default::default()
+        })
+        .unwrap();
+    let calls: Calls = Default::default();
+    let eng = engine_on(&store, &bin, &calls);
+    Some(T {
+        _d: d,
+        store,
+        eng,
+        calls,
+        bin,
+    })
+}
+
+pub(super) fn now_of(t: &T, group: &str) -> String {
+    let g = t.eng.inner.lock().unwrap();
+    g.kernel.as_ref().unwrap().api.proxies().unwrap()["proxies"][group]["now"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+pub(super) const SUPERSET: &str = "cantabox: 1\nproxies:\n  - {name: 香港 naive, type: naive, server: 127.0.0.1, port: 1, username: u, password: p}\n  - {name: d, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [香港 naive, d]}\nrules:\n  - MATCH,PROXY\n";
+
+/// 需要两个内核的测试：任一找不到就跳过
+pub(super) fn t2() -> Option<T> {
+    test_singbox()?;
+    t()
+}
+
+/// 手写 SOCKS5 用户名密码握手：只验证鉴权，不发起连接
+pub(super) fn socks_auth(port: u16, user: &str, pass: &str) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.write_all(&[5, 1, 2]).unwrap();
+    let mut b = [0u8; 2];
+    if s.read_exact(&mut b).is_err() || b != [5, 2] {
+        return false;
+    }
+    let mut m = vec![1, user.len() as u8];
+    m.extend(user.as_bytes());
+    m.push(pass.len() as u8);
+    m.extend(pass.as_bytes());
+    s.write_all(&m).unwrap();
+    let mut r = [0u8; 2];
+    s.read_exact(&mut r).is_ok() && r == [1, 0]
+}
+
+/// 从 good.json 读出中转的端口与密码
+pub(super) fn relay_creds(t: &T) -> (u16, String) {
+    let v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(t.store.singbox_dir().join("good.json")).unwrap(),
+    )
+    .unwrap();
+    (
+        v["inbounds"][0]["listen_port"].as_u64().unwrap() as u16,
+        v["inbounds"][0]["users"][0]["password"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    )
+}
+
+pub(super) fn relay_pid(t: &T) -> Option<u32> {
+    t.eng.inner.lock().unwrap().relay.as_ref().map(|k| k.pid())
+}
+
+/// 内核里现在的规则，一条一个 `条件>去向`
+pub(super) fn rules_of(e: &Engine) -> Vec<String> {
+    let g = e.inner.lock().unwrap();
+    let v = g.kernel.as_ref().unwrap().api.rules().unwrap();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    let rules = v["rules"].as_array().unwrap().iter();
+    rules
+        .map(|r| format!("{}>{}", text(&r["payload"]), text(&r["proxy"])))
+        .collect()
+}
+
+pub(super) fn mihomo_pid(e: &Engine) -> u32 {
+    e.inner.lock().unwrap().kernel.as_ref().unwrap().pid()
+}
+
+/// 不起内核的引擎：已经有当前订阅（不存在的那份），加了新的也不用启动
+pub(super) fn idle() -> (tempfile::TempDir, Store, Arc<Engine>) {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(d.path().to_path_buf()).unwrap();
+    let settings = Settings {
+        active: Some("other".into()),
+        ..Default::default()
+    };
+    store.save_settings(&settings).unwrap();
+    let eng = engine_on(&store, Path::new("/nonexistent"), &Default::default());
+    (d, store, eng)
+}
+
+pub(super) const SB: &str = r#"{"outbounds":[
+    {"type":"selector","tag":"PROXY","outbounds":["a","b"]},
+    {"type":"direct","tag":"a"},{"type":"direct","tag":"b"}],
+    "route":{"final":"PROXY"}}"#;
+
+pub(super) fn main_of(e: &Engine) -> (u32, Flavor) {
+    let g = e.inner.lock().unwrap();
+    let k = g.kernel.as_ref().unwrap();
+    (k.pid(), k.flavor)
+}
+
+pub(super) fn port_open(t: &T) -> bool {
+    crate::kernel::wait_port(t.store.load_settings().mixed_port)
+}
+
+/// check 通过但启动失败（规则集下载不到）：换回上一份
+pub(super) fn sb_unstartable() -> String {
+    SB.replace(
+        r#""route":{"#,
+        r#""route":{"rule_set":[{"type":"remote","tag":"r","format":"binary","url":"http://127.0.0.1:1/r.srs"}],"rules":[{"rule_set":"r","outbound":"a"}],"#,
+    )
+}
+
+/// 测试中途失败也不留下服务里的孤儿内核
+#[cfg(unix)]
+pub(super) struct StopSvc(pub(super) PathBuf);
+#[cfg(unix)]
+impl Drop for StopSvc {
+    fn drop(&mut self) {
+        let _ = service::call(&self.0, &service::Req::Stop);
+    }
+}
+
+/// 引擎指向临时 TUN 服务（普通用户身份、`no_tun`）。字段按声明顺序析构：
+/// 先 `T` 的 shutdown，再兜底 Stop，最后删服务目录
+#[cfg(unix)]
+pub(super) struct TS {
+    pub(super) t: T,
+    pub(super) socket: PathBuf,
+    _stop: StopSvc,
+    _svc: tempfile::TempDir,
+}
+#[cfg(unix)]
+impl std::ops::Deref for TS {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.t
+    }
+}
+
+/// 第二个引擎（模拟托盘重启）：测试中途失败也停掉它起的内核
+pub(super) struct Down(pub(super) Arc<Engine>);
+impl Drop for Down {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+impl std::ops::Deref for Down {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn svc_engine(t: &T, socket: &Path) -> Arc<Engine> {
+    let sb = test_singbox().ok_or_else(|| "测试里没有 sing-box".to_string());
+    engine_at(
+        &t.store,
+        &t.bin,
+        sb,
+        &t.calls,
+        ServiceCfg::noop(socket.to_path_buf()),
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn t_svc() -> Option<TS> {
+    let (svc, o) = service::testing::start()?;
+    let mut t = t()?;
+    t.eng = svc_engine(&t, &o.socket);
+    Some(TS {
+        t,
+        _stop: StopSvc(o.socket.clone()),
+        socket: o.socket,
+        _svc: svc,
+    })
+}
+
+pub(super) fn tun_setting(t: &T, on: bool) {
+    let mut s = t.store.load_settings();
+    s.tun = on;
+    t.store.save_settings(&s).unwrap();
+}
+
+/// 服务报告的（在跑与否，pid）
+#[cfg(unix)]
+pub(super) fn svc_status(socket: &Path) -> (bool, u32) {
+    match service::call(socket, &service::Req::Status).unwrap() {
+        service::Resp::Status { running, pid, .. } => (running, pid),
+        other => panic!("{other:?}"),
+    }
+}
+
+pub(super) fn main_in_service(e: &Engine) -> bool {
+    e.inner
+        .lock()
+        .unwrap()
+        .kernel
+        .as_ref()
+        .unwrap()
+        .in_service()
+}
+
+pub(super) fn with_svc(t: &mut T, svc: ServiceCfg) {
+    t.eng = engine_at(
+        &t.store,
+        &t.bin,
+        Err("测试里不用 sing-box".into()),
+        &t.calls,
+        svc,
+    );
+}
+
+/// 不需要内核的引擎：只测设置、服务状态与串行化
+pub(super) fn bare(svc: ServiceCfg) -> (tempfile::TempDir, Arc<Engine>) {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(d.path().to_path_buf()).unwrap();
+    store.save_settings(&Settings::default()).unwrap();
+    let e = Engine::with(
+        store,
+        Err("测试里没有内核".into()),
+        Err("测试里没有 sing-box".into()),
+        ProxyCtl::fake(|_, _| Ok(())),
+        svc,
+    );
+    (d, e)
+}
+
+/// 失败路径上关系统代理时改一项别的设置：模拟应用失败的那几十秒里别处写了设置。
+/// 改回时必须重新读，不能写回开头读到的旧副本
+pub(super) fn engine_changing_mode_on_proxy_off(t: &T, sb: Result<PathBuf, String>) -> Arc<Engine> {
+    let st = t.store.clone();
+    Engine::with(
+        t.store.clone(),
+        Ok(t.bin.clone()),
+        sb,
+        ProxyCtl::fake(move |_, on| {
+            if !on {
+                let mut s = st.load_settings();
+                s.mode = "global".into();
+                st.save_settings(&s).unwrap();
+            }
+            Ok(())
+        }),
+        ServiceCfg::noop(t.store.dir().join("no-service.sock")),
+    )
+}
+
+pub(super) fn proxy_on(t: &T) {
+    let mut s = t.store.load_settings();
+    s.system_proxy = true;
+    t.store.save_settings(&s).unwrap();
+}
+
+pub(super) fn main_pid(e: &Engine) -> Option<u32> {
+    e.inner.lock().unwrap().kernel.as_ref().map(|k| k.pid())
+}
+
+/// 换到一个空闲端口。`free_port` 刚给出的端口偶尔还被瞬时占着（多半是别的测试正在起子进程时
+/// 带走了那个套接字；实测失败后立刻又能绑上），换一个再试
+pub(super) fn open_port(t: &T, kind: PortKind) -> u16 {
+    (0..5)
+        .map(|_| free_port())
+        .find(|p| t.eng.set_port(kind, *p).is_ok())
+        .expect("换不到空闲端口")
+}
+
+pub(super) fn no_service() -> ServiceCfg {
+    ServiceCfg::noop("/nonexistent/no-service.sock".into())
+}
+
+/// 同一份数据上的新引擎：托盘重启过
+pub(super) fn restarted(eng: &Engine) -> Arc<Engine> {
+    Engine::with(
+        eng.store.clone(),
+        Err("测试里没有内核".into()),
+        Err("测试里没有 sing-box".into()),
+        ProxyCtl::fake(|_, _| Ok(())),
+        no_service(),
+    )
+}

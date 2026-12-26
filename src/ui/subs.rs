@@ -1276,7 +1276,7 @@ pub(super) mod tests {
             crate::ipc::fake(dir.path(), move |req| match req {
                 Req::SubUrl(_) => {
                     let _ = gate.lock().unwrap().recv();
-                    Resp::SubUrl(crate::ipc::Secret("https://h.example/SECRET".into()))
+                    Resp::SubUrl(crate::store::Secret("https://h.example/SECRET".into()))
                 }
                 _ => Resp::Err("不该问".into()),
             });

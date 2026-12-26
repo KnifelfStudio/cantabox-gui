@@ -1,6 +1,6 @@
 #!/bin/sh
 # 卸载应用时一并移除 TUN 服务（主设计 §8）。升级（$1 = upgrade）不动它。
-# 下面几行与 src/linux.rs 的 uninstall_script 一致（有单测）。没有 systemd 的环境里失败也照常卸载
+# 下面几行与 src/platform/linux.rs 的 uninstall_script 一致（有单测）。没有 systemd 的环境里失败也照常卸载
 if [ "$1" = remove ]; then
   systemctl disable --now cantabox-gui.service 2>/dev/null || true
   rm -f '/etc/systemd/system/cantabox-gui.service' '/run/cantabox-gui.sock'
