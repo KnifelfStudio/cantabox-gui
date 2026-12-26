@@ -13,15 +13,14 @@ use crate::config::{self, Part, RunParams};
 use crate::deeplink::Import;
 use crate::hotkey;
 use crate::i18n::localize;
-use crate::ipc::Secret;
 use crate::kernel::groups::{Group, current_node, proxy_groups, set_of, testable};
 use crate::kernel::{self, Api, Fault, Flavor, Kernel};
 use crate::platform::sysproxy;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, PortKind, RuleOff, RunInfo, ScriptMeta, Settings, Site,
-    Store, SubMeta, THEMES, check_bypass, check_ports, check_sites, random_hex, valid_test_url,
-    write_private,
+    AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, PortKind, RuleOff, RunInfo, ScriptMeta, Secret, Settings,
+    Site, Store, SubMeta, THEMES, check_bypass, check_ports, check_sites, random_hex,
+    valid_test_url, write_private,
 };
 use crate::subscription;
 use crate::update::geo;
@@ -2958,7 +2957,7 @@ impl Engine {
         let _g = self.g(); // 读、校验、写在同一把锁里
         let mut s = self.store.load_settings();
         let mut list = self.store.scripts(&s);
-        let name = crate::deeplink::clean(name, usize::MAX);
+        let name = crate::subscription::clean(name, usize::MAX);
         if name.is_empty() || name.chars().count() > 40 {
             return Err(tr!(
                 "脚本名称要填，最长 40 个字符",

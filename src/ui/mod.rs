@@ -386,7 +386,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let st = v.status;
     b.set_loaded(true);
     b.set_running(st.running);
-    b.set_way(crate::tray::icon_state(&st));
+    b.set_way(model::icon_state(&st));
     b.set_compat(st.compat.clone().unwrap_or_default().into());
     b.set_mode(effective_mode(&st).into());
     b.set_mode_switch(st.mode_switch);
@@ -848,7 +848,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let l = l.clone();
             // 托盘收到后会让我们到前台
             std::thread::spawn(move || {
-                let _ = l.call(Req::OpenLink(crate::ipc::Secret(url)));
+                let _ = l.call(Req::OpenLink(crate::store::Secret(url)));
             });
         });
     }

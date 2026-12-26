@@ -362,6 +362,31 @@ pub fn valid_test_url(url: &str) -> bool {
                 .is_some_and(|(s, rest)| matches!(s, "http" | "https") && !rest.is_empty())
 }
 
+/// 不能跟着 `Req`、`Resp` 的调试输出漏出去的：订阅的完整地址、`clash://` 链接（里面的订阅地址等同密码）、WebDAV 的用户名和密码
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+/// 单实例：持有返回的 File 期间锁有效；进程被杀后系统自动释放。
+pub fn acquire_lock(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(dir)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("tray.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// 原子写：先写临时文件再改名；含订阅地址或密钥的文件 Unix 下 0600。
 pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     // 追加而不是换扩展名：导出备份写在用户的目录里，`with_extension` 会盖掉人家同名的 `.tmp`
@@ -436,7 +461,7 @@ impl Store {
             .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
             .collect();
         for m in &mut v {
-            m.name = crate::deeplink::clean(&m.name, usize::MAX);
+            m.name = crate::subscription::clean(&m.name, usize::MAX);
             if m.name.is_empty() {
                 m.name = crate::subscription::host_of(&m.url);
             }
@@ -496,7 +521,7 @@ impl Store {
             .filter(|m| self.script_file(&m.id).is_some());
         known
             .map(|m| ScriptMeta {
-                name: Some(crate::deeplink::clean(&m.name, usize::MAX))
+                name: Some(crate::subscription::clean(&m.name, usize::MAX))
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| m.id.clone()),
                 ..m
@@ -1088,5 +1113,23 @@ mod tests {
         assert!(!s.load_run().unwrap().service);
         s.clear_run();
         assert!(s.load_run().is_none());
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_released_on_drop() {
+        let d = tempfile::tempdir().unwrap();
+        let a = acquire_lock(d.path()).unwrap();
+        assert!(a.is_some());
+        assert!(acquire_lock(d.path()).unwrap().is_none());
+        drop(a);
+        // 并行的测试在 fork 子进程时会短暂继承这个文件描述符（exec 前锁仍被持有），所以给一点重试时间
+        let reacquired = (0..50).any(|_| {
+            let ok = acquire_lock(d.path()).unwrap().is_some();
+            if !ok {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            ok
+        });
+        assert!(reacquired);
     }
 }

@@ -1,10 +1,10 @@
 //! 应用内升级（7e 设计 §5.5）。能在托盘还活着时做完的都先做完，最后才退出：下载、校验、换包都失败在断网之前。
 //! 信任的是 GitHub 的 TLS 和 Release 里的摘要；安装包是临时签名，`codesign --verify` 只能说明没有损坏。
 //! 下载放在只有本人能写的目录里；要提权安装的，提权之后先复制到只有管理员能写的地方再核对一次摘要。
-use crate::deeplink::clean;
 use crate::kernel::quiet;
 use crate::platform::{self, linux, macos, windows};
 use crate::store::{Store, write_private};
+use crate::subscription::clean;
 use crate::update::{self, Release, Stop, Watch, io_err};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -526,7 +526,7 @@ fn finish(job: &Job, w: &Waits, ready: impl FnOnce()) -> Result<(), String> {
 }
 
 fn unlocked(data: &Path) -> bool {
-    matches!(crate::tray::acquire_lock(data), Ok(Some(_)))
+    matches!(crate::store::acquire_lock(data), Ok(Some(_)))
 }
 
 fn wait_quit(data: &Path, limit: Duration) -> Result<(), String> {
@@ -1218,7 +1218,7 @@ mod tests {
         #[test]
         fn finish_waits_for_the_lock_then_opens_the_new_app() {
             let f = fix(&answers("2.0.0"));
-            let lock = crate::tray::acquire_lock(&f.dir).unwrap().unwrap();
+            let lock = crate::store::acquire_lock(&f.dir).unwrap().unwrap();
             let job = f.job.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             let h = std::thread::spawn(move || finish(&job, &PATIENT, || tx.send(()).unwrap()));
@@ -1230,7 +1230,7 @@ mod tests {
             h.join().unwrap().unwrap();
             assert_eq!((f.log().as_str(), f.failed()), ("new\n", None));
             // 锁已经放开，新版拿得到
-            assert!(crate::tray::acquire_lock(&f.dir).unwrap().is_some());
+            assert!(crate::store::acquire_lock(&f.dir).unwrap().is_some());
             let _ = Command::new("pkill")
                 .arg("-f")
                 .arg(f.dir.join("app"))
@@ -1271,7 +1271,7 @@ mod tests {
         #[test]
         fn tray_that_does_not_quit_keeps_the_old_app() {
             let f = fix(&answers("2.0.0"));
-            let _lock = crate::tray::acquire_lock(&f.dir).unwrap().unwrap();
+            let _lock = crate::store::acquire_lock(&f.dir).unwrap().unwrap();
             let quick = Waits {
                 quit: Duration::from_millis(300),
                 ..QUICK
@@ -1432,7 +1432,7 @@ mod tests {
             other => panic!("{other}"),
         };
         let data = crate::store::data_dir();
-        let lock = crate::tray::acquire_lock(&data).unwrap();
+        let lock = crate::store::acquire_lock(&data).unwrap();
         assert!(lock.is_some(), "还有一个在跑");
         let work = data.join(WORK);
         fresh(&work).unwrap();

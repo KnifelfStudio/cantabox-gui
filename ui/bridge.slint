@@ -131,7 +131,7 @@ export global Bridge {
     /// 连不上托盘：内核可能还在跑，不能说它没跑
     in property <bool> offline;
     in property <string> compat;
-    /// 流量现在怎么走，和托盘图标是同一个判断（`tray::icon_state`）
+    /// 流量现在怎么走，和托盘图标是同一个判断（`ui::model::icon_state`）
     in property <TrayState> way;
     /// 系统里选了“减弱动态效果”：过渡都一步到位，见 `Theme.quick`、`Theme.slide`
     in property <bool> calm;

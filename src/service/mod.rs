@@ -517,11 +517,29 @@ pub fn serve(o: Opts) -> io::Result<Handle> {
     std::thread::Builder::new().spawn(move || {
         // ponytail: 每个连接一个线程、没有并发上限，同用户程序开很多连接、各灌 64 MiB 能吃掉不少内存；
         // 只是同用户自己打自己（服务被杀后 launchd 会拉起），要防就加连接数上限
-        crate::ipc::serve_each(listener.incoming(), move |c| {
+        serve_each(listener.incoming(), move |c| {
             let _ = serve_conn(&s, c);
         });
     })?;
     Ok(handle)
+}
+
+/// 每个连接开一个线程处理，托盘与 TUN 服务共用。接受持续失败（如描述符耗尽）时歇一下，别空转占满 CPU；
+/// 起不了线程就丢掉这个连接，不能像 `thread::spawn` 那样 panic：release 下整个进程会退出
+pub(crate) fn serve_each<S: Send + 'static>(
+    incoming: impl Iterator<Item = io::Result<S>>,
+    serve: impl Fn(S) + Send + Sync + 'static,
+) {
+    let serve = Arc::new(serve);
+    for conn in incoming {
+        match conn {
+            Ok(conn) => {
+                let serve = serve.clone();
+                let _ = std::thread::Builder::new().spawn(move || serve(conn));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 /// `service` 子命令（Unix）：起服务后永久阻塞。服务退出时 launchd/systemd 会连内核一起清掉

@@ -6,7 +6,6 @@ use crate::store::{
     AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, OLD_SCRIPT, Settings, Store, SubMeta, THEMES,
     check_bypass, check_ports, check_sites, is_script_id, valid_test_url, write_private,
 };
-use crate::ui::model::ymd;
 use crate::update::sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +25,19 @@ pub struct File {
     pub at: u64,
     /// WebDAV 上的不知道
     pub size: Option<u64>,
+}
+
+/// 秒 → `YYYY-MM-DD`（UTC）。不为一个日期格式引入日期库。
+pub fn ymd(secs: u64) -> String {
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
 
 /// `cantabox-20261225T093000Z.json`。用 UTC：按名字排就是按时间排，夏令时往回拨也不乱

@@ -1,5 +1,6 @@
 //! 界面要用的判断，全是纯函数：`.slint` 只管画，结论在这里得出。
-use crate::backup::File;
+use crate::TrayState;
+use crate::backup::{File, ymd};
 use crate::engine::{KernelInfo, Status, UpdateCheck};
 use crate::kernel::groups::{Group, current_node, proxy_groups};
 use crate::service::ServiceState;
@@ -10,19 +11,6 @@ use std::time::Instant;
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / (1u64 << 30) as f64)
-}
-
-/// 秒 → `YYYY-MM-DD`（UTC）。不为一个日期格式引入日期库。
-pub fn ymd(secs: u64) -> String {
-    let z = (secs / 86400) as i64 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
 
 /// 订阅的用量和到期。`level` 是文字的颜色等级（`Theme.level`），`bar` 是流量条的：条只说流量，过期了不变红
@@ -132,6 +120,19 @@ pub fn hotkey_rows(
             }
         })
         .collect()
+}
+
+/// 图标说的是流量现在怎么走，不是开关拨到哪：内核没跑、系统代理被改走时不能显示成开着
+pub fn icon_state(s: &Status) -> TrayState {
+    match (s.running && s.tun, proxy_works(s)) {
+        (true, _) => TrayState::Tun,
+        (_, true) => TrayState::Proxy,
+        _ => TrayState::Off,
+    }
+}
+
+pub fn proxy_works(s: &Status) -> bool {
+    s.running && s.system_proxy && s.proxy_error.is_none()
 }
 
 /// 内核不支持切模式（sing-box 订阅没有 clash_mode 规则）时，设置里残留的模式不作数

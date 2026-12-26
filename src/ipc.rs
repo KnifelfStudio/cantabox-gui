@@ -6,7 +6,8 @@ use crate::engine::{
     Added, ConfigView, Download, Engine, KernelInfo, NewRule, RuleBook, Status, SubEdit,
     UpdateCheck,
 };
-use crate::store::{PortKind, SubMeta};
+use crate::service::serve_each;
+use crate::store::{PortKind, Secret, SubMeta};
 use crate::update::{AppCheck, Stop};
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
@@ -15,20 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// 请求行上限：最长的请求也就是一个订阅地址或文件路径
 const LINE_LIMIT: u64 = 1 << 20;
-
-/// 不能跟着 `Req`、`Resp` 的调试输出漏出去的：订阅的完整地址、`clash://` 链接（里面的订阅地址等同密码）、WebDAV 的用户名和密码
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
-pub struct Secret(pub String);
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Secret(…)")
-    }
-}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {
@@ -399,24 +389,6 @@ fn serve_conn(
     sent
 }
 
-/// 每个连接开一个线程处理，托盘与 TUN 服务共用。接受持续失败（如描述符耗尽）时歇一下，别空转占满 CPU；
-/// 起不了线程就丢掉这个连接，不能像 `thread::spawn` 那样 panic：release 下整个进程会退出
-pub(crate) fn serve_each<S: Send + 'static>(
-    incoming: impl Iterator<Item = io::Result<S>>,
-    serve: impl Fn(S) + Send + Sync + 'static,
-) {
-    let serve = Arc::new(serve);
-    for conn in incoming {
-        match conn {
-            Ok(conn) => {
-                let serve = serve.clone();
-                let _ = std::thread::Builder::new().spawn(move || serve(conn));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-}
-
 /// `on_after`：每个请求处理完、应答发出之前调
 pub fn serve(
     engine: Arc<Engine>,
@@ -480,6 +452,7 @@ mod tests {
     use super::*;
     use crate::engine::{ProxyCtl, ServiceCfg};
     use crate::store::{Settings, Store, SubMeta};
+    use std::time::Duration;
 
     fn setup() -> (tempfile::TempDir, Store, Arc<Engine>, String) {
         setup_with(|d| ServiceCfg::noop(d.join("no-service.sock")))

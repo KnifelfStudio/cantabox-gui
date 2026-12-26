@@ -1,24 +1,23 @@
 mod meter;
 
-use crate::deeplink::clean;
+use crate::TraySub;
 use crate::engine::{Engine, Status};
 use crate::hotkey::Registrar;
-use crate::ipc::{After, Req, Secret};
+use crate::ipc::{After, Req};
 use crate::kernel::follow::Follow;
 use crate::kernel::groups::Group;
 use crate::platform::sysproxy::{Syntax, proxy_env};
 use crate::service::ServiceState;
-use crate::store::{Store, SubMeta};
-use crate::subscription::hide_urls;
-use crate::ui::model::{cause, columns, effective_mode, headline};
+use crate::store::{Secret, Store, SubMeta, acquire_lock};
+use crate::subscription::{clean, hide_urls};
+use crate::ui::model::{cause, columns, effective_mode, headline, icon_state, proxy_works};
 use crate::ui::traffic;
-use crate::{TrayState, TraySub};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use slint::{ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -26,21 +25,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-/// 单实例：持有返回的 File 期间锁有效；进程被杀后系统自动释放。
-pub fn acquire_lock(dir: &Path) -> io::Result<Option<File>> {
-    std::fs::create_dir_all(dir)?;
-    let f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join("tray.lock"))?;
-    match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
-    }
-}
 
 /// 主菜单一行最多占几格（汉字两格）。系统菜单没有“最大宽度”，最长那一项多宽它就多宽：
 /// 会变的文字不超过固定的那几项，菜单的宽度就定住了。长的放进子菜单。
@@ -148,19 +132,6 @@ fn sub_title(name: &str) -> String {
 fn update_text(updates: &[(String, String)]) -> String {
     let all: Vec<String> = updates.iter().map(|(n, v)| format!("{n} {v}")).collect();
     all.join(tr!("、", ", "))
-}
-
-/// 图标说的是流量现在怎么走，不是开关拨到哪：内核没跑、系统代理被改走时不能显示成开着
-pub fn icon_state(s: &Status) -> TrayState {
-    match (s.running && s.tun, proxy_works(s)) {
-        (true, _) => TrayState::Tun,
-        (_, true) => TrayState::Proxy,
-        _ => TrayState::Off,
-    }
-}
-
-fn proxy_works(s: &Status) -> bool {
-    s.running && s.system_proxy && s.proxy_error.is_none()
 }
 
 /// 悬停提示：状态，下一行是当前节点。再下一行的网速由界面接上，给它留着位置：Windows 只放得下 127 个 UTF-16 单元
@@ -1489,23 +1460,5 @@ mod tests {
         assert!(got.is_some());
         quit.join().unwrap();
         drop(lock);
-    }
-
-    #[test]
-    fn lock_is_exclusive_and_released_on_drop() {
-        let d = tempfile::tempdir().unwrap();
-        let a = acquire_lock(d.path()).unwrap();
-        assert!(a.is_some());
-        assert!(acquire_lock(d.path()).unwrap().is_none());
-        drop(a);
-        // 并行的测试在 fork 子进程时会短暂继承这个文件描述符（exec 前锁仍被持有），所以给一点重试时间
-        let reacquired = (0..50).any(|_| {
-            let ok = acquire_lock(d.path()).unwrap().is_some();
-            if !ok {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            ok
-        });
-        assert!(reacquired);
     }
 }

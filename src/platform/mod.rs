@@ -14,8 +14,7 @@ pub(crate) mod sysproxy;
 #[allow(dead_code)]
 pub(crate) mod windows;
 
-use crate::deeplink::clean;
-use crate::subscription::hide_urls;
+use crate::subscription::{clean, hide_urls};
 use std::ffi::{OsStr, OsString};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
