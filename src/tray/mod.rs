@@ -1,13 +1,14 @@
+mod meter;
+
 use crate::deeplink::clean;
 use crate::engine::{Engine, Status};
-use crate::follow::Follow;
 use crate::hotkey::Registrar;
 use crate::ipc::{After, Req, Secret};
-use crate::meter;
+use crate::kernel::follow::Follow;
+use crate::platform::sysproxy::{Syntax, proxy_env};
 use crate::service::ServiceState;
 use crate::store::{Store, SubMeta};
 use crate::subscription::hide_urls;
-use crate::sysproxy::{Syntax, proxy_env};
 use crate::ui::model::{Group, cause, columns, effective_mode, headline};
 use crate::ui::traffic;
 use crate::{TrayState, TraySub};
@@ -526,7 +527,7 @@ fn follow_speed(on: bool, engine: &Arc<Engine>, tray: &crate::TrayApp) {
 fn show_speed(t: &crate::TrayApp, speed: Option<(u64, u64)>) {
     let text = |f: fn(u64, u64) -> String| speed.map_or(String::new(), |(up, down)| f(up, down));
     if crate::platform::SPEED_IN_TITLE {
-        crate::macos::show_speed(&text(meter::title));
+        crate::platform::macos::show_speed(&text(meter::title));
     } else {
         t.set_speed_tip(text(meter::tip).into());
     }
@@ -608,7 +609,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     {
         eprintln!("cantabox-gui: 复制地理数据失败: {e}");
     }
-    let upgraded = crate::upgrade::startup(&dir);
+    let upgraded = crate::update::upgrade::startup(&dir);
     let engine = Engine::new(store.clone());
     let came_back = upgraded != Default::default();
     if let Some(why) = &upgraded.failed {
@@ -627,16 +628,16 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     let weak = tray.as_weak();
     // macOS 上链接不是命令行参数，是系统发来的事件
     let (e, w) = (engine.clone(), weak.clone());
-    crate::macos::on_open_url(move |link| {
+    crate::platform::macos::on_open_url(move |link| {
         e.open_link(&link);
         let _ = w.upgrade_in_event_loop(|t| t.invoke_open_window());
     });
     // winit 在 didFinishLaunching 里把策略设回 Regular，所以要在事件循环起来之后再设。热键同样要等事件循环
     let (e, w) = (engine.clone(), weak.clone());
     slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-        crate::macos::set_accessory();
+        crate::platform::macos::set_accessory();
         let reopened = w.clone();
-        crate::macos::on_reopen(move || {
+        crate::platform::macos::on_reopen(move || {
             let _ = reopened.upgrade_in_event_loop(|t| t.invoke_open_window());
         });
         GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
@@ -685,7 +686,7 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             }
             // 走到这里就算新版起来了。内核没起来不算：多半是订阅的事，换回旧版也一样
             if upgraded.upgraded {
-                std::thread::spawn(move || crate::upgrade::settle(&data));
+                std::thread::spawn(move || crate::update::upgrade::settle(&data));
             }
             // 要联网、可能很久的事单独一个线程，别耽误下面看护内核
             let e2 = e.clone();
@@ -874,7 +875,7 @@ mod tests {
     /// 可勾的菜单项必须双向绑定：Slint 点了会直接写 `checked`，单向绑定写一次就断了，对勾从此不跟着状态走
     #[test]
     fn menu_checkmarks_are_native() {
-        let menu = include_str!("../ui/tray.slint");
+        let menu = include_str!("../../ui/tray.slint");
         assert!(!menu.contains('✓'), "用 checkable，别把对勾拼进标题");
         assert_eq!(
             menu.matches("checkable: true").count(),
@@ -885,7 +886,7 @@ mod tests {
     /// 出错、有新版本时多出来的那几行排在后面，不能把“打开面板”挤下去
     #[test]
     fn menu_starts_with_the_panel() {
-        let menu = include_str!("../ui/tray.slint");
+        let menu = include_str!("../../ui/tray.slint");
         let (_, menu) = menu.split_once("\n    Menu {\n").unwrap();
         let first = menu.lines().next().unwrap();
         assert!(first.contains(r#"@tr("打开面板")"#), "{first}");

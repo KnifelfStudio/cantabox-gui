@@ -308,8 +308,8 @@ impl Tree<'_> {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::FILES;
+    use crate::backup::webdav::testing::{Answer, Server, serve};
     use crate::update::Source;
-    use crate::webdav::testing::{Answer, Server, serve};
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -509,7 +509,7 @@ mod tests {
     /// 打包时放进去的和应用里更新的要是同一批文件
     #[test]
     fn files_match_the_packaging_script() {
-        let script = include_str!("../scripts/fetch.sh");
+        let script = include_str!("../../scripts/fetch.sh");
         for (asset, name) in FILES {
             assert!(script.contains(&format!("{asset}:{name}")), "{asset}");
         }

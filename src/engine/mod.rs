@@ -1,19 +1,21 @@
 //! 托盘进程的核心：订阅库、内核进程、系统代理的唯一所有者（设计 §4 处理流程、§7）。
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
+mod chores;
+
+use crate::backup::webdav::{self, Dav};
 use crate::backup::{self, Backup};
-use crate::chores::{self, Chores};
+use crate::config::mask;
+use crate::config::overlay::{self, Match};
+use crate::config::relay::RelayParams;
+use crate::config::script::Script;
 use crate::config::{self, Part, RunParams};
 use crate::deeplink::Import;
-use crate::geo;
 use crate::hotkey;
 use crate::i18n::localize;
 use crate::ipc::Secret;
 use crate::kernel::{self, Api, Fault, Flavor, Kernel};
-use crate::mask;
-use crate::overlay::{self, Match};
-use crate::relay::RelayParams;
-use crate::script::Script;
+use crate::platform::sysproxy;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
     AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, PortKind, RuleOff, RunInfo, ScriptMeta, Settings, Site,
@@ -21,11 +23,11 @@ use crate::store::{
     write_private,
 };
 use crate::subscription;
-use crate::sysproxy;
 use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
+use crate::update::geo;
+use crate::update::upgrade;
 use crate::update::{self, AppCheck, Source, Stop, Watch};
-use crate::upgrade;
-use crate::webdav::{self, Dav};
+use chores::Chores;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -2002,7 +2004,7 @@ impl Engine {
             home.join("mihomo.log"),
         );
         let (scand, sgood) = (sdir.join("candidate.json"), sdir.join("good.json"));
-        let build = |rp: &RelayParams| -> Result<(String, Option<crate::relay::Relay>), String> {
+        let build = |rp: &RelayParams| -> Result<(String, Option<config::relay::Relay>), String> {
             match sub.kind.as_str() {
                 "mihomo" => Ok((config::build(&body, &s, &params)?, None)),
                 "cantabox" => {
@@ -3717,11 +3719,11 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::webdav::testing::{Disk, Server};
     use crate::kernel::{bind_soon, free_port, kill9, pid_alive};
     use crate::store::{RunInfo, Settings, Store};
     #[cfg(unix)]
     use crate::update::testing::why;
-    use crate::webdav::testing::{Disk, Server};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::sync::{Arc, Mutex};
@@ -4530,9 +4532,9 @@ mod tests {
         t.eng.add_sub("x", &url, "cantabox", None).unwrap();
         let (mh, sb) = (mihomo_pid(&t.eng), relay_pid(&t).unwrap());
         // 模拟托盘在“新 sing-box 已起、mihomo 还没切过去”时被杀：run.json 里记着换到一半的那个
-        let r = crate::relay::RelayParams::fresh();
+        let r = crate::config::relay::RelayParams::fresh();
         let mut root = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(SUPERSET).unwrap();
-        let relay = crate::relay::split(root.as_mapping_mut().unwrap(), &r)
+        let relay = crate::config::relay::split(root.as_mapping_mut().unwrap(), &r)
             .unwrap()
             .unwrap();
         let dir = t.store.singbox_dir();
@@ -8222,7 +8224,7 @@ mod tests {
 
     /// 能查地理数据的引擎，本机这份里 `localhost` 是被拦的
     fn geo_engine(t: &T, source: Source) -> std::net::SocketAddr {
-        use crate::geo::testing::{files, install};
+        use crate::update::geo::testing::{files, install};
         install(&t.store.mihomo_dir(), &files("localhost"));
         let pinned = [true; 2];
         assert!(t.eng.releases.set(Releases { source, pinned }).is_ok());
@@ -8259,7 +8261,7 @@ mod tests {
 
     fn geo_now(t: &T) -> Vec<Vec<u8>> {
         let home = t.store.mihomo_dir();
-        let names = crate::geo::testing::files("x").into_keys();
+        let names = crate::update::geo::testing::files("x").into_keys();
         names
             .map(|n| std::fs::read(home.join(n)).unwrap())
             .collect()
@@ -8268,7 +8270,7 @@ mod tests {
     /// 热重载不会重读（实测），得真的重启过才算更新了
     #[test]
     fn geo_update_changes_routing() {
-        use crate::geo::testing::{files, publish};
+        use crate::update::geo::testing::{files, publish};
         let Some(t) = t() else { return };
         let (server, source, _) = publish(files("other.test"), |_| {});
         let site = geo_engine(&t, source);
@@ -8301,7 +8303,7 @@ mod tests {
 
     #[test]
     fn bad_geo_data_changes_nothing() {
-        use crate::geo::testing::{files, geosite, publish};
+        use crate::update::geo::testing::{files, geosite, publish};
         let Some(t) = t() else { return };
         let (_server, source, published) = publish(files("other.test"), |_| {});
         let site = geo_engine(&t, source);
@@ -8342,7 +8344,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn geo_update_covers_the_tun_service() {
-        use crate::geo::testing::{files, publish};
+        use crate::update::geo::testing::{files, publish};
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         let Some(mut ts) = t_svc() else { return };
         let (cancel, asked): (Arc<AtomicBool>, Arc<AtomicU32>) = Default::default();

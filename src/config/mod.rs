@@ -1,5 +1,10 @@
 //! 订阅内容 + 客户端设置 → 内核配置（设计 §4）。纯函数。
 //! 监听面（端口、控制接口、密钥）在订阅内容之后写入，订阅改不了。
+pub(crate) mod mask;
+pub(crate) mod overlay;
+pub(crate) mod relay;
+pub(crate) mod script;
+
 use crate::kernel::Flavor;
 use crate::store::{RuleOff, Settings};
 use serde_json::{Map, Value as J, json};
@@ -148,7 +153,7 @@ pub fn customize(
     sub_yaml: &str,
     global: Option<&str>,
     own: Option<&str>,
-    scripts: &[crate::script::Script],
+    scripts: &[script::Script],
     cantabox: bool,
 ) -> Result<String, (Part, String)> {
     let mut v = parse(sub_yaml).map_err(|e| (Part::Sub, e))?;
@@ -158,11 +163,11 @@ pub fn customize(
     }
     for (part, text) in [(Part::Global, global), (Part::Own, own)] {
         if let Some(text) = text {
-            let o = crate::overlay::parse(text).map_err(|e| (part, e))?;
-            crate::overlay::apply(v.as_mapping_mut().expect("parse 已确认是映射"), o);
+            let o = overlay::parse(text).map_err(|e| (part, e))?;
+            overlay::apply(v.as_mapping_mut().expect("parse 已确认是映射"), o);
         }
     }
-    let v = crate::script::run_all(scripts, v).map_err(|(i, e)| (Part::Script(i), e))?;
+    let v = script::run_all(scripts, v).map_err(|(i, e)| (Part::Script(i), e))?;
     serde_yaml_ng::to_string(&v).map_err(|e| (Part::Sub, e.to_string()))
 }
 
@@ -270,7 +275,7 @@ pub fn build(sub_yaml: &str, s: &Settings, r: &RunParams) -> Result<String, Stri
 #[derive(Debug)]
 pub struct Built {
     pub mihomo: String,
-    pub relay: Option<crate::relay::Relay>,
+    pub relay: Option<relay::Relay>,
 }
 
 /// CantaBox 类型（设计 §5、§6）：先检查格式版本，把 mihomo 不认的节点拆给 sing-box，再写入客户端设置。
@@ -278,12 +283,12 @@ pub fn build_cantabox(
     sub_yaml: &str,
     s: &Settings,
     r: &RunParams,
-    rp: &crate::relay::RelayParams,
+    rp: &relay::RelayParams,
 ) -> Result<Built, String> {
     let mut v = parse(sub_yaml)?;
     crate::subscription::check_version(&v)?;
     let m = v.as_mapping_mut().expect("parse 已确认是映射");
-    let relay = crate::relay::split(m, rp)?;
+    let relay = relay::split(m, rp)?;
     apply_settings(m, s, r)?;
     if s.tun && relay.is_some() {
         // 兜底：sing-box 主要靠 auto_detect_interface 绑物理网卡不回环（phase1 报告），
@@ -1251,8 +1256,8 @@ mod tests {
         }
     }
 
-    fn rp() -> crate::relay::RelayParams {
-        crate::relay::RelayParams {
+    fn rp() -> relay::RelayParams {
+        relay::RelayParams {
             port: 4567,
             password: "pw".into(),
             controller_port: 4568,
@@ -1299,7 +1304,7 @@ mod tests {
     }
 
     fn scripted(input: &str, source: &str, cantabox: bool) -> Result<String, String> {
-        let script = crate::script::Script {
+        let script = script::Script {
             source: source.into(),
             profile: "s".into(),
         };
@@ -1343,7 +1348,7 @@ mod tests {
     /// 全局 → 订阅自己的 → 脚本，后面的看得到前面的结果
     #[test]
     fn overrides_run_before_the_script() {
-        let good = [crate::script::Script {
+        let good = [script::Script {
             source: "function main(c) { c.rules.unshift('S' + c.rules.length); return c }".into(),
             profile: "s".into(),
         }];
@@ -1370,7 +1375,7 @@ mod tests {
             assert_eq!(run(sub, g, o, s, true).unwrap(), want);
         }
         let bad = Some("rules: []");
-        let broken = [crate::script::Script {
+        let broken = [script::Script {
             source: "nonsense(".into(),
             profile: "s".into(),
         }];

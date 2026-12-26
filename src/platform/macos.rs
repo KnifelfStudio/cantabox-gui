@@ -286,7 +286,7 @@ pub fn set_chrome(_theme: &str) {}
 
 // ---- TUN 服务的安装与卸载（设计 §4.1）----
 //
-// 路径与脚本生成在所有平台都编译（别的平台上只为跑单测，见 `platform.rs`）；
+// 路径与脚本生成在所有平台都编译（别的平台上只为跑单测，见 `platform/mod.rs`）；
 // 真正弹授权框的 `run_privileged` 只有 macOS 有。
 
 /// 服务目录：`bin/` 放 cantabox-gui、mihomo、sing-box，`mihomo/`、`singbox/` 是内核家目录。
@@ -504,7 +504,7 @@ pub fn uninstall() -> Result<(), String> {
 
 /// 服务改系统 DNS 用（`sysdns`）。写绝对路径：这是 root 进程，不认 PATH
 #[cfg(target_os = "macos")]
-pub fn dns_tool() -> Option<crate::sysdns::Run> {
+pub fn dns_tool() -> Option<crate::service::sysdns::Run> {
     Some(std::sync::Arc::new(|args: &[&str]| {
         let o = std::process::Command::new("/usr/sbin/networksetup")
             .args(args)
@@ -554,7 +554,7 @@ mod tests {
     /// `cantabox://` 是我们自己的
     #[test]
     fn info_plist_declares_links_without_taking_over() {
-        let plist = include_str!("../packaging/Info.plist");
+        let plist = include_str!("../../packaging/Info.plist");
         let compact: String = plist.split_whitespace().collect();
         for (scheme, rank) in [
             ("clash", "Alternate"),

@@ -139,7 +139,7 @@ pub fn rule_targets(v: &Value) -> Vec<String> {
         .into_iter()
         .map(|g| g.name)
         // GLOBAL 是全局模式用的
-        .filter(|n| n != "GLOBAL" && crate::overlay::usable_target(n))
+        .filter(|n| n != "GLOBAL" && crate::config::overlay::usable_target(n))
         .chain(["DIRECT", "REJECT"].map(String::from))
         .collect()
 }

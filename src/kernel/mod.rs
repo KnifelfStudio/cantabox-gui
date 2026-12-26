@@ -1,4 +1,6 @@
 //! 内核进程与 Clash API（设计 §4、§7）：mihomo 与 sing-box 都实现了这套 API。
+pub(crate) mod follow;
+
 use crate::config::RunParams;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{ProcRef, Store};

@@ -7,43 +7,19 @@ slint::include_modules!();
 #[macro_use]
 mod i18n;
 mod backup;
-mod chores;
 mod config;
 mod deeplink;
 mod engine;
-mod follow;
-mod geo;
-mod guard;
-mod harden;
 mod hotkey;
 mod ipc;
 mod kernel;
-mod mask;
-mod meter;
-mod overlay;
 mod platform;
-mod probe;
-mod relay;
-mod script;
 mod service;
 mod store;
 mod subscription;
-mod sysdns;
-mod sysproxy;
 mod tray;
 mod ui;
 mod update;
-mod upgrade;
-mod webdav;
-
-// 三个平台的服务安装模块在所有平台都编译（纯函数带单测，在一台机器上就能测三个平台的脚本），
-// 当前平台以外的那两个在正式构建里用不到，不为它们报 dead_code
-#[allow(dead_code)]
-mod linux;
-#[allow(dead_code)]
-mod macos;
-#[allow(dead_code)]
-mod windows;
 
 #[derive(Debug)]
 enum Mode {
@@ -102,7 +78,7 @@ fn main() {
     let r = match parse_mode(&args) {
         Ok(Mode::Tray(link)) => tray::run(link).map_err(|e| e.to_string()),
         Ok(Mode::Ui) => ui::run().map_err(|e| e.to_string()),
-        Ok(Mode::FinishUpgrade) => upgrade::run_helper(),
+        Ok(Mode::FinishUpgrade) => update::upgrade::run_helper(),
         Ok(Mode::Service { owner }) => platform::run_service(owner),
         Err(e) => Err(e),
     };

@@ -249,7 +249,7 @@ const WINDOWS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet S
 
 #[cfg(windows)]
 pub fn set(port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
-    use crate::windows::{Reg, proxy_changed, reg_get_sz, reg_set};
+    use crate::platform::windows::{Reg, proxy_changed, reg_get_sz, reg_set};
     let set = |name: &str, value: Reg| match reg_set(WINDOWS_KEY, name, value) {
         0 => Ok(()),
         code => Err(trf!(
@@ -274,7 +274,7 @@ pub fn set(port: u16, on: bool, bypass: &[String]) -> Result<(), String> {
 /// 没开防篡改就不用看：系统代理不分网卡，换网络不会丢
 #[cfg(windows)]
 pub fn now(port: u16, guard: bool) -> Option<Now> {
-    use crate::windows::{reg_get_dword, reg_get_sz};
+    use crate::platform::windows::{reg_get_dword, reg_get_sz};
     if !guard {
         return None;
     }

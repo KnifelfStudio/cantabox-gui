@@ -756,7 +756,7 @@ proxies: []
 
     /// 托盘会发给服务的配置：TUN、局域网、单独端口的全部组合
     fn tray_configs() -> Vec<(Flavor, String, String)> {
-        let rp = crate::relay::RelayParams {
+        let rp = crate::config::relay::RelayParams {
             port: 4567,
             password: "pw".into(),
             controller_port: 4568,

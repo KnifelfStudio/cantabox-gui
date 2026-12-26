@@ -1,5 +1,5 @@
 //! 连接页：`/connections` 快照 → 活动与已关闭两张表。纯函数。
-use crate::overlay::{Match, rule_line};
+use crate::config::overlay::{Match, rule_line};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;

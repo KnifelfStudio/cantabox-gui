@@ -3,7 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 
-; 与 src/windows.rs 一致（有单测）。TUN 服务装在 SERVICE_DIR，卸载服务会整个删掉它，所以应用不能装进去
+; 与 src/platform/windows.rs 一致（有单测）。TUN 服务装在 SERVICE_DIR，卸载服务会整个删掉它，所以应用不能装进去
 !define SERVICE "CantaBoxTun"
 !define SERVICE_DIR "$PROGRAMFILES64\CantaBox"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\CantaBoxGUI"

@@ -1,4 +1,7 @@
 //! 内核更新（5c 设计 §1）：查官方 Release、下载、校验、解包、就位。只管文件和网络，不碰内核进程。
+pub(crate) mod geo;
+pub(crate) mod upgrade;
+
 use crate::kernel::{Flavor, quiet, version_key};
 use crate::subscription::{get_retry, get_retry_unless};
 use aws_lc_rs::digest;
@@ -1015,8 +1018,10 @@ mod tests {
             ("不是发布信息", "junk".into(), false),
         ] {
             let path = format!("/repos/{APP_REPO}/releases/latest");
-            let server = crate::webdav::testing::serve(move |r| match r.path == path {
-                true => crate::webdav::testing::Answer(200, vec![], body.clone().into_bytes()),
+            let server = crate::backup::webdav::testing::serve(move |r| match r.path == path {
+                true => {
+                    crate::backup::webdav::testing::Answer(200, vec![], body.clone().into_bytes())
+                }
                 false => 404.into(),
             });
             let base = format!("http://127.0.0.1:{}", server.port);

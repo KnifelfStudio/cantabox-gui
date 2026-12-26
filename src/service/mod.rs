@@ -4,12 +4,15 @@
 //! 服务是 root 进程，release 下 panic=abort：请求路径上不 `unwrap`、不下标、不用会 panic 的
 //! `thread::spawn`，任何输入只得到应答或被断开。调用方（同用户的托盘）也不可信：配置先经
 //! `harden` 强制覆盖（设计 §5）再交给内核，内核只用 `bin_dir` 里的。
+mod guard;
+mod harden;
+pub(crate) mod sysdns;
+
 use crate::config::RunParams;
-use crate::guard::Guard;
-use crate::harden::{check_control, harden};
 use crate::kernel::{self, Flavor, Kernel};
 use crate::store::write_private;
-use crate::sysdns;
+use guard::Guard;
+use harden::{check_control, harden};
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -499,7 +502,7 @@ pub fn serve(o: Opts) -> io::Result<Handle> {
     #[cfg(windows)]
     let opts = interprocess::os::windows::local_socket::ListenerOptionsExt::security_descriptor(
         opts,
-        crate::windows::pipe_security(&o.owner)?,
+        crate::platform::windows::pipe_security(&o.owner)?,
     );
     let listener = opts.create_sync()?;
     #[cfg(unix)]
@@ -736,8 +739,8 @@ mod tests {
     use super::*;
     use crate::config::{self, RunParams};
     use crate::kernel::{Api, free_port};
+    use crate::service::sysdns::testing::Fake;
     use crate::store::Settings;
-    use crate::sysdns::testing::Fake;
     use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};

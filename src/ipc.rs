@@ -1,13 +1,13 @@
 //! 窗口 → 托盘的本地套接字（设计 §7）。一行一个 JSON；每条请求带令牌，令牌错误直接断开。
 //! Unix 用套接字文件（目录 0700 + 文件 0600）；Windows 用命名管道，默认 ACL 不够严，靠令牌兜底。
 use crate::backup::File;
+use crate::backup::webdav;
 use crate::engine::{
     Added, ConfigView, Download, Engine, KernelInfo, NewRule, RuleBook, Status, SubEdit,
     UpdateCheck,
 };
 use crate::store::{PortKind, SubMeta};
 use crate::update::{AppCheck, Stop};
-use crate::webdav;
 use interprocess::local_socket::{
     GenericFilePath, GenericNamespaced, ListenerOptions, Stream, prelude::*,
 };

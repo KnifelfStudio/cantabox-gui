@@ -3,9 +3,9 @@
 //! 下载放在只有本人能写的目录里；要提权安装的，提权之后先复制到只有管理员能写的地方再核对一次摘要。
 use crate::deeplink::clean;
 use crate::kernel::quiet;
+use crate::platform::{self, linux, macos, windows};
 use crate::store::{Store, write_private};
 use crate::update::{self, Release, Stop, Watch, io_err};
-use crate::{linux, macos, platform, windows};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -848,9 +848,9 @@ mod tests {
     /// 从打包脚本里取写法来比：两边走样的话，升级会说“这一版没有这个文件”
     #[test]
     fn asset_names_match_the_packaging_scripts() {
-        let mac = include_str!("../scripts/package-macos.sh");
-        let linux = include_str!("../scripts/package-linux.sh");
-        let windows = include_str!("../scripts/package-windows.sh");
+        let mac = include_str!("../../scripts/package-macos.sh");
+        let linux = include_str!("../../scripts/package-linux.sh");
+        let windows = include_str!("../../scripts/package-windows.sh");
         for (kind, script) in [
             (Kind::App("/x".into()), mac),
             (Kind::AppImage("/x".into()), linux),

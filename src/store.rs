@@ -569,9 +569,9 @@ impl Store {
         let path = self.override_path(sub);
         if !path.exists() {
             let template = if crate::i18n::en() {
-                include_str!("override.en.yaml")
+                include_str!("config/override.en.yaml")
             } else {
-                include_str!("override.zh.yaml")
+                include_str!("config/override.zh.yaml")
             };
             self.write_override(sub, Some(template))?;
         }
@@ -792,14 +792,14 @@ mod tests {
         let text = std::fs::read_to_string(s.ensure_override(None).unwrap()).unwrap();
         for text in [
             text.as_str(),
-            include_str!("override.zh.yaml"),
-            include_str!("override.en.yaml"),
+            include_str!("config/override.zh.yaml"),
+            include_str!("config/override.en.yaml"),
         ] {
             // “## ”是说明，“# ”是例子
             let examples: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# ")).collect();
             assert!(examples.len() >= 9, "{text}");
-            crate::overlay::parse(&examples.join("\n")).unwrap();
-            crate::overlay::parse(text).unwrap();
+            crate::config::overlay::parse(&examples.join("\n")).unwrap();
+            crate::config::overlay::parse(text).unwrap();
         }
     }
 
@@ -947,12 +947,13 @@ mod tests {
         let (_d, s) = store();
         for id in ["script", "0a1b2c3d"] {
             let path = s.ensure_script(id).unwrap();
-            let script = crate::script::Script {
+            let script = crate::config::script::Script {
                 source: std::fs::read_to_string(&path).unwrap(),
                 profile: "s".into(),
             };
             let config = serde_yaml_ng::from_str("{a: [1]}").unwrap();
-            let out = crate::script::run_all(&[script], serde_yaml_ng::Value::clone(&config));
+            let out =
+                crate::config::script::run_all(&[script], serde_yaml_ng::Value::clone(&config));
             assert_eq!(out.unwrap(), config);
             #[cfg(unix)]
             {

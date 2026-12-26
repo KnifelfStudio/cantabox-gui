@@ -8,6 +8,7 @@ mod logs;
 pub(crate) mod model;
 mod notice;
 mod place;
+mod probe;
 mod rules;
 mod scripts;
 mod sets;
@@ -843,7 +844,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // 窗口和托盘是同一个应用的两个进程，系统把链接交给哪个不一定
     {
         let l = link.clone();
-        crate::macos::on_open_url(move |url| {
+        crate::platform::macos::on_open_url(move |url| {
             let l = l.clone();
             // 托盘收到后会让我们到前台
             std::thread::spawn(move || {
@@ -851,13 +852,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             });
         });
     }
-    bridge.on_theme_applied(|theme| crate::macos::set_chrome(&theme));
+    bridge.on_theme_applied(|theme| crate::platform::macos::set_chrome(&theme));
     // 启动时的那次要等事件循环起来（winit 之后才认外观设置）
     {
         let wk = wk.clone();
         slint::Timer::single_shot(Duration::ZERO, move || {
             if let Some(w) = wk.upgrade() {
-                crate::macos::set_chrome(&w.global::<crate::Bridge>().get_theme());
+                crate::platform::macos::set_chrome(&w.global::<crate::Bridge>().get_theme());
             }
         });
     }

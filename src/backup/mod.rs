@@ -1,4 +1,6 @@
 //! 手动备份与恢复（5c 设计 §2）：一个 JSON 文件，不加密。只管读写数据目录，应用配置在引擎。
+pub(crate) mod webdav;
+
 use crate::hotkey;
 use crate::store::{
     AUTO_TESTS, BACKUP_EVERY, NODE_SORTS, OLD_SCRIPT, Settings, Store, SubMeta, THEMES,
@@ -253,7 +255,7 @@ pub fn check(bytes: &[u8]) -> Result<Backup, String> {
     }
     let overlays = b.subs.iter().map(|s| (&s.overlay, s.meta.name.as_str()));
     for (text, name) in overlays.chain([(&b.overlay, "")]) {
-        if let Some(Err(e)) = text.as_deref().map(crate::overlay::parse) {
+        if let Some(Err(e)) = text.as_deref().map(crate::config::overlay::parse) {
             let what = match name {
                 "" => trf!("全局覆写：{e}", "global override: {e}"),
                 _ => trf!("“{name}”的覆写：{e}", "override of “{name}”: {e}"),

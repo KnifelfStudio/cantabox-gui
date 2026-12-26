@@ -2,9 +2,9 @@
 use super::notice::{self, Shown};
 use super::{Link, act, ask, model, reload, settings, sync};
 use crate::backup::File;
+use crate::backup::webdav::Config;
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, Secret};
-use crate::webdav::Config;
 use model::headline;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::rc::Rc;

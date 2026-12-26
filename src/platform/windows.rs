@@ -1032,7 +1032,7 @@ mod tests {
     /// 应用不能装进服务目录（卸载服务会整个删掉它）
     #[test]
     fn nsis_installer_agrees_with_the_service_layout() {
-        let nsi = include_str!("../packaging/windows/installer.nsi");
+        let nsi = include_str!("../../packaging/windows/installer.nsi");
         for line in [
             format!("!define SERVICE \"{SERVICE_NAME}\""),
             r#"!define SERVICE_DIR "$PROGRAMFILES64\CantaBox""#.into(),
@@ -1049,7 +1049,7 @@ mod tests {
     /// 这里只管写的和读的是同一个地方，真的装一遍在 `smoke-windows.ps1`
     #[test]
     fn installer_goes_back_to_where_it_was() {
-        let nsi = include_str!("../packaging/windows/installer.nsi");
+        let nsi = include_str!("../../packaging/windows/installer.nsi");
         let part = |from: &str, to: &str| {
             let rest = nsi
                 .split_once(from)
@@ -1098,7 +1098,7 @@ mod tests {
     /// 安装程序不抢链接；卸载时只有还指着我们才删，别的客户端后来设的不能动
     #[test]
     fn installer_leaves_links_of_others_alone() {
-        let nsi = include_str!("../packaging/windows/installer.nsi");
+        let nsi = include_str!("../../packaging/windows/installer.nsi");
         let (install, uninstall) = nsi.split_once("Section \"Uninstall\"").unwrap();
         let lines: Vec<&str> = uninstall.lines().map(str::trim).collect();
         let command = link_command(r"$INSTDIR\cantabox-gui.exe");

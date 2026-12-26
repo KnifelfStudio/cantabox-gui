@@ -3,9 +3,9 @@
 use super::notice::{self, Shown};
 use super::{Link, STATE, act_then, conns, logs, rules, sets, sync};
 use crate::engine::RuleBook;
-use crate::follow::Follow;
 use crate::ipc::{Req, Resp};
 use crate::kernel::Api;
+use crate::kernel::follow::Follow;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -350,7 +350,7 @@ fn read_rules(w: &crate::MainWindow) {
         let providers = api.rule_providers().unwrap_or_default();
         let result = api.rules().map(|v| {
             let home = crate::store::data_dir().join("mihomo");
-            let geoip = |code: &str| crate::geo::geoip_size(&home, code);
+            let geoip = |code: &str| crate::update::geo::geoip_size(&home, code);
             let list = rules::parse(&v, &providers, geoip);
             // 问不到就都不给删、不给关，规则照样看
             let book = match link.call(Req::Rules) {

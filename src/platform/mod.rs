@@ -1,9 +1,19 @@
-//! 当前平台的 TUN 服务入口（3b 设计 §3）：调用处（`main.rs`、`engine.rs`、`service.rs`）只写 `platform::…`，不写 `cfg`。
+//! 当前平台的 TUN 服务入口（3b 设计 §3）：调用处（`main.rs`、`engine`、`service`）只写 `platform::…`，不写 `cfg`。
 //!
 //! 三个平台模块（`macos.rs`、`linux.rs`、`windows.rs`）里生成脚本、unit、plist、SDDL 的纯函数在所有平台都编译并带单测，
 //! 所以在一台 macOS 上就能测 Linux 的安装脚本与 Windows 的 PowerShell 引号；只有真正调系统的几行才用 `cfg`。
 //! 每个平台模块对外只需提供：`SERVICE_SOCKET`、`install(&InstallArgs)`、`uninstall()`、`registered()`。
 //! 其余（找安装者、起服务、把内核绑在服务生命期上）Unix 两个平台共用，写在这里。
+// 三个平台的服务安装模块在所有平台都编译（纯函数带单测，在一台机器上就能测三个平台的脚本），
+// 当前平台以外的那两个在正式构建里用不到，不为它们报 dead_code
+#[allow(dead_code)]
+pub(crate) mod linux;
+#[allow(dead_code)]
+pub(crate) mod macos;
+pub(crate) mod sysproxy;
+#[allow(dead_code)]
+pub(crate) mod windows;
+
 use crate::deeplink::clean;
 use crate::subscription::hide_urls;
 use std::ffi::{OsStr, OsString};
@@ -11,11 +21,11 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(target_os = "macos")))]
-use crate::linux as imp;
+use linux as imp;
 #[cfg(target_os = "macos")]
-use crate::macos as imp;
+use macos as imp;
 #[cfg(windows)]
-use crate::windows as imp;
+use windows as imp;
 
 pub use imp::SERVICE_SOCKET;
 #[cfg(windows)]
@@ -103,10 +113,10 @@ fn autostart_entry() -> Result<(PathBuf, String), String> {
         .map(PathBuf::from)
         .ok_or_else(|| tr!("读不到 HOME", "HOME is not set").to_string())?;
     Ok(if cfg!(target_os = "macos") {
-        let name = format!("{}.plist", crate::macos::AGENT_LABEL);
+        let name = format!("{}.plist", macos::AGENT_LABEL);
         (
             home.join("Library/LaunchAgents").join(name),
-            crate::macos::launch_agent(&exe),
+            macos::launch_agent(&exe),
         )
     } else {
         let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -115,7 +125,7 @@ fn autostart_entry() -> Result<(PathBuf, String), String> {
             .unwrap_or_else(|| home.join(".config"));
         (
             config.join("autostart/cantabox-gui.desktop"),
-            crate::linux::desktop_entry(&exe),
+            linux::desktop_entry(&exe),
         )
     })
 }
@@ -234,7 +244,7 @@ fn store_apps_in(dev: bool, allow: bool) -> Result<(), String> {
         )
         .into());
     }
-    crate::windows::store_apps(allow)
+    windows::store_apps(allow)
 }
 
 /// 打开脚本用的程序与参数。Windows 不能走默认关联：`.js` 默认交给脚本宿主**执行**
@@ -291,7 +301,7 @@ fn browser(os: &str) -> (PathBuf, &'static [&'static str]) {
     match os {
         "macos" => ("open".into(), &[]),
         "windows" => (
-            crate::windows::system32("rundll32.exe"),
+            windows::system32("rundll32.exe"),
             &["url.dll,FileProtocolHandler"],
         ),
         _ => ("xdg-open".into(), &[]),
@@ -308,7 +318,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
 fn file_manager(os: &str) -> PathBuf {
     match os {
         "macos" => "/usr/bin/open".into(),
-        "windows" => crate::windows::system_root().join("explorer.exe"),
+        "windows" => windows::system_root().join("explorer.exe"),
         _ => "xdg-open".into(),
     }
 }
@@ -331,7 +341,7 @@ fn open_dir_with(program: &Path, path: &Path) -> Result<(), String> {
 fn clipboard(os: &str) -> Vec<(PathBuf, Vec<String>)> {
     let programs: &[(&str, &[&str])] = match os {
         "macos" => &[("/usr/bin/pbcopy", &[])],
-        "windows" => return vec![(crate::windows::system32("clip.exe"), vec![])],
+        "windows" => return vec![(windows::system32("clip.exe"), vec![])],
         _ => &[
             ("wl-copy", &[]),
             ("xclip", &["-selection", "clipboard"]),
@@ -417,9 +427,9 @@ fn notification(dev: bool, os: &str, title: &str, body: &str) -> Option<Vec<Stri
         clean(&hide_urls(&line), NOTICE_MAX)
     });
     Some(match os {
-        "macos" => crate::macos::notification(&title, &body),
-        "windows" => crate::windows::notification(&title, &body),
-        _ => crate::linux::notification(&title, &body),
+        "macos" => macos::notification(&title, &body),
+        "windows" => windows::notification(&title, &body),
+        _ => linux::notification(&title, &body),
     })
 }
 
@@ -597,7 +607,7 @@ pub fn on_exit(f: impl Fn() + Send + Sync + 'static) {
 /// 看护线程会以为内核死了，又起一个、再把系统代理打开
 #[cfg(windows)]
 pub fn on_exit(f: impl Fn() + Send + Sync + 'static) {
-    crate::windows::on_session_end(move || {
+    windows::on_session_end(move || {
         f();
         std::process::exit(0);
     });
@@ -770,7 +780,7 @@ pub(crate) mod tests {
             let of = |os| notification(false, os, "标题", &raw).unwrap();
             let mac = of("macos");
             assert_eq!(mac[..2], ["/usr/bin/osascript", "-e"]);
-            let quoted = crate::macos::applescript_quote(&text);
+            let quoted = macos::applescript_quote(&text);
             let want = format!("display notification \"{quoted}\" with title \"标题\"");
             assert_eq!(mac[2..], [want]);
 
@@ -798,7 +808,7 @@ pub(crate) mod tests {
                     "-NoProfile".to_string(),
                     "-NonInteractive".into(),
                     "-EncodedCommand".into(),
-                    crate::windows::encoded_command(&crate::windows::toast_script("标题", &text)),
+                    windows::encoded_command(&windows::toast_script("标题", &text)),
                 ]
             );
             // 命令行上限 32767
@@ -1027,7 +1037,7 @@ pub(crate) mod tests {
         }
         // Windows 不按名字找，理由同上
         let windows = file_manager("windows");
-        let system32 = crate::windows::system32("x.exe");
+        let system32 = windows::system32("x.exe");
         assert_eq!(windows.parent(), system32.parent().unwrap().parent());
     }
 

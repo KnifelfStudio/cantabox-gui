@@ -78,7 +78,7 @@ function Running($dir) {
 function Upgrade($file, $version, $dir) {
   $env:SMOKE_FILE = $file
   $env:SMOKE_VERSION = $version
-  & $driver --ignored --exact upgrade::tests::smoke_upgrade --nocapture
+  & $driver --ignored --exact update::upgrade::tests::smoke_upgrade --nocapture
   Check ($LASTEXITCODE -eq 0) '升级没有开始'
   $why = ''
   $until = (Get-Date).AddMinutes(2)
@@ -135,7 +135,7 @@ function Allowed { ((CheckNetIsolation.exe LoopbackExempt -s) -split '\s+') -con
 Check (-not (Allowed)) '还没放行就已经在名单里'
 foreach ($allow in '1', '0') {
   $env:SMOKE_ALLOW = $allow
-  & $driver --ignored --exact windows::tests::smoke_store_apps --nocapture
+  & $driver --ignored --exact platform::windows::tests::smoke_store_apps --nocapture
   Check ($LASTEXITCODE -eq 0) "放行=$allow 没有成功"
   CheckNetIsolation.exe LoopbackExempt -s
   Check ((Allowed) -eq ($allow -eq '1')) "放行=$allow 之后名单不对"
@@ -144,7 +144,7 @@ foreach ($allow in '1', '0') {
 
 Write-Host '== 重装 TUN 服务（同名服务已经在：换内核、换地理数据走的就是这条路）'
 $env:SMOKE_APP = $app
-& $driver --ignored --exact windows::tests::smoke_reinstall_service --nocapture
+& $driver --ignored --exact platform::windows::tests::smoke_reinstall_service --nocapture
 Check ($LASTEXITCODE -eq 0) '重装 TUN 服务失败'
 $tun = Get-CimInstance Win32_Service -Filter "Name = 'CantaBoxTun'"
 # 读出来的自动启动叫 Auto，写进去要写 Automatic

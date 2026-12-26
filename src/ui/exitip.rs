@@ -4,7 +4,7 @@
 use super::model::proxy_groups;
 use super::notice;
 use crate::engine::Status;
-use crate::probe::{self, Exit};
+use crate::ui::probe::{self, Exit};
 use serde_json::Value;
 use slint::ComponentHandle;
 use std::cell::RefCell;
