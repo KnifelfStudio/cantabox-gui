@@ -23,6 +23,24 @@
 - 备份与恢复，可以定时存在本地并传到 WebDAV。
 - 亮色 / 暗色 / 跟随系统，中文 / 英文。
 
+## 和 Clash Verge 对比
+
+在云端 Linux 上用两边的正式安装包实测，每种配置 5 次，取中位数。
+
+![内存：关掉窗口后 CantaBox 17 MB，Clash Verge 默认 652 MB，省内存渲染 341 MB，开轻量模式 175 和 149 MB](docs/images/perf-memory.svg)
+
+![打开速度：冷启动 CantaBox 0.28 秒，Clash Verge 默认 3.27 秒，省内存渲染 1.92 秒](docs/images/perf-startup.svg)
+
+![CPU：开着窗口没有流量时 CantaBox 0.4%，Clash Verge 省内存渲染 4.5%](docs/images/perf-cpu.svg)
+
+![体积：安装包 CantaBox 62 MB，Clash Verge 106 MB](docs/images/perf-size.svg)
+
+![内核内存：三种配置在 75 到 78 MB 之间；关掉窗口后 CantaBox 剩 1 个进程，Clash Verge 有 3 个](docs/images/perf-kernel.svg)
+
+> 测试时间 2026-12-26，CantaBox 0.2.2 对 [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) 2.6.0。机器是 Ubuntu 24.04，4 核 16 GB，没有显卡，结果不代表 macOS 和 Windows。两边用同一份示例订阅（60 个节点、3000 条规则）、同样大小的窗口和 mihomo 1.19.35，系统代理和 TUN 都关着；内存是各进程 PSS 之和，Clash Verge 的系统服务没有装，也没有算进去。
+>
+> 没有显卡时，Clash Verge 默认的渲染方式靠 CPU 模拟显卡，内存和 CPU 都偏高，所以 CPU 图里没有画它。“省内存渲染”是设了 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，在这台机器上对它最有利。
+
 ## 界面
 
 | 代理 | 订阅 |
