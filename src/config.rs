@@ -921,7 +921,7 @@ mod tests {
         ] {
             assert!(out.get(k).is_none(), "{k} 应被删除");
         }
-        assert_eq!(out["mixed-port"], 7890);
+        assert_eq!(out["mixed-port"], 9527);
         assert_eq!(out["allow-lan"], false);
         assert_eq!(out["bind-address"], "127.0.0.1");
         assert_eq!(out["external-controller"], "127.0.0.1:12345");
@@ -1092,27 +1092,27 @@ mod tests {
         for (s, want) in [
             (
                 with(false, 0, 0),
-                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890}",
+                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 9527}",
             ),
             (
                 with(true, 0, 0),
-                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, listeners: [
-                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 7890, udp: true},
-                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 7890, udp: true}]}",
+                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 9527, listeners: [
+                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 9527, udp: true},
+                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 9527, udp: true}]}",
             ),
             (
                 with(true, 7891, 7892),
-                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, port: 7891, socks-port: 7892, listeners: [
-                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 7890, udp: true},
+                "{allow-lan: true, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 9527, port: 7891, socks-port: 7892, listeners: [
+                    {name: lan-mixed-10.0.0.2, type: mixed, listen: 10.0.0.2, port: 9527, udp: true},
                     {name: lan-http-10.0.0.2, type: http, listen: 10.0.0.2, port: 7891, udp: false},
                     {name: lan-socks-10.0.0.2, type: socks, listen: 10.0.0.2, port: 7892, udp: true},
-                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 7890, udp: true},
+                    {name: lan-mixed-192.168.1.5, type: mixed, listen: 192.168.1.5, port: 9527, udp: true},
                     {name: lan-http-192.168.1.5, type: http, listen: 192.168.1.5, port: 7891, udp: false},
                     {name: lan-socks-192.168.1.5, type: socks, listen: 192.168.1.5, port: 7892, udp: true}]}",
             ),
             (
                 with(false, 7891, 7892),
-                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 7890, port: 7891, socks-port: 7892}",
+                "{allow-lan: false, bind-address: 127.0.0.1, external-controller: '127.0.0.1:12345', mixed-port: 9527, port: 7891, socks-port: 7892}",
             ),
         ] {
             let out = built(sub, &s);
@@ -1132,7 +1132,7 @@ mod tests {
                 let out: J = serde_json::from_str(&out).unwrap();
                 let listen = if lan { "0.0.0.0" } else { "127.0.0.1" };
                 let mut want = vec![
-                    json!({"type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": 7890}),
+                    json!({"type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": 9527}),
                     json!({"type": "http", "tag": "http-in", "listen": listen, "listen_port": 7891}),
                     json!({"type": "socks", "tag": "socks-in", "listen": listen, "listen_port": 7892}),
                 ];
@@ -1162,13 +1162,13 @@ mod tests {
             (
                 Flavor::Mihomo,
                 with(false, 0, 0),
-                vec![e(7890, true, false)],
+                vec![e(9527, true, false)],
             ),
             (
                 Flavor::Mihomo,
                 with(true, 7891, 7892),
                 vec![
-                    e(7890, true, true),
+                    e(9527, true, true),
                     e(7891, false, true),
                     e(7892, true, true),
                 ],
@@ -1176,7 +1176,7 @@ mod tests {
             (
                 Flavor::SingBox,
                 with(false, 0, 7892),
-                vec![e(7890, false, false), e(7892, false, false)],
+                vec![e(9527, false, false), e(7892, false, false)],
             ),
             (
                 Flavor::SingBox,
@@ -1184,7 +1184,7 @@ mod tests {
                     tun: true,
                     ..with(true, 7891, 0)
                 },
-                vec![e(7890, false, true), e(7891, false, true)],
+                vec![e(9527, false, true), e(7891, false, true)],
             ),
         ] {
             assert_eq!(entries(f, &built(f, &s)), want, "{f:?} {s:?}");
@@ -1289,7 +1289,7 @@ mod tests {
         let out: Value = serde_yaml_ng::from_str(&b.mihomo).unwrap();
         assert_eq!(out["proxies"][0]["type"], "socks5");
         assert_eq!(out["proxies"][0]["name"], "n");
-        assert_eq!(out["mixed-port"], 7890);
+        assert_eq!(out["mixed-port"], 9527);
         assert_eq!(out["secret"], "sek");
         assert_eq!(b.relay.unwrap().summary, "naive ×1");
         assert!(
@@ -1314,7 +1314,7 @@ mod tests {
             &Settings::default(),
         );
         assert_eq!(out["added"], 1, "脚本要生效");
-        assert_eq!(out["mixed-port"], 7890);
+        assert_eq!(out["mixed-port"], 9527);
         assert_eq!(out["secret"], "sek");
         assert_eq!(out["allow-lan"], false);
         assert_eq!(out["external-controller"], "127.0.0.1:12345");
@@ -1402,7 +1402,7 @@ mod tests {
         for out in [&off, &on] {
             assert_eq!(out["dns"]["nameserver"][0], "1.1.1.1", "别的要生效");
             assert!(out["dns"].get("listen").is_none());
-            assert_eq!(out["mixed-port"], 7890);
+            assert_eq!(out["mixed-port"], 9527);
             assert_eq!(out["allow-lan"], false);
             assert_eq!(out["external-controller"], "127.0.0.1:12345");
             assert_eq!(out["secret"], "sek");
@@ -1470,7 +1470,7 @@ mod tests {
         }"#);
         assert_eq!(
             out["inbounds"],
-            serde_json::json!([{"type": "mixed", "tag": "m", "listen": "127.0.0.1", "listen_port": 7890}]),
+            serde_json::json!([{"type": "mixed", "tag": "m", "listen": "127.0.0.1", "listen_port": 9527}]),
             "入站换成本地混合端口，沿用原 tag"
         );
         assert_eq!(
@@ -1684,7 +1684,7 @@ mod tests {
         assert_eq!(
             out["inbounds"],
             json!([
-                {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890},
+                {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 9527},
                 {"type": "tun", "tag": "tun-in", "auto_route": true,
                  "address": ["172.19.0.1/30"], "stack": "system"}
             ])

@@ -467,11 +467,8 @@ msgstr "Core running"
 msgid "兼容模式 · {}"
 msgstr "Compat · {}"
 
-msgid "启动中…"
-msgstr "Starting…"
-
-msgid "打开窗口"
-msgstr "Open window"
+msgid "打开面板"
+msgstr "Open panel"
 
 msgid "模式"
 msgstr "Mode"

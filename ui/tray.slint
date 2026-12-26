@@ -16,8 +16,7 @@ export component TrayApp inherits SystemTrayIcon {
     in property <string> tip: "CantaBox";
     /// 网速，只有放不到图标旁边的平台写在这里（macOS 见 `macos::show_speed`）
     in property <string> speed-tip;
-    /// 流量现在怎么走。主菜单里会变的文字都由 Rust 截短过（`tray::menu_width`）：菜单多宽看最长那一项
-    in property <string> status-text: @tr("启动中…");
+    // 主菜单里会变的文字都由 Rust 截短过（`tray::menu_width`）：菜单多宽看最长那一项
     /// 出了什么事，空 = 没事；原因可能没有
     in property <string> trouble;
     in property <string> trouble-why;
@@ -53,7 +52,7 @@ export component TrayApp inherits SystemTrayIcon {
     // 左键，只有 Windows、Linux 会来：macOS 上挂着菜单，左右键都出菜单
     clicked => { root.open-window(); }
     Menu {
-        MenuItem { title: root.status-text; enabled: false; }
+        MenuItem { title: @tr("打开面板"); activated => { root.open-window(); } }
         if root.trouble != "" && root.trouble-why == "": MenuItem { title: root.trouble; activated => { root.open-window(); } }
         if root.trouble != "" && root.trouble-why != "": Menu {
             title: root.trouble;
@@ -63,7 +62,6 @@ export component TrayApp inherits SystemTrayIcon {
             title: @tr("有新版本");
             MenuItem { title: root.update-text; activated => { root.open-window(); } }
         }
-        MenuItem { title: @tr("打开窗口"); activated => { root.open-window(); } }
         MenuSeparator { }
         // 点了 Slint 会先自己翻一下对勾，翻回来：开没开成等引擎说（可能还在等授权，也可能被取消）
         MenuItem {

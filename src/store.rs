@@ -147,7 +147,7 @@ pub const BACKUP_EVERY: [u32; 6] = [0, 6, 12, 24, 72, 168];
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mixed_port: 7890,
+            mixed_port: 9527,
             mode: "rule".into(),
             system_proxy: false,
             active: None,
@@ -661,7 +661,7 @@ mod tests {
         let def = s.load_settings();
         assert_eq!(
             (def.mixed_port, def.mode.as_str(), def.system_proxy),
-            (7890, "rule", false)
+            (9527, "rule", false)
         );
         // 缺省启动时开窗；旧设置文件没有这个键
         assert!(!def.silent_start);
@@ -687,7 +687,7 @@ mod tests {
         assert!(!old.tray_speed);
         assert_eq!(old.ports(), [7001, 0, 0]);
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
-        assert_eq!(s.load_settings().mixed_port, 7890);
+        assert_eq!(s.load_settings().mixed_port, 9527);
     }
 
     #[test]

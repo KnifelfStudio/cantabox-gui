@@ -13,7 +13,7 @@ sleep 5
 pkill -P $TRAY -f ' ui$' && sleep 5 || true
 echo "tray_only      $($M $TRAY)"
 # 按 pid 找：装好的 CantaBox 与它同名
-osascript -e "tell application \"System Events\" to tell (first process whose unix id is $TRAY) to click menu item \"打开窗口\" of menu 1 of menu bar item 1 of menu bar 1" >/dev/null
+osascript -e "tell application \"System Events\" to tell (first process whose unix id is $TRAY) to click menu item \"打开面板\" of menu 1 of menu bar item 1 of menu bar 1" >/dev/null
 sleep 30
 WIN=$(pgrep -P $TRAY -f ' ui$' | head -1)
 echo "window_open    $($M $WIN)   (tray: $($M $TRAY))"

@@ -8197,7 +8197,7 @@ mod tests {
         let Some(t) = t() else { return };
         let d = tempfile::tempdir().unwrap();
         let empty = Store::new(d.path().to_path_buf()).unwrap();
-        // 备份里是另一个端口（不用缺省的 7890：恢复时会探测它，本机开着客户端就占着）
+        // 备份里是另一个端口（不用缺省端口：恢复时会探测它，本机开着客户端就占着）
         let port = t.store.load_settings().mixed_port;
         empty
             .save_settings(&Settings {

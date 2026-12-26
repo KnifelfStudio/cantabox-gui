@@ -549,7 +549,6 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 && SHOWN.with(|shown| newer(shown, n))
             {
                 crate::i18n::select_ui();
-                t.set_status_text(way(&s).into());
                 t.set_trouble(trouble.into());
                 t.set_trouble_why(why.into());
                 t.set_sub_title(sub_title.into());
@@ -883,6 +882,16 @@ mod tests {
         );
     }
 
+    /// 出错、有新版本时多出来的那几行排在后面，不能把“打开面板”挤下去
+    #[test]
+    fn menu_starts_with_the_panel() {
+        let menu = include_str!("../ui/tray.slint");
+        let (_, menu) = menu.split_once("\n    Menu {\n").unwrap();
+        let first = menu.lines().next().unwrap();
+        assert!(first.contains(r#"@tr("打开面板")"#), "{first}");
+        assert!(first.contains("root.open-window()"), "{first}");
+    }
+
     #[test]
     fn icon_and_tip_cases() {
         use crate::TrayState::*;
@@ -1010,7 +1019,7 @@ mod tests {
         }
     }
 
-    /// 出了事另起一行，不和状态挤在一起；要紧的先说
+    /// 只说一件，要紧的先说
     #[test]
     fn trouble_cases() {
         let t = |s: &Status, failed: Option<&str>| {
@@ -1021,7 +1030,7 @@ mod tests {
         let ran = |error| st(true, error, Some("a"));
         let stopped = |error| st(false, error, Some("a"));
         assert_eq!(t(&ran(None), None), is("", ""));
-        assert_eq!(t(&stopped(None), None), is("", ""), "第一行写着未运行");
+        assert_eq!(t(&stopped(None), None), is("", ""), "看图标就知道没在跑");
         assert_eq!(t(&st(false, None, None), None), is("请先添加订阅", ""));
         // 内核在跑但上一次应用失败（如中转起不来）：不能只显示“运行中”
         let e = Some("中转没起来\n第二行");
@@ -1080,11 +1089,7 @@ mod tests {
     /// 系统菜单的宽度就是最长那一项：主菜单里会变的那几行都不能比固定的那几项宽
     #[test]
     fn the_menu_does_not_get_wider() {
-        let mut all = st(true, None, Some("a"));
-        (all.tun, all.system_proxy) = (true, true);
         let lines = [
-            way(&all),
-            way(&st(false, None, None)),
             sub_title("一个名字特别长的机场订阅"),
             sub_title(&"x".repeat(100)),
             sub_title(""),
