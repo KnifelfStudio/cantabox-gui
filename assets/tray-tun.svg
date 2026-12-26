@@ -1,21 +1,14 @@
-<!-- 托盘：TUN 开着。箱子照 icon.svg，底板换成镶浅边的盾：单色下靠外形和系统代理那张（就是 icon.svg）分开，没有浅边的话在深色菜单栏上底板太暗，看不出外形。改完跑 swift packaging/icon.swift -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824">
+<!-- Windows、Linux 托盘：TUN 开着。盾的颜色不能再深，深色任务栏上会看不出外形。形状和 tray-mac-tun.svg 是同一套，改一张要一起改，这里只多了颜色。改完跑 swift packaging/icon.swift -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18">
   <defs>
-    <linearGradient id="board" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#17907f"/>
-      <stop offset="1" stop-color="#0c6b62"/>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2cb9a4"/>
+      <stop offset="1" stop-color="#14877a"/>
     </linearGradient>
   </defs>
-  <path d="M512 128L896 218V480C896 672 744 822 512 895C280 822 128 672 128 480V218Z" fill="url(#board)" stroke="#ffe3b8" stroke-width="56" stroke-linejoin="round"/>
-  <g transform="translate(512 486) scale(.74) translate(-512 -512)">
-    <!-- 箱口、两边翻开的箱盖、箱身 -->
-    <path d="M272 412L350 322H674L752 412Z" fill="#7a4a25"/>
-    <path d="M272 418L350 322L226 256A14 14 0 0 0 208 259L146 330A14 14 0 0 0 150 352Z" fill="#e9b97f"/>
-    <path d="M752 418L674 322L798 256A14 14 0 0 1 816 259L878 330A14 14 0 0 1 874 352Z" fill="#e9b97f"/>
-    <path d="M272 404H752V716A52 52 0 0 1 700 768H324A52 52 0 0 1 272 716Z" fill="#ffe3b8"/>
-    <!-- 眯着的眼、张开的嘴、舌头 -->
-    <path d="M352 550Q396 488 440 550M584 550Q628 488 672 550" fill="none" stroke="#3b2416" stroke-width="38" stroke-linecap="round"/>
-    <path d="M440 596H584V628A72 72 0 0 1 440 628Z" fill="#3b2416" stroke="#3b2416" stroke-width="24" stroke-linejoin="round"/>
-    <path d="M462 676A72 72 0 0 1 562 676A76 76 0 0 1 462 676Z" fill="#f0654a"/>
-  </g>
+  <path fill="url(#shield)" d="M8.6 .8A1 1 0 0 1 9.4 .8L15.6 2.9A1.2 1.2 0 0 1 16.5 4V8.6C16.5 13 13.5 16.2 9.4 17.6A1.2 1.2 0 0 1 8.6 17.6C4.5 16.2 1.5 13 1.5 8.6V4A1.2 1.2 0 0 1 2.4 2.9Z"/>
+  <!-- 两只眼、嘴 -->
+  <path fill="#fff1d9" d="M4.4 8.4C4.4 6.6 5.255 6 6.3 6C7.345 6 8.2 6.6 8.2 8.4A0.6 0.6 0 0 1 7 8.4C7 7.44 6.685 7.2 6.3 7.2C5.915 7.2 5.6 7.44 5.6 8.4A0.6 0.6 0 0 1 4.4 8.4Z
+    M9.8 8.4C9.8 6.6 10.655 6 11.7 6C12.745 6 13.6 6.6 13.6 8.4A0.6 0.6 0 0 1 12.4 8.4C12.4 7.44 12.085 7.2 11.7 7.2C11.315 7.2 11 7.44 11 8.4A0.6 0.6 0 0 1 9.8 8.4Z
+    M7 9.6H11A.4 .4 0 0 1 11.4 10A2.4 2.4 0 0 1 6.6 10A.4 .4 0 0 1 7 9.6Z"/>
 </svg>

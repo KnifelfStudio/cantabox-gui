@@ -1,3 +1,5 @@
+import { Palette } from "std-widgets.slint";
+
 /// `title` 是截过的，切换时要用完整的 `name`
 export struct TrayNode { title: string, name: string, current: bool }
 export struct TraySub { id: string, name: string, current: bool }
@@ -8,8 +10,18 @@ export enum TrayState { off, proxy, tun }
 
 export component TrayApp inherits SystemTrayIcon {
     in property <TrayState> state;
-    icon: state == TrayState.tun ? @image-url("../assets/tray-tun.png")
-        : state == TrayState.proxy ? @image-url("../assets/icon.png")
+    // macOS 的菜单栏深浅随壁纸变，和系统的明暗主题不是一回事。托盘组件里读到的 `Palette.color-scheme`
+    // 就是菜单栏按钮的；还不知道时当深色。
+    // ponytail: 几个屏幕的菜单栏一深一浅时只跟着其中一个；要各画各的得用 NSImage 的 template，等 Slint 支持
+    property <bool> light-bar: Palette.color-scheme == ColorScheme.light;
+    icon: Platform.os == OperatingSystemType.macos
+        ? (state == TrayState.tun
+            ? (light-bar ? @image-url("../assets/tray-mac-tun-black.png") : @image-url("../assets/tray-mac-tun-white.png"))
+            : state == TrayState.proxy
+            ? (light-bar ? @image-url("../assets/tray-mac-proxy-black.png") : @image-url("../assets/tray-mac-proxy-white.png"))
+            : (light-bar ? @image-url("../assets/tray-mac-off-black.png") : @image-url("../assets/tray-mac-off-white.png")))
+        : state == TrayState.tun ? @image-url("../assets/tray-tun.png")
+        : state == TrayState.proxy ? @image-url("../assets/tray-proxy.png")
         : @image-url("../assets/tray-off.png");
     // 每秒会变的都不能在 `Menu {}` 里读：菜单里读到的属性一变，整个菜单就重建，正打开着的会被关掉
     tooltip: root.tip + (root.speed-tip != "" ? "\n" + root.speed-tip : "");

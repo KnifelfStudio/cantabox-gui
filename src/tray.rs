@@ -931,7 +931,7 @@ mod tests {
     }
 
     /// 单色、色弱、深浅菜单栏上都要分得开：缩到 16 像素、去掉颜色、叠在底色上比。
-    /// 100 是照着看定的：盾不镶浅边时在深色底上只有 82，看着和系统代理那张差不多
+    /// 100 是照着看定的：只有 82 的那一版看着就差不多
     #[test]
     fn icons_differ_without_color() {
         let gray = |name: &str, bar: f32| -> Vec<f32> {
@@ -950,12 +950,17 @@ mod tests {
             };
             (0..256).map(one).collect()
         };
-        for bar in [30., 240.] {
-            for (a, b) in [
-                ("tray-off", "icon"),
-                ("icon", "tray-tun"),
-                ("tray-off", "tray-tun"),
-            ] {
+        let all = ["tray-off", "tray-proxy", "tray-tun"];
+        // macOS 的两套各配一种菜单栏
+        let white = MAC_ICONS.map(|name| format!("{name}-white"));
+        let black = MAC_ICONS.map(|name| format!("{name}-black"));
+        for (bar, [off, proxy, tun]) in [
+            (30., all),
+            (240., all),
+            (30., white.each_ref().map(|s| s.as_str())),
+            (240., black.each_ref().map(|s| s.as_str())),
+        ] {
+            for (a, b) in [(off, proxy), (proxy, tun), (off, tun)] {
                 let (x, y) = (gray(a, bar), gray(b, bar));
                 let far = x
                     .iter()
@@ -964,6 +969,51 @@ mod tests {
                     .count();
                 assert!(far >= 100, "{a} 与 {b} 在底色 {bar} 上只有 {far} 个点不同");
             }
+        }
+    }
+
+    const MAC_ICONS: [&str; 3] = ["tray-mac-off", "tray-mac-proxy", "tray-mac-tun"];
+
+    /// macOS 菜单栏上只有一种颜色：深色栏上纯白，浅色栏上纯黑（白的在那里看不见）
+    #[test]
+    fn mac_icons_have_one_color() {
+        for name in MAC_ICONS {
+            for (suffix, want) in [("white", 255), ("black", 0)] {
+                let dir = env!("CARGO_MANIFEST_DIR");
+                let path = format!("{dir}/assets/{name}-{suffix}.png");
+                let image = slint::Image::load_from_path(path.as_ref()).expect(&path);
+                let image = image.to_rgba8().unwrap();
+                let mut seen = image.as_slice().iter().filter(|p| p.a > 0).peekable();
+                assert!(seen.peek().is_some(), "{path} 是空的");
+                assert!(seen.all(|p| [p.r, p.g, p.b] == [want; 3]), "{path}");
+            }
+        }
+    }
+
+    /// Windows、Linux 的是彩色的，外形要和 macOS 的一样：缩到 16 行，每行左右两头落在同一格
+    #[test]
+    fn color_icons_have_the_mac_shape() {
+        let edges = |name: &str| -> Vec<Option<(usize, usize)>> {
+            let path = format!("{}/assets/{name}.png", env!("CARGO_MANIFEST_DIR"));
+            let image = slint::Image::load_from_path(path.as_ref()).expect(&path);
+            let image = image.to_rgba8().unwrap();
+            let (w, cell) = (image.width() as usize, image.width() as usize / 16);
+            let px = image.as_slice();
+            let solid = |x: usize, y: usize| {
+                let all = (0..cell * cell)
+                    .map(|k| px[(y * cell + k / cell) * w + x * cell + k % cell].a as usize);
+                all.sum::<usize>() > 127 * cell * cell
+            };
+            let row = |y| {
+                let mut on = (0..16).filter(|x| solid(*x, y));
+                let first = on.next()?;
+                Some((first, on.next_back().unwrap_or(first)))
+            };
+            (0..16).map(row).collect()
+        };
+        for state in ["off", "proxy", "tun"] {
+            let mac = edges(&format!("tray-mac-{state}-white"));
+            assert_eq!(edges(&format!("tray-{state}")), mac, "{state}");
         }
     }
 
