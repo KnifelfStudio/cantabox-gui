@@ -1822,10 +1822,12 @@ pub(crate) mod tests {
         let url = no_content();
         for (flavor, bin, direct) in real_kernels() {
             let (_d, mut k, _) = real(flavor, &bin);
-            let delays = k.api.group_delay("G", &url, 2000).unwrap();
+            // 平时几毫秒；CI 的机器偶尔会卡上几秒
+            const LIMIT: u32 = 10_000;
+            let delays = k.api.group_delay("G", &url, LIMIT).unwrap();
             assert!(delays.contains_key(direct), "{delays:?}");
             assert!(!delays.contains_key("dead"), "{delays:?}");
-            let one = |name| k.api.node_delay(None, name, &url, 2000);
+            let one = |name| k.api.node_delay(None, name, &url, LIMIT);
             assert!(matches!(one(direct), Ok(Some(_))), "{flavor:?}");
             assert_eq!(one("dead"), Ok(None), "{flavor:?}");
             assert!(one("没有").is_err(), "{flavor:?}");
@@ -1935,7 +1937,8 @@ pub(crate) mod tests {
         let Ok(mut s) = std::net::TcpStream::connect((host, port)) else {
             return false;
         };
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // 平时不到半秒；CI 的机器偶尔会卡上几秒
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         s.write_all(hello).is_ok() && s.read(&mut [0; 64]).is_ok_and(|n| n > 0)
     }
 
