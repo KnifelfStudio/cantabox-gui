@@ -557,7 +557,9 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_tip(tip.into());
                 t.set_running(s.running);
                 t.set_sysproxy(s.system_proxy);
-                t.set_mode(s.mode.into());
+                t.set_mode_rule(s.mode == "rule");
+                t.set_mode_global(s.mode == "global");
+                t.set_mode_direct(s.mode == "direct");
                 t.set_mode_switch(s.mode_switch);
                 t.set_tun(s.tun);
                 t.set_update_text(update_text(&s.updates).into());
@@ -869,6 +871,17 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    /// 可勾的菜单项必须双向绑定：Slint 点了会直接写 `checked`，单向绑定写一次就断了，对勾从此不跟着状态走
+    #[test]
+    fn menu_checkmarks_are_native() {
+        let menu = include_str!("../ui/tray.slint");
+        assert!(!menu.contains('✓'), "用 checkable，别把对勾拼进标题");
+        assert_eq!(
+            menu.matches("checkable: true").count(),
+            menu.matches("checked <=>").count()
+        );
+    }
 
     #[test]
     fn icon_and_tip_cases() {

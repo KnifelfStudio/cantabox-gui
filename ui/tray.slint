@@ -26,7 +26,10 @@ export component TrayApp inherits SystemTrayIcon {
     /// 自动检查查到了哪些新版本，空 = 没有
     in property <string> update-text;
     in-out property <bool> sysproxy;
-    in property <string> mode: "rule";
+    // 可勾的项都得双向绑定：点了 Slint 直接写 `checked`，单向绑定写一次就断了
+    in-out property <bool> mode-rule: true;
+    in-out property <bool> mode-global;
+    in-out property <bool> mode-direct;
     in property <bool> mode-switch: true;
     in-out property <bool> tun;
     in property <bool> service-installed;
@@ -78,16 +81,36 @@ export component TrayApp inherits SystemTrayIcon {
         MenuSeparator { }
         Menu {
             title: @tr("模式");
-            MenuItem { title: (root.mode == "rule" ? "✓ " : "") + @tr("mode" => "规则"); enabled: root.mode-switch; activated => { root.set-mode("rule"); } }
-            MenuItem { title: (root.mode == "global" ? "✓ " : "") + @tr("全局"); enabled: root.mode-switch; activated => { root.set-mode("global"); } }
-            MenuItem { title: (root.mode == "direct" ? "✓ " : "") + @tr("直连"); enabled: root.mode-switch; activated => { root.set-mode("direct"); } }
+            MenuItem {
+                title: @tr("mode" => "规则");
+                enabled: root.mode-switch;
+                checkable: true;
+                checked <=> root.mode-rule;
+                activated => { root.mode-rule = !root.mode-rule; root.set-mode("rule"); }
+            }
+            MenuItem {
+                title: @tr("全局");
+                enabled: root.mode-switch;
+                checkable: true;
+                checked <=> root.mode-global;
+                activated => { root.mode-global = !root.mode-global; root.set-mode("global"); }
+            }
+            MenuItem {
+                title: @tr("直连");
+                enabled: root.mode-switch;
+                checkable: true;
+                checked <=> root.mode-direct;
+                activated => { root.mode-direct = !root.mode-direct; root.set-mode("direct"); }
+            }
         }
         Menu {
             title: root.sub-title;
             enabled: root.subs.length > 0;
             for s in root.subs: MenuItem {
-                title: (s.current ? "✓ " : "") + s.name;
-                activated => { root.select-sub(s.id); }
+                title: s.name;
+                checkable: true;
+                checked <=> s.current;
+                activated => { s.current = !s.current; root.select-sub(s.id); }
             }
         }
         Menu {
@@ -96,8 +119,10 @@ export component TrayApp inherits SystemTrayIcon {
             for g in root.groups: Menu {
                 title: g.title;
                 for n in g.nodes: MenuItem {
-                    title: (n.current ? "✓ " : "") + n.title;
-                    activated => { root.select-node(g.name, n.name); }
+                    title: n.title;
+                    checkable: true;
+                    checked <=> n.current;
+                    activated => { n.current = !n.current; root.select-node(g.name, n.name); }
                 }
             }
         }
