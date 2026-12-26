@@ -23,6 +23,10 @@ component SubItem inherits Rectangle {
     callback moved();
     /// 取消删除之后焦点放回“删除”
     property <bool> back;
+    /// 见过谁在更新：只有它的流量条滑到新的长短，删掉一行之后换上来的不滑
+    property <string> updated;
+    property <bool> busy: root.sub.busy;
+    changed busy => { if (self.busy) { root.updated = root.sub.id; } }
     property <string> state: Bridge.activating == root.sub.id ? @tr("切换中…")
         : root.sub.busy ? @tr("更新中…") : root.sub.updated;
     public function show-self() { root.reveal(self.absolute-position.y, self.height); }
@@ -83,7 +87,14 @@ component SubItem inherits Rectangle {
                             height: 4px;
                             border-radius: 2px;
                             background: Theme.raised;
-                            Rectangle { x: 0; width: parent.width * root.sub.ratio; border-radius: 2px; background: Theme.primary; }
+                            Rectangle {
+                                property <float> used: root.sub.ratio;
+                                animate used { duration: root.updated == root.sub.id ? Theme.slide : 0ms; easing: ease-out; }
+                                x: 0;
+                                width: parent.width * self.used;
+                                border-radius: 2px;
+                                background: Theme.primary;
+                            }
                         }
                     }
                     Muted { text: root.sub.usage; }

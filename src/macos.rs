@@ -251,6 +251,12 @@ pub fn claim_links(exe: &str, scheme: &str) -> Result<(), String> {
     )
 }
 
+/// 辅助功能里开了“减弱动态效果”
+#[cfg(target_os = "macos")]
+pub fn reduce_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
 /// 标题栏跟着选的外观走：原生标题栏默认跟系统，会和界面撞色。选了跟随就还给系统，
 /// 不还的话系统切换时我们也收不到通知（报来的一直是上次定的那个）。须在事件循环启动后调用。
 // ponytail: 只管 macOS（Linux 上 Slint 会自己同步），Windows 标题栏仍跟系统：没有机器验证

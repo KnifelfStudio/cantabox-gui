@@ -2,11 +2,34 @@ import { Theme } from "theme.slint";
 import { AppButton, Icon, IconButton } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
+/// 三个点轮流亮：还在做。软件渲染器转不了图形，做不成转圈的。
+/// 直接换亮的那个，不渐变，也不换太快：见 `Theme.quick`，渐变着亮实测占半个核，而等授权、下载可能要好几分钟
+component Dots inherits Rectangle {
+    property <int> lit;
+    width: 14px;
+    Timer {
+        interval: 500ms;
+        running: !Bridge.calm;
+        triggered => { root.lit = mod(root.lit + 1, 3); }
+    }
+    for i in 3: Rectangle {
+        x: i * 5px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.primary;
+        opacity: Bridge.calm || root.lit == i ? 1 : 0.3;
+    }
+}
+
 /// 窗口底部的提示条（操作反馈设计 §1）。显示什么由 `src/ui/notice.rs` 定。
 /// 没有提示时也占着一行，出现和消失就不会让上面的内容跳；长的失败原因可以多占几行
 export component NoticeBar inherits FocusScope {
     property <bool> failed: Bridge.notice-kind == 4;
     property <length> line: 20px;
+    /// 从没有到有是淡入；没有了文字也立刻没了，马上清零，下一条才又从头来
+    property <float> shown: Bridge.notice-kind == 0 ? 0 : 1;
+    animate shown { duration: Bridge.notice-kind == 0 ? 0ms : Theme.slide; }
     // 只用来接住右边两个按钮的焦点，平时 Tab 不停在这里
     focus-on-click: false;
     focus-on-tab-navigation: false;
@@ -14,6 +37,11 @@ export component NoticeBar inherits FocusScope {
 
     HorizontalLayout {
         spacing: 6px;
+        opacity: root.shown;
+        if Bridge.notice-kind == 1: VerticalLayout {
+            alignment: start;
+            Dots { height: root.line; }
+        }
         if Bridge.notice-kind >= 2: VerticalLayout {
             alignment: start;
             Rectangle {

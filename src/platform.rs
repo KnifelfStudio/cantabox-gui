@@ -202,6 +202,16 @@ fn claim_links_in(dev: bool, scheme: &str) -> Result<(), String> {
     imp::claim_links(&exe, scheme)
 }
 
+/// 用户在系统里要求少一点动画。
+/// 我们自己读：Slint 1.19.1 只在 Windows 上读，而且只管 `animate`，管不到等待时轮流亮的点
+// ponytail: 只在打开窗口时读一次，开着的时候改了要重开窗口；Linux 上各家桌面不一样，没有接
+pub fn reduce_motion() -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    return imp::reduce_motion();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    false
+}
+
 /// 应用商店装的程序缺省连不上本机的代理，要单独放行。只有 Windows 这样
 pub const STORE_APPS: bool = cfg!(windows);
 

@@ -214,6 +214,19 @@ unsafe extern "system" fn session_proc(
     }
 }
 
+/// “设置 → 辅助功能 → 视觉效果 → 动画效果”关掉了。读不到就当没关
+#[cfg(windows)]
+pub fn reduce_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: windows_sys::core::BOOL = 1;
+    // SAFETY: 这一项写回一个 BOOL，指针指着的就是
+    let read =
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    read != 0 && on == 0
+}
+
 /// 注销、关机时调用 `f`（系统只等几秒）。没有别的通知渠道：GUI 程序收不到控制台事件，会话结束时
 /// 系统给每个顶层窗口发消息，之后直接结束进程。所以自己建一个不显示的顶层窗口
 /// （只收消息的窗口 `HWND_MESSAGE` 收不到这种广播），在单独的线程里等

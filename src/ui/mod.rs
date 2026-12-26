@@ -695,6 +695,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     bridge.set_app_version(env!("CARGO_PKG_VERSION").into());
     bridge.set_mono_font(crate::platform::MONO_FONT.into());
     bridge.set_speed_in_title(crate::platform::SPEED_IN_TITLE);
+    bridge.set_calm(crate::platform::reduce_motion());
     bridge.set_store_shown(crate::platform::STORE_APPS);
     STATE.with_borrow(|s| {
         bridge.set_subs(ModelRc::from(s.subs.clone()));
@@ -955,9 +956,11 @@ mod tests {
             self.send(WindowEvent::PointerReleased { position, button });
         }
 
-        /// 打开一页，画过之后按钮才在那里、才能聚焦
+        /// 打开一页，画过之后按钮才在那里、才能聚焦，淡入也从那时才开始
         pub fn open(&self, page: i32) {
             self.w.set_page(page);
+            self.pass(Duration::ZERO);
+            self.shot();
             self.settle();
         }
 
@@ -1091,6 +1094,8 @@ mod tests {
     fn drawn(steps: &[(&'static str, re_exports::ColorScheme)]) -> Vec<u8> {
         let steps = steps.to_vec();
         on_screen(move |s| {
+            // 换到订阅页的淡入会盖住第一帧
+            s.w.global::<crate::Bridge>().set_calm(true);
             s.w.set_page(2);
             answer_system_light(&s.w);
             let mut last = Vec::new();
@@ -1137,6 +1142,173 @@ mod tests {
         ] {
             assert!(drawn(steps) == *want, "{steps:?}：应该是{what}的");
         }
+    }
+
+    /// 画面的一块：(左, 右), (上, 下)
+    type Area = ((usize, usize), (usize, usize));
+    const SIDE: Area = ((0, 176), (0, 520));
+    const PAGE: Area = ((177, 760), (0, 480));
+    const NOTICE: Area = ((177, 760), (480, 520));
+
+    /// `change` 之后有没有过渡：半途的画面和停下来的不一样。停下来必须真的停了
+    fn eases(s: &Screen, ((left, right), (top, bottom)): Area, change: impl FnOnce()) -> bool {
+        let crop = || {
+            let shot = s.shot();
+            let row = |y: usize| shot[(y * 760 + left) * 4..(y * 760 + right) * 4].to_vec();
+            (top..bottom).map(row).collect::<Vec<_>>()
+        };
+        s.settle();
+        let before = crop();
+        change();
+        // 换页要画一次才建出来
+        s.shot();
+        s.pass(Duration::from_millis(40));
+        let halfway = crop();
+        s.settle();
+        let after = crop();
+        assert!(after != before, "没有变化");
+        s.pass(Duration::from_millis(330));
+        assert!(crop() == after, "停不下来");
+        halfway != after
+    }
+
+    /// 状态变化都有短过渡，播完就停；系统里选了减弱动态效果时一步到位
+    #[test]
+    fn changes_ease_unless_the_system_asks_for_less_motion() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_mode_switch(true);
+            let ratio = |ratio| {
+                let sub = b.get_active_sub();
+                b.set_active_sub(crate::SubRow { ratio, ..sub });
+            };
+            let notice = |kind, text: &str| {
+                b.set_notice_kind(kind);
+                b.set_notice(text.into());
+            };
+            let first = s.shot();
+            s.settle();
+            assert!(s.shot() == first, "刚打开窗口时不淡入");
+            for calm in [false, true] {
+                b.set_calm(calm);
+                s.open(0);
+                b.set_system_proxy(false);
+                b.set_mode("rule".into());
+                ratio(0.2);
+                notice(0, "");
+                s.point(1., 1.);
+                let check = |what: &str, area, change: &dyn Fn()| {
+                    assert_eq!(eases(s, area, change), !calm, "{what}，减弱：{calm}");
+                };
+                check("开关", PAGE, &|| b.set_system_proxy(true));
+                check("分段控件", PAGE, &|| b.set_mode("global".into()));
+                check("流量条", PAGE, &|| ratio(0.8));
+                check("按钮悬停", PAGE, &|| s.point(692., 443.));
+                check("导航悬停", SIDE, &|| s.point(80., 236.));
+                s.point(1., 1.);
+                check("提示条", NOTICE, &|| notice(2, "好了"));
+                check("导航滑块", SIDE, &|| s.w.set_page(2));
+                check("换页", PAGE, &|| s.w.set_page(5));
+            }
+        });
+    }
+
+    /// 换主题是同一帧里全变，有过渡的控件不能慢半拍
+    #[test]
+    fn a_theme_switch_has_no_in_between() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_mode_switch(true);
+            b.set_mode("rule".into());
+            b.set_system_proxy(true);
+            s.open(0);
+            // 停在按钮上：悬停的底色也要一起换
+            s.point(692., 443.);
+            for theme in ["light", "dark"] {
+                let all = ((0, 760), (0, 520));
+                assert!(!eases(s, all, || b.set_theme(theme.into())), "{theme}");
+            }
+        });
+    }
+
+    /// 列表原地换数据，同一行会变成别的东西：只有这一行自己变了才滑，换了人不滑
+    #[test]
+    fn a_row_that_became_another_does_not_slide() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.set_running(true);
+            b.set_rules_state(1);
+            b.set_can_add_rules(true);
+            let rule = |index: i32, off| crate::RuleRow {
+                index,
+                payload: format!("{index}.example").into(),
+                switchable: true,
+                off,
+                ..Default::default()
+            };
+            let rules = Rc::new(VecModel::from(vec![rule(1, false), rule(2, true)]));
+            b.set_rules(ModelRc::from(rules.clone()));
+            let wk = s.w.as_weak();
+            b.on_set_rule(move |index, _| {
+                let w = wk.upgrade().unwrap();
+                w.global::<crate::Bridge>().set_rules_switching(index);
+            });
+            s.open(4);
+            assert!(eases(s, PAGE, || s.click(705., 161.)), "拨了第一行的开关");
+            // 拨成了：新的列表回来，样子不变
+            b.set_rules_switching(0);
+            rules.set_row_data(0, rule(1, true));
+            s.settle();
+            // 筛选之后第一行是另一条，开着
+            let filtered = || sync(&rules, vec![rule(3, false)]);
+            assert!(!eases(s, PAGE, filtered), "筛选");
+
+            let sub = |id: &str, ratio, busy| crate::SubRow {
+                id: id.into(),
+                name: "机场".into(),
+                ratio,
+                busy,
+                ..Default::default()
+            };
+            let subs = Rc::new(VecModel::from(vec![
+                sub("a", 0.2, false),
+                sub("b", 0.8, false),
+            ]));
+            b.set_subs(ModelRc::from(subs.clone()));
+            s.open(2);
+            subs.set_row_data(0, sub("a", 0.2, true));
+            s.settle();
+            let updated = || subs.set_row_data(0, sub("a", 0.5, false));
+            assert!(eases(s, PAGE, updated), "更新了第一份");
+            let removed = || sync(&subs, vec![sub("b", 0.8, false)]);
+            assert!(!eases(s, PAGE, removed), "删掉了第一份");
+        });
+    }
+
+    /// 进行中的提示一直在动，减弱动态效果时不动；有了结果就停
+    #[test]
+    fn waiting_dots_run_until_the_result() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let frames = || {
+                let shots = (0..8).map(|_| {
+                    s.pass(Duration::from_millis(250));
+                    s.shot()
+                });
+                let mut shots: Vec<_> = shots.collect();
+                shots.dedup();
+                shots.len()
+            };
+            b.set_notice("正在测速…".into());
+            for (kind, calm, moving) in [(1, false, true), (2, false, false), (1, true, false)] {
+                b.set_calm(calm);
+                b.set_notice_kind(kind);
+                s.settle();
+                assert_eq!(frames() > 2, moving, "种类 {kind}，减弱：{calm}");
+            }
+        });
     }
 
     /// 提示条右边的关闭按钮
@@ -1337,13 +1509,13 @@ mod tests {
             let b = s.w.global::<crate::Bridge>();
             full_home(&b);
             for page in 0..8 {
-                s.w.set_page(page);
-                s.pass(Duration::from_secs(1));
+                s.open(page);
                 let empty = s.shot();
                 for (kind, button) in [(1, ""), (2, ""), (3, ""), (4, ""), (2, "设为当前")] {
                     b.set_notice_kind(kind);
                     b.set_notice_action(button.into());
                     b.set_notice("端口 7890（TCP）用不了：被别的程序占用".into());
+                    s.settle();
                     let shot = s.shot();
                     assert!(shot != empty, "页 {page} 种类 {kind}：没显示出来");
                     // 底边留白 20，提示条一行 20；带按钮的也一样高
@@ -1445,8 +1617,7 @@ mod tests {
             b.set_banner_retry(true);
             let row = 760 * 4;
             // 订阅页只有一行，下半截是空的：拿它当“只有提示”的样子
-            s.w.set_page(2);
-            s.pass(Duration::from_secs(1));
+            s.open(2);
             let empty = s.shot();
             b.set_notice_kind(4);
             b.set_notice(
@@ -1454,12 +1625,12 @@ mod tests {
                     .repeat(12)
                     .into(),
             );
+            s.settle();
             let alone = s.shot();
             let top = (0..520).find(|y| alone[y * row..][..row] != empty[y * row..][..row]);
             let top = top.unwrap();
             assert!(top < 520 - 20 - 5 * 12, "至少要有五行：从 {top} 开始");
-            s.w.set_page(0);
-            s.pass(Duration::from_secs(1));
+            s.open(0);
             assert!(s.shot()[top * row..] == alone[top * row..]);
         });
     }
@@ -1598,8 +1769,7 @@ mod tests {
                     b.set_down_text(text.into());
                     b.set_down_detail(detail.into());
                     b.set_down_action(action);
-                    s.w.set_page(page);
-                    s.pass(Duration::from_secs(1));
+                    s.open(page);
                     s.shot()
                 };
                 let unknown = open("", "", 0);
@@ -1628,7 +1798,7 @@ mod tests {
     fn an_empty_list_says_what_to_add() {
         on_screen(|s| {
             let b = s.w.global::<crate::Bridge>();
-            s.w.set_page(2);
+            s.open(2);
             let blank = |loaded| {
                 b.set_loaded(loaded);
                 s.pass(Duration::from_secs(1));
@@ -1665,9 +1835,7 @@ mod tests {
             b.on_activate_sub(move |id| log.borrow_mut().push(id.into()));
             let log = asked.clone();
             b.on_update_sub(move |id| log.borrow_mut().push(format!("更新 {id}")));
-            s.w.set_page(2);
-            s.pass(Duration::from_secs(1));
-            s.shot();
+            s.open(2);
             // 最后一行从后往前：删除、覆写、编辑、更新、设为当前
             for _ in 0..5 {
                 s.press(Key::Backtab);

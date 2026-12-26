@@ -17,6 +17,11 @@ export global Theme {
     out property <color> ok: light ? #0A7E3A : #67d283;
     out property <color> warn: light ? #935F00 : #e9b452;
     out property <color> bad: light ? #D40C1A : #ff6468;
+    /// 过渡多久：悬停、选中用 `quick`，位置和长短用 `slide`。
+    /// 只做播完就停的：macOS 上不管动的地方多小，每一帧都是整窗重画（softbuffer 不留上一帧），默认大小的窗口约 20 毫秒。
+    /// 过渡的都是 0 到 1 的进度，颜色按进度混：直接过渡颜色的话，换主题时会比别处慢半拍
+    out property <duration> quick: Bridge.calm ? 0ms : 100ms;
+    out property <duration> slide: Bridge.calm ? 0ms : 150ms;
     out property <length> radius-card: 12px;
     out property <length> radius: 8px;
     out property <length> radius-chip: 6px;

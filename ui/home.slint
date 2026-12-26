@@ -334,7 +334,14 @@ export component HomePage inherits VerticalLayout {
                     height: 4px;
                     border-radius: 2px;
                     background: Theme.raised;
-                    Rectangle { x: 0; width: parent.width * Bridge.active-sub.ratio; border-radius: 2px; background: Theme.primary; }
+                    Rectangle {
+                        property <float> used: Bridge.active-sub.ratio;
+                        animate used { duration: Theme.slide; easing: ease-out; }
+                        x: 0;
+                        width: parent.width * self.used;
+                        border-radius: 2px;
+                        background: Theme.primary;
+                    }
                 }
             }
             Muted { text: Bridge.active-sub.usage; vertical-alignment: center; }

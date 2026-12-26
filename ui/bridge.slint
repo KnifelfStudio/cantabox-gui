@@ -128,6 +128,8 @@ export global Bridge {
     /// 连不上托盘：内核可能还在跑，不能说它没跑
     in property <bool> offline;
     in property <string> compat;
+    /// 系统里选了“减弱动态效果”：过渡都一步到位，见 `Theme.quick`、`Theme.slide`
+    in property <bool> calm;
     /// 底部的提示条，见 `src/ui/notice.rs`。种类：0 没有、1 进行中、2 成功、3 说明、4 失败
     in property <int> notice-kind;
     in property <string> notice;

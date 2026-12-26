@@ -40,6 +40,8 @@ export component MainWindow inherits Window {
     property <bool> from-sets;
     /// 设置页停在哪个页签
     in-out property <int> settings-tab;
+    /// 画过第一页了：刚打开窗口时不淡入
+    property <bool> opened;
     changed page => {
         if (root.show-config) { Bridge.close-config(); }
         root.show-config = false;
@@ -64,6 +66,16 @@ export component MainWindow inherits Window {
         Rectangle {
             width: 176px;
             background: Theme.side;
+            // 当前那一项的底色，换页时滑过去。每项高 36、间隔 4
+            Rectangle {
+                x: 12px;
+                y: first.y + root.page * 40px;
+                width: parent.width - 24px;
+                height: 36px;
+                border-radius: Theme.radius;
+                background: Theme.raised;
+                animate y { duration: Theme.slide; easing: ease-out; }
+            }
             VerticalLayout {
                 padding: 12px;
                 spacing: 4px;
@@ -82,7 +94,7 @@ export component MainWindow inherits Window {
                     }
                     Label { text: "CantaBox"; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
                 }
-                NavItem {
+                first := NavItem {
                     text: @tr("首页");
                     icon: "M4 11L12 4L20 11M6 10V20H18V10";
                     index: 0;
@@ -156,7 +168,7 @@ export component MainWindow inherits Window {
             }
         }
         Rectangle { width: 1px; background: Theme.line; }
-        VerticalLayout {
+        content := VerticalLayout {
             padding: 20px;
             spacing: 12px;
             if root.page == 0: Rectangle {
@@ -227,7 +239,21 @@ export component MainWindow inherits Window {
                     root.show-config = false;
                 }
             }
-            NoticeBar { }
+            notice := NoticeBar { }
         }
+    }
+
+    // 换页、进出子页时盖一层底色再淡出，看起来就是新的页面淡入。提示条不盖。
+    // 数组变了就重建一个，所以每次都从头来
+    for _ in [root.page * 8 + (root.show-sets ? 1 : 0) + (root.show-config ? 2 : 0) + (Bridge.editing.id != "" ? 4 : 0)]: Rectangle {
+        property <float> cover: root.opened ? 1 : 0;
+        // 盖着的时候看不清内容，用短的那个
+        animate cover { duration: Theme.quick; }
+        init => { self.cover = 0; root.opened = true; }
+        x: content.x;
+        y: 0;
+        width: content.width;
+        height: notice.y;
+        background: Theme.bg.with-alpha(self.cover);
     }
 }

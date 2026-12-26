@@ -6,6 +6,9 @@ import { Theme } from "theme.slint";
 export component Pressable inherits Rectangle {
     in property <bool> enabled: true;
     out property <bool> hovered: touch.has-hover && root.enabled;
+    /// 悬停的进度，0 到 1，给底色用
+    out property <float> hover: root.hovered ? 1 : 0;
+    animate hover { duration: Theme.quick; }
     out property <bool> focused: focus.has-focus;
     /// 鼠标或空格、回车正按着
     out property <bool> pressed: root.enabled && (touch.pressed || root.held);
@@ -100,8 +103,8 @@ export component AppButton inherits Rectangle {
         border-radius: Theme.radius;
         border-width: root.primary || root.plain || root.link ? 0px : 1px;
         border-color: root.danger ? Theme.bad : Theme.line;
-        background: root.primary ? (self.hovered ? Theme.primary.brighter(10%) : Theme.primary)
-            : (self.hovered && !root.link ? Theme.raised : transparent);
+        background: root.primary ? Theme.primary.brighter(10%).mix(Theme.primary, self.hover)
+            : root.link ? transparent : Theme.raised.with-alpha(self.hover);
         HorizontalLayout {
             // 链接只留焦点框需要的空隙
             padding-left: root.link ? 4px : 14px;
@@ -111,7 +114,7 @@ export component AppButton inherits Rectangle {
                 accessible-role: none;
                 text: root.text;
                 color: root.primary ? Theme.on-primary : root.danger ? Theme.bad
-                    : root.link ? (press.hovered ? Theme.primary.brighter(20%) : Theme.primary) : Theme.fg;
+                    : root.link ? Theme.primary.brighter(20%).mix(Theme.primary, press.hover) : Theme.fg;
                 font-weight: root.primary ? 700 : 400;
                 opacity: root.enabled ? 1 : 0.5;
                 horizontal-alignment: center;
@@ -125,8 +128,13 @@ export component Switch inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
     in property <string> label;
+    /// 变了要不要滑过去。列表的一行会换成别的东西，那不是谁拨了开关
+    in property <bool> slide: true;
     out property <bool> focused: press.focused;
     callback toggled(bool);
+    /// 圆点走到哪了，0 关、1 开
+    property <float> way: root.checked ? 1 : 0;
+    animate way { duration: root.slide ? Theme.slide : 0ms; easing: ease-out; }
     width: 40px;
     height: 24px;
     accessible-role: switch;
@@ -141,7 +149,7 @@ export component Switch inherits Rectangle {
         enabled: root.enabled;
         activated => { root.toggled(!root.checked); }
         border-radius: 12px;
-        background: root.checked ? Theme.primary : Theme.raised;
+        background: Theme.primary.mix(Theme.raised, root.way);
         ring: root.checked ? Theme.fg : Theme.primary; // 开着时底色就是主色，主色的框看不见
         opacity: root.enabled ? 1 : 0.6;
         Rectangle {
@@ -149,8 +157,8 @@ export component Switch inherits Rectangle {
             height: 18px;
             border-radius: 9px;
             y: 3px;
-            x: root.checked ? parent.width - self.width - 3px : 3px;
-            background: root.checked ? Theme.on-primary : Theme.muted;
+            x: 3px + (parent.width - self.width - 6px) * root.way;
+            background: Theme.on-primary.mix(Theme.muted, root.way);
         }
     }
 }
@@ -161,6 +169,8 @@ export component NavItem inherits Rectangle {
     in property <bool> current;
     in property <int> index;
     callback clicked();
+    property <float> lit: root.current ? 1 : 0;
+    animate lit { duration: Theme.slide; }
     height: 36px;
     // 照自带 TabWidget 的标法；用 button + checkable 的话读屏会念成复选框
     accessible-role: tab;
@@ -174,14 +184,15 @@ export component NavItem inherits Rectangle {
     press := Pressable {
         activated => { root.clicked(); }
         border-radius: Theme.radius;
-        background: root.current ? Theme.raised : self.hovered ? Theme.card : transparent;
+        // 当前这一项的底色是外面那个滑块
+        background: root.current ? transparent : Theme.card.with-alpha(self.hover);
         HorizontalLayout {
             padding-left: 10px;
             spacing: 10px;
             alignment: start;
             VerticalLayout {
                 alignment: center;
-                Icon { commands: root.icon; tint: root.current ? Theme.primary : Theme.muted; }
+                Icon { commands: root.icon; tint: Theme.primary.mix(Theme.muted, root.lit); }
             }
             Label {
                 accessible-role: none;
@@ -201,6 +212,8 @@ export component Segment inherits Rectangle {
     in property <bool> compact;
     out property <bool> focused: press.focused;
     callback picked();
+    property <float> lit: root.current ? 1 : 0;
+    animate lit { duration: Theme.quick; }
     accessible-role: radio-button;
     accessible-label: root.text;
     accessible-checkable: true;
@@ -211,14 +224,14 @@ export component Segment inherits Rectangle {
     press := Pressable {
         activated => { root.picked(); }
         border-radius: 7px;
-        background: root.current ? Theme.raised : transparent;
+        background: Theme.raised.with-alpha(root.lit);
         HorizontalLayout {
             padding-left: root.compact ? 11px : 18px;
             padding-right: root.compact ? 11px : 18px;
             Text {
                 accessible-role: none;
                 text: root.text;
-                color: root.current || press.hovered ? Theme.fg : Theme.muted;
+                color: Theme.fg.mix(Theme.muted, max(root.lit, press.hover));
                 font-weight: root.current ? 700 : 400;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -404,10 +417,10 @@ export component IconButton inherits Rectangle {
         border-radius: Theme.radius;
         border-width: root.bordered ? 1px : 0px;
         border-color: Theme.line;
-        background: self.hovered && !root.dimmed ? Theme.raised : transparent;
+        background: root.dimmed ? transparent : Theme.raised.with-alpha(self.hover);
         Icon {
             commands: root.icon;
-            tint: root.danger && press.hovered ? Theme.bad : Theme.muted;
+            tint: root.danger ? Theme.bad.mix(Theme.muted, press.hover) : Theme.muted;
             width: root.icon-size;
             height: self.width;
             opacity: root.dimmed || !root.enabled ? 0.3 : 1;
@@ -438,6 +451,8 @@ export component RowTools inherits VerticalLayout {
     callback cancel();
     callback remove();
     callback toggled(bool);
+    /// 刚拨过开关的是谁。按名字认：数据是画的时候才换上的，`changed` 来不及
+    property <string> flipped;
     // 不写的话，脚本那一行里“确认删除”和“取消”会被拉宽
     horizontal-stretch: 0;
     alignment: center;
@@ -480,7 +495,8 @@ export component RowTools inherits VerticalLayout {
                 y: (parent.height - self.height) / 2;
                 checked: root.on;
                 label: @tr("启用 {}", root.name);
-                toggled(on) => { root.toggled(on); }
+                slide: root.flipped != "" && root.flipped == root.name;
+                toggled(on) => { root.flipped = root.name; root.toggled(on); }
             }
         }
     }
