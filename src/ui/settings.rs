@@ -587,10 +587,10 @@ fn edit_links(change: impl Fn(&mut crate::LinkRow)) {
 fn load_links(w: &slint::Weak<crate::MainWindow>) {
     let w = w.clone();
     std::thread::spawn(move || {
-        let ours = SCHEMES.map(crate::platform::links_ours);
+        let ours = SCHEMES.map(|(scheme, _)| crate::platform::links_ours(scheme));
         let _ = w.upgrade_in_event_loop(move |_| {
             edit_links(|row| {
-                let i = SCHEMES.iter().position(|s| row.scheme == *s);
+                let i = SCHEMES.iter().position(|s| row.scheme == s.0);
                 row.ours = i.is_some_and(|i| ours[i]);
             });
         });
@@ -816,7 +816,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }};
     }
     let links = STATE.with_borrow(|s| s.links.clone());
-    links.set_vec(SCHEMES.map(|scheme| crate::LinkRow {
+    links.set_vec(SCHEMES.map(|(scheme, _)| crate::LinkRow {
         scheme: scheme.into(),
         ..Default::default()
     }));
@@ -1608,16 +1608,24 @@ mod tests {
                     .collect::<Vec<(String, String)>>()
             };
             let row = |scheme: &str, error: &str| (scheme.to_string(), error.to_string());
-            assert_eq!(rows(), [row("clash", ""), row("cantabox", "没成")]);
+            assert_eq!(
+                rows(),
+                [
+                    row("clash", ""),
+                    row("sing-box", ""),
+                    row("singbox", ""),
+                    row("cantabox", "没成")
+                ]
+            );
             link_error("cantabox", None);
-            assert_eq!(rows()[1], row("cantabox", ""));
+            assert_eq!(rows()[3], row("cantabox", ""));
 
             edit_links(|row| row.ours = row.scheme == "clash");
             s.settle();
             // 没有热键的时候，这一页签最后一个能按的
             s.back_and_enter(1);
             assert_eq!(asked.take(), ["cantabox"]);
-            edit_links(|row| row.ours = row.scheme == "cantabox");
+            edit_links(|row| row.ours = row.scheme != "clash");
             s.settle();
             s.w.set_page(0);
             s.open(7);

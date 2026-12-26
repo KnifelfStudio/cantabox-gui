@@ -589,7 +589,7 @@ mod tests {
         let packaged = include_str!("../packaging/linux/cantabox-gui.desktop");
         for line in [
             "Exec=cantabox-gui %u",
-            "MimeType=x-scheme-handler/clash;x-scheme-handler/cantabox;",
+            "MimeType=x-scheme-handler/clash;x-scheme-handler/sing-box;x-scheme-handler/singbox;x-scheme-handler/cantabox;",
         ] {
             assert!(packaged.lines().any(|l| l == line), "缺: {line}");
         }

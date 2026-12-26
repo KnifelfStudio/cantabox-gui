@@ -780,6 +780,12 @@ msgstr "The same import links, but only CantaBox handles them"
 msgid "网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加"
 msgstr "Buttons such as “Import to Clash” on web pages. CantaBox asks before adding anything"
 
+msgid "网页上“导入到 sing-box”之类的按钮；打开后先问你要不要添加"
+msgstr "Buttons such as “Import to sing-box” on web pages. CantaBox asks before adding anything"
+
+msgid "sing-box:// 的另一种写法，有的网页用它"
+msgstr "Another spelling of sing-box:// that some web pages use"
+
 msgid "已由 CantaBox 打开"
 msgstr "Opened by CantaBox"
 

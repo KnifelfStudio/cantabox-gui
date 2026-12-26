@@ -1102,7 +1102,7 @@ mod tests {
         let (install, uninstall) = nsi.split_once("Section \"Uninstall\"").unwrap();
         let lines: Vec<&str> = uninstall.lines().map(str::trim).collect();
         let command = link_command(r"$INSTDIR\cantabox-gui.exe");
-        for scheme in crate::deeplink::SCHEMES {
+        for (scheme, _) in crate::deeplink::SCHEMES {
             let key = link_key(scheme);
             assert!(!install.contains(&key), "安装程序不写");
             let want = [

@@ -184,7 +184,7 @@ pub fn on_reopen(f: impl Fn() + 'static) {
 #[cfg(not(target_os = "macos"))]
 pub fn on_reopen(_f: impl Fn() + 'static) {}
 
-/// 系统要我们打开 `clash://`、`cantabox://` 链接（第七阶段设计 §3.3）。须在事件循环启动**前**、主线程上调用：
+/// 系统要我们打开 `clash://` 之类的链接（第七阶段设计 §3.3）。须在事件循环启动**前**、主线程上调用：
 /// 应用没在跑时点链接，这个事件跟着启动一起来，`willFinishLaunching` 里就得装好，晚了会丢
 #[cfg(target_os = "macos")]
 pub fn on_open_url(f: impl Fn(String) + 'static) {
@@ -550,19 +550,24 @@ mod tests {
         }
     }
 
-    /// `clash://` 只声明能打开，不抢别的客户端已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面。
+    /// 别的客户端也认的只声明能打开，不抢它们已经占着的默认位置：`Alternate` 排在它们的 `Default` 后面。
     /// `cantabox://` 是我们自己的
     #[test]
     fn info_plist_declares_links_without_taking_over() {
         let plist = include_str!("../packaging/Info.plist");
         let compact: String = plist.split_whitespace().collect();
-        for (scheme, rank) in [("clash", "Alternate"), ("cantabox", "Owner")] {
+        for (scheme, rank) in [
+            ("clash", "Alternate"),
+            ("sing-box", "Alternate"),
+            ("singbox", "Alternate"),
+            ("cantabox", "Owner"),
+        ] {
             let part = format!(
                 "<key>CFBundleURLSchemes</key><array><string>{scheme}</string></array><key>LSHandlerRank</key><string>{rank}</string>"
             );
             assert!(compact.contains(&part), "缺: {part}");
         }
-        assert_eq!(compact.matches("CFBundleURLSchemes").count(), 2);
+        assert_eq!(compact.matches("CFBundleURLSchemes").count(), 4);
     }
 
     #[test]

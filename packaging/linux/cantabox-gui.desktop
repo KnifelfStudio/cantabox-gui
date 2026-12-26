@@ -6,5 +6,5 @@ Comment[zh_CN]=基于 mihomo 与 sing-box 的代理客户端
 Exec=cantabox-gui %u
 Icon=cantabox-gui
 Categories=Network;
-MimeType=x-scheme-handler/clash;x-scheme-handler/cantabox;
+MimeType=x-scheme-handler/clash;x-scheme-handler/sing-box;x-scheme-handler/singbox;x-scheme-handler/cantabox;
 Terminal=false

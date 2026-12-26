@@ -47,7 +47,7 @@ mod windows;
 
 #[derive(Debug)]
 enum Mode {
-    /// 可以带一个 `clash://`、`cantabox://` 链接：浏览器就是这样起它的（Windows、Linux）
+    /// 可以带一个 `clash://` 之类的链接（`deeplink::SCHEMES`）：浏览器就是这样起它的（Windows、Linux）
     Tray(Option<String>),
     Ui,
     /// 应用内升级的收尾进程，由托盘起，任务从标准输入来（7e 设计 §5.5）
@@ -161,6 +161,7 @@ mod tests {
             &["x", "CLASH://secret"],
             &["ui", "clash://secret"],
             &["cantabox://secret", "x"],
+            &["sing-box://secret", "x"],
         ] {
             let e = super::parse_mode(&s(bad)).unwrap_err();
             // 订阅地址等同密码，不能进报错

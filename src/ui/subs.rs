@@ -440,7 +440,7 @@ pub(super) fn show_import(w: &crate::MainWindow, import: Option<PendingImport>) 
     let Some(i) = import else { return };
     b.set_import_host(i.host.into());
     b.set_import_name(i.name.into());
-    b.set_import_kind(model::kind_label("mihomo").into());
+    b.set_import_kind(model::kind_label(&i.kind).into());
     w.set_page(2);
 }
 
@@ -698,6 +698,7 @@ pub(super) mod tests {
                 id: 1,
                 host: "a.example".into(),
                 name: "甲".into(),
+                kind: String::new(),
                 error: Some(error.into()),
             };
             show_import(&s.w, Some(link("Bad link")));
@@ -834,6 +835,45 @@ pub(super) mod tests {
             b.invoke_update_exists();
             assert_eq!(b.get_notice(), "已经在更新了：机场");
             assert_eq!(tray.sent.load(SeqCst), 1);
+        });
+    }
+
+    /// 类型按链接的协议选好，不用用户自己改
+    #[test]
+    fn an_import_preselects_the_type_of_its_link() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            let b = s.w.global::<crate::Bridge>();
+            let l = tray.link();
+            wire(&s.w, &l);
+            // 页面先画出来，头一个链接才会走到“卡片新建时就选好”
+            s.open(2);
+            for (name, link, kind) in [
+                ("a", "cantabox://install-config?name=a&url=", "CantaBox"),
+                ("b", "clash://install-config?name=b&url=", "mihomo"),
+                (
+                    "c",
+                    "sing-box://import-remote-profile?name=c&url=",
+                    "sing-box",
+                ),
+                ("d", "CantaBox://install-config?name=d&url=", "CantaBox"),
+                (
+                    "e",
+                    "singbox://import-remote-profile?name=e&url=",
+                    "sing-box",
+                ),
+            ] {
+                tray.engine.open_link(&format!("{link}https://a.example/"));
+                reload(&s.w.as_weak(), &l, |_| ());
+                s.until(|| b.get_import_name() == name || b.get_import_bad() != "");
+                // 下拉框画出来以后会按自己的选项回写这个值
+                s.settle();
+                assert_eq!(
+                    (&*b.get_import_bad(), &*b.get_import_kind()),
+                    ("", kind),
+                    "{link}"
+                );
+            }
         });
     }
 

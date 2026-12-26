@@ -337,7 +337,10 @@ pub struct PendingImport {
     pub id: u64,
     pub host: String,
     pub name: String,
-    /// 链接用不了的原因；这时上面两样是空的
+    /// 按链接的协议先选好的订阅类型。旧托盘不发
+    #[serde(default)]
+    pub kind: String,
+    /// 链接用不了的原因；这时上面几样是空的
     pub error: Option<String>,
 }
 
@@ -2491,12 +2494,14 @@ impl Engine {
                 id,
                 host: subscription::host_of(&i.url),
                 name: i.name.clone(),
+                kind: i.kind.into(),
                 error: None,
             },
             Err(e) => PendingImport {
                 id,
                 host: String::new(),
                 name: String::new(),
+                kind: String::new(),
                 error: Some(localize(e)),
             },
         })

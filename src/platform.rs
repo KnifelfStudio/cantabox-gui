@@ -171,7 +171,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     return own_exe().and_then(|exe| imp::set_autostart(&exe, on));
 }
 
-// ---- `clash://`、`cantabox://` 链接交给谁打开（第七阶段设计 §3.3）：安装包只声明能处理，用户点了按钮才设为默认 ----
+// ---- `clash://` 之类的链接交给谁打开（第七阶段设计 §3.3）：安装包只声明能处理，用户点了按钮才设为默认 ----
 
 /// 这种链接（`deeplink::SCHEMES` 里的）现在是不是交给我们。Linux 上要起外部命令，别在 UI 线程上调
 pub fn links_ours(scheme: &str) -> bool {

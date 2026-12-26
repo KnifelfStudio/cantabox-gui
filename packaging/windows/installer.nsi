@@ -146,6 +146,14 @@ Section "Uninstall"
   ${If} $0 == '"$INSTDIR\cantabox-gui.exe" "%1"'
     DeleteRegKey HKCU "Software\Classes\clash"
   ${EndIf}
+  ReadRegStr $0 HKCU "Software\Classes\sing-box\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\cantabox-gui.exe" "%1"'
+    DeleteRegKey HKCU "Software\Classes\sing-box"
+  ${EndIf}
+  ReadRegStr $0 HKCU "Software\Classes\singbox\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\cantabox-gui.exe" "%1"'
+    DeleteRegKey HKCU "Software\Classes\singbox"
+  ${EndIf}
   ReadRegStr $0 HKCU "Software\Classes\cantabox\shell\open\command" ""
   ${If} $0 == '"$INSTDIR\cantabox-gui.exe" "%1"'
     DeleteRegKey HKCU "Software\Classes\cantabox"

@@ -1,11 +1,17 @@
-//! `clash://install-config?url=…&name=…`（第七阶段设计 §3.3），和只有我们认的 `cantabox://`，规则一样。
+//! `clash://install-config?url=…&name=…`（第七阶段设计 §3.3），和只有我们认的 `cantabox://`，规则一样；
+//! sing-box 官方的是 `sing-box://import-remote-profile?url=…#名称`，有的网页把协议名写成 `singbox`。
 //! 任何网页都能触发，所以这里只认出内容，
 //! 要不要添加由用户在窗口里确认，确认之前不联网。报错里不带链接的内容：订阅地址等同密码。
 
 use crate::subscription::{host_of, is_http, percent_decode};
 
-/// 认得的链接。界面上、系统里各登记各的
-pub const SCHEMES: [&str; 2] = ["clash", "cantabox"];
+/// 认得的链接：（协议, 导入时先选好的订阅类型）。界面上、系统里各登记各的
+pub const SCHEMES: [(&str, &str); 4] = [
+    ("clash", "mihomo"),
+    ("sing-box", "singbox"),
+    ("singbox", "singbox"),
+    ("cantabox", "cantabox"),
+];
 /// 正常的链接几百字节；再长的不是订阅
 const MAX_LINK: usize = 8192;
 const MAX_NAME: usize = 64;
@@ -16,18 +22,20 @@ pub struct Import {
     pub url: String,
     /// 可以为空
     pub name: String,
+    /// 订阅类型，按协议定的
+    pub kind: &'static str,
 }
 
-/// `://` 后面的部分；不是我们认得的链接是 None
-fn rest(s: &str) -> Option<&str> {
+/// （订阅类型, `://` 后面的部分）；不是我们认得的链接是 None
+fn split(s: &str) -> Option<(&'static str, &str)> {
     let (scheme, rest) = s.split_once("://")?;
-    let known = SCHEMES.iter().any(|k| scheme.eq_ignore_ascii_case(k));
-    known.then_some(rest)
+    let known = SCHEMES.iter().find(|k| scheme.eq_ignore_ascii_case(k.0))?;
+    Some((known.1, rest))
 }
 
 /// 是不是要交给 `parse` 的链接
 pub fn is_link(s: &str) -> bool {
-    rest(s).is_some()
+    split(s).is_some()
 }
 
 pub fn parse(link: &str) -> Result<Import, String> {
@@ -38,27 +46,31 @@ pub fn parse(link: &str) -> Result<Import, String> {
         "不认识的链接，只支持导入订阅的",
         "Unknown link; only links that import a subscription are supported"
     );
-    let (action, query) = rest(link)
-        .ok_or(unknown)?
-        .split_once('?')
-        .unwrap_or_default();
-    if !action
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case("install-config")
-    {
+    let (kind, rest) = split(link).ok_or(unknown)?;
+    let (action, query) = rest.split_once('?').unwrap_or_default();
+    let action = action.trim_end_matches('/');
+    // 名称在 `#` 后面的只有 sing-box 的写法；`install-config` 里的 `#` 照旧算地址自己的
+    let (query, title) = if action.eq_ignore_ascii_case("import-remote-profile") {
+        query.split_once('#').unwrap_or((query, ""))
+    } else if action.eq_ignore_ascii_case("install-config") {
+        (query, "")
+    } else {
         return Err(unknown.into());
-    }
+    };
     let url = param(query, "url=").and_then(sub_url).ok_or(tr!(
         "链接里没有能用的订阅地址（只支持 http、https）",
         "The link has no usable subscription URL (http or https only)"
     ))?;
-    let name = param(query, "name=").and_then(|n| n.split('&').next());
+    let name = if title.is_empty() {
+        let name = param(query, "name=").and_then(|n| n.split('&').next());
+        name.unwrap_or_default().replace('+', " ")
+    } else {
+        title.into() // `#` 后面的 `+` 就是加号
+    };
     Ok(Import {
         url,
-        name: clean(
-            &percent_decode(&name.unwrap_or_default().replace('+', " ")),
-            MAX_NAME,
-        ),
+        name: clean(&percent_decode(&name), MAX_NAME),
+        kind,
     })
 }
 
@@ -171,14 +183,15 @@ mod tests {
             ),
             (&long_name, "https://a.example", &n64),
         ] {
-            let want = Import {
-                url: url.into(),
-                name: name.into(),
-            };
             // 我们自己的 `cantabox://` 规则完全一样
             let ours = format!("CantaBox{}", &link["clash".len()..]);
-            for link in [link, &ours] {
+            for (link, kind) in [(link, "mihomo"), (&ours, "cantabox")] {
                 assert!(is_link(link));
+                let want = Import {
+                    url: url.into(),
+                    name: name.into(),
+                    kind,
+                };
                 assert_eq!(parse(link).as_ref(), Ok(&want), "{link}");
             }
         }
@@ -208,7 +221,9 @@ mod tests {
             "clash://",
             "cantabox://other?url=https://secret.example",
             "cantabox://install-config?url=cantabox%3A%2F%2Finstall-config",
-            "sing-box://import-remote-profile?url=https://secret.example",
+            "sing-box://other?url=https://secret.example",
+            "sing-box://import-remote-profile#secret",
+            "singbox://import-remote-profile?url=file:///secret",
             "clash:install-config?url=https://secret.example",
             "http://secret.example",
             "",
@@ -216,6 +231,45 @@ mod tests {
         ] {
             let e = parse(link).unwrap_err();
             assert!(!e.is_empty() && !e.contains("secret"), "{link}: {e}");
+        }
+    }
+
+    /// sing-box 官方的写法：名称在 `#` 后面。有的网页协议名不带连字符，名称也写成参数
+    #[test]
+    fn sing_box_links() {
+        for (rest, url, name) in [
+            (
+                "import-remote-profile?url=https%3A%2F%2Fa.example%2Fs%3Ft%3D1%26u%3D2#My%20VPN+1",
+                "https://a.example/s?t=1&u=2",
+                "My VPN+1",
+            ),
+            // 没转义的地址
+            (
+                "Import-Remote-Profile/?url=https://a.example/s?t=1&u=2#%E5%90%8D%0A",
+                "https://a.example/s?t=1&u=2",
+                "名",
+            ),
+            (
+                "import-remote-profile?url=https%3A%2F%2Fa.example%2Fs&name=A+B",
+                "https://a.example/s",
+                "A B",
+            ),
+            (
+                "import-remote-profile?url=https%3A%2F%2Fa.example%2Fs#",
+                "https://a.example/s",
+                "",
+            ),
+            (
+                "install-config?url=https%3A%2F%2Fa.example%2Fs&name=x",
+                "https://a.example/s",
+                "x",
+            ),
+        ] {
+            for scheme in ["sing-box", "singbox", "Sing-Box"] {
+                let link = format!("{scheme}://{rest}");
+                let got = parse(&link).map(|i| (i.url, i.name));
+                assert_eq!(got, Ok((url.into(), name.into())), "{link}");
+            }
         }
     }
 
@@ -250,6 +304,9 @@ mod tests {
             ("cantabox://x", true),
             ("cantabox:", false),
             ("cantabox-gui://x", false),
+            ("sing-box://x", true),
+            ("singbox://x", true),
+            ("sing-box:", false),
             ("xclash://x", false),
             ("ui clash://x", false),
             ("ui", false),

@@ -427,7 +427,10 @@ export component SettingsPage inherits VerticalLayout {
                             if i > 0: Divider { }
                             links := SettingRow {
                                 title: @tr("{}:// 链接", link.scheme);
-                                note: link.scheme == "clash" ? @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加") : @tr("同样的导入链接，只有 CantaBox 认；不和别的客户端抢");
+                                note: link.scheme == "clash" ? @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加")
+                                    : link.scheme == "sing-box" ? @tr("网页上“导入到 sing-box”之类的按钮；打开后先问你要不要添加")
+                                    : link.scheme == "singbox" ? @tr("sing-box:// 的另一种写法，有的网页用它")
+                                    : @tr("同样的导入链接，只有 CantaBox 认；不和别的客户端抢");
                                 error: link.error;
                                 reveal(y, h) => { root.show(y, h); }
                                 AppButton {

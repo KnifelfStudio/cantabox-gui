@@ -530,6 +530,9 @@ mod tests {
             let got = serde_json::from_str::<Resp>(old);
             assert!(got.is_ok(), "{got:?}");
         }
+        let import = r#"{"id":1,"host":"h.example","name":"n","error":null}"#;
+        let got = serde_json::from_str::<crate::engine::PendingImport>(import);
+        assert!(got.is_ok(), "{got:?}");
     }
 
     /// Windows 的命名管道名是整机共用的：要和 Unix 的套接字文件一样，一个数据目录一个
