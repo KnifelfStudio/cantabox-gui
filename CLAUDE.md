@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 开发过程中的设计文档、实施计划、实测报告和真机清单已于 2026-12-26 从仓库删除，需要时从 git 历史取：`git show baa43c6:docs/superpowers/<路径>`（列目录用 `git ls-tree -r --name-only baa43c6 docs/superpowers`）。代码注释里的“设计 §x”指其中的 `specs/2026-12-21-cantabox-gui-design.md`，“phase1 报告”“3a 报告”等指 `phase<N>/report*.md`。CantaBox 订阅格式见 `docs/subscription-format.md`。
 
-当前进度：第一到第七阶段都已完成，已发布到 0.2.4。验证情况：
+当前进度：第一到第七阶段都已完成，已发布到 0.2.5。验证情况：
 
 - 开发机只有 macOS。**Linux（systemd + pkexec）、Windows（SCM + 命名管道 ACL + UAC）的服务代码只通过了三平台编译、脚本生成逻辑的单测与 Linux 安装脚本的带桩运行，没有在真机上跑过**；改这些代码时别把“能编译”当成“能用”。
 - Linux、Windows 只在 CI 上跑过单测、装包、起应用、应用内升级、卸载；TUN 授权、系统代理、界面外观没在真机看过。
