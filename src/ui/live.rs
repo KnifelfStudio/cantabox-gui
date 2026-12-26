@@ -349,7 +349,9 @@ fn read_rules(w: &crate::MainWindow) {
         // 条数只是附注，取不到不影响列表
         let providers = api.rule_providers().unwrap_or_default();
         let result = api.rules().map(|v| {
-            let list = rules::parse(&v, &providers);
+            let home = crate::store::data_dir().join("mihomo");
+            let geoip = |code: &str| crate::geo::geoip_size(&home, code);
+            let list = rules::parse(&v, &providers, geoip);
             // 问不到就都不给删、不给关，规则照样看
             let book = match link.call(Req::Rules) {
                 Ok(Resp::Rules(book)) => book,

@@ -1,7 +1,9 @@
 //! 地理数据更新（7e 设计 §5.6）：查 MetaCubeX 的发布、只下变了的、用真内核试过。换上去和重启内核在引擎。
 //! 来源写死：订阅能指定的话，换掉一个文件就能改变分流结果。
+//! 另有规则页用的 GEOIP 条数（`geoip_size`），窗口进程直接调。
 use crate::kernel::{self, Flavor};
 use crate::update::{self, Release, Source, Stop, Watch, io_err};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -114,6 +116,194 @@ pub fn updated_at(home: &Path) -> Option<u64> {
     FILES.iter().filter_map(modified).max()
 }
 
+/// 内核没数的 GEOIP 规则有几个网段。None = 说不上来。
+/// 默认 `geodata-mode: false` 时内核逐个 IP 查 `geoip.metadb`，`/rules` 给的是 0（实测 1.19.36）
+pub fn geoip_size(home: &Path, code: &str) -> Option<u64> {
+    // `lan` 不查库，按地址性质判断（内核的 `isLan`）：私有 4 段，未指定、回环、组播、链路本地各 2 段
+    if code == "lan" {
+        return Some(12);
+    }
+    // ponytail: TUN 时内核读的是服务目录那份（用户读不到）；两份由地理数据更新一起换，这里数用户这份
+    count(&std::fs::read(home.join("geoip.metadb")).ok()?, code)
+}
+
+/// `db` 里 `code` 占的地址合并成网段后有几个（和 `geodata-mode` 时内核报的数对得上，实测 cn 都是 5404）。
+/// 只认上游现在的写法（Meta-geoip0、24 位记录），格式见 https://maxmind.github.io/MaxMind-DB/ 。
+/// 文件坏了返回 None，不能 panic（release 是 panic=abort）
+fn count(db: &[u8], code: &str) -> Option<u64> {
+    const MARK: &[u8] = b"\xab\xcd\xefMaxMind.com";
+    let mark = db.windows(MARK.len()).rposition(|w| w == MARK)?;
+    let (Field::Map(meta), _) = field(&db[mark + MARK.len()..], 0, DEPTH)? else {
+        return None;
+    };
+    let get = |name: &str| {
+        let found = meta.iter().find(|(k, _)| *k == name.as_bytes());
+        found.map(|(_, v)| v)
+    };
+    let (Some(Field::Text(b"Meta-geoip0")), Some(Field::Num(24))) =
+        (get("database_type"), get("record_size"))
+    else {
+        return None;
+    };
+    let Some(&Field::Num(count)) = get("node_count") else {
+        return None;
+    };
+    let count = usize::try_from(count).ok()?;
+    let size = count.checked_mul(6)?;
+    let mut tree = Tree {
+        nodes: db.get(..size)?,
+        data: db.get(size.checked_add(16)?..mark)?,
+        count,
+        v4: None,
+        code,
+        seen: HashMap::new(),
+        budget: count,
+        total: 0,
+    };
+    if matches!(get("ip_version"), Some(Field::Num(6))) {
+        tree.v4 = (0..96).try_fold(0, |node, _| {
+            (node < count).then(|| tree.record(node, 0)).flatten()
+        });
+    }
+    let all = tree.walk(0, 0, true)?;
+    Some(tree.total + u64::from(all))
+}
+
+/// mmdb 里用得到的几种值
+enum Field<'a> {
+    Text(&'a [u8]),
+    Num(u64),
+    List(Vec<Field<'a>>),
+    Map(Vec<(&'a [u8], Field<'a>)>),
+    Other,
+}
+
+/// 值最多套几层；坏数据里的指针可能成环
+const DEPTH: u32 = 6;
+
+/// 解一个值，返回它和下一个的位置。指针相对 `data` 的开头
+fn field(data: &[u8], at: usize, depth: u32) -> Option<(Field<'_>, usize)> {
+    let depth = depth.checked_sub(1)?;
+    let take = |at: usize, n: usize| data.get(at..at.checked_add(n)?);
+    let uint = |b: &[u8]| b.iter().fold(0, |v: u64, &b| (v << 8) | u64::from(b));
+    let ctrl = *data.get(at)?;
+    let mut at = at + 1;
+    let mut kind = ctrl >> 5;
+    let mut size = usize::from(ctrl & 31);
+    if kind == 1 {
+        // 指针：低 5 位里前 2 位是长度，后 3 位是最高位
+        let n = (size >> 3) + 1;
+        let high = if n == 4 { 0 } else { (size & 7) << (8 * n) };
+        let to = high + uint(take(at, n)?) as usize + [0, 2048, 526_336, 0][n - 1];
+        return Some((field(data, to, depth)?.0, at + n));
+    }
+    if kind == 0 {
+        kind = data.get(at)?.checked_add(7)?;
+        at += 1;
+    }
+    if size >= 29 {
+        let n = size - 28;
+        size = [29, 285, 65_821][n - 1] + uint(take(at, n)?) as usize;
+        at += n;
+    }
+    match kind {
+        7 => {
+            let mut map = Vec::new();
+            for _ in 0..size {
+                let (Field::Text(k), next) = field(data, at, depth)? else {
+                    return None;
+                };
+                let (v, next) = field(data, next, depth)?;
+                map.push((k, v));
+                at = next;
+            }
+            Some((Field::Map(map), at))
+        }
+        11 => {
+            let mut list = Vec::new();
+            for _ in 0..size {
+                let (v, next) = field(data, at, depth)?;
+                list.push(v);
+                at = next;
+            }
+            Some((Field::List(list), at))
+        }
+        // 布尔值记在长度里，后面没有内容
+        14 => Some((Field::Other, at)),
+        _ => {
+            let body = take(at, size)?;
+            let value = match kind {
+                2 => Field::Text(body),
+                5 | 6 | 9 => Field::Num(uint(body)),
+                _ => Field::Other,
+            };
+            Some((value, at + size))
+        }
+    }
+}
+
+/// 库里按地址一位一位分叉的树
+struct Tree<'a> {
+    nodes: &'a [u8],
+    data: &'a [u8],
+    count: usize,
+    /// IPv6 库里 IPv4 那棵子树的根
+    v4: Option<usize>,
+    code: &'a str,
+    /// 数据记录 → 里面有没有 `code`
+    seen: HashMap<usize, bool>,
+    /// 还能走几个节点。好的库里每个只走一次，走超了就是坏的
+    budget: usize,
+    total: u64,
+}
+
+impl Tree<'_> {
+    fn record(&self, node: usize, side: usize) -> Option<usize> {
+        let at = node * 6 + side * 3;
+        let b = self.nodes.get(at..at + 3)?;
+        Some(u32::from_be_bytes([0, b[0], b[1], b[2]]) as usize)
+    }
+
+    fn hit(&mut self, at: usize) -> Option<bool> {
+        if let Some(&hit) = self.seen.get(&at) {
+            return Some(hit);
+        }
+        let code = self.code.as_bytes();
+        let wanted = |v: &Field| matches!(v, Field::Text(t) if t.eq_ignore_ascii_case(code));
+        let hit = match field(self.data, at, DEPTH)?.0 {
+            Field::List(list) => list.iter().any(wanted),
+            one => wanted(&one),
+        };
+        self.seen.insert(at, hit);
+        Some(hit)
+    }
+
+    /// 这一块整个都是 `code` 就返回 true，留给上一层和兄弟拼成更大的网段；不是的话把下面整块的记进 `total`
+    fn walk(&mut self, value: usize, depth: u32, zeros: bool) -> Option<bool> {
+        if value >= self.count {
+            if value == self.count {
+                return Some(false);
+            }
+            return self.hit(value.checked_sub(self.count + 16)?);
+        }
+        // IPv4 的子树只在 ::/96 下数，别的前缀指过来的是别名
+        if self.v4 == Some(value) && !(zeros && depth == 96) {
+            return Some(false);
+        }
+        if depth >= 128 {
+            return None;
+        }
+        self.budget = self.budget.checked_sub(1)?;
+        let left = self.walk(self.record(value, 0)?, depth + 1, zeros)?;
+        let right = self.walk(self.record(value, 1)?, depth + 1, false)?;
+        if left && right {
+            return Some(true);
+        }
+        self.total += u64::from(left) + u64::from(right);
+        Some(false)
+    }
+}
+
 /// 手写的小地理数据，免得测试带几十 MB 的文件
 #[cfg(test)]
 pub(crate) mod testing {
@@ -150,15 +340,26 @@ pub(crate) mod testing {
 
     /// 一个节点的 mmdb：前一半地址是 `data`，后一半没有
     fn mmdb(kind: &str, data: &[u8]) -> Vec<u8> {
-        let mut out = vec![0, 0, 1 + 16, 0, 0, 1];
+        tree(kind, 4, &[[17, 1]], data)
+    }
+
+    /// 24 位记录的 mmdb。记录值：节点数 `n` 之内是子节点，`n` 是没有，`n + 16 + d` 是数据段第 d 字节
+    pub fn tree(kind: &str, ip_version: u8, nodes: &[[u32; 2]], data: &[u8]) -> Vec<u8> {
+        let records = nodes.iter().flatten();
+        let mut out: Vec<u8> = records
+            .flat_map(|r| r.to_be_bytes()[1..].to_vec())
+            .collect();
         out.extend([0; 16]);
         out.extend(data);
         out.extend(b"\xab\xcd\xefMaxMind.com");
         out.push(7 << 5 | 6);
         for (k, v) in [
-            ("node_count", vec![6 << 5 | 1, 1]),
+            (
+                "node_count",
+                vec![6 << 5 | 1, u8::try_from(nodes.len()).unwrap()],
+            ),
             ("record_size", vec![5 << 5 | 1, 24]),
-            ("ip_version", vec![5 << 5 | 1, 4]),
+            ("ip_version", vec![5 << 5 | 1, ip_version]),
             ("database_type", text(kind)),
             ("binary_format_major_version", vec![5 << 5 | 1, 2]),
             ("binary_format_minor_version", vec![5 << 5]),
@@ -240,6 +441,70 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::Mutex;
+
+    /// 数据段：0 是 "cn"，3 是 "us"，6 是数组 [指向 "us", 指向 "cn"]（真库里数组元素就是指针），
+    /// 12 是数组 [30 字节的长串（长度要另占一个字节）, 指向 "cn"]
+    const DATA: &[u8] = b"\x42cn\x42us\x02\x04\x20\x03\x20\x00\
+        \x02\x04\x5d\x01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x20\x00";
+
+    fn db(ip_version: u8, nodes: &[[u32; 2]]) -> Vec<u8> {
+        tree("Meta-geoip0", ip_version, nodes, DATA)
+    }
+
+    #[test]
+    fn counts_merged_networks() {
+        // 一个节点时：1 = 没有，17 = cn，20 = us，23、29 = 数组
+        for (nodes, cn, us) in [
+            (&[[17, 1]][..], 1, 0),
+            (&[[17, 17]], 1, 0),
+            (&[[17, 20]], 1, 1),
+            (&[[23, 17]], 1, 1),
+            (&[[29, 1]], 1, 0),
+            // 两个节点时：2 = 没有，18 = cn
+            (&[[1, 18], [18, 2]], 2, 0),
+            (&[[1, 18], [18, 18]], 1, 0),
+        ] {
+            let db = db(4, nodes);
+            assert_eq!(count(&db, "cn"), Some(cn), "{nodes:?}");
+            assert_eq!(count(&db, "us"), Some(us), "{nodes:?}");
+            assert_eq!(count(&db, "CN"), Some(cn), "不分大小写");
+        }
+    }
+
+    /// IPv6 库里别的前缀会指回 IPv4 那棵子树，不能再数一遍
+    #[test]
+    fn counts_ipv4_once() {
+        // 0..96 一路向左是 IPv4 的根（第 96 个节点）；第 0 个节点的右边也指向它
+        let mut nodes: Vec<[u32; 2]> = (1..=96).map(|next| [next, 97]).collect();
+        nodes.push([97 + 16, 97]);
+        nodes[0][1] = 96;
+        assert_eq!(count(&db(6, &nodes), "cn"), Some(1));
+    }
+
+    #[test]
+    fn unreadable_database_is_unknown() {
+        let good = db(4, &[[17, 20]]);
+        let other = tree("GeoLite2-Country", 4, &[[17, 1]], DATA);
+        // 节点指向自己
+        let cycle = db(4, &[[0, 0]]);
+        for bad in [&other, &cycle, &b"junk".to_vec(), &Vec::new()] {
+            assert_eq!(count(bad, "cn"), None);
+        }
+        // 下到一半的文件：随便断在哪都不能崩
+        for n in 0..good.len() {
+            count(&good[..n], "cn");
+        }
+    }
+
+    #[test]
+    fn geoip_size_cases() {
+        let d = tempfile::tempdir().unwrap();
+        // lan 不查库
+        assert_eq!(geoip_size(d.path(), "lan"), Some(12));
+        assert_eq!(geoip_size(d.path(), "cn"), None);
+        install(d.path(), &files("a.test"));
+        assert_eq!(geoip_size(d.path(), "cn"), Some(1));
+    }
 
     /// 打包时放进去的和应用里更新的要是同一批文件
     #[test]

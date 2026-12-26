@@ -27,8 +27,9 @@ impl Rule {
     }
 }
 
-/// 顺序就是内核匹配的顺序。`providers` 是 `/providers/rules` 的应答，取规则集条数
-pub fn parse(v: &Value, providers: &Value) -> Vec<Rule> {
+/// 顺序就是内核匹配的顺序。`providers` 是 `/providers/rules` 的应答，取规则集条数；
+/// `geoip` 按代码数内核没数的 GEOIP 规则
+pub fn parse(v: &Value, providers: &Value, geoip: impl Fn(&str) -> Option<u64>) -> Vec<Rule> {
     v["rules"]
         .as_array()
         .into_iter()
@@ -42,11 +43,14 @@ pub fn parse(v: &Value, providers: &Value) -> Vec<Rule> {
                 .and_then(|t| t.strip_suffix(')'))
                 .map(str::to_string)
                 .unwrap_or_else(|| proxy.clone());
-            // mihomo 不知道条数时给 -1，sing-box 没有这个字段
-            let size = r["size"].as_u64().or_else(|| {
-                let name = (kind == "RuleSet").then(|| text("payload"))?;
-                providers["providers"][name.as_str()]["ruleCount"].as_u64()
-            });
+            // mihomo 不知道条数时给 -1，sing-box 没有这个字段。GEOIP 例外：默认的库它不数、`lan` 不查库，给的是 0
+            let size = match r["size"].as_u64() {
+                Some(0) if kind == "GeoIP" => geoip(&text("payload")),
+                Some(n) => Some(n),
+                None => (kind == "RuleSet")
+                    .then(|| text("payload"))
+                    .and_then(|name| providers["providers"][name.as_str()]["ruleCount"].as_u64()),
+            };
             let payload = if kind == "Match" {
                 tr!("其余全部", "Everything else").into()
             } else {
@@ -174,7 +178,8 @@ mod tests {
 
     fn rules(json: &str) -> Vec<(String, String, String, String)> {
         let providers = serde_json::json!({"providers": {"apple": {"ruleCount": 1200}}});
-        parse(&serde_json::from_str(json).unwrap(), &providers)
+        let geoip = |code: &str| (code == "cn").then_some(5404);
+        parse(&serde_json::from_str(json).unwrap(), &providers, geoip)
             .into_iter()
             .map(|r| (r.kind, r.payload, r.count, r.target))
             .collect()
@@ -197,6 +202,9 @@ mod tests {
           {"type":"RuleSet","payload":"empty","proxy":"REJECT","size":0},
           {"type":"RuleSet","payload":"apple","proxy":"DIRECT","size":-1},
           {"type":"RuleSet","payload":"unknown","proxy":"DIRECT","size":-1},
+          {"type":"GeoIP","payload":"cn","proxy":"DIRECT","size":0},
+          {"type":"GeoIP","payload":"us","proxy":"PROXY","size":7},
+          {"type":"GeoIP","payload":"xx","proxy":"PROXY","size":0},
           {"type":"Match","payload":"","proxy":"PROXY","size":-1}]}"#;
         assert_eq!(
             rules(mihomo),
@@ -207,6 +215,10 @@ mod tests {
                 // 规则集的条数不在 `/rules` 里，要到 `/providers/rules` 找
                 row("RuleSet", "apple", "1,200 条", "DIRECT"),
                 row("RuleSet", "unknown", "", "DIRECT"),
+                // GEOIP 的 0 是内核没数，自己数；数出来了的用内核的，都说不上来就空着
+                row("GeoIP", "cn", "5,404 条", "DIRECT"),
+                row("GeoIP", "us", "7 条", "PROXY"),
+                row("GeoIP", "xx", "", "PROXY"),
                 row("Match", "其余全部", "", "PROXY"),
             ]
         );
@@ -234,7 +246,9 @@ mod tests {
                 serde_json::json!({"type": kind, "payload": payload, "proxy": proxy, "size": -1})
             });
             let rules: Vec<_> = rules.collect();
-            parse(&serde_json::json!({ "rules": rules }), &Value::Null)
+            parse(&serde_json::json!({ "rules": rules }), &Value::Null, |_| {
+                None
+            })
         };
         for (line, row) in [
             (
@@ -321,7 +335,9 @@ mod tests {
                 serde_json::json!({"type": kind, "payload": payload, "proxy": proxy})
             });
             let rules: Vec<_> = rules.collect();
-            parse(&serde_json::json!({ "rules": rules }), &Value::Null)
+            parse(&serde_json::json!({ "rules": rules }), &Value::Null, |_| {
+                None
+            })
         };
         let two = kernel(&[("Domain", "a.example", "P"), ("Match", "", "P")]);
         let (a, m) = ("DOMAIN,A.example,P", "MATCH,P");
