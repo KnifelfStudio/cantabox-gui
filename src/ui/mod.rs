@@ -18,6 +18,7 @@ mod subs;
 mod testpage;
 // 托盘的网速复用 `parse`、`speed`
 pub(crate) mod traffic;
+mod updates;
 
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
@@ -236,7 +237,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     let error = |e: &Option<String>| e.as_deref().map(headline).unwrap_or_default();
     b.set_override_error(error(&st.override_error).into());
     backups::show(&b, &st, &v.backups);
-    settings::show_updates(&b, &st);
+    updates::show_updates(&b, &st);
     b.set_theme(st.theme.as_str().into());
     b.set_lang(st.lang.as_str().into());
     crate::i18n::set(&st.lang);
@@ -387,7 +388,7 @@ fn reload(
             let downloading = v.as_ref().is_ok_and(|v| v.status.download.is_some());
             apply(&ui, v);
             if downloading {
-                settings::follow_download(&w, &l, Duration::ZERO);
+                updates::follow_download(&w, &l, Duration::ZERO);
             }
             then(&ui);
         });
