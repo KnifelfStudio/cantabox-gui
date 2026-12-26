@@ -67,6 +67,7 @@ jobs:
           path: |
             dist/*.dmg
             dist/*-setup.exe
+            dist/*-portable.zip
             dist/*.deb
             dist/*.AppImage
 

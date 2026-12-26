@@ -68,7 +68,9 @@
 安装包在 [Releases](https://github.com/KnifelfStudio/cantabox-gui/releases) 页。安装包没有签名，系统会拦一次：
 
 - **macOS**（dmg，arm64 / x64）：首次打开被拦下后，到“系统设置 → 隐私与安全性”点“仍要打开”。
-- **Windows**（安装程序，x64 / arm64）：SmartScreen 提示时点“更多信息 → 仍要运行”。可以选装到哪；升级装回原处，要换地方先卸载。
+- **Windows**（安装程序或绿色版，x64 / arm64）：SmartScreen 提示时点“更多信息 → 仍要运行”。
+  - 安装程序（`-setup.exe`）：可以选装到哪；升级装回原处，要换地方先卸载。
+  - 绿色版（`-portable.zip`）：不用安装，解压后运行 `cantabox-gui.exe`。升级要自己下载新的，退出应用后解压覆盖。设置和订阅存在 `%APPDATA%\cantabox-gui`，和安装版共用。
 - **Linux**（deb 或 AppImage，x64 / arm64）：需要 glibc 2.35 以上。GNOME 要装 AppIndicator 扩展才有托盘；没有托盘时，再次启动应用即打开窗口。
 
 ### 平台验证情况

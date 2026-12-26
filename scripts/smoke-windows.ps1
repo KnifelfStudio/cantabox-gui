@@ -15,14 +15,15 @@ function Quit { Ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Er
 
 Write-Host '== 静默安装'
 Check ((Start-Process $setup -ArgumentList '/S' -Wait -PassThru).ExitCode -eq 0) '安装程序退出码'
-foreach ($f in 'cantabox-gui.exe', 'mihomo.exe', 'sing-box.exe', 'libcronet.dll', 'geo\geoip.metadb', 'geo\GeoSite.dat', 'geo\GeoIP.dat', 'geo\ASN.mmdb', 'THIRD-PARTY-RUST.txt', 'uninstall.exe') {
-  Check (Test-Path (Join-Path $app $f)) "缺 $f"
-}
+$files = 'cantabox-gui.exe', 'mihomo.exe', 'sing-box.exe', 'libcronet.dll', 'geo\geoip.metadb', 'geo\GeoSite.dat', 'geo\GeoIP.dat', 'geo\ASN.mmdb', 'LICENSE', 'THIRD-PARTY-RUST.txt'
+foreach ($f in $files + 'uninstall.exe') { Check (Test-Path (Join-Path $app $f)) "缺 $f" }
 
 # 打包出来的程序是图形子系统（2），否则开应用会带一个控制台窗口
 $bytes = [IO.File]::ReadAllBytes("$app\cantabox-gui.exe")
 $pe = [BitConverter]::ToInt32($bytes, 0x3C)
 Check ([BitConverter]::ToUInt16($bytes, $pe + 0x5C) -eq 2) '程序不是图形子系统'
+# 这台机器上装着 Visual Studio，缺了也照样起得来，只能看它要不要
+Check ([Text.Encoding]::ASCII.GetString($bytes) -notmatch 'VCRUNTIME140') '程序要 VC 运行库，干净的系统上打不开'
 
 Write-Host '== 包内内核用包内地理数据自检（下载地址指向死端口）'
 $tmp = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'smoke')
@@ -177,5 +178,20 @@ Check (-not (Test-Path $app)) '在缺省位置又装了一份'
 Start-Process "$custom\uninstall.exe" -ArgumentList '/S' -Wait
 for ($i = 0; $i -lt 60 -and (Test-Path $custom); $i++) { Start-Sleep -Seconds 1 }
 Check (-not (Test-Path $custom)) '自定目录还在'
+
+Write-Host '== 绿色版：这时机器上没有装着的，解压就能用'
+$portable = Join-Path $env:RUNNER_TEMP 'smoke\portable'
+Expand-Archive (Get-Item dist\*-portable.zip).FullName $portable
+$app = Join-Path $portable 'CantaBox GUI'
+foreach ($f in $files) { Check (Test-Path (Join-Path $app $f)) "绿色版缺 $f" }
+# 应用靠卸载程序认是不是装的，带上了会去跑安装程序升级
+Check (-not (Test-Path "$app\uninstall.exe")) '绿色版带了卸载程序'
+# 换一个空的数据目录，前面装的那份播的种不算
+$env:APPDATA = (New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'smoke\portable-data')).FullName
+Start-Process "$app\cantabox-gui.exe"
+Start-Sleep -Seconds 15
+Check (Running $app) '绿色版的窗口没起来'
+Check (Test-Path (Join-Path $env:APPDATA 'cantabox-gui\mihomo\geoip.metadb')) '绿色版的地理数据没有播种'
+Quit
 if ($failed) { throw "冒烟失败 $($failed.Count) 处: $($failed -join '；')" }
 Write-Host '冒烟通过'

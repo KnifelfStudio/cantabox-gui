@@ -32,7 +32,7 @@ scripts/check-cross.sh                # 对 Linux、Windows 目标做 cargo chec
 scripts/measure-run-macos.sh [winit-femtovg|winit-software]      # 托盘/开窗/关窗三个内存点，需终端有辅助功能权限
 CANTABOX_MIHOMO=/path/to/mihomo cargo run   # 内核位置：该环境变量 → <数据目录>/bin（应用内更新放这里）与可执行文件同目录里版本高的那个；开发时可指向 spikes/relay/bin/mihomo
 scripts/package-macos.sh [arm64|x64]  # macOS 安装包到 dist/（内核版本在 packaging/kernels.lock；图标改 assets/icon.svg；托盘三种状态 Windows、Linux 是彩色的 assets/tray-{off,proxy,tun}.svg，macOS 是单色的 assets/tray-mac-{off,proxy,tun}.svg，两套同形状、要一起改；再跑 swift packaging/icon.swift 出各个 PNG 与 ico）
-scripts/package-linux.sh [x64|arm64]  # deb 与 AppImage，只能在 Linux 上跑；package-windows.sh 同理（Git Bash + NSIS）。smoke-* 会装卸软件并真的升级一次，只在 CI 上跑（release.yml，推分支不触发，可手动运行）
+scripts/package-linux.sh [x64|arm64]  # deb 与 AppImage，只能在 Linux 上跑；package-windows.sh 同理（Git Bash + NSIS，出安装程序和绿色版 zip）。smoke-* 会装卸软件并真的升级一次，只在 CI 上跑（release.yml，推分支不触发，可手动运行）
 # CI：推送即在三平台跑测试（.github/workflows/ci.yml）；依赖漏洞每周扫一次，Cargo.lock 变了也扫（audit.yml）；推 v<版本> 标签出全部安装包并建草稿发布（release.yml）
 # 打标签前先改 Cargo.toml 的版本号：应用检查更新和“TUN 服务过期”都靠比版本号
 scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB；Windows 用 measure.ps1 -ProcId <pid>
