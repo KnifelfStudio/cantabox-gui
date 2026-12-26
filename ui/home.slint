@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { AppButton, Card, CopyButton, Icon, Label, Muted, Segment, Segmented, Switch } from "widgets.slint";
 import { Bridge } from "bridge.slint";
+import { TrayState } from "tray.slint";
 
 component SwitchRow inherits HorizontalLayout {
     in property <string> title;
@@ -9,8 +10,8 @@ component SwitchRow inherits HorizontalLayout {
     in property <bool> busy;
     in property <bool> checked;
     callback toggled(bool);
-    padding-left: 20px;
-    padding-right: 20px;
+    padding-left: Theme.inset;
+    padding-right: Theme.inset;
     spacing: 12px;
     VerticalLayout {
         alignment: center;
@@ -29,42 +30,36 @@ component SwitchRow inherits HorizontalLayout {
     }
 }
 
-component Speed inherits HorizontalLayout {
+/// 一个方向：现在多快，下面是内核启动以来一共多少
+component Speed inherits VerticalLayout {
     in property <string> title;
     in property <string> value;
     in property <string> unit;
+    in property <string> total;
     in property <color> tint;
     /// 上传用虚线样例，和曲线对应
     in property <bool> dashed;
-    spacing: 8px;
     horizontal-stretch: 0;
-    VerticalLayout {
-        alignment: center;
-        Rectangle {
-            width: 16px;
-            height: 2px;
-            Rectangle { x: 0; width: root.dashed ? 6px : 16px; background: root.tint; }
-            if root.dashed: Rectangle { x: 10px; width: 6px; background: root.tint; }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 2px;
+                Rectangle { x: 0; width: root.dashed ? 6px : 16px; background: root.tint; }
+                if root.dashed: Rectangle { x: 10px; width: 6px; background: root.tint; }
+            }
         }
+        Muted { text: root.title; vertical-alignment: center; }
+        Label { text: root.value; font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; horizontal-alignment: right; }
+        Muted { text: root.unit; vertical-alignment: center; }
     }
-    Muted { text: root.title; vertical-alignment: center; }
-    Label { text: root.value; font-size: 20px; font-weight: 700; vertical-alignment: center; }
-    Muted { text: root.unit; vertical-alignment: center; }
-}
-
-component Total inherits HorizontalLayout {
-    in property <string> title;
-    in property <string> value;
-    in property <string> arrow;
-    in property <color> tint;
-    spacing: 6px;
-    accessible-role: text;
-    accessible-label: root.title + " " + root.value;
-    VerticalLayout {
-        alignment: center;
-        Icon { commands: root.arrow; tint: root.tint; width: 14px; height: 14px; }
+    Muted {
+        text: @tr("本次 {}", root.total);
+        accessible-label: @tr("本次{}总量 {}", root.title, root.total);
+        horizontal-alignment: right;
     }
-    Label { accessible-role: none; text: root.value; font-size: 15px; font-weight: 700; vertical-alignment: center; }
 }
 
 component Curve inherits Path {
@@ -81,15 +76,21 @@ component TrafficCard inherits Card {
     in property <bool> compact;
     VerticalLayout {
         padding: 12px;
-        padding-left: 20px;
-        padding-right: 20px;
+        padding-left: Theme.inset;
+        padding-right: Theme.inset;
         spacing: 8px;
         HorizontalLayout {
             spacing: 24px;
             vertical-stretch: 0;
-            Label { text: @tr("流量"); font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-            Speed { title: @tr("下载"); value: Bridge.down-value; unit: Bridge.down-unit; tint: Theme.primary; }
-            Speed { title: @tr("上传"); value: Bridge.up-value; unit: Bridge.up-unit; tint: Theme.up; dashed: true; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+                // 和右边第一行 20px 的字中线对齐
+                padding-top: 4px;
+                Label { text: @tr("流量"); font-weight: 700; }
+            }
+            Speed { title: @tr("下载"); value: Bridge.down-value; unit: Bridge.down-unit; total: Bridge.total-down; tint: Theme.primary; }
+            Speed { title: @tr("上传"); value: Bridge.up-value; unit: Bridge.up-unit; total: Bridge.total-up; tint: Theme.up; dashed: true; }
         }
         HorizontalLayout {
             spacing: 8px;
@@ -127,6 +128,8 @@ export component HomePage inherits VerticalLayout {
     callback open-proxies();
     callback open-subs();
     property <bool> empty: Bridge.loaded && Bridge.subs.length == 0;
+    /// 内核在跑，系统的流量却没有经过它
+    property <bool> loose: Bridge.running && !Bridge.offline && Bridge.way == TrayState.off;
     /// 焦点在出口 IP 的“复制”上
     property <bool> on-copy;
     spacing: 12px;
@@ -153,9 +156,9 @@ export component HomePage inherits VerticalLayout {
         accessible-role: banner;
         accessible-label: Bridge.banner-title + " " + Bridge.banner-detail;
         HorizontalLayout {
-            padding: 14px;
-            padding-left: 16px;
-            padding-right: 16px;
+            padding: Theme.inset;
+            padding-top: 14px;
+            padding-bottom: 14px;
             spacing: 14px;
             VerticalLayout {
                 alignment: center;
@@ -196,10 +199,10 @@ export component HomePage inherits VerticalLayout {
         HorizontalLayout {
             VerticalLayout {
                 padding: 8px;
-                padding-left: 20px;
+                padding-left: Theme.inset;
                 padding-right: 12px;
                 // 卡片高度定死，多出一行就挤紧些
-                spacing: Bridge.global-direct ? 2px : 6px;
+                spacing: root.loose || Bridge.global-direct ? 2px : 6px;
                 alignment: center;
                 horizontal-stretch: 3;
                 preferred-width: 300px;
@@ -207,7 +210,7 @@ export component HomePage inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
-                    Label { text: Bridge.current-node; font-size: 20px; font-weight: 700; overflow: elide; max-width: 240px; }
+                    Label { text: Bridge.current-node; font-size: 20px; font-weight: 700; overflow: elide; }
                     // 小字号贴底时基线偏低，垫 2px 对齐节点名
                     VerticalLayout {
                         alignment: end;
@@ -215,7 +218,12 @@ export component HomePage inherits VerticalLayout {
                         Text { text: Bridge.current-delay; color: Theme.level(Bridge.current-level); }
                     }
                 }
-                if Bridge.global-direct: Muted { text: @tr("全局模式现在走直连"); color: Theme.warn; overflow: elide; }
+                // 只放得下一句：根本没经过我们的话，走不走直连就不用说了
+                if root.loose || Bridge.global-direct: Muted {
+                    text: root.loose ? @tr("系统流量没有走代理") : @tr("全局模式现在走直连");
+                    color: Theme.warn;
+                    overflow: elide;
+                }
                 HorizontalLayout {
                     alignment: start;
                     // 抵消链接内边距，文字和节点名左对齐
@@ -228,17 +236,6 @@ export component HomePage inherits VerticalLayout {
                         clicked => { root.open-proxies(); }
                     }
                 }
-            }
-            Rectangle { width: 1px; background: Theme.line; }
-            VerticalLayout {
-                width: 120px;
-                padding-left: 16px;
-                padding-right: 8px;
-                spacing: 6px;
-                alignment: center;
-                Muted { text: @tr("本次总流量"); overflow: elide; }
-                Total { title: @tr("上传"); value: Bridge.total-up; arrow: "M12 19V5M6 11L12 5L18 11"; tint: Theme.up; }
-                Total { title: @tr("下载"); value: Bridge.total-down; arrow: "M12 5V19M6 13L12 19L18 13"; tint: Theme.primary; }
             }
             Rectangle { width: 1px; background: Theme.line; }
             VerticalLayout {
@@ -271,8 +268,8 @@ export component HomePage inherits VerticalLayout {
         // 定死：查到之后多一行，不能让下面的卡片跟着动
         height: 54px;
         HorizontalLayout {
-            padding-left: 20px;
-            padding-right: 20px;
+            padding-left: Theme.inset;
+            padding-right: Theme.inset;
             spacing: 16px;
             Label { text: @tr("出口 IP"); font-weight: 700; vertical-alignment: center; }
             // 上下两行：IPv6 很长，放一行的话最小宽度下看不到地点
@@ -323,8 +320,8 @@ export component HomePage inherits VerticalLayout {
         vertical-stretch: 0;
         HorizontalLayout {
             padding: 10px;
-            padding-left: 20px;
-            padding-right: 20px;
+            padding-left: Theme.inset;
+            padding-right: Theme.inset;
             spacing: 16px;
             Label { text: Bridge.active-sub.name; font-weight: 700; vertical-alignment: center; overflow: elide; max-width: 180px; }
             VerticalLayout {
@@ -340,11 +337,11 @@ export component HomePage inherits VerticalLayout {
                         x: 0;
                         width: parent.width * self.used;
                         border-radius: 2px;
-                        background: Theme.primary;
+                        background: Bridge.active-sub.bar == 0 ? Theme.primary : Theme.level(Bridge.active-sub.bar);
                     }
                 }
             }
-            Muted { text: Bridge.active-sub.usage; vertical-alignment: center; }
+            Muted { text: Bridge.active-sub.usage; color: Theme.level(Bridge.active-sub.level); vertical-alignment: center; }
             AppButton {
                 text: Bridge.active-sub.busy ? @tr("更新中…") : @tr("更新");
                 label: @tr("更新 {}", Bridge.active-sub.name);

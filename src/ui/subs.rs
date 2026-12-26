@@ -116,6 +116,7 @@ pub(super) fn drop_errors(b: &crate::Bridge<'_>) {
 fn empty_form(b: &crate::Bridge<'_>) {
     b.set_add_name("".into());
     b.set_add_url("".into());
+    b.set_add_kind("mihomo".into());
     add_error(b, "", "");
 }
 
@@ -155,6 +156,8 @@ fn add(w: &slint::Weak<crate::MainWindow>, l: &Link, kind: &str) {
         return add_error(&b, &e, "");
     }
     b.set_add_busy(true);
+    // 头一份：列表里有了东西，表单就不会自己摆着了。成没成还不知道，先别收
+    b.set_add_open(true);
     let job = notice::begin(&ui, adding());
     let before = b.get_loaded().then(ids);
     let req = Req::AddSub {
@@ -176,8 +179,12 @@ fn add(w: &slint::Weak<crate::MainWindow>, l: &Link, kind: &str) {
                 Err(_) => before.is_some_and(|old| ids().iter().any(|id| !old.contains(id))),
                 _ => false,
             };
-            if here && saved {
-                empty_form(&b);
+            if here {
+                if saved {
+                    empty_form(&b);
+                }
+                // 等的时候可能自己收起过：没加成的要看得到红字，能接着改
+                b.set_add_open(!saved);
             }
             let result = match resp {
                 Ok(Resp::Id(id)) => Some(added(&id)),
@@ -207,6 +214,7 @@ fn update_exists(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     let b = ui.global::<crate::Bridge>();
     let id = b.get_add_exists();
     empty_form(&b);
+    b.set_add_open(false);
     let running = STATE.with_borrow(|s| {
         let row = s.subs.iter().find(|r| r.id == id)?;
         s.updating.contains(&id).then_some(row.name)
@@ -412,6 +420,7 @@ fn pick_file(w: &slint::Weak<crate::MainWindow>, edit: bool) {
             b.set_edit_url(path);
         } else {
             b.set_add_url(path);
+            b.set_add_open(true);
             add_error(&b, "", "");
         }
     });
@@ -660,6 +669,7 @@ pub(super) mod tests {
             let tray = Tray::new();
             let b = s.w.global::<crate::Bridge>();
             wire(&s.w, &tray.link());
+            b.set_add_open(true);
             s.w.set_page(2);
             s.shot();
             // 侧栏八个，然后是名称、地址
@@ -686,6 +696,99 @@ pub(super) mod tests {
                 b.invoke_add_sub("mihomo".into());
             });
             assert_eq!(tray.sent.load(SeqCst), 0);
+        });
+    }
+
+    /// 有订阅时添加的表单收着，点了才出来，焦点直接在地址框里；收起来不丢草稿，加成了自己收起
+    #[test]
+    fn the_form_opens_on_demand() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            s.open(2);
+            // 侧栏八个、“全部更新”，然后是它
+            let reach = || (0..10).for_each(|_| s.press(Key::Tab));
+            assert!(!b.get_add_open());
+            reach();
+            s.enter();
+            assert!(b.get_add_open());
+            s.press('h');
+            assert_eq!(b.get_add_url(), "h", "焦点不在地址框里");
+
+            s.open(0);
+            s.open(2);
+            s.press('x');
+            assert_eq!(b.get_add_url(), "h", "切页回来就抢了焦点");
+            reach();
+            s.enter();
+            assert!(!b.get_add_open());
+            assert_eq!(b.get_add_url(), "h", "收起来丢了草稿");
+
+            s.enter();
+            fill(&b, "新的", &tray.file("a.yaml"));
+            s.enter();
+            s.until(|| !b.get_add_busy());
+            assert!(!b.get_add_open(), "加成了还开着");
+            s.settle();
+            s.enter();
+            assert!(b.get_add_open(), "焦点没有回到按钮上");
+
+            // 没加成的不收
+            fill(&b, "", "/没有这个文件.yaml");
+            #[cfg(windows)]
+            fill(&b, "", r"C:\没有这个文件.yaml");
+            s.enter();
+            s.until(|| !b.get_add_busy());
+            assert!(b.get_add_open(), "没加成就收了");
+        });
+    }
+
+    /// 表单里按 Esc 就退出来：草稿还在，焦点有着落；开着的下拉框先收自己
+    #[test]
+    fn escape_backs_out_of_a_form() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            with_one(s, &tray);
+            let b = s.w.global::<crate::Bridge>();
+            let escape = || {
+                s.press(Key::Escape);
+                s.settle();
+            };
+            s.open(2);
+            // 侧栏八个、“全部更新”、“添加订阅”
+            (0..10).for_each(|_| s.press(Key::Tab));
+            s.enter();
+            s.press('h');
+            // 地址后面是选文件、类型
+            s.press(Key::Tab);
+            s.press(Key::Tab);
+            s.enter();
+            escape();
+            assert!(b.get_add_open(), "收下拉框时连表单一起收了");
+            escape();
+            assert!(!b.get_add_open());
+            assert_eq!(b.get_add_url(), "h");
+            s.enter();
+            assert!(b.get_add_open(), "焦点没有回到按钮上");
+            escape();
+
+            // 编辑页：没改过直接退；改过的先问，再按一次是接着改
+            s.open(0);
+            edit(s, 2);
+            escape();
+            assert_eq!(b.get_editing().id, "");
+            s.enter();
+            assert_eq!(b.get_editing().id, "a", "焦点没有回到“编辑”上");
+            s.press('x');
+            let typed = draft(&b);
+            escape();
+            escape();
+            assert_eq!((draft(&b), &*b.get_editing().id), (typed, "a"));
+            // 问着的时候，“继续编辑”前面是“放弃改动”
+            escape();
+            s.back_and_enter(1);
+            assert_eq!(b.get_editing().id, "");
         });
     }
 
@@ -1063,17 +1166,21 @@ pub(super) mod tests {
             let typed = draft(&b);
             assert!(typed[0].contains('x'), "{typed:?}");
             let opened = b.get_editing();
+            let click = |page| {
+                let (x, y) = crate::ui::tests::nav(page);
+                s.click(x, y);
+            };
             let kept = |what: &str| {
                 s.settle();
                 assert_eq!(draft(&b), typed, "{what}");
                 assert_eq!(b.get_editing(), opened, "{what}");
             };
-            s.click(88., 196.);
+            click(2);
             kept("点侧栏的“订阅”");
-            s.click(88., 116.);
+            click(0);
             assert_eq!(s.w.get_page(), 0);
             kept("切走");
-            s.click(88., 196.);
+            click(2);
             assert_eq!(s.w.get_page(), 2);
             kept("回来");
             // 焦点留在侧栏那边：连按两下回车打开订阅页，第二下不能把草稿存了

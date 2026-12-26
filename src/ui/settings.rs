@@ -1,7 +1,6 @@
 //! 设置页与最终配置页的接线（4c 设计 §3）。判断在 `model.rs` 里。
 use super::notice::{self, Shown};
 use super::{Link, STATE, act, act_then, ask, model, reload, subs, sync};
-use crate::deeplink::SCHEMES;
 use crate::engine::{APP, ConfigView, Download, GEO, KernelInfo, Status, UpdateCheck, now};
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
@@ -583,27 +582,49 @@ fn edit_links(change: impl Fn(&mut crate::LinkRow)) {
     sync(&rows, new);
 }
 
+/// “从网页导入”里的一行，和它管的几种链接
+const LINK_ROWS: [(&str, &[&str]); 3] = [
+    ("clash", &["clash"]),
+    // 两种写法，用户不用分别点
+    ("sing-box", &["sing-box", "singbox"]),
+    // 安装时已经登记过，别的程序也不会抢：没归我们才出现，见 `show_links`
+    ("cantabox", &["cantabox"]),
+];
+
 /// 各种链接归不归我们。Linux 上要起外部命令，放后台线程
 fn load_links(w: &slint::Weak<crate::MainWindow>) {
     let w = w.clone();
     std::thread::spawn(move || {
-        let ours = SCHEMES.map(|(scheme, _)| crate::platform::links_ours(scheme));
-        let _ = w.upgrade_in_event_loop(move |_| {
-            edit_links(|row| {
-                let i = SCHEMES.iter().position(|s| row.scheme == s.0);
-                row.ours = i.is_some_and(|i| ours[i]);
-            });
-        });
+        let ours = LINK_ROWS.map(|(_, all)| all.iter().all(|s| crate::platform::links_ours(s)));
+        let _ = w.upgrade_in_event_loop(move |_| show_links(ours));
     });
 }
 
-fn claim_links(w: &slint::Weak<crate::MainWindow>, scheme: SharedString) {
+/// `ours` 和 `LINK_ROWS` 一一对应。出现过的行留着：刚登记成功的那行要能看到“已经好了”
+fn show_links(ours: [bool; LINK_ROWS.len()]) {
+    let rows = STATE.with_borrow(|s| s.links.clone());
+    let mut new: Vec<_> = rows.iter().collect();
+    for ((scheme, _), ours) in LINK_ROWS.iter().zip(ours) {
+        match new.iter_mut().find(|row| row.scheme == *scheme) {
+            Some(row) => row.ours = ours,
+            None if !ours => new.push(crate::LinkRow {
+                scheme: (*scheme).into(),
+                ..Default::default()
+            }),
+            None => {}
+        }
+    }
+    sync(&rows, new);
+}
+
+fn claim_links(w: &slint::Weak<crate::MainWindow>, row: SharedString) {
     let Some(ui) = w.upgrade() else { return };
     notice::clear(&ui);
     let w = w.clone();
     std::thread::spawn(move || {
-        let error = crate::platform::claim_links(&scheme).err();
-        let _ = w.upgrade_in_event_loop(move |_| link_error(&scheme, error));
+        let mut all = LINK_ROWS.iter().filter(|r| row == r.0).flat_map(|r| r.1);
+        let error = all.find_map(|scheme| crate::platform::claim_links(scheme).err());
+        let _ = w.upgrade_in_event_loop(move |_| link_error(&row, error));
         load_links(&w);
     });
 }
@@ -816,7 +837,8 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }};
     }
     let links = STATE.with_borrow(|s| s.links.clone());
-    links.set_vec(SCHEMES.map(|(scheme, _)| crate::LinkRow {
+    // 头两行一直在；还没查到归不归我们，先当不归
+    links.set_vec(["clash", "sing-box"].map(|scheme| crate::LinkRow {
         scheme: scheme.into(),
         ..Default::default()
     }));
@@ -878,7 +900,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             Some(id.as_str()).filter(|id| !id.is_empty())
         )));
     hook!(on_open_data_dir, |wk, l| open_data_dir(&wk, &l.dir));
-    hook!(on_claim_links, |wk, _l, scheme| claim_links(&wk, scheme));
+    hook!(on_claim_links, |wk, _l, row| claim_links(&wk, row));
     hook!(on_store_apps, |wk, _l, allow| store_apps(&wk, allow));
     hook!(on_set_autostart, |wk, _l, on| set_autostart(&wk, on));
     hook!(on_set_silent_start, |wk, l, on| {
@@ -1004,8 +1026,8 @@ mod tests {
             b.set_lan_address("其他设备填 192.168.1.5:7890".into());
             s.settle();
             let row = s.changed_rows(|| b.set_allow_lan(true)).unwrap();
-            // 键盘拨一下：侧栏八个、页签五个、端口三行各两个，然后是它
-            for _ in 0..8 + 5 + 6 + 1 {
+            // 键盘拨一下：侧栏八个、页签五个、端口框三个（没改过，“应用”按不动），然后是它
+            for _ in 0..8 + 5 + 3 + 1 {
                 s.press(Key::Tab);
             }
             s.settle();
@@ -1030,7 +1052,7 @@ mod tests {
             b.on_set_allow_lan(move |on| log.borrow_mut().push(on));
             b.set_lan_copy("192.168.1.5:7890".into());
             s.settle();
-            for _ in 0..8 + 5 + 6 + 1 {
+            for _ in 0..8 + 5 + 3 + 1 {
                 s.press(Key::Tab);
             }
             s.enter();
@@ -1589,17 +1611,19 @@ mod tests {
         });
     }
 
-    /// 一种链接一行，错误写在点的那一行；按钮已经归我们的按不动
+    /// 每种链接都有一行管着，错误写在点的那一行；已经归我们的按不动。
+    /// `cantabox://` 装好就是我们的，也没有别人抢：没归我们才提
     #[test]
     fn each_kind_of_link_has_its_own_row() {
+        let covered = LINK_ROWS.iter().flat_map(|(_, all)| *all);
+        assert!(covered.eq(crate::deeplink::SCHEMES.iter().map(|s| &s.0)));
         on_screen(|s| {
             let b = s.w.global::<crate::Bridge>();
             open(s, &nobody(), 0);
             let asked = Rc::new(RefCell::new(Vec::<String>::new()));
             let log = asked.clone();
             // 真的去登记会改这台电脑的默认程序
-            b.on_claim_links(move |scheme| log.borrow_mut().push(scheme.into()));
-            link_error("cantabox", Some("没成".into()));
+            b.on_claim_links(move |row| log.borrow_mut().push(row.into()));
             let rows = || {
                 let row = |r: crate::LinkRow| (r.scheme.into(), r.error.into());
                 b.get_links()
@@ -1608,29 +1632,64 @@ mod tests {
                     .collect::<Vec<(String, String)>>()
             };
             let row = |scheme: &str, error: &str| (scheme.to_string(), error.to_string());
-            assert_eq!(
-                rows(),
-                [
-                    row("clash", ""),
-                    row("sing-box", ""),
-                    row("singbox", ""),
-                    row("cantabox", "没成")
-                ]
-            );
-            link_error("cantabox", None);
-            assert_eq!(rows()[3], row("cantabox", ""));
+            show_links([true, false, true]);
+            assert_eq!(rows(), [row("clash", ""), row("sing-box", "")]);
+            // 重新进这一页，没有热键的时候最后一个能按的
+            let last = || {
+                s.open(0);
+                s.open(7);
+                s.back_and_enter(1);
+                asked.take()
+            };
+            assert_eq!(last(), ["sing-box"]);
+            show_links([false, true, true]);
+            assert_eq!(last(), ["clash"]);
 
-            edit_links(|row| row.ours = row.scheme == "clash");
+            show_links([true, true, false]);
+            assert_eq!(last(), ["cantabox"]);
+            link_error("cantabox", Some("没成".into()));
+            assert_eq!(rows()[1..], [row("sing-box", ""), row("cantabox", "没成")]);
+            // 登记成了：这一行留着说已经好了，不在眼前消失
+            link_error("cantabox", None);
+            show_links([true; 3]);
+            assert_eq!(rows()[2..], [row("cantabox", "")]);
+            assert!(last().is_empty());
+        });
+    }
+
+    /// 没改过就没有什么可应用的；应用之后框里换成记下的写法
+    #[test]
+    fn apply_wakes_up_on_a_change() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            open(s, &nobody(), 1);
+            b.set_mixed_port(9527);
+            let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = asked.clone();
+            b.on_set_port(move |_, text| log.borrow_mut().push(text.into()));
             s.settle();
-            // 没有热键的时候，这一页签最后一个能按的
-            s.back_and_enter(1);
-            assert_eq!(asked.take(), ["cantabox"]);
-            edit_links(|row| row.ours = row.scheme != "clash");
-            s.settle();
-            s.w.set_page(0);
-            s.open(7);
-            s.back_and_enter(1);
-            assert_eq!(asked.take(), ["clash"]);
+            // 第一行：混合端口
+            let apply = || {
+                s.settle();
+                s.click(696., 96.);
+                asked.take()
+            };
+            // 点在字的右边，光标在末尾
+            let edit = |key: SharedString| {
+                s.click(613., 96.);
+                s.press(key);
+            };
+            assert!(apply().is_empty(), "没改过");
+            edit("0".into());
+            assert_eq!(apply(), ["95270"]);
+            edit(Key::Backspace.into());
+            assert!(apply().is_empty(), "又改回来了");
+            edit(" ".into());
+            assert_eq!(apply(), ["9527 "]);
+            b.set_mixed_port(9528);
+            assert!(apply().is_empty(), "已经应用了");
+            edit("0".into());
+            assert_eq!(apply(), ["95280"]);
         });
     }
 }

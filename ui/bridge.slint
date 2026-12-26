@@ -1,11 +1,17 @@
+import { TrayState } from "tray.slint";
+
 export struct SubRow {
     id: string,
     name: string,
     host: string,
     kind: string,
+    /// 用量和到期；`level` 是它的颜色等级，见 `Theme.level`
     usage: string,
+    level: int,
     /// 已用比例 0–1；负数 = 不知道总量，不画条
     ratio: float,
+    /// 流量条的颜色等级，0 是平常的主色
+    bar: int,
     /// “2 小时前更新”这样的说法
     updated: string,
     active: bool,
@@ -20,7 +26,6 @@ export struct SubRow {
 }
 export struct GroupRow { name: string, detail: string }
 export struct Node {
-    /// 空 = 这个位置没有节点
     name: string,
     detail: string,
     level: int,
@@ -28,8 +33,6 @@ export struct Node {
     /// 能单独测速（`detail` 是延迟）
     testable: bool,
 }
-/// 节点网格一行两个（两列固定，行才能交给 ListView 虚拟化）
-export struct NodeRow { left: Node, right: Node }
 export struct ConnRow {
     id: string,
     host: string,
@@ -95,7 +98,7 @@ export struct RuleRow {
     off: bool,
 }
 
-/// 一种能导入订阅的链接。`ours` = 已经由我们打开
+/// “从网页导入”里的一行。`ours` = 这一行管的链接都由我们打开
 export struct LinkRow {
     scheme: string,
     ours: bool,
@@ -128,6 +131,8 @@ export global Bridge {
     /// 连不上托盘：内核可能还在跑，不能说它没跑
     in property <bool> offline;
     in property <string> compat;
+    /// 流量现在怎么走，和托盘图标是同一个判断（`tray::icon_state`）
+    in property <TrayState> way;
     /// 系统里选了“减弱动态效果”：过渡都一步到位，见 `Theme.quick`、`Theme.slide`
     in property <bool> calm;
     /// 底部的提示条，见 `src/ui/notice.rs`。种类：0 没有、1 进行中、2 成功、3 说明、4 失败
@@ -189,19 +194,23 @@ export global Bridge {
     /// 代理页选中的组
     in property <string> group;
     in property <bool> group-manual;
-    in property <[NodeRow]> nodes;
+    /// 平铺的，一行放几个由代理页按宽度算。不在行里放数组：那样每次刷新整行都会重建，焦点就丢了
+    in property <[Node]> nodes;
     in property <bool> testing;
     callback retry();
     in property <bool> retry-busy;
     callback set-mode(string);
     callback set-system-proxy(bool);
     callback set-tun(bool);
-    /// 用下面两个框里的名称、地址加一份，参数是类型
+    /// 用下面的名称、地址加一份，参数是类型
     callback add-sub(string);
     in property <bool> add-busy;
     /// 添加行的两个框：加成了由 Rust 清空，地址等同密码。系统对话框选中的路径也写到 `add-url`
     in-out property <string> add-name;
     in-out property <string> add-url;
+    in-out property <string> add-kind: "mihomo";
+    /// 有订阅时表单收着，点“添加订阅”才打开；加成了由 Rust 收起。一份都没有时一直摆着，不看它
+    in-out property <bool> add-open;
     /// 地址框下面的红字；是因为已经有这份订阅了，`add-exists` 就是它的 id
     in property <string> add-error;
     in property <string> add-exists;
@@ -294,6 +303,12 @@ export global Bridge {
 
     /// 进了哪一页：规则页按需读取，连接页和日志页要立刻画一次
     callback page-changed(int);
+    /// 每加一，当前页的筛选框就要焦点（⌘F）
+    in-out property <int> find;
+    /// 关掉窗口，也就是退出窗口进程；托盘和代理照常
+    callback close-window();
+    /// 应用的菜单在屏幕顶上，不占窗口的地方（macOS）。别的平台不显示菜单，只用它的快捷键
+    in property <bool> app-menu;
 
     /// 连接页。`conns` 是当前页签里筛过的行
     in property <[ConnRow]> conns;

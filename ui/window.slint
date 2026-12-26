@@ -13,6 +13,7 @@ import { ConfigPage } from "configview.slint";
 import { TestPage } from "testpage.slint";
 import { SetsPage } from "sets.slint";
 import { NoticeBar } from "notice.slint";
+import { TrayState } from "tray.slint";
 
 /// 自带控件（输入框、下拉框）跟着主题走。用绑定而不是在 `changed` 里赋值：和自绘的颜色在同一帧里变
 component PaletteSync {
@@ -40,8 +41,6 @@ export component MainWindow inherits Window {
     property <bool> from-sets;
     /// 设置页停在哪个页签
     in-out property <int> settings-tab;
-    /// 画过第一页了：刚打开窗口时不淡入
-    property <bool> opened;
     changed page => {
         if (root.show-config) { Bridge.close-config(); }
         root.show-config = false;
@@ -55,6 +54,52 @@ export component MainWindow inherits Window {
         Bridge.close-rule();
         Bridge.rule-conn = "";
         Bridge.page-changed(root.page);
+    }
+
+    /// 录热键时让开：macOS 上菜单比谁都先拿到按键
+    property <bool> keyed: Bridge.recording == "";
+    MenuBar {
+        // 不显示的时候快捷键照样管用
+        visible: Bridge.app-menu;
+        Menu {
+            title: @tr("前往");
+            MenuItem { title: @tr("首页"); shortcut: root.keyed ? @keys(Control + "1") : @keys(); activated => { root.page = 0; } }
+            MenuItem { title: @tr("代理"); shortcut: root.keyed ? @keys(Control + "2") : @keys(); activated => { root.page = 1; } }
+            MenuItem { title: @tr("订阅"); shortcut: root.keyed ? @keys(Control + "3") : @keys(); activated => { root.page = 2; } }
+            MenuItem { title: @tr("连接"); shortcut: root.keyed ? @keys(Control + "4") : @keys(); activated => { root.page = 3; } }
+            MenuItem { title: @tr("规则"); shortcut: root.keyed ? @keys(Control + "5") : @keys(); activated => { root.page = 4; } }
+            MenuItem { title: @tr("日志"); shortcut: root.keyed ? @keys(Control + "6") : @keys(); activated => { root.page = 5; } }
+            MenuItem { title: @tr("测试"); shortcut: root.keyed ? @keys(Control + "7") : @keys(); activated => { root.page = 6; } }
+            MenuItem { title: @tr("设置"); shortcut: root.keyed ? @keys(Control + "8") : @keys(); activated => { root.page = 7; } }
+            MenuSeparator { }
+            MenuItem {
+                title: @tr("筛选当前页");
+                shortcut: root.keyed ? @keys(Control + F) : @keys();
+                enabled: Bridge.running && !root.show-sets && (root.page == 1 || root.page == 3 || root.page == 4 || root.page == 5);
+                activated => { Bridge.find += 1; }
+            }
+        }
+        Menu {
+            title: @tr("窗口");
+            MenuItem {
+                title: @tr("关闭窗口");
+                shortcut: root.keyed ? @keys(Control + W) : @keys();
+                activated => { Bridge.close-window(); }
+            }
+            // 下面这些由系统挪进最左边的应用菜单，这里只给译文和动作
+            MenuItem {
+                role: about;
+                title: @tr("关于 CantaBox");
+                activated => { root.settings-tab = 4; root.page = 7; }
+            }
+            MenuItem { role: preferences; title: @tr("设置…"); activated => { root.page = 7; } }
+            MenuItem { role: services; title: @tr("服务"); }
+            MenuItem { role: hide; title: @tr("隐藏 CantaBox"); }
+            MenuItem { role: hide-others; title: @tr("隐藏其他"); }
+            MenuItem { role: show-all; title: @tr("全部显示"); }
+            // 不叫“退出”：关的只是窗口，托盘和代理照常
+            MenuItem { role: quit; title: @tr("关闭面板"); activated => { Bridge.close-window(); } }
+        }
     }
 
     PaletteSync { scheme: Theme.light ? ColorScheme.light : ColorScheme.dark; }
@@ -79,20 +124,32 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 12px;
                 spacing: 4px;
-                VerticalLayout {
-                    padding-top: 4px;
-                    padding-bottom: 8px;
-                    spacing: 4px;
-                    HorizontalLayout {
+                // 流量有没有被接管，和托盘图标一个样子。中线和右边的页面标题对齐，箱子左边和下面的图标对齐
+                HorizontalLayout {
+                    property <TrayState> way: Bridge.offline ? TrayState.off : Bridge.way;
+                    height: 52px;
+                    padding-left: 10px;
+                    spacing: 10px;
+                    VerticalLayout {
                         alignment: center;
                         // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
                         Image {
-                            source: @image-url("../assets/icon.svg");
-                            width: 48px;
-                            height: 48px;
+                            source: way == TrayState.tun ? @image-url("../assets/tray-tun.svg")
+                                : way == TrayState.proxy ? @image-url("../assets/tray-proxy.svg")
+                                : @image-url("../assets/tray-off.svg");
+                            width: 32px;
+                            height: 32px;
                         }
                     }
-                    Label { text: "CantaBox"; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
+                    Label {
+                        text: Bridge.offline ? @tr("内核状态未知") : !Bridge.running ? @tr("内核未运行")
+                            : way == TrayState.tun ? @tr("TUN 接管中")
+                            : way == TrayState.proxy ? @tr("系统代理接管中") : @tr("流量未接管");
+                        font-weight: 700;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
                 }
                 first := NavItem {
                     text: @tr("首页");
@@ -168,9 +225,12 @@ export component MainWindow inherits Window {
             }
         }
         Rectangle { width: 1px; background: Theme.line; }
-        content := VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+        // 换页直接换，不做淡入：旧页留不下来，淡入就得先露出一块空的底色，看着是闪一下
+        VerticalLayout {
+            // 提示条一直占着一行：上下各 10，和它自己加起来 40
+            padding: Theme.gutter;
+            padding-bottom: 10px;
+            spacing: 10px;
             if root.page == 0: Rectangle {
                 vertical-stretch: 1;
                 // 窗口最矮、失败原因又占好几行时放不下：切掉最下面，不叠在提示条上
@@ -239,21 +299,7 @@ export component MainWindow inherits Window {
                     root.show-config = false;
                 }
             }
-            notice := NoticeBar { }
+            NoticeBar { }
         }
-    }
-
-    // 换页、进出子页时盖一层底色再淡出，看起来就是新的页面淡入。提示条不盖。
-    // 数组变了就重建一个，所以每次都从头来
-    for _ in [root.page * 8 + (root.show-sets ? 1 : 0) + (root.show-config ? 2 : 0) + (Bridge.editing.id != "" ? 4 : 0)]: Rectangle {
-        property <float> cover: root.opened ? 1 : 0;
-        // 盖着的时候看不清内容，用短的那个
-        animate cover { duration: Theme.quick; }
-        init => { self.cover = 0; root.opened = true; }
-        x: content.x;
-        y: 0;
-        width: content.width;
-        height: notice.y;
-        background: Theme.bg.with-alpha(self.cover);
     }
 }

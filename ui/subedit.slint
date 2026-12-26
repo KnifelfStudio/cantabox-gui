@@ -47,6 +47,12 @@ export component SubEditor inherits VerticalLayout {
         root.refocus = root.asking;
         root.asking = 0;
     }
+    /// Esc：问着的时候是继续编辑，平时等于点“取消”
+    public function escape() {
+        if (root.asking != 0) { root.stay(); }
+        // 没有用鼠标点哪个按钮，不用盖住谁
+        else { root.back(2, root.absolute-position.x + root.width); }
+    }
 
     init => {
         // 切页回来的不抢焦点：在侧栏上多按一下回车，会从名称框把草稿存了
@@ -83,7 +89,7 @@ export component SubEditor inherits VerticalLayout {
     Card {
         vertical-stretch: 0;
         VerticalLayout {
-            padding: 16px;
+            padding: Theme.inset;
             spacing: 10px;
             FormItem {
                 title: @tr("名称");

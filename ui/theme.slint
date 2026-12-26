@@ -25,6 +25,11 @@ export global Theme {
     out property <length> radius-card: 12px;
     out property <length> radius: 8px;
     out property <length> radius-chip: 6px;
+    /// 卡片里的内容离边多远；行尾是图标按钮的，右边用 `inset-icon`（图标自己四周还有空）
+    out property <length> inset: 16px;
+    out property <length> inset-icon: 10px;
+    /// 页面四周的留白。滚动区伸进右边这一条，滚动条画在里面，卡片就不用给它让位
+    out property <length> gutter: 20px;
 
     /// 延迟等级：0 次要、1 快、2 慢、3 超时
     public pure function level(l: int) -> color {

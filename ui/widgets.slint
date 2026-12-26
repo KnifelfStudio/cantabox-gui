@@ -1,5 +1,6 @@
 import { LineEdit, ComboBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { Bridge } from "bridge.slint";
 
 /// 鼠标点击、回车/空格；焦点框只在键盘聚焦时出现（点击落在上层 TouchArea，不给 FocusScope 焦点）。
 /// 读屏属性由外层控件给（角色各不相同）。
@@ -43,6 +44,23 @@ export component Pressable inherits Rectangle {
         border-width: focus.has-focus ? 2px : 0px;
         border-color: root.ring;
         background: root.pressed ? Theme.fg.with-alpha(0.12) : transparent;
+    }
+}
+
+/// 里面哪个控件有焦点时按 Esc 都算“取消”。按键是从有焦点的控件一层层往外送的：打开的下拉框自己要用，先收它自己
+export component Escape inherits FocusScope {
+    /// 现在有没有可取消的；没有就让给外面一层
+    in property <bool> armed: true;
+    callback escaped();
+    // 只接里面送出来的键，自己不要焦点
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    key-pressed(event) => {
+        if (root.armed && event.text == Key.Escape) {
+            root.escaped();
+            return accept;
+        }
+        return reject;
     }
 }
 
@@ -272,6 +290,7 @@ export component Input inherits Rectangle {
     out property <bool> focused: edit.has-focus;
     callback accepted();
     callback edited();
+    public function select-all() { edit.select-all(); }
     // 和旁边的按钮同高；边框盖在输入框上，两者必须一样大
     height: 32px;
     forward-focus: edit;
@@ -294,6 +313,7 @@ export component Select inherits Rectangle {
     in property <string> label;
     in property <[string]> model <=> box.model;
     in-out property <string> current-value <=> box.current-value;
+    out property <bool> focused: box.has-focus;
     height: 32px;
     forward-focus: box;
     HorizontalLayout {
@@ -308,6 +328,12 @@ export component SearchBox inherits HorizontalLayout {
     in property <string> label;
     in-out property <string> text <=> edit.text;
     callback edited();
+    // ⌘F。有这个框的四页同时只有一页在，不用说是哪个；选中旧的，直接打字就换掉
+    property <int> find: Bridge.find;
+    changed find => {
+        edit.focus();
+        edit.select-all();
+    }
     spacing: 8px;
     VerticalLayout {
         alignment: center;
@@ -456,47 +482,51 @@ export component RowTools inherits VerticalLayout {
     // 不写的话，脚本那一行里“确认删除”和“取消”会被拉宽
     horizontal-stretch: 0;
     alignment: center;
-    HorizontalLayout {
-        spacing: 8px;
-        if root.removing: Muted { width: Tools.edge; text: @tr("删除中…"); horizontal-alignment: center; }
-        if !root.removing && root.asking: AppButton {
-            height: 28px;
-            text: @tr("确认删除");
-            label: @tr("确认删除 {}", root.name);
-            danger: true;
-            clicked => { root.remove(); }
-        }
-        if !root.removing && root.asking: AppButton {
-            // 右边和垃圾桶对齐，盖住它：在垃圾桶上连点两下，第二下点到的是“取消”。
-            // 不盖开关：在“取消”上连点两下，第二下会把规则关掉
-            height: 28px;
-            text: @tr("取消");
-            label: @tr("取消删除 {}", root.name);
-            // 垃圾桶已经销毁，接住焦点
-            init => { self.focus(); }
-            clicked => { root.cancel(); }
-        }
-        if !root.removing && !root.asking: VerticalLayout {
-            width: 28px;
-            alignment: center;
-            if root.removable: IconButton {
-                icon: Icons.trash;
-                icon-size: 16px;
-                label: @tr("删除 {}", root.name);
+    Escape {
+        armed: root.asking && !root.removing;
+        escaped => { root.cancel(); }
+        HorizontalLayout {
+            spacing: 8px;
+            if root.removing: Muted { width: Tools.edge; text: @tr("删除中…"); horizontal-alignment: center; }
+            if !root.removing && root.asking: AppButton {
+                height: 28px;
+                text: @tr("确认删除");
+                label: @tr("确认删除 {}", root.name);
                 danger: true;
-                enabled: !root.locked;
-                init => { if (root.back) { root.refocused(); self.focus(); } }
-                clicked => { root.ask(); }
+                clicked => { root.remove(); }
             }
-        }
-        if !root.removing: Rectangle {
-            width: 40px;
-            if root.switchable: Switch {
-                y: (parent.height - self.height) / 2;
-                checked: root.on;
-                label: @tr("启用 {}", root.name);
-                slide: root.flipped != "" && root.flipped == root.name;
-                toggled(on) => { root.flipped = root.name; root.toggled(on); }
+            if !root.removing && root.asking: AppButton {
+                // 右边和垃圾桶对齐，盖住它：在垃圾桶上连点两下，第二下点到的是“取消”。
+                // 不盖开关：在“取消”上连点两下，第二下会把规则关掉
+                height: 28px;
+                text: @tr("取消");
+                label: @tr("取消删除 {}", root.name);
+                // 垃圾桶已经销毁，接住焦点
+                init => { self.focus(); }
+                clicked => { root.cancel(); }
+            }
+            if !root.removing && !root.asking: VerticalLayout {
+                width: 28px;
+                alignment: center;
+                if root.removable: IconButton {
+                    icon: Icons.trash;
+                    icon-size: 16px;
+                    label: @tr("删除 {}", root.name);
+                    danger: true;
+                    enabled: !root.locked;
+                    init => { if (root.back) { root.refocused(); self.focus(); } }
+                    clicked => { root.ask(); }
+                }
+            }
+            if !root.removing: Rectangle {
+                width: 40px;
+                if root.switchable: Switch {
+                    y: (parent.height - self.height) / 2;
+                    checked: root.on;
+                    label: @tr("启用 {}", root.name);
+                    slide: root.flipped != "" && root.flipped == root.name;
+                    toggled(on) => { root.flipped = root.name; root.toggled(on); }
+                }
             }
         }
     }

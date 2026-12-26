@@ -7,11 +7,6 @@ import { CoreDown } from "coredown.slint";
 component NodeCard inherits Rectangle {
     in property <Node> node;
     in property <bool> selectable;
-    height: 44px;
-    // 两列起点相同，否则按名称长短分宽度
-    preferred-width: 100px;
-    horizontal-stretch: 1;
-
     card := Rectangle {
         accessible-role: radio-button;
         accessible-label: root.node.name + " " + root.node.detail;
@@ -88,14 +83,6 @@ export component ProxiesPage inherits VerticalLayout {
         height: 36px;
         vertical-stretch: 0;
         Label { text: @tr("代理"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-        if Bridge.running: VerticalLayout {
-            alignment: center;
-            Segmented {
-                Segment { compact: true; text: @tr("默认"); current: Bridge.node-sort == "default"; picked => { Bridge.set-node-sort("default"); } }
-                Segment { compact: true; text: @tr("延迟"); current: Bridge.node-sort == "delay"; picked => { Bridge.set-node-sort("delay"); } }
-                Segment { compact: true; text: @tr("名称"); current: Bridge.node-sort == "name"; picked => { Bridge.set-node-sort("name"); } }
-            }
-        }
         if Bridge.node-sets.length > 0: VerticalLayout {
             alignment: center;
             AppButton {
@@ -116,12 +103,24 @@ export component ProxiesPage inherits VerticalLayout {
 
     if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
 
-    if Bridge.running: SearchBox {
+    if Bridge.running: HorizontalLayout {
         vertical-stretch: 0;
-        placeholder: @tr("搜索节点");
-        label: @tr("搜索节点");
-        text <=> Bridge.nodes-filter;
-        edited => { Bridge.nodes-filtered(); }
+        spacing: 12px;
+        SearchBox {
+            horizontal-stretch: 1;
+            placeholder: @tr("搜索节点");
+            label: @tr("搜索节点");
+            text <=> Bridge.nodes-filter;
+            edited => { Bridge.nodes-filtered(); }
+        }
+        VerticalLayout {
+            alignment: center;
+            Segmented {
+                Segment { compact: true; text: @tr("默认"); current: Bridge.node-sort == "default"; picked => { Bridge.set-node-sort("default"); } }
+                Segment { compact: true; text: @tr("延迟"); current: Bridge.node-sort == "delay"; picked => { Bridge.set-node-sort("delay"); } }
+                Segment { compact: true; text: @tr("名称"); current: Bridge.node-sort == "name"; picked => { Bridge.set-node-sort("name"); } }
+            }
+        }
     }
 
     if Bridge.running: HorizontalLayout {
@@ -164,23 +163,26 @@ export component ProxiesPage inherits VerticalLayout {
             horizontal-stretch: 1;
             text: @tr("没有匹配的节点");
         }
-        if Bridge.nodes.length > 0 || Bridge.nodes-filter == "": ListView {
+        if Bridge.nodes.length > 0 || Bridge.nodes-filter == "": list := ListView {
             horizontal-stretch: 1;
-            for row in Bridge.nodes: Rectangle {
+            // 每列至少 280，间隔 8；窄窗口也有两列
+            property <int> columns: max(2, floor((self.width + 8px) / 288px));
+            for row in ceil(Bridge.nodes.length / list.columns): Rectangle {
                 height: 52px;
                 HorizontalLayout {
                     padding-bottom: 8px;
                     spacing: 8px;
-                    NodeCard {
-                        node: row.left;
-                        selectable: Bridge.group-manual;
+                    for column in list.columns: cell := Rectangle {
+                        property <Node> node: Bridge.nodes[row * list.columns + column];
+                        // 各列一样宽，否则按名称长短分
+                        preferred-width: 100px;
+                        horizontal-stretch: 1;
+                        // 最后一行放不满时只占位：建一张空卡片会被读屏读成没有名字的单选按钮
+                        if cell.node.name != "": NodeCard {
+                            node: cell.node;
+                            selectable: Bridge.group-manual;
+                        }
                     }
-                    if row.right.name != "": NodeCard {
-                        node: row.right;
-                        selectable: Bridge.group-manual;
-                    }
-                    // 奇数个时只占位：建一张空卡片会被读屏读成没有名字的单选按钮
-                    if row.right.name == "": Rectangle { preferred-width: 100px; horizontal-stretch: 1; }
                 }
             }
         }

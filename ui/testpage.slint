@@ -1,12 +1,12 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, Muted, Input } from "widgets.slint";
-import { Bridge } from "bridge.slint";
+import { AppButton, Card, Escape, Label, Muted, Input } from "widgets.slint";
+import { Bridge, UnlockRow } from "bridge.slint";
 
 component Divider inherits Rectangle { height: 1px; background: Theme.line; }
 
 /// 一行结果：左边名称（和域名），中间结果，右边按钮
-component ResultRow inherits Rectangle {
+component ResultRow inherits Escape {
     in property <string> name;
     in property <string> host;
     in property <string> result;
@@ -18,8 +18,8 @@ component ResultRow inherits Rectangle {
     VerticalLayout {
         if root.divider: Divider { }
         HorizontalLayout {
-            padding-left: 16px;
-            padding-right: 16px;
+            padding-left: Theme.inset;
+            padding-right: Theme.inset;
             padding-top: 8px;
             padding-bottom: 8px;
             spacing: 12px;
@@ -42,7 +42,7 @@ component ResultRow inherits Rectangle {
     }
 }
 
-/// 小标题和右边的“全部”按钮
+/// 小标题和右边的“全部”按钮。前面还有别的组时，`padding-top` 让它离上面远、离自己的卡片近
 component SectionHead inherits HorizontalLayout {
     in property <string> title;
     in property <string> action;
@@ -94,143 +94,165 @@ export component TestPage inherits VerticalLayout {
         }
     }
 
-    scroll := ScrollView {
+    Rectangle {
         vertical-stretch: 1;
-        VerticalLayout {
-            alignment: start;
-            spacing: 8px;
-            // 给滚动条让出位置
-            padding-right: 16px;
+        scroll := ScrollView {
+            x: 0;
+            width: parent.width + Theme.gutter;
+            height: parent.height;
+            VerticalLayout {
+                alignment: start;
+                spacing: 8px;
+                padding-right: Theme.gutter;
 
-            sites-head := SectionHead {
-                title: @tr("网站延迟");
-                action: @tr("全部测试");
-                enabled: root.ready && !Bridge.sites-busy && Bridge.sites.length > 0;
-                changed focused => { if (self.focused) { root.show(self.absolute-position.y, self.height); } }
-                clicked => { Bridge.test-site(""); }
-            }
-            Card {
-                VerticalLayout {
-                    padding: 1px;
-                    for s[i] in Bridge.sites: site := ResultRow {
-                        name: s.name;
-                        host: s.host;
-                        result: s.result;
-                        level: s.level;
-                        divider: i > 0;
-                        reveal(y, h) => { root.show(y, h); }
-                        property <bool> waiting: root.asked == s.name;
-                        if !site.waiting: VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: @tr("测试");
-                                label: @tr("测试 {}", s.name);
-                                enabled: root.ready && !s.busy;
-                                changed focused => { if (self.focused) { site.show-self(); } }
-                                clicked => { Bridge.test-site(s.name); }
+                sites-head := SectionHead {
+                    title: @tr("网站延迟");
+                    action: @tr("全部测试");
+                    enabled: root.ready && !Bridge.sites-busy && Bridge.sites.length > 0;
+                    changed focused => { if (self.focused) { root.show(self.absolute-position.y, self.height); } }
+                    clicked => { Bridge.test-site(""); }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 1px;
+                        for s[i] in Bridge.sites: site := ResultRow {
+                            name: s.name;
+                            host: s.host;
+                            result: s.result;
+                            level: s.level;
+                            divider: i > 0;
+                            reveal(y, h) => { root.show(y, h); }
+                            property <bool> waiting: root.asked == s.name;
+                            armed: self.waiting;
+                            escaped => { self.cancel(); }
+                            function cancel() { root.back = s.name; root.asked = ""; }
+                            if !site.waiting: VerticalLayout {
+                                alignment: center;
+                                AppButton {
+                                    text: @tr("测试");
+                                    label: @tr("测试 {}", s.name);
+                                    enabled: root.ready && !s.busy;
+                                    changed focused => { if (self.focused) { site.show-self(); } }
+                                    clicked => { Bridge.test-site(s.name); }
+                                }
                             }
-                        }
-                        if !site.waiting: VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: @tr("删除");
-                                label: @tr("删除 {}", s.name);
-                                danger: true;
-                                plain: true;
-                                enabled: !Bridge.offline;
-                                init => { if (root.back == s.name) { root.back = ""; self.focus(); } }
-                                changed focused => { if (self.focused) { site.show-self(); } }
-                                clicked => { root.back = ""; root.asked = s.name; }
+                            if !site.waiting: VerticalLayout {
+                                alignment: center;
+                                AppButton {
+                                    text: @tr("删除");
+                                    label: @tr("删除 {}", s.name);
+                                    danger: true;
+                                    plain: true;
+                                    enabled: !Bridge.offline;
+                                    init => { if (root.back == s.name) { root.back = ""; self.focus(); } }
+                                    changed focused => { if (self.focused) { site.show-self(); } }
+                                    clicked => { root.back = ""; root.asked = s.name; }
+                                }
                             }
-                        }
-                        if site.waiting: VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: @tr("确认删除");
-                                label: @tr("确认删除 {}", s.name);
-                                danger: true;
-                                changed focused => { if (self.focused) { site.show-self(); } }
-                                clicked => {
-                                    // 删的是最后一行时整行会跟着销毁，焦点交给别处；不是的话下一个网站挪上来
-                                    if (i == Bridge.sites.length - 1) { site-name.focus(); }
-                                    else { root.back = s.name; }
-                                    root.asked = "";
-                                    Bridge.remove-site(s.name);
+                            if site.waiting: VerticalLayout {
+                                alignment: center;
+                                AppButton {
+                                    text: @tr("确认删除");
+                                    label: @tr("确认删除 {}", s.name);
+                                    danger: true;
+                                    changed focused => { if (self.focused) { site.show-self(); } }
+                                    clicked => {
+                                        // 删的是最后一行时整行会跟着销毁，焦点交给别处；不是的话下一个网站挪上来
+                                        if (i == Bridge.sites.length - 1) { site-name.focus(); }
+                                        else { root.back = s.name; }
+                                        root.asked = "";
+                                        Bridge.remove-site(s.name);
+                                    }
+                                }
+                            }
+                            if site.waiting: VerticalLayout {
+                                alignment: center;
+                                AppButton {
+                                    text: @tr("取消");
+                                    label: @tr("取消删除 {}", s.name);
+                                    // “删除”按钮已经销毁，接住焦点
+                                    init => { self.focus(); }
+                                    changed focused => { if (self.focused) { site.show-self(); } }
+                                    clicked => { site.cancel(); }
                                 }
                             }
                         }
-                        if site.waiting: VerticalLayout {
-                            alignment: center;
+                        if Bridge.sites.length > 0: Divider { }
+                        add-row := HorizontalLayout {
+                            padding-left: Theme.inset;
+                            padding-right: Theme.inset;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 8px;
+                            site-name := Input {
+                                horizontal-stretch: 1;
+                                min-width: 100px;
+                                label: @tr("网站名称");
+                                placeholder: @tr("名称");
+                                text <=> Bridge.site-name;
+                                changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
+                            }
+                            site-url := Input {
+                                horizontal-stretch: 3;
+                                min-width: 140px;
+                                label: @tr("网址");
+                                placeholder: "https://…";
+                                text <=> Bridge.site-url;
+                                changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
+                                accepted => { root.add(); }
+                            }
                             AppButton {
-                                text: @tr("取消");
-                                label: @tr("取消删除 {}", s.name);
-                                // “删除”按钮已经销毁，接住焦点
-                                init => { self.focus(); }
-                                changed focused => { if (self.focused) { site.show-self(); } }
-                                clicked => { root.back = s.name; root.asked = ""; }
+                                text: @tr("添加");
+                                label: @tr("添加网站");
+                                height: 32px;
+                                enabled: !Bridge.offline;
+                                changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
+                                clicked => { root.add(); }
                             }
                         }
                     }
-                    if Bridge.sites.length > 0: Divider { }
-                    add-row := HorizontalLayout {
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 8px;
-                        site-name := Input {
-                            horizontal-stretch: 1;
-                            min-width: 100px;
-                            label: @tr("网站名称");
-                            placeholder: @tr("名称");
-                            text <=> Bridge.site-name;
-                            changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
-                        }
-                        site-url := Input {
-                            horizontal-stretch: 3;
-                            min-width: 140px;
-                            label: @tr("网址");
-                            placeholder: "https://…";
-                            text <=> Bridge.site-url;
-                            changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
-                            accepted => { root.add(); }
-                        }
-                        AppButton {
-                            text: @tr("添加");
-                            label: @tr("添加网站");
-                            height: 32px;
-                            enabled: !Bridge.offline;
-                            changed focused => { if (self.focused) { root.show(add-row.absolute-position.y, add-row.height); } }
-                            clicked => { root.add(); }
-                        }
-                    }
                 }
-            }
 
-            SectionHead {
-                title: @tr("解锁检测");
-                action: @tr("全部检测");
-                enabled: root.ready && !Bridge.unlocks-busy;
-                changed focused => { if (self.focused) { root.show(self.absolute-position.y, self.height); } }
-                clicked => { Bridge.check-unlock(-1); }
-            }
-            Card {
-                VerticalLayout {
-                    padding: 1px;
-                    for u[i] in Bridge.unlocks: unlock := ResultRow {
-                        name: u.name;
-                        result: u.result;
-                        level: u.level;
-                        divider: i > 0;
-                        reveal(y, h) => { root.show(y, h); }
-                        VerticalLayout {
-                            alignment: center;
-                            AppButton {
-                                text: @tr("检测");
-                                label: @tr("检测 {}", u.name);
-                                enabled: root.ready && !u.busy;
-                                changed focused => { if (self.focused) { unlock.show-self(); } }
-                                clicked => { Bridge.check-unlock(i); }
+                SectionHead {
+                    padding-top: 12px;
+                    title: @tr("解锁检测");
+                    action: @tr("全部检测");
+                    enabled: root.ready && !Bridge.unlocks-busy;
+                    changed focused => { if (self.focused) { root.show(self.absolute-position.y, self.height); } }
+                    clicked => { Bridge.check-unlock(-1); }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 1px;
+                        // 一行两个，十二项不用滚动就看得全
+                        for row in ceil(Bridge.unlocks.length / 2): HorizontalLayout {
+                            for column in 2: cell := Rectangle {
+                                property <int> index: row * 2 + column;
+                                property <UnlockRow> u: Bridge.unlocks[self.index];
+                                // 两列一样宽，否则按名称长短分
+                                preferred-width: 100px;
+                                horizontal-stretch: 1;
+                                // `if` 里的东西撑不开外面，高度要写死
+                                height: 47px;
+                                if cell.u.name != "": unlock := ResultRow {
+                                    name: cell.u.name;
+                                    result: cell.u.result;
+                                    level: cell.u.level;
+                                    armed: false;
+                                    divider: row > 0;
+                                    reveal(y, h) => { root.show(y, h); }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        AppButton {
+                                            text: @tr("检测");
+                                            label: @tr("检测 {}", cell.u.name);
+                                            enabled: root.ready && !cell.u.busy;
+                                            changed focused => { if (self.focused) { unlock.show-self(); } }
+                                            clicked => { Bridge.check-unlock(cell.index); }
+                                        }
+                                    }
+                                }
+                                if column > 0: Rectangle { x: 0; width: 1px; background: Theme.line; }
                             }
                         }
                     }

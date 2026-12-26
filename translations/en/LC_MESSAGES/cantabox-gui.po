@@ -777,12 +777,6 @@ msgstr "The same import links, but only CantaBox handles them"
 msgid "网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加"
 msgstr "Buttons such as “Import to Clash” on web pages. CantaBox asks before adding anything"
 
-msgid "网页上“导入到 sing-box”之类的按钮；打开后先问你要不要添加"
-msgstr "Buttons such as “Import to sing-box” on web pages. CantaBox asks before adding anything"
-
-msgid "sing-box:// 的另一种写法，有的网页用它"
-msgstr "Another spelling of sing-box:// that some web pages use"
-
 msgid "已由 CantaBox 打开"
 msgstr "Opened by CantaBox"
 
@@ -948,9 +942,6 @@ msgstr "No subscriptions yet. Paste the address from your provider above, or cho
 msgid "全局模式现在走直连"
 msgstr "Global mode is going direct"
 
-msgid "本次总流量"
-msgstr "Session total"
-
 msgid "点一下单独测速"
 msgstr "Click to test this node"
 
@@ -1034,3 +1025,66 @@ msgstr "Enable {}"
 
 msgid "已停用"
 msgstr "Off"
+
+msgid "TUN 接管中"
+msgstr "TUN active"
+
+msgid "系统代理接管中"
+msgstr "System proxy active"
+
+msgid "流量未接管"
+msgstr "Not proxied"
+
+msgid "系统流量没有走代理"
+msgstr "System traffic is not proxied"
+
+msgid "本次 {}"
+msgstr "Session {}"
+
+msgid "本次{}总量 {}"
+msgstr "{} this session {}"
+
+msgid "从网页导入"
+msgstr "Import from web pages"
+
+msgid "网页上“导入到 sing-box”之类的按钮，singbox:// 的也算；打开后先问你要不要添加"
+msgstr "Buttons such as “Import to sing-box” on web pages, singbox:// included. CantaBox asks before adding anything"
+
+msgid "收起"
+msgstr "Hide"
+
+msgid "收起添加订阅"
+msgstr "Hide the add form"
+
+msgid "前往"
+msgstr "Go"
+
+msgid "筛选当前页"
+msgstr "Filter This Page"
+
+msgid "窗口"
+msgstr "Window"
+
+msgid "关闭窗口"
+msgstr "Close Window"
+
+msgid "关于 CantaBox"
+msgstr "About CantaBox"
+
+msgid "设置…"
+msgstr "Settings…"
+
+msgid "服务"
+msgstr "Services"
+
+msgid "隐藏 CantaBox"
+msgstr "Hide CantaBox"
+
+msgid "隐藏其他"
+msgstr "Hide Others"
+
+msgid "全部显示"
+msgstr "Show All"
+
+msgid "关闭面板"
+msgstr "Close Panel"

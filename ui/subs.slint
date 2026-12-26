@@ -1,10 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, FormItem, Icon, IconButton, Icons, Label, Muted, Input, Select } from "widgets.slint";
+import { AppButton, Card, Escape, FormItem, Icon, IconButton, Icons, Label, Muted, Input, Select } from "widgets.slint";
 import { Bridge, SubRow } from "bridge.slint";
 import { SubEditor } from "subedit.slint";
 
-component SubItem inherits Rectangle {
+component SubItem inherits Escape {
     in property <SubRow> sub;
     in property <bool> divider;
     /// 正在等这一条的删除确认
@@ -30,12 +30,15 @@ component SubItem inherits Rectangle {
     property <string> state: Bridge.activating == root.sub.id ? @tr("切换中…")
         : root.sub.busy ? @tr("更新中…") : root.sub.updated;
     public function show-self() { root.reveal(self.absolute-position.y, self.height); }
+    armed: root.confirming;
+    escaped => { root.cancel(); }
+    function cancel() { root.back = true; root.cancel-remove(); }
 
     VerticalLayout {
         if root.divider: Rectangle { height: 1px; background: Theme.line; }
         HorizontalLayout {
-            padding-left: 16px;
-            padding-right: 16px;
+            padding-left: Theme.inset;
+            padding-right: Theme.inset-icon;
             padding-top: 10px;
             padding-bottom: 10px;
             spacing: 16px;
@@ -93,11 +96,11 @@ component SubItem inherits Rectangle {
                                 x: 0;
                                 width: parent.width * self.used;
                                 border-radius: 2px;
-                                background: Theme.primary;
+                                background: root.sub.bar == 0 ? Theme.primary : Theme.level(root.sub.bar);
                             }
                         }
                     }
-                    Muted { text: root.sub.usage; }
+                    Muted { text: root.sub.usage; color: Theme.level(root.sub.level); }
                 }
                 if root.sub.error != "": Text {
                     text: @tr("上次更新失败：{}", root.sub.error);
@@ -180,7 +183,7 @@ component SubItem inherits Rectangle {
                         // “删除”按钮已经销毁，不接住焦点键盘用户就得从头 Tab
                         init => { self.focus(); }
                         changed focused => { if (self.focused) { root.show-self(); } }
-                        clicked => { root.back = true; root.cancel-remove(); }
+                        clicked => { root.cancel(); }
                     }
                 }
             }
@@ -246,7 +249,7 @@ component ImportCard inherits Card {
     init => { cancel.focus(); }
     border-color: Theme.primary;
     VerticalLayout {
-        padding: 14px;
+        padding: Theme.inset;
         spacing: 10px;
         if Bridge.import-bad != "": Label { text: @tr("这个链接用不了"); font-weight: 700; }
         if Bridge.import-bad != "": Text { text: Bridge.import-bad; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
@@ -286,7 +289,12 @@ component ImportCard inherits Card {
 
 /// 添加订阅。两个框里的内容在 `Bridge` 里，加成了由 Rust 清空
 component AddForm inherits VerticalLayout {
-    function submit() { Bridge.add-sub(kind.current-value); }
+    forward-focus: url;
+    property <bool> on-exists;
+    out property <bool> has-focus: name.focused || url.focused || pick.focused || kind.focused || add.focused || root.on-exists;
+    // 没有订阅时它自己就摆着：开始填了就算打开，不然别处加了一份，正填着的会被收走
+    changed has-focus => { if (self.has-focus) { Bridge.add-open = true; } }
+    function submit() { Bridge.add-sub(Bridge.add-kind); }
     spacing: 8px;
 
     HorizontalLayout {
@@ -294,7 +302,7 @@ component AddForm inherits VerticalLayout {
         FormItem {
             title: @tr("名称");
             horizontal-stretch: 1;
-            Input {
+            name := Input {
                 min-width: 100px;
                 label: @tr("订阅名称");
                 placeholder: @tr("可不填");
@@ -317,7 +325,7 @@ component AddForm inherits VerticalLayout {
         }
         VerticalLayout {
             alignment: end;
-            IconButton {
+            pick := IconButton {
                 width: 32px;
                 height: 32px;
                 bordered: true;
@@ -328,11 +336,11 @@ component AddForm inherits VerticalLayout {
         }
         FormItem {
             title: @tr("类型");
-            kind := Select { width: 124px; label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value: "mihomo"; }
+            kind := Select { width: 124px; label: @tr("订阅类型"); model: ["mihomo", "sing-box", "CantaBox"]; current-value <=> Bridge.add-kind; }
         }
         VerticalLayout {
             alignment: end;
-            AppButton {
+            add := AppButton {
                 // 不禁用：禁用会丢键盘焦点，重复点击由 Rust 挡
                 text: Bridge.add-busy ? @tr("添加中…") : @tr("添加");
                 primary: true;
@@ -354,6 +362,7 @@ component AddForm inherits VerticalLayout {
             alignment: center;
             AppButton {
                 text: @tr("更新它");
+                changed focused => { root.on-exists = self.focused; }
                 clicked => {
                     // 按钮会消失：键盘点的就把焦点交给地址框
                     if (self.focused) { url.focus(); }
@@ -368,18 +377,36 @@ component AddForm inherits VerticalLayout {
 export component SubsPage inherits VerticalLayout {
     property <string> confirming;
     property <string> edited;
+    property <bool> adding: Bridge.add-open || (Bridge.loaded && Bridge.subs.length == 0);
+    property <bool> form-focus;
+    /// 表单刚由按钮打开，焦点给地址框；收起时焦点在表单里，交给按钮
+    property <bool> focus-form;
+    property <bool> focus-button;
+    changed adding => {
+        if (!self.adding && self.form-focus) {
+            self.form-focus = false;
+            self.focus-button = true;
+        }
+    }
     spacing: 12px;
 
     // 编辑页开着时也显示在上面，不冲掉没保存的改动
-    if Bridge.import-open: ImportCard { vertical-stretch: 0; }
+    if Bridge.import-open: Escape {
+        vertical-stretch: 0;
+        armed: !Bridge.import-busy;
+        escaped => { Bridge.drop-import(); }
+        ImportCard { }
+    }
 
-    if Bridge.editing.id != "": SubEditor {
+    if Bridge.editing.id != "": Escape {
         vertical-stretch: 1;
-        edited <=> root.edited;
+        escaped => { editor.escape(); }
+        editor := SubEditor { edited <=> root.edited; }
     }
 
     if Bridge.editing.id == "": HorizontalLayout {
         vertical-stretch: 0;
+        spacing: 12px;
         Label { text: @tr("订阅"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; horizontal-stretch: 1; }
         VerticalLayout {
             alignment: center;
@@ -389,9 +416,42 @@ export component SubsPage inherits VerticalLayout {
                 clicked => { Bridge.update-all(); }
             }
         }
+        if Bridge.subs.length > 0: VerticalLayout {
+            alignment: center;
+            AppButton {
+                // 两种字一样宽，左边的按钮就不会跟着挪
+                min-width: 84px;
+                text: Bridge.add-open ? @tr("收起") : @tr("添加订阅");
+                label: Bridge.add-open ? @tr("收起添加订阅") : @tr("添加订阅");
+                property <bool> wanted: root.focus-button;
+                init => { if (self.wanted) { root.focus-button = false; self.focus(); } }
+                changed wanted => { if (self.wanted) { root.focus-button = false; self.focus(); } }
+                clicked => {
+                    root.focus-form = !Bridge.add-open;
+                    Bridge.add-open = !Bridge.add-open;
+                }
+            }
+        }
     }
 
-    if Bridge.editing.id == "": AddForm { vertical-stretch: 0; }
+    if Bridge.editing.id == "" && root.adding: Escape {
+        vertical-stretch: 0;
+        // 一份都没有时没处可收
+        armed: Bridge.subs.length > 0;
+        escaped => { Bridge.add-open = false; }
+        AddForm {
+            // 刚点开的：焦点直接放进地址框。切页回来不抢
+            init => {
+                if (root.focus-form) {
+                    root.focus-form = false;
+                    self.focus();
+                    // 建出来时就有的焦点，下面的 `changed` 看不到
+                    root.form-focus = true;
+                }
+            }
+            changed has-focus => { root.form-focus = self.has-focus; }
+        }
+    }
 
     if Bridge.editing.id == "" && Bridge.loaded && Bridge.subs.length == 0: Muted {
         vertical-stretch: 0;

@@ -11,8 +11,8 @@ component LogItem inherits VerticalLayout {
     accessible-label: root.line.time + " " + root.line.level-name + " " + root.line.source + " " + root.line.text;
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-left: Theme.inset;
+        padding-right: Theme.inset;
         padding-top: 6px;
         padding-bottom: 6px;
         spacing: 10px;
@@ -52,22 +52,28 @@ export component LogsPage inherits VerticalLayout {
     HorizontalLayout {
         height: 36px;
         vertical-stretch: 0;
-        spacing: 12px;
+        spacing: 8px;
         Label { text: @tr("日志"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
-        Rectangle { horizontal-stretch: 1; }
-        if Bridge.running && Bridge.logs-paused: Muted {
-            text: Bridge.logs-added > 0 ? @tr("已暂停 · 新增 {} 条", Bridge.logs-added) : @tr("已暂停");
+        Muted {
+            horizontal-stretch: 1;
+            text: !Bridge.running || !Bridge.logs-paused ? ""
+                : Bridge.logs-added > 0 ? @tr("已暂停 · 新增 {} 条", Bridge.logs-added) : @tr("已暂停");
+            horizontal-alignment: right;
             vertical-alignment: center;
+            overflow: elide;
         }
-        if Bridge.running: Muted { text: @tr("显示此级别及以上"); vertical-alignment: center; }
         if Bridge.running: VerticalLayout {
             alignment: center;
-            Segmented {
-                LevelSegment { text: @tr("调试"); level: 0; }
-                LevelSegment { text: @tr("信息"); level: 1; }
-                LevelSegment { text: @tr("警告"); level: 2; }
-                LevelSegment { text: @tr("错误"); level: 3; }
-            }
+            AppButton { text: Bridge.logs-paused ? @tr("继续") : @tr("暂停"); clicked => { Bridge.logs-pause(); } }
+        }
+        if Bridge.running: VerticalLayout {
+            alignment: center;
+            CopyButton { label: @tr("复制当前显示的日志"); take => { Bridge.logs-copy() } }
+        }
+        if Bridge.running: Rectangle { width: 4px; }
+        if Bridge.running: VerticalLayout {
+            alignment: center;
+            AppButton { text: @tr("清空"); label: @tr("清空日志"); clicked => { Bridge.logs-clear(); } }
         }
     }
 
@@ -75,7 +81,7 @@ export component LogsPage inherits VerticalLayout {
 
     if Bridge.running: HorizontalLayout {
         vertical-stretch: 0;
-        spacing: 8px;
+        spacing: 12px;
         SearchBox {
             horizontal-stretch: 1;
             placeholder: @tr("筛选日志");
@@ -83,18 +89,15 @@ export component LogsPage inherits VerticalLayout {
             text <=> Bridge.logs-filter;
             edited => { Bridge.logs-changed(); }
         }
+        Muted { text: @tr("显示此级别及以上"); vertical-alignment: center; }
         VerticalLayout {
             alignment: center;
-            AppButton { text: Bridge.logs-paused ? @tr("继续") : @tr("暂停"); clicked => { Bridge.logs-pause(); } }
-        }
-        VerticalLayout {
-            alignment: center;
-            CopyButton { label: @tr("复制当前显示的日志"); take => { Bridge.logs-copy() } }
-        }
-        Rectangle { width: 8px; }
-        VerticalLayout {
-            alignment: center;
-            AppButton { text: @tr("清空"); label: @tr("清空日志"); clicked => { Bridge.logs-clear(); } }
+            Segmented {
+                LevelSegment { text: @tr("调试"); level: 0; }
+                LevelSegment { text: @tr("信息"); level: 1; }
+                LevelSegment { text: @tr("警告"); level: 2; }
+                LevelSegment { text: @tr("错误"); level: 3; }
+            }
         }
     }
 

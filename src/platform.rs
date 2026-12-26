@@ -42,6 +42,12 @@ pub const HAN_FONTS: &[&str] = if cfg!(windows) {
 /// 网速写在托盘图标旁边（菜单栏放得下文字）。别的平台的托盘只有图标，写进悬停提示
 pub const SPEED_IN_TITLE: bool = cfg!(target_os = "macos");
 
+/// 应用的菜单在屏幕顶上，不占窗口的地方。别的平台上窗口里多一条菜单栏不值得，只留快捷键
+pub const APP_MENU: bool = cfg!(target_os = "macos");
+
+/// 窗口位置按逻辑坐标记。macOS 整个桌面用的就是它，各屏幕的倍率不一样也不乱；别的平台的桌面是按物理像素排的
+pub const LOGICAL_POSITION: bool = cfg!(target_os = "macos");
+
 /// 开发实例：不碰整台机器共用的东西（见 `engine::host`）。设了就算，写成 `=true` 之类也不能漏
 pub fn dev_instance() -> bool {
     std::env::var_os("CANTABOX_DEV").is_some_and(|v| !v.is_empty())

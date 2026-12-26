@@ -24,18 +24,50 @@ pub fn ymd(secs: u64) -> String {
     format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
 
-pub fn format_usage(used: Option<u64>, total: Option<u64>, expire: Option<u64>) -> String {
+/// 订阅的用量和到期。`level` 是文字的颜色等级（`Theme.level`），`bar` 是流量条的：条只说流量，过期了不变红
+#[derive(Debug, Default, PartialEq)]
+pub struct Usage {
+    pub text: String,
+    pub level: i32,
+    pub bar: i32,
+}
+
+/// 剩一成、剩七天起算“快了”
+pub fn usage(used: Option<u64>, total: Option<u64>, expire: Option<u64>, now: u64) -> Usage {
+    const DAY: u64 = 86400;
     let mut parts = Vec::new();
+    let mut bar = 0;
     match (used, total) {
+        (Some(u), Some(t)) if t > 0 && u >= t => {
+            bar = 3;
+            parts.push(trf!("{} 已用完", "All {} used", gb(t)));
+        }
+        (Some(u), Some(t)) if t > 0 && t - u <= t / 10 => {
+            bar = 2;
+            parts.push(trf!("只剩 {}，共 {}", "{} left of {}", gb(t - u), gb(t)));
+        }
         (Some(u), Some(t)) => parts.push(format!("{} / {}", gb(u), gb(t))),
         (None, Some(t)) => parts.push(trf!("总量 {}", "Total {}", gb(t))),
         (Some(u), None) => parts.push(trf!("已用 {}", "Used {}", gb(u))),
         _ => {}
     }
+    let mut level = bar;
     if let Some(e) = expire.filter(|e| *e > 0) {
-        parts.push(trf!("到期 {}", "Expires {}", ymd(e)));
+        let days = e.checked_sub(now).filter(|left| *left > 0).map(|s| s / DAY);
+        let (text, soon) = match days {
+            None => (trf!("已过期 {}", "Expired {}", ymd(e)), 3),
+            Some(0) => (tr!("不到 1 天就到期", "Expires in under a day").into(), 2),
+            Some(days @ 1..=7) => (trf!("{days} 天后到期", "Expires in {days} d"), 2),
+            Some(_) => (trf!("到期 {}", "Expires {}", ymd(e)), 0),
+        };
+        parts.push(text);
+        level = level.max(soon);
     }
-    parts.join(" · ")
+    Usage {
+        text: parts.join(" · "),
+        level,
+        bar,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1514,14 +1546,52 @@ mod tests {
         assert_eq!(config_lines(""), (vec![], 0));
     }
 
+    /// 快用完、快到期要看得出，不只靠颜色：字也跟着换
     #[test]
-    fn usage_formatting() {
-        assert_eq!(
-            format_usage(Some(3 << 29), Some(100 << 30), Some(1798761600)),
-            "1.5 GB / 100.0 GB · 到期 2027-01-01"
-        );
-        assert_eq!(format_usage(None, Some(1 << 30), None), "总量 1.0 GB");
-        assert_eq!(format_usage(None, None, None), "");
+    fn usage_cases() {
+        const DAY: u64 = 86400;
+        let now = 1_798_761_600; // 2027-01-01
+        let gib = |n: f64| Some((n * (1u64 << 30) as f64) as u64);
+        for (used, total, expire, text, level, bar) in [
+            (
+                gib(1.5),
+                gib(100.),
+                Some(now + 90 * DAY),
+                "1.5 GB / 100.0 GB · 到期 2027-04-01",
+                0,
+                0,
+            ),
+            (None, gib(1.), None, "总量 1.0 GB", 0, 0),
+            (gib(1.), None, None, "已用 1.0 GB", 0, 0),
+            (None, None, None, "", 0, 0),
+            // 有的机场用 0 表示没有这一项
+            (gib(1.), Some(0), Some(0), "1.0 GB / 0.0 GB", 0, 0),
+            (gib(89.9), gib(100.), None, "89.9 GB / 100.0 GB", 0, 0),
+            (gib(90.), gib(100.), None, "只剩 10.0 GB，共 100.0 GB", 2, 2),
+            (gib(100.), gib(100.), None, "100.0 GB 已用完", 3, 3),
+            (gib(120.), gib(100.), None, "100.0 GB 已用完", 3, 3),
+            (None, None, Some(now + 8 * DAY), "到期 2027-01-09", 0, 0),
+            (None, None, Some(now + 8 * DAY - 1), "7 天后到期", 2, 0),
+            (None, None, Some(now + DAY), "1 天后到期", 2, 0),
+            (None, None, Some(now + DAY - 1), "不到 1 天就到期", 2, 0),
+            (None, None, Some(now), "已过期 2027-01-01", 3, 0),
+            // 流量条说的是流量：过期了也不变红
+            (
+                gib(20.),
+                gib(100.),
+                Some(now - DAY),
+                "20.0 GB / 100.0 GB · 已过期 2026-12-31",
+                3,
+                0,
+            ),
+        ] {
+            let want = Usage {
+                text: text.into(),
+                level,
+                bar,
+            };
+            assert_eq!(usage(used, total, expire, now), want);
+        }
     }
 
     #[test]

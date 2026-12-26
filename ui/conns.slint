@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, FormItem, IconButton, Label, Muted, Placeholder, SearchBox, Segment, Segmented, Select } from "widgets.slint";
+import { AppButton, Card, Escape, FormItem, IconButton, Label, Muted, Placeholder, SearchBox, Segment, Segmented, Select } from "widgets.slint";
 import { Bridge, ConnRow } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
 
@@ -28,8 +28,8 @@ component ConnItem inherits Rectangle {
         + (conn.down == "" ? conn.summary : @tr("下载 {} 上传 {}", conn.down, conn.up)) + " " + root.sub;
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 10px;
+        padding-left: Theme.inset;
+        padding-right: Theme.inset-icon;
         spacing: 10px;
         VerticalLayout {
             horizontal-stretch: 1;
@@ -102,7 +102,7 @@ component ConnItem inherits Rectangle {
 component RuleForm inherits Card {
     init => { cancel.focus(); }
     VerticalLayout {
-        padding: 14px;
+        padding: Theme.inset;
         spacing: 10px;
         Label { text: @tr("给 {} 加规则", Bridge.rule-domain != "" ? Bridge.rule-domain : Bridge.rule-ip); font-weight: 700; overflow: elide; }
         HorizontalLayout {
@@ -151,7 +151,7 @@ component RuleForm inherits Card {
             alignment: end;
             spacing: 8px;
             // 表单会挤到某一行的“加规则”图标下面，那里连点两下不能加上。“取消”在最右，宽到盖过图标那一竖条
-            // （图标左边离表单右边 63）：哪一行、什么字体都一样，“添加”不会在图标正下方
+            // （图标左边离表单里面的右边 61）：哪一行、什么字体都一样，“添加”不会在图标正下方
             AppButton {
                 text: Bridge.rule-busy ? @tr("应用中…") : @tr("添加");
                 primary: true;
@@ -171,21 +171,82 @@ export component ConnsPage inherits VerticalLayout {
     /// 刚点的断开按钮有多宽：“取消”要整个盖住它，连点两下才不会点到“确认”
     property <length> cover;
 
-    HorizontalLayout {
+    function cancel() {
+        root.refocus = true;
+        Bridge.conns-cancel();
+    }
+    Escape {
         height: 36px;
         vertical-stretch: 0;
+        armed: Bridge.conns-confirm > 0;
+        escaped => { root.cancel(); }
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: @tr("连接"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
+            // 按钮的位置不能因为它变：它只占剩下的地方，放不下就截断
+            Muted {
+                horizontal-stretch: 1;
+                text: !Bridge.running ? ""
+                    : Bridge.conns-paused ? (Bridge.conns-added > 0 ? @tr("已暂停 · 新增 {} 条", Bridge.conns-added) : @tr("已暂停"))
+                    : Bridge.conns-added > 0 ? @tr("顺序已定住 · 新增 {} 条", Bridge.conns-added) : "";
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if Bridge.running: VerticalLayout {
+                alignment: center;
+                AppButton { text: Bridge.conns-paused ? @tr("继续") : @tr("暂停"); clicked => { Bridge.conns-pause(); } }
+            }
+            // 断开和暂停拉开距离，免得手滑
+            if Bridge.running: Rectangle { width: 4px; }
+            if Bridge.running && !Bridge.conns-closed-tab && Bridge.conns-confirm == 0: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    danger: true;
+                    enabled: Bridge.conns-open-count > 0;
+                    text: Bridge.conns-filter != "" || Bridge.conns-paused
+                        ? @tr("断开这 {} 条", Bridge.conns-open-count) : @tr("全部断开");
+                    init => { if (root.refocus) { self.focus(); root.refocus = false; } }
+                    clicked => { root.cover = self.width; Bridge.conns-disconnect(); }
+                }
+            }
+            if Bridge.running && !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    danger: true;
+                    text: @tr("确认断开 {} 条", Bridge.conns-confirm);
+                    clicked => { root.refocus = true; Bridge.conns-confirm-disconnect(); }
+                }
+            }
+            if Bridge.running && !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("取消");
+                    min-width: root.cover;
+                    init => { self.focus(); }
+                    clicked => { root.cancel(); }
+                }
+            }
+            if Bridge.running && Bridge.conns-closed-tab: VerticalLayout {
+                alignment: center;
+                AppButton { text: @tr("清空"); enabled: Bridge.conns-closed-count > 0; clicked => { Bridge.conns-clear(); } }
+            }
+        }
+    }
+
+    if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
+
+    if Bridge.running: HorizontalLayout {
+        vertical-stretch: 0;
         spacing: 12px;
-        Label { text: @tr("连接"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
-        Rectangle { horizontal-stretch: 1; }
-        if Bridge.running && Bridge.conns-paused: Muted {
-            text: Bridge.conns-added > 0 ? @tr("已暂停 · 新增 {} 条", Bridge.conns-added) : @tr("已暂停");
-            vertical-alignment: center;
+        SearchBox {
+            horizontal-stretch: 1;
+            placeholder: @tr("筛选主机、规则或节点");
+            label: @tr("筛选连接");
+            text <=> Bridge.conns-filter;
+            edited => { Bridge.conns-changed(); }
         }
-        if Bridge.running && !Bridge.conns-paused && Bridge.conns-added > 0: Muted {
-            text: @tr("顺序已定住 · 新增 {} 条", Bridge.conns-added);
-            vertical-alignment: center;
-        }
-        if Bridge.running: VerticalLayout {
+        VerticalLayout {
             alignment: center;
             Segmented {
                 Segment {
@@ -204,59 +265,11 @@ export component ConnsPage inherits VerticalLayout {
         }
     }
 
-    if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
-
-    if Bridge.running: HorizontalLayout {
+    if Bridge.running && Bridge.rule-open: Escape {
         vertical-stretch: 0;
-        spacing: 8px;
-        SearchBox {
-            horizontal-stretch: 1;
-            placeholder: @tr("筛选主机、规则或节点");
-            label: @tr("筛选连接");
-            text <=> Bridge.conns-filter;
-            edited => { Bridge.conns-changed(); }
-        }
-        VerticalLayout {
-            alignment: center;
-            AppButton { text: Bridge.conns-paused ? @tr("继续") : @tr("暂停"); clicked => { Bridge.conns-pause(); } }
-        }
-        // 断开和暂停拉开距离，免得手滑
-        Rectangle { width: 8px; }
-        if !Bridge.conns-closed-tab && Bridge.conns-confirm == 0: VerticalLayout {
-            alignment: center;
-            AppButton {
-                danger: true;
-                enabled: Bridge.conns-open-count > 0;
-                text: Bridge.conns-filter != "" || Bridge.conns-paused
-                    ? @tr("断开这 {} 条", Bridge.conns-open-count) : @tr("全部断开");
-                init => { if (root.refocus) { self.focus(); root.refocus = false; } }
-                clicked => { root.cover = self.width; Bridge.conns-disconnect(); }
-            }
-        }
-        if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
-            alignment: center;
-            AppButton {
-                danger: true;
-                text: @tr("确认断开 {} 条", Bridge.conns-confirm);
-                clicked => { root.refocus = true; Bridge.conns-confirm-disconnect(); }
-            }
-        }
-        if !Bridge.conns-closed-tab && Bridge.conns-confirm > 0: VerticalLayout {
-            alignment: center;
-            AppButton {
-                text: @tr("取消");
-                min-width: root.cover;
-                init => { self.focus(); }
-                clicked => { root.refocus = true; Bridge.conns-cancel(); }
-            }
-        }
-        if Bridge.conns-closed-tab: VerticalLayout {
-            alignment: center;
-            AppButton { text: @tr("清空"); enabled: Bridge.conns-closed-count > 0; clicked => { Bridge.conns-clear(); } }
-        }
+        escaped => { Bridge.close-rule(); }
+        RuleForm { }
     }
-
-    if Bridge.running && Bridge.rule-open: RuleForm { vertical-stretch: 0; }
 
     if Bridge.running: Card {
         vertical-stretch: 1;
