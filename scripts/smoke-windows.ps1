@@ -141,6 +141,15 @@ foreach ($allow in '1', '0') {
 }
 [Smoke.Native]::DeleteAppContainerProfile($container) | Out-Null
 
+Write-Host '== 重装 TUN 服务（同名服务已经在：换内核、换地理数据走的就是这条路）'
+$env:SMOKE_APP = $app
+& $driver --ignored --exact windows::tests::smoke_reinstall_service --nocapture
+Check ($LASTEXITCODE -eq 0) '重装 TUN 服务失败'
+$tun = Get-CimInstance Win32_Service -Filter "Name = 'CantaBoxTun'"
+# 读出来的自动启动叫 Auto，写进去要写 Automatic
+Check ($tun.State -eq 'Running' -and $tun.StartMode -eq 'Auto' -and $tun.PathName -like '*cantabox-gui.exe" service --owner-sid S-*') "TUN 服务不对: $($tun.State) $($tun.StartMode) $($tun.PathName)"
+if ($LASTEXITCODE -ne 0) { Events | ForEach-Object { Write-Host '事件日志:' $_ } }
+
 Write-Host '== 卸载连 TUN 服务一起移除'
 # NSIS 的卸载程序先把自己拷走再退出，要等目录消失
 Start-Process "$app\uninstall.exe" -ArgumentList '/S' -Wait

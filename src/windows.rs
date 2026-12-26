@@ -386,7 +386,7 @@ pub fn install_script(a: &InstallArgs) -> String {
   $s = 5
   $bp = '"' + (Join-Path $bin 'cantabox-gui.exe') + '" service --owner-sid ' + {owner}
   if (Get-Service -Name $name -ErrorAction SilentlyContinue) {{
-    $r = Get-CimInstance -ClassName Win32_Service | Where-Object {{ $_.Name -eq $name }} | Invoke-CimMethod -MethodName Change -Arguments @{{ PathName = $bp; StartMode = 'Auto' }}
+    $r = Get-CimInstance -ClassName Win32_Service | Where-Object {{ $_.Name -eq $name }} | Invoke-CimMethod -MethodName Change -Arguments @{{ PathName = $bp; StartMode = 'Automatic' }}
     if ($r.ReturnValue -ne 0) {{ throw ('Change ' + $r.ReturnValue) }}
   }} else {{
     New-Service -Name $name -BinaryPathName $bp -DisplayName 'CantaBox TUN Service' -Description 'Starts and stops the proxy kernel for CantaBox (TUN mode).' -StartupType Automatic | Out-Null
@@ -1200,9 +1200,9 @@ mod tests {
             "restart/1000/restart/1000/restart/5000",
             "/inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'",
             "service --owner-sid ",
-            // 两个 API 的“自动启动”写法不同：New-Service 要 Automatic，Win32_Service.Change 要 Auto
+            // 两个 API 的“自动启动”都要写 Automatic；'Auto' 只是读属性时看到的值，传给 Change 返回 21
             "-StartupType Automatic",
-            "StartMode = 'Auto' }",
+            "StartMode = 'Automatic' }",
             "exit (100 + $s)",
         ] {
             assert!(s.contains(want), "缺 {want}\n{s}");
@@ -1470,6 +1470,24 @@ mod tests {
     #[ignore = "会改整台机器的设置，由冒烟脚本带着环境变量跑"]
     fn smoke_store_apps() {
         store_apps(std::env::var("SMOKE_ALLOW").unwrap() == "1").unwrap();
+    }
+
+    /// 冒烟脚本用：真的提权装一遍 TUN 服务。脚本事先放了一个同名服务，走的是“服务已经在”的那一支——
+    /// 换内核、换地理数据、升级应用之后的重装都走它，上面的单测只看得到脚本文本
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "会改整台机器的服务，由冒烟脚本带着环境变量跑"]
+    fn smoke_reinstall_service() {
+        let app = std::path::PathBuf::from(std::env::var("SMOKE_APP").unwrap());
+        let appdata = std::path::PathBuf::from(std::env::var("APPDATA").unwrap());
+        install(&InstallArgs {
+            exe: app.join("cantabox-gui.exe"),
+            mihomo: app.join("mihomo.exe"),
+            singbox: app.join("sing-box.exe"),
+            user_mihomo_home: appdata.join(r"cantabox-gui\mihomo"),
+            owner: current_owner().unwrap(),
+        })
+        .unwrap();
     }
 
     /// 复制到只有管理员能写的地方、核对、等托盘退出、安装：顺序错了就能被换掉，或者被自己拒绝

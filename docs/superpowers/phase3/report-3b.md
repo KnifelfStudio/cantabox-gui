@@ -35,7 +35,7 @@
 
 ### Windows（风险最高：一个 PowerShell 语法错误就让安装 100% 失败）
 
-1. **PowerShell 脚本的语法与语义**。本机没有 PowerShell，下载 `pwsh` 被权限分类器拦下，我没有换办法绕。测试 `scripts_parse_in_powershell_when_available` 会在有 `pwsh`/`powershell` 的机器上用解析器检查三个脚本——**在 Windows 上跑一次 `cargo test windows::` 就能立刻知道有没有语法错误**，这是最便宜、最该先做的一步。语义上我手工核对过但没跑过的点：`$LASTEXITCODE` 与 `Ck`、`for` 条件里枚举与字符串比较、`Invoke-CimMethod -MethodName Change` 的 `StartMode`（已按文档用 `Auto`）、`New-Service -Description`、`Start-Process -Verb RunAs -WindowStyle Hidden` 的参数组合、取消 UAC 时 `NativeErrorCode -eq 1223` 的判断（异常包了几层没有实测）。
+1. **PowerShell 脚本的语法与语义**。本机没有 PowerShell，下载 `pwsh` 被权限分类器拦下，我没有换办法绕。测试 `scripts_parse_in_powershell_when_available` 会在有 `pwsh`/`powershell` 的机器上用解析器检查三个脚本——**在 Windows 上跑一次 `cargo test windows::` 就能立刻知道有没有语法错误**，这是最便宜、最该先做的一步。语义上我手工核对过但没跑过的点：`$LASTEXITCODE` 与 `Ck`、`for` 条件里枚举与字符串比较、`Invoke-CimMethod -MethodName Change` 的 `StartMode`（当时写的 `Auto` 是错的：真机上返回 21，重装服务全部失败；该方法只认 `Automatic`，`Auto` 只是读属性时的值，已改）、`New-Service -Description`、`Start-Process -Verb RunAs -WindowStyle Hidden` 的参数组合、取消 UAC 时 `NativeErrorCode -eq 1223` 的判断（异常包了几层没有实测）。
 2. **UAC 路径**：取消、标准用户输入管理员密码（`whoami` 取到的是托盘用户的 SID 而不是提权账户的）、`-Wait -PassThru` 的退出码是否真能带回。
 3. **SCM**：`windows-service` 报到、`StartPending → Running`、`Stop`/`Shutdown` 通知、手动在命令行运行时得到 1063 的提示、`sc.exe failure` 的重启策略（**只有进程被杀会触发，服务自己以非零码报告 Stopped 不会**）、`Start-Service` 的 30 秒等待。
 4. **命名管道 ACL**：SDDL `D:P(A;;GA;;;SY)(A;;GA;;;<SID>)` 能不能让托盘（非提权的同一用户）连上；另一个用户得到 `PermissionDenied`；`PIPE_REJECT_REMOTE_CLIENTS`；`interprocess` 在 Windows 上 `Stream` 写完立即丢弃时客户端能不能读到完整应答（它有“limbo”机制，没实测）。
