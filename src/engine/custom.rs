@@ -1,5 +1,6 @@
 //! 用户自己的改动：覆写和全局脚本，怎么读、怎么用在订阅上。
-use super::{Engine, Inner, new_config};
+use super::apply::new_config;
+use super::{Engine, Inner};
 use crate::config::script::Script;
 use crate::config::{self, Part};
 use crate::store::{ScriptMeta, Settings, SubMeta, random_hex};

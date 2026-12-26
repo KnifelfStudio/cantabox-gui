@@ -1,5 +1,6 @@
 //! 订阅的增删改、更新、激活，和等用户确认的导入链接。
-use super::{Engine, Inner, new_config, now, said};
+use super::apply::new_config;
+use super::{Engine, Inner, now, said};
 use crate::deeplink::Import;
 use crate::i18n::localize;
 use crate::kernel::Flavor;

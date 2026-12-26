@@ -1,5 +1,6 @@
 //! 自己加的和停用的规则：改的是订阅自己的覆写和停用名单。
-use super::{Engine, Inner, new_config};
+use super::apply::new_config;
+use super::{Engine, Inner};
 use crate::config;
 use crate::config::overlay::{self, Match};
 use crate::store::RuleOff;
