@@ -20,12 +20,12 @@ pub(crate) mod traffic;
 
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
+use crate::kernel::groups::{current_node, proxy_groups, set_of, testable};
 use crate::kernel::{Api, TEST_TIMEOUT_MS, test_url};
 use crate::service::ServiceState;
 use model::{
-    Delay, Tested, arrange_nodes, banner, current_node, delay_from_history, effective_mode,
-    headline, keep_group, kind_label, node_detail, proxy_groups, relative_time, set_of, settle,
-    testable, usage, used_ratio,
+    Delay, Tested, arrange_nodes, banner, delay_from_history, effective_mode, headline, keep_group,
+    kind_label, node_detail, relative_time, settle, usage, used_ratio,
 };
 use notice::Shown;
 use serde_json::Value;

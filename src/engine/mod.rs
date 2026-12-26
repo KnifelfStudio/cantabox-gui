@@ -14,6 +14,7 @@ use crate::deeplink::Import;
 use crate::hotkey;
 use crate::i18n::localize;
 use crate::ipc::Secret;
+use crate::kernel::groups::{Group, current_node, proxy_groups, set_of, testable};
 use crate::kernel::{self, Api, Fault, Flavor, Kernel};
 use crate::platform::sysproxy;
 use crate::service::{self, Req, Resp, ServiceState};
@@ -23,7 +24,6 @@ use crate::store::{
     write_private,
 };
 use crate::subscription;
-use crate::ui::model::{Group, current_node, proxy_groups, set_of, testable};
 use crate::update::geo;
 use crate::update::upgrade;
 use crate::update::{self, AppCheck, Source, Stop, Watch};
