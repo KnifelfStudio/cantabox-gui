@@ -2,6 +2,7 @@
 //! 所有改动配置的操作都走 `apply`：候选配置 → 自检 → 重载/启动 → 成功才升级为“可用配置”。
 //! 可用配置只存当前这一种：mihomo 的 good.yaml（兼容模式连同 singbox/good.json），或 singbox/main-good.json。
 mod chores;
+mod custom;
 mod host;
 mod net;
 mod nodes;
@@ -14,20 +15,20 @@ use crate::backup::webdav::{self, Dav};
 use crate::backup::{self, Backup};
 use crate::config::overlay::{self, Match};
 use crate::config::relay::RelayParams;
-use crate::config::script::Script;
-use crate::config::{self, Part, RunParams, mask};
+use crate::config::{self, RunParams, mask};
 use crate::deeplink::Import;
 use crate::i18n::localize;
 use crate::kernel::{self, Fault, Flavor, Kernel};
 use crate::platform::sysproxy;
 use crate::service::{self, Req, Resp, ServiceState};
 use crate::store::{
-    BACKUP_EVERY, PortKind, RuleOff, RunInfo, ScriptMeta, Secret, Settings, Site, Store, SubMeta,
-    random_hex, write_private,
+    BACKUP_EVERY, PortKind, RuleOff, RunInfo, Secret, Settings, Site, Store, SubMeta, random_hex,
+    write_private,
 };
 use crate::subscription;
 use crate::update::{self, AppCheck, Source, Stop, Watch, geo, upgrade};
 use chores::Chores;
+use custom::Custom;
 use host::host;
 use nodes::aim_global;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use custom::ScriptInfo;
 pub use host::{ProxyCtl, ServiceCfg};
 
 /// sing-box 当主内核时的可用配置（在 `singbox_dir` 下）
@@ -192,27 +194,6 @@ fn override_failed(e: impl std::fmt::Display) -> String {
         "没能改这份订阅的覆写：{e}",
         "Cannot change this subscription's override: {e}"
     )
-}
-
-/// None = 没有这个文件；读不了的是原因
-type Text = Option<Result<String, String>>;
-
-/// 设置页上的一个全局脚本
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct ScriptInfo {
-    pub id: String,
-    pub name: String,
-    pub on: bool,
-    /// 上次应用时它出的错；只有开着的会有
-    pub error: Option<String>,
-}
-
-/// 用户自己的改动：两份覆写和开着的全局脚本现在的内容
-#[derive(Default, Clone, PartialEq)]
-struct Custom {
-    global: Text,
-    own: Text,
-    scripts: Vec<(ScriptMeta, Result<String, String>)>,
 }
 
 struct Inner {
@@ -1932,91 +1913,6 @@ impl Engine {
         Ok(())
     }
 
-    fn read_custom(&self, s: &Settings, sub: &SubMeta) -> Custom {
-        let read = |own| {
-            let text = self.store.read_override(own).transpose()?;
-            Some(text.map_err(|e| trf!("读不了：{e}", "cannot read it: {e}")))
-        };
-        Custom {
-            global: read(None),
-            own: read(Some(&sub.id)),
-            scripts: self
-                .store
-                .scripts(s)
-                .into_iter()
-                .filter(|m| m.on)
-                .map(|m| {
-                    let path = self.store.script_file(&m.id).expect("scripts() 只给认得的");
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|e| trf!("读不了：{e}", "cannot read it: {e}"));
-                    (m, text)
-                })
-                .collect(),
-        }
-    }
-
-    /// 把覆写和全局脚本用在订阅上（第七阶段设计 §3.1、5a 设计 §3）；都没有就原样返回
-    fn customized(
-        &self,
-        g: &mut Inner,
-        s: &Settings,
-        sub: &SubMeta,
-        body: String,
-    ) -> Result<String, String> {
-        g.custom_seen = self.read_custom(s, sub);
-        let c = &g.custom_seen;
-        if *c == Custom::default() {
-            return Ok(body);
-        }
-        let text = |part, t: &Text| match t {
-            Some(Err(e)) => Err((part, e.clone())),
-            Some(Ok(text)) => Ok(Some(text.clone())),
-            None => Ok(None),
-        };
-        let r = text(Part::Global, &c.global).and_then(|global| {
-            let own = text(Part::Own, &c.own)?;
-            let scripts = c.scripts.iter().enumerate().map(|(i, (_, source))| {
-                Ok(Script {
-                    source: source.clone().map_err(|e| (Part::Script(i), e))?,
-                    profile: sub.name.clone(),
-                })
-            });
-            let scripts = scripts.collect::<Result<Vec<_>, (Part, String)>>()?;
-            let cantabox = sub.kind == "cantabox";
-            config::customize(&body, global.as_deref(), own.as_deref(), &scripts, cantabox)
-        });
-        r.map_err(|(part, e)| {
-            let (slot, e) = match part {
-                Part::Sub => return e,
-                Part::Global => (
-                    &mut g.override_error,
-                    trf!("全局覆写出错：{e}", "Global override failed: {e}"),
-                ),
-                Part::Own => (
-                    &mut g.sub_override_error,
-                    trf!("订阅覆写出错：{e}", "Subscription override failed: {e}"),
-                ),
-                Part::Script(i) => {
-                    let m = &c.scripts[i].0;
-                    let name = &m.name;
-                    g.script_error = Some((m.id.clone(), e.clone()));
-                    return trf!(
-                        "全局脚本“{name}”出错：{e}",
-                        "Global script “{name}” failed: {e}"
-                    );
-                }
-            };
-            *slot = Some(e.clone());
-            e
-        })
-    }
-
-    /// 当前订阅，要是它过覆写和全局脚本的话：sing-box 订阅的配置结构不同，不过（设计 §4）
-    fn customizable(&self, s: &Settings) -> Option<SubMeta> {
-        let sub = self.find_sub(s.active.as_deref()?)?;
-        (sub.kind != "singbox").then_some(sub)
-    }
-
     /// sing-box 订阅：只有一个内核。它没有可用的热重载（`PUT /configs` 是空操作，设计 §4），混合端口和
     /// cache.db 又被旧进程占着，只能先停后起；起不来由 `apply_locked` 换回上一份。
     fn apply_singbox(
@@ -2549,98 +2445,6 @@ impl Engine {
         self.store.save_settings(&s).map_err(|e| e.to_string())
     }
 
-    /// 新建一个全局脚本：写好模板、打开着，返回编号。模板不改任何东西，不用在这里应用，
-    /// 几秒内 `poll_custom` 会看到它
-    pub fn add_script(&self, name: &str) -> Result<String, String> {
-        let _g = self.g(); // 读、校验、写在同一把锁里
-        let mut s = self.store.load_settings();
-        let mut list = self.store.scripts(&s);
-        let name = crate::subscription::clean(name, usize::MAX);
-        if name.is_empty() || name.chars().count() > 40 {
-            return Err(tr!(
-                "脚本名称要填，最长 40 个字符",
-                "A script needs a name of at most 40 characters"
-            )
-            .into());
-        }
-        if list.iter().any(|m| m.name == name) {
-            return Err(trf!(
-                "已经有叫 {name} 的脚本了",
-                "There is already a script named {name}"
-            ));
-        }
-        let id = random_hex(4);
-        let failed = |e| trf!("写全局脚本失败：{e}", "Cannot write the global script: {e}");
-        self.store.ensure_script(&id).map_err(failed)?;
-        list.push(ScriptMeta {
-            id: id.clone(),
-            name,
-            on: true,
-        });
-        s.set_scripts(list);
-        self.store.save_settings(&s).map_err(|e| e.to_string())?;
-        Ok(id)
-    }
-
-    /// 开关一个全局脚本。应用失败开关保持打开：改好脚本保存就自动重试
-    pub fn set_script(&self, id: &str, on: bool) -> Result<(), String> {
-        self.change_scripts(&mut self.g(), id, |list, at| list[at].on = on)
-    }
-
-    pub fn remove_script(&self, id: &str) -> Result<(), String> {
-        // 锁拿到删完文件：放开的话，正好在恢复备份，会删掉刚恢复出来的同一个
-        let mut g = self.g();
-        let r = self.change_scripts(&mut g, id, |list, at| drop(list.remove(at)));
-        // 配置没换上（另一个脚本是坏的）也要删：清单里没有它了，留着的文件谁也看不见，里面可能有口令
-        let list = self.store.scripts(&self.store.load_settings());
-        if let Some(path) = self.store.script_file(id)
-            && list.iter().all(|m| m.id != id)
-        {
-            let _ = std::fs::remove_file(path);
-        }
-        r
-    }
-
-    /// `change` 的第二个参数是 `id` 在清单里的位置
-    fn change_scripts(
-        &self,
-        g: &mut Inner,
-        id: &str,
-        change: impl FnOnce(&mut Vec<ScriptMeta>, usize),
-    ) -> Result<(), String> {
-        let mut s = self.store.load_settings();
-        let mut list = self.store.scripts(&s);
-        let at = list.iter().position(|m| m.id == id);
-        let at = at.ok_or(tr!("脚本不存在", "The script no longer exists"))?;
-        change(&mut list, at);
-        s.set_scripts(list);
-        self.store.save_settings(&s).map_err(|e| e.to_string())?;
-        g.script_error = None;
-        if self.customizable(&s).is_none() {
-            return Ok(());
-        }
-        let r = self.apply_locked(g);
-        r.map_err(|e| Self::blame(g, new_config(), e))
-    }
-
-    /// 覆写、脚本的内容和上次应用时不一样就重新应用（5a 设计 §3）。应用过返回 true
-    pub fn poll_custom(&self) -> bool {
-        // 锁内读：等锁期间别的应用可能刚读过更新的内容
-        let mut g = self.g();
-        let s = self.store.load_settings();
-        let Some(sub) = self.customizable(&s) else {
-            return false;
-        };
-        let now = self.read_custom(&s, &sub);
-        if now == g.custom_seen {
-            return false;
-        }
-        // 先记下：应用要是在读它们之前就失败，也不能每 2 秒重来一次
-        g.custom_seen = now;
-        let _ = self.apply_locked(&mut g);
-        true
-    }
-
     /// 连接页的“加规则”（第七阶段设计 §3.2）
     pub fn add_rule(&self, new: &NewRule) -> Result<(), String> {
         let line = overlay::rule_line(new.kind, &new.value, &new.target)?;
@@ -3104,287 +2908,6 @@ mod tests {
             socks_no_auth_refused(port),
             "无认证必须被拒（05 01 00 → 05 FF）"
         );
-    }
-
-    fn has_proxy(e: &Engine, name: &str) -> bool {
-        let g = e.inner.lock().unwrap();
-        let all = g.kernel.as_ref().unwrap().api.proxies().unwrap();
-        all["proxies"][name].is_object()
-    }
-
-    /// 新建一个脚本，写上内容；返回编号
-    fn add_script(t: &T, name: &str, source: &str) -> String {
-        let id = t.eng.add_script(name).unwrap();
-        std::fs::write(t.store.script_file(&id).unwrap(), source).unwrap();
-        id
-    }
-
-    #[test]
-    fn script_rewrites_and_reloads_on_change() {
-        let Some(t) = t() else { return };
-        let (url, _) = serve("proxies: []\nrules: []\n");
-        t.eng.add_sub("sub", &url, "mihomo", None).unwrap();
-        let add = "function main(c, name) { c.proxies.push({ name: 'by ' + name, type: 'direct' }); return c }";
-        let id = add_script(&t, "加节点", add);
-        let write = |s: &str| std::fs::write(t.store.script_file(&id).unwrap(), s).unwrap();
-        assert!(t.eng.poll_custom());
-        assert!(has_proxy(&t.eng, "by sub"));
-        assert!(!t.eng.poll_custom(), "内容没变不重新应用");
-
-        write("function main(c) { oops() }");
-        assert!(t.eng.poll_custom());
-        let st = t.eng.status();
-        assert!(st.running && st.scripts[0].on, "开关保持打开");
-        let e = st.scripts[0].error.as_ref().expect("要有原因");
-        assert!(e.contains("oops"), "{e}");
-        assert!(has_proxy(&t.eng, "by sub"), "仍是上一份配置");
-        assert!(!t.eng.poll_custom(), "坏脚本不反复应用");
-
-        let before = t.eng.status().applied;
-        write(&add.replace("by ", "again "));
-        assert!(t.eng.poll_custom());
-        assert!(t.eng.status().applied > before, "窗口靠它重读规则");
-        assert!(has_proxy(&t.eng, "again sub") && !has_proxy(&t.eng, "by sub"));
-        assert_eq!(t.eng.status().scripts[0].error, None);
-
-        // 托盘启动时脚本是坏的：用上一份配置起来
-        t.eng.shutdown();
-        write("nonsense(");
-        let e2 = engine_on(&t.store, &t.bin, &t.calls);
-        assert!(e2.start().is_err());
-        assert!(e2.status().running);
-        assert!(has_proxy(&e2, "again sub"));
-
-        let e = e2.set_script(&id, true).unwrap_err();
-        let want = "新的配置没有换上，仍在用原来的。原因：全局脚本“加节点”出错：";
-        assert!(e.starts_with(want), "{e}");
-        e2.set_script(&id, false).unwrap();
-        assert!(!has_proxy(&e2, "again sub"));
-        assert_eq!(e2.status().scripts[0].error, None);
-        e2.shutdown();
-    }
-
-    /// 按列表的顺序跑，关着的不跑；哪个坏了就说哪个；删掉的不留文件
-    #[test]
-    fn several_scripts_run_in_list_order() {
-        let Some(t) = t() else { return };
-        // 0.2.1 留下的那个，本来开着
-        let rule = |r: &str| {
-            format!("function main(c) {{ c.rules.unshift('DOMAIN,{r},DIRECT'); return c }}")
-        };
-        std::fs::write(t.store.script_path(), rule("old")).unwrap();
-        let mut s = t.store.load_settings();
-        s.script = true;
-        t.store.save_settings(&s).unwrap();
-        let (url, _) = serve(GOOD);
-        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
-        assert_eq!(rules_of(&t.eng), ["old>DIRECT", ">PROXY"]);
-
-        let a = add_script(&t, "甲", &rule("a"));
-        let b = add_script(&t, "乙", &rule("b"));
-        t.eng.poll_custom();
-        assert_eq!(
-            rules_of(&t.eng),
-            ["b>DIRECT", "a>DIRECT", "old>DIRECT", ">PROXY"]
-        );
-        let list = || {
-            let all = t.eng.status().scripts;
-            all.into_iter()
-                .map(|s| (s.name, s.on, s.error.is_some()))
-                .collect::<Vec<_>>()
-        };
-        let row = |name: &str, on, bad| (name.to_string(), on, bad);
-        assert_eq!(
-            list(),
-            [
-                row("全局脚本", true, false),
-                row("甲", true, false),
-                row("乙", true, false)
-            ]
-        );
-
-        t.eng.set_script("script", false).unwrap();
-        assert_eq!(rules_of(&t.eng), ["b>DIRECT", "a>DIRECT", ">PROXY"]);
-        assert!(!t.store.load_settings().script, "退回旧版时要认得出它关着");
-        std::fs::write(t.store.script_file(&a).unwrap(), "nonsense(").unwrap();
-        t.eng.poll_custom();
-        assert_eq!(
-            list(),
-            [
-                row("全局脚本", false, false),
-                row("甲", true, true),
-                row("乙", true, false)
-            ]
-        );
-        // 关着的坏了不碍事
-        t.eng.set_script(&a, false).unwrap();
-        assert_eq!((rules_of(&t.eng).len(), list()[1].2), (2, false));
-
-        // 还有一个坏的：配置换不上，但要删的照样删干净
-        t.eng.set_script(&a, true).unwrap_err();
-        t.eng.remove_script(&b).unwrap_err();
-        assert!(!t.store.script_file(&b).unwrap().exists());
-        assert_eq!(list().len(), 2);
-        t.eng.set_script(&a, false).unwrap();
-        assert_eq!(rules_of(&t.eng), [">PROXY"]);
-        t.eng.remove_script("script").unwrap();
-        assert!(!t.store.script_path().exists());
-        assert_eq!(list(), [row("甲", false, false)]);
-
-        for (what, r) in [
-            ("开关", t.eng.set_script(&b, true)),
-            ("删除", t.eng.remove_script(&b)),
-            ("路径", t.eng.remove_script("../x")),
-            ("没填名称", t.eng.add_script(" \n").map(drop)),
-            ("重名", t.eng.add_script(" 甲 ").map(drop)),
-            ("太长", t.eng.add_script(&"长".repeat(41)).map(drop)),
-        ] {
-            assert!(r.is_err(), "{what}");
-        }
-        assert_eq!(list().len(), 1);
-    }
-
-    #[test]
-    fn singbox_ignores_the_script() {
-        let Some(t) = t2() else { return };
-        let (url, _) = serve(SB);
-        t.eng.add_sub("x", &url, "singbox", None).unwrap();
-        let id = add_script(&t, "坏的", "nonsense(");
-        t.eng.set_script(&id, true).unwrap();
-        assert!(!t.eng.poll_custom());
-        t.eng.apply().unwrap();
-        let st = t.eng.status();
-        assert!(st.running && st.scripts[0].on);
-        assert_eq!((st.error, st.scripts[0].error.clone()), (None, None));
-    }
-
-    #[test]
-    fn overrides_apply_and_reload_on_change() {
-        let Some(t) = t() else { return };
-        let (url, _) = serve(GOOD);
-        let id = t.eng.add_sub("sub", &url, "mihomo", None).unwrap().id();
-        assert_eq!(rules_of(&t.eng), [">PROXY"]);
-        assert!(!t.eng.poll_custom(), "两份都没有就没事可做");
-
-        // 没开脚本也要看
-        let write =
-            |own: Option<&str>, text: Option<&str>| t.store.write_override(own, text).unwrap();
-        write(None, Some("prepend-rules: ['DOMAIN,g.example,a']\n"));
-        assert!(t.eng.poll_custom());
-        assert_eq!(rules_of(&t.eng), ["g.example>a", ">PROXY"]);
-        write(Some(&id), Some("prepend-rules: ['DOMAIN,o.example,b']\n"));
-        assert!(t.eng.poll_custom());
-        let both = ["o.example>b", "g.example>a", ">PROXY"];
-        assert_eq!(rules_of(&t.eng), both, "订阅自己的排前面");
-        assert!(!t.eng.poll_custom(), "内容没变不重新应用");
-
-        // 坏了：留着上一份配置，说清是哪一份，不反复应用
-        for (own, text, hint) in [
-            (Some(id.as_str()), "rules: []", "rules"),
-            (None, "dns: {", "YAML"),
-        ] {
-            let good = t.store.read_override(own).unwrap();
-            write(own, Some(text));
-            assert!(t.eng.poll_custom());
-            let st = t.eng.status();
-            let (mine, other) = match own {
-                Some(_) => (st.sub_override_error, st.override_error),
-                None => (st.override_error, st.sub_override_error),
-            };
-            assert!(mine.unwrap().contains(hint));
-            assert!(other.is_none() && st.running && st.error.is_some());
-            assert_eq!(rules_of(&t.eng), both, "仍是上一份配置");
-            assert!(!t.eng.poll_custom(), "坏的不反复应用");
-            write(own, good.as_deref());
-            assert!(t.eng.poll_custom(), "改好自动恢复");
-            let st = t.eng.status();
-            assert_eq!(
-                (st.error, st.override_error, st.sub_override_error),
-                (None, None, None)
-            );
-        }
-
-        // 去向不存在：不能悄悄跳过那条规则
-        write(
-            None,
-            Some("prepend-rules: ['DOMAIN,x.example,没有这个组']\n"),
-        );
-        assert!(t.eng.poll_custom());
-        assert!(t.eng.status().error.unwrap().contains("没有这个组"));
-        assert_eq!(rules_of(&t.eng), both);
-
-        write(None, None);
-        write(Some(&id), None);
-        assert!(t.eng.poll_custom());
-        assert_eq!(rules_of(&t.eng), [">PROXY"], "文件没了就是没有覆写");
-    }
-
-    /// 每个订阅的覆写各管各的；切换失败时错误不能算到原来的订阅头上，也不能被 2 秒一次的检查冲掉
-    #[test]
-    fn overrides_follow_their_subscription() {
-        let Some(t) = t() else { return };
-        let (url, _) = serve(GOOD);
-        let a = t.eng.add_sub("a", &url, "mihomo", None).unwrap().id();
-        let url_b = format!("{url}?b");
-        let b = t.eng.add_sub("b", &url_b, "mihomo", None).unwrap().id();
-        let write = |id: &str, text| t.store.write_override(Some(id), Some(text)).unwrap();
-        write(&a, "prepend-rules: ['DOMAIN,a.example,a']\n");
-        write(&b, "prepend-rules: ['DOMAIN,b.example,b']\n");
-        t.eng.activate(&b).unwrap();
-        assert_eq!(rules_of(&t.eng), ["b.example>b", ">PROXY"]);
-        write(&a, "nonsense: 1");
-        assert!(!t.eng.poll_custom(), "没在用的那份改了不管");
-        let e = t.eng.activate(&a).unwrap_err();
-        assert!(e.contains("nonsense"), "{e}");
-        assert!(!t.eng.poll_custom());
-        let st = t.eng.status();
-        assert_eq!(st.active.as_deref(), Some(b.as_str()));
-        assert!(st.error.is_some() && st.sub_override_error.is_none());
-        assert_eq!(rules_of(&t.eng), ["b.example>b", ">PROXY"]);
-
-        // 托盘启动时覆写是坏的：用上一份配置起来
-        write(&b, "nonsense: 1");
-        t.eng.shutdown();
-        let e2 = engine_on(&t.store, &t.bin, &t.calls);
-        assert!(e2.start().is_err());
-        assert!(e2.status().running);
-        assert_eq!(rules_of(&e2), ["b.example>b", ">PROXY"]);
-        e2.shutdown();
-    }
-
-    #[test]
-    fn singbox_ignores_overrides() {
-        let Some(t) = t2() else { return };
-        let (url, _) = serve(SB);
-        let id = t.eng.add_sub("x", &url, "singbox", None).unwrap().id();
-        for own in [None, Some(id.as_str())] {
-            t.store.write_override(own, Some("nonsense: 1")).unwrap();
-        }
-        assert!(!t.eng.poll_custom());
-        let rule = NewRule {
-            sub: id.clone(),
-            kind: Match::Domain,
-            value: "a.example".into(),
-            target: "DIRECT".into(),
-            conn: None,
-        };
-        t.store.write_override(Some(&id), None).unwrap();
-        assert!(t.eng.add_rule(&rule).is_err());
-        assert_eq!(t.store.read_override(Some(&id)).unwrap(), None);
-        // 是 mihomo 时留下的覆写：现在不生效，不列也不改
-        let line = "DOMAIN,a.example,DIRECT";
-        let old = format!("prepend-rules: \n  - {line}\n");
-        t.store.write_override(Some(&id), Some(&old)).unwrap();
-        assert_eq!(t.eng.rule_book().own, [""; 0]);
-        assert!(t.eng.remove_rule(&id, line).is_err());
-        assert_eq!(t.store.read_override(Some(&id)).unwrap(), Some(old));
-        t.store
-            .write_override(Some(&id), Some("nonsense: 1"))
-            .unwrap();
-        t.eng.apply().unwrap();
-        let st = t.eng.status();
-        assert!(st.running);
-        assert_eq!((st.override_error, st.sub_override_error), (None, None));
     }
 
     #[test]
