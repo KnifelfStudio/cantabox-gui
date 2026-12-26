@@ -1383,11 +1383,15 @@ mod tests {
         std::fs::write(up.join("version"), "2.0.0").unwrap();
         let t = {
             let (data, side) = (data.clone(), side.clone());
-            let wait = Duration::from_millis(500);
+            let wait = Duration::from_secs(1);
             std::thread::spawn(move || settle_in(&data, Some(&side), "2.0.0", wait))
         };
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(std::fs::read_to_string(up.join("alive")).unwrap(), "2.0.0");
+        // 等它写出来，不掐时间：机器忙的时候光写这个文件就可能要几百毫秒
+        let (alive, start) = (up.join("alive"), Instant::now());
+        while !alive.exists() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(alive).unwrap(), "2.0.0");
         assert!(side.exists(), "收尾进程可能还要用旧的");
         t.join().unwrap();
         assert!(!up.exists() && !side.exists());

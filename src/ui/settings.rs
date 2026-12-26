@@ -1674,9 +1674,11 @@ mod tests {
                 s.click(696., 96.);
                 asked.take()
             };
-            // 点在字的右边，光标在末尾
+            // 各平台的字宽窄不一，点下去光标落在哪个字旁边说不准，再往右走到头。
+            // 不用 End：macOS 上输入框不认它
             let edit = |key: SharedString| {
                 s.click(613., 96.);
+                (0..5).for_each(|_| s.press(Key::RightArrow));
                 s.press(key);
             };
             assert!(apply().is_empty(), "没改过");
