@@ -1,4 +1,4 @@
-# CantaBox
+# CantaBoxGui
 
 用 Rust + [Slint](https://slint.dev) 写的桌面代理客户端，支持 Windows、Linux、macOS。mihomo 与 sing-box 双内核，不带 WebView。
 
