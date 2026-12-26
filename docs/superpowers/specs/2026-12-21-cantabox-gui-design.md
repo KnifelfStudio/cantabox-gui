@@ -78,7 +78,7 @@ B 的短板这样补 **[提]**：
 ```
 
 - **覆写**（7c）：全局一份、每个订阅一份 YAML 文件，加规则、节点、策略组，改 DNS、hosts、TUN 参数，先全局后订阅，都在脚本之前。只认固定的九个键，作用范围同脚本；端口、TUN 开关、控制接口改不了。细节见 `specs/2026-12-24-phase7-verge-parity-design.md` §3.1。
-- **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存（5 秒、64 MiB；细节见 `specs/2026-12-23-phase5a-script-design.md`）。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]** 可以有几个，按顺序跑、合计 5 秒，在规则页管（`specs/2026-12-25-wantfix-design.md` §9）。
+- **全局脚本**：兼容 Verge 的 `main(config, profileName)`，用 QuickJS（`rquickjs`）运行，限制时长与内存（5 秒、64 MiB；细节见 `specs/2026-12-23-phase5a-script-design.md`）。只作用于 mihomo 与 CantaBox 订阅；sing-box 配置结构不同，套用 Clash 脚本会改坏。**[提]** 可以有几个，按顺序跑、合计 5 秒，在设置页的“规则”页签里管（`specs/2026-12-25-wantfix-design.md` §9）。
 - **客户端设置**在脚本之后写入：端口、TUN、控制接口地址与随机密钥，脚本、覆写和订阅都改不了它们。日志级别也固定（mihomo `warning`、sing-box `warn`）：日志文件不轮转，`info` 每个连接记一行；日志页读控制接口，不受影响（两个内核都实测过）。`dns.listen` 一律去掉，不然订阅能在所有网卡上开一个 DNS 服务器。
 - **provider 的存储路径**：`proxy-providers`、`rule-providers` 里只有 `type: file` 能写 `path`，会下载的由内核按网址哈希自己存。实测 `path: ./good.yaml` 会把远程内容写到可用配置上，`./candidate.yaml` 能在自检与重载之间换掉配置（2026-12-24）。
 - **地理数据**：订阅里的 `geox-url`、`geo-auto-update`、`geo-update-interval` 一律去掉。内核会把下载内容写到所有订阅共用的 `GeoSite.dat` 等文件上，实测试用一个订阅后换回原订阅，`GEOSITE` 规则仍按它的内容走，原本拒绝的域名变成直连（2026-12-24）。

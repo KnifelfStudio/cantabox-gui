@@ -379,7 +379,7 @@ fn override_failed(e: impl std::fmt::Display) -> String {
 /// None = 没有这个文件；读不了的是原因
 type Text = Option<Result<String, String>>;
 
-/// 规则页上的一个全局脚本
+/// 设置页上的一个全局脚本
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ScriptInfo {
     pub id: String,

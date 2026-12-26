@@ -1,4 +1,4 @@
-//! 规则页下面的“全局脚本”（整改设计 §9）。存哪、怎么跑都由托盘定，这里只列出来、打开编辑器。
+//! 设置页“规则”页签里的“全局脚本”（整改设计 §9）。存哪、怎么跑都由托盘定，这里只列出来、打开编辑器。
 use super::notice::{self, Shown};
 use super::{Link, STATE, act_then, ask, model::headline, reload, settings, sync};
 use crate::engine::ScriptInfo;
@@ -108,12 +108,13 @@ mod tests {
         let link = tray.link();
         notice::wire(&s.w, &link);
         wire(&s.w, &link);
-        s.open(4);
+        s.w.set_settings_tab(2);
+        s.open(7);
     }
 
     /// 内核没跑时也管得了：脚本写错可能正是它没起来的原因
     #[test]
-    fn scripts_are_managed_on_the_rules_page() {
+    fn scripts_are_managed_in_settings() {
         on_screen(|s| {
             let tray = Tray::new();
             let b = s.w.global::<crate::Bridge>();

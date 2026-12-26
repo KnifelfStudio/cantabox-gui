@@ -373,7 +373,7 @@ export global Bridge {
     callback set-rule(int, bool);
     callback remove-rule(int);
 
-    /// 规则页下面的全局脚本，按运行顺序
+    /// 设置页“规则”页签里的全局脚本，按运行顺序
     in property <[ScriptRow]> scripts;
     /// 新建的名称框：建成了由 Rust 清空
     in-out property <string> script-name;

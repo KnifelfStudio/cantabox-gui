@@ -912,9 +912,9 @@ mod tests {
             let own = [(1, true), (2, true), (3, true), (4, false), (5, false)];
             assert_eq!(rows(), own);
 
-            // 列表后面还有脚本的名称框和“新建”；再往前是第 3 行的“删除”，然后是第 2 行的
+            // 最后一个是第 3 行的“删除”，往前是第 2 行的
             s.settle();
-            s.back_and_enter(3);
+            s.back_and_enter(1);
             assert_eq!(b.get_rules_asked(), 3);
             s.enter();
             assert_eq!(b.get_rules_asked(), 0, "焦点先落在“取消”上");
@@ -946,7 +946,7 @@ mod tests {
             b.invoke_rules_filtered();
             assert_eq!(b.get_rules_asked(), 0);
             s.settle();
-            s.back_and_enter(3);
+            s.back_and_enter(1);
             s.back_and_enter(1);
             s.until(|| b.get_rules_removing() == 0 && b.get_rules().row_count() == 0);
             assert_eq!(sent(), ["甲 DOMAIN-SUFFIX,b.example,DIRECT"]);
@@ -956,7 +956,7 @@ mod tests {
             b.set_rules_filter("".into());
             b.invoke_rules_filtered();
             s.settle();
-            s.back_and_enter(3);
+            s.back_and_enter(1);
             assert_eq!(b.get_rules_asked(), 1);
             s.open(CONNS_PAGE);
             s.open(RULES_PAGE);
@@ -1048,9 +1048,9 @@ mod tests {
             ];
             assert_eq!(shown(), all_on);
 
-            // 兜底的没有开关：从最后往回，脚本的名称框和“新建”之前是第 2 行的
+            // 兜底的没有开关：最后一个是第 2 行的
             s.settle();
-            s.back_and_enter(3);
+            s.back_and_enter(1);
             assert_eq!(b.get_rules_switching(), 2);
             // 还没做完，再按不再发
             s.enter();

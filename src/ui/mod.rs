@@ -1609,16 +1609,15 @@ mod tests {
                     open("内核未运行", "端口被占用", 0) != said,
                     "页 {page}：没说原因"
                 );
-                // 它是最后一个能聚焦的；规则页下面还有脚本的名称框和“新建”
-                let back = if page == 4 { 3 } else { 1 };
+                // 它是最后一个能聚焦的
                 for action in [1, 2] {
                     open("还没有订阅", "", action);
-                    s.back_and_enter(back);
+                    s.back_and_enter(1);
                     assert_eq!(s.w.get_page(), 2, "页 {page} 按钮 {action}");
                 }
                 retries.set(0);
                 open("内核未运行", "", 3);
-                s.back_and_enter(back);
+                s.back_and_enter(1);
                 assert_eq!((retries.get(), s.w.get_page()), (1, page));
             }
         });
@@ -1782,8 +1781,8 @@ mod tests {
                 for (what, page, tab, back) in [
                     ("删订阅", 2, 0, 1),
                     ("断开连接", 3, 0, 1),
-                    ("删规则", 4, 0, 7),
-                    ("删脚本", 4, 0, 2),
+                    ("删规则", 4, 0, 2),
+                    ("删脚本", 7, 2, 2),
                     ("删网站", 6, 0, 4),
                     ("卸载服务", 7, 1, 1),
                     ("移除 WebDAV", 7, 3, 4),

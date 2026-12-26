@@ -1,13 +1,8 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, IconButton, Icons, Input, Label, ListKeys, Muted, Placeholder, SearchBox, Switch, Tip } from "widgets.slint";
+import { AppButton, Card, Label, ListKeys, Muted, Placeholder, RowTools, SearchBox, Tools } from "widgets.slint";
 import { Bridge, RuleRow } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
-
-/// 每行最右边那几个控件一共多宽，表头也要空出来
-global Tools {
-    out property <length> edge: 76px;
-}
 
 /// 表头和数据行用同一套列宽
 component Columns inherits HorizontalLayout {
@@ -55,178 +50,6 @@ component Columns inherits HorizontalLayout {
         opacity: root.ink;
     }
     @children
-}
-
-/// 每行最右边：垃圾桶和开关，位置都固定，哪个没有就空着。删除点了在行内再问一次
-component RowTools inherits VerticalLayout {
-    in property <string> name;
-    in property <bool> removable;
-    in property <bool> switchable;
-    in property <bool> on;
-    /// 在等确认、正在删的是这一行；`locked` = 别的行正忙着
-    in property <bool> asking;
-    in property <bool> removing;
-    in property <bool> locked;
-    /// 刚取消过这一行：焦点放回垃圾桶，放好了叫 `refocused`（不清的话，滚出去再滚回来又会抢一次）
-    in property <bool> back;
-    callback refocused();
-    callback ask();
-    callback cancel();
-    callback remove();
-    callback toggled(bool);
-    // 不写的话，脚本那一行里“确认删除”和“取消”会被拉宽
-    horizontal-stretch: 0;
-    alignment: center;
-    HorizontalLayout {
-        spacing: 8px;
-        if root.removing: Muted { width: Tools.edge; text: @tr("删除中…"); horizontal-alignment: center; }
-        if !root.removing && root.asking: AppButton {
-            height: 28px;
-            text: @tr("确认删除");
-            label: @tr("确认删除 {}", root.name);
-            danger: true;
-            clicked => { root.remove(); }
-        }
-        if !root.removing && root.asking: AppButton {
-            // 右边和垃圾桶对齐，盖住它：在垃圾桶上连点两下，第二下点到的是“取消”。
-            // 不盖开关：在“取消”上连点两下，第二下会把规则关掉
-            height: 28px;
-            text: @tr("取消");
-            label: @tr("取消删除 {}", root.name);
-            // 垃圾桶已经销毁，接住焦点
-            init => { self.focus(); }
-            clicked => { root.cancel(); }
-        }
-        if !root.removing && !root.asking: VerticalLayout {
-            width: 28px;
-            alignment: center;
-            if root.removable: IconButton {
-                icon: Icons.trash;
-                icon-size: 16px;
-                label: @tr("删除 {}", root.name);
-                danger: true;
-                enabled: !root.locked;
-                init => { if (root.back) { root.refocused(); self.focus(); } }
-                clicked => { root.ask(); }
-            }
-        }
-        if !root.removing: Rectangle {
-            width: 40px;
-            if root.switchable: Switch {
-                y: (parent.height - self.height) / 2;
-                checked: root.on;
-                label: @tr("启用 {}", root.name);
-                toggled(on) => { root.toggled(on); }
-            }
-        }
-    }
-}
-
-/// 全局脚本（整改设计 §9）。内核没跑时也在：脚本写错可能正是它没起来的原因
-component Scripts inherits Card {
-    /// 在等确认删除的、取消之后焦点要放回去的是哪一个
-    property <string> asked;
-    property <string> back;
-    vertical-stretch: 0;
-    VerticalLayout {
-        padding: 1px;
-        HorizontalLayout {
-            height: 48px;
-            padding-left: 14px;
-            padding-right: 14px;
-            spacing: 8px;
-            Label { text: @tr("全局脚本"); font-weight: 700; vertical-alignment: center; }
-            Muted {
-                horizontal-stretch: 1;
-                text: Bridge.can-add-rules || Bridge.active-sub.kind == "" ? @tr("依次改写订阅的配置，保存后自动生效") : @tr("对 sing-box 订阅不起作用");
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            VerticalLayout {
-                alignment: center;
-                Input {
-                    width: 140px;
-                    label: @tr("脚本名称");
-                    placeholder: @tr("脚本名称");
-                    text <=> Bridge.script-name;
-                    accepted => { Bridge.add-script(); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                add := AppButton {
-                    height: 32px;
-                    text: @tr("新建");
-                    label: @tr("新建全局脚本");
-                    clicked => { Bridge.add-script(); }
-                }
-            }
-        }
-        if Bridge.scripts.length > 0: Rectangle { height: 1px; background: Theme.line; }
-        if Bridge.scripts.length > 0: ListKeys {
-            // 最多露三行，规则列表才有地方
-            height: min(Bridge.scripts.length, 3) * 44px;
-            vertical-stretch: 0;
-            // 三行以内没什么可滚的，不占一站
-            focus-on-tab-navigation: Bridge.scripts.length > 3;
-            offset-y <=> rows.content-y;
-            view-height: rows.visible-height;
-            content-height: rows.content-height;
-            rows := ListView {
-                for s[i] in Bridge.scripts: Rectangle {
-                    height: 44px;
-                    accessible-role: list-item;
-                    accessible-label: s.name + (s.on ? "" : " " + @tr("已停用")) + " " + s.error;
-                    if i > 0: Rectangle { y: 0; height: 1px; background: Theme.line; }
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        spacing: 8px;
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                alignment: center;
-                                Text { accessible-role: none; text: s.name; color: Theme.fg; font-size: 13px; overflow: elide; opacity: s.on ? 1 : 0.45; }
-                                if s.error != "": Text { accessible-role: none; text: s.error; color: Theme.bad; font-size: 12px; overflow: elide; }
-                            }
-                            // 一行写不下的原因停上去看
-                            if s.error != "": Tooltip { Tip { text: s.error; } }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            IconButton {
-                                icon: Icons.pencil;
-                                icon-size: 16px;
-                                label: @tr("编辑 {}", s.name);
-                                clicked => { Bridge.edit-script(s.id); }
-                            }
-                        }
-                        RowTools {
-                            name: s.name;
-                            removable: true;
-                            switchable: true;
-                            // 先是拨过去的样子，没成再回来；做完之前的重复点击由 Rust 挡
-                            on: (Bridge.script-busy == s.id && !Bridge.script-removing) != s.on;
-                            asking: root.asked == s.id;
-                            removing: Bridge.script-busy == s.id && Bridge.script-removing;
-                            locked: Bridge.script-busy != "" && Bridge.script-removing;
-                            back: root.back == s.id;
-                            refocused => { root.back = ""; }
-                            ask => { root.asked = s.id; }
-                            cancel => { root.back = s.id; root.asked = ""; }
-                            remove => {
-                                // 这一行会消失，焦点交给“新建”
-                                add.focus();
-                                root.asked = "";
-                                Bridge.remove-script(s.id);
-                            }
-                            toggled(on) => { Bridge.set-script(s.id, on); }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 export component RulesPage inherits VerticalLayout {
@@ -339,5 +162,4 @@ export component RulesPage inherits VerticalLayout {
             }
         }
     }
-    Scripts { }
 }

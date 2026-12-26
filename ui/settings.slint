@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, CopyButton, Label, Muted, Segment, Segmented, Input, Switch } from "widgets.slint";
+import { AppButton, Card, CopyButton, IconButton, Icons, Label, Muted, RowTools, Segment, Segmented, Input, Switch } from "widgets.slint";
 import { Bridge, BackupRow } from "bridge.slint";
 
 /// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野
@@ -204,6 +204,75 @@ component BackupList inherits VerticalLayout {
                 init => { self.focus(); }
                 changed focused => { if (self.focused) { row.show-self(); } }
                 clicked => { root.back = f.name; root.asked = ""; }
+            }
+        }
+    }
+}
+
+/// 全局脚本（整改设计 §9），一个一行，按运行顺序
+component Scripts inherits Card {
+    /// 在等确认删除的、取消之后焦点要放回去的是哪一个
+    property <string> asked;
+    property <string> back;
+    callback reveal(length, length);
+    VerticalLayout {
+        padding: 1px;
+        SettingRow {
+            title: @tr("全局脚本");
+            note: Bridge.can-add-rules || Bridge.active-sub.kind == "" ? @tr("依次改写订阅的配置，保存后自动生效") : @tr("对 sing-box 订阅不起作用");
+            focused: name.focused || add.focused;
+            reveal(y, h) => { root.reveal(y, h); }
+            name := Input {
+                width: 140px;
+                label: @tr("脚本名称");
+                placeholder: @tr("脚本名称");
+                text <=> Bridge.script-name;
+                accepted => { Bridge.add-script(); }
+            }
+            add := AppButton {
+                height: 32px;
+                text: @tr("新建");
+                label: @tr("新建全局脚本");
+                clicked => { Bridge.add-script(); }
+            }
+        }
+        for s in Bridge.scripts: VerticalLayout {
+            Divider { }
+            row := SettingRow {
+                title: s.name;
+                error: s.error;
+                reveal(y, h) => { root.reveal(y, h); }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.pencil;
+                        icon-size: 16px;
+                        label: @tr("编辑 {}", s.name);
+                        changed focused => { if (self.focused) { row.show-self(); } }
+                        clicked => { Bridge.edit-script(s.id); }
+                    }
+                }
+                RowTools {
+                    name: s.name;
+                    removable: true;
+                    switchable: true;
+                    // 先是拨过去的样子，没成再回来；做完之前的重复点击由 Rust 挡
+                    on: (Bridge.script-busy == s.id && !Bridge.script-removing) != s.on;
+                    asking: root.asked == s.id;
+                    removing: Bridge.script-busy == s.id && Bridge.script-removing;
+                    locked: Bridge.script-busy != "" && Bridge.script-removing;
+                    back: root.back == s.id;
+                    refocused => { root.back = ""; }
+                    ask => { root.asked = s.id; }
+                    cancel => { root.back = s.id; root.asked = ""; }
+                    remove => {
+                        // 这一行会消失，焦点交给“新建”
+                        add.focus();
+                        root.asked = "";
+                        Bridge.remove-script(s.id);
+                    }
+                    toggled(on) => { Bridge.set-script(s.id, on); }
+                }
             }
         }
     }
@@ -671,6 +740,7 @@ export component SettingsPage inherits VerticalLayout {
                         }
                     }
                 }
+                Scripts { reveal(y, h) => { root.show(y, h); } }
             }
 
             // 备份
