@@ -1243,7 +1243,7 @@ msgid "下载测速"
 msgstr "Download test"
 
 msgid "停止下载测速"
-msgstr "Stop test"
+msgstr "Stop download test"
 
 msgid "测下载速度 {}"
 msgstr "Download test {}"

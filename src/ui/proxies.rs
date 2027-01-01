@@ -346,7 +346,7 @@ fn end_run(w: &crate::MainWindow, run: &Arc<AtomicBool>, error: &str) {
         let e = headline(error);
         notice::show(
             w,
-            Shown::error(trf!("测速失败：{e}", "Delay test failed: {e}")),
+            Shown::error(trf!("下载测速失败：{e}", "Download test failed: {e}")),
         );
     }
 }
