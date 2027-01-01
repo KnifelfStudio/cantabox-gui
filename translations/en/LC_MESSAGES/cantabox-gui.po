@@ -1253,3 +1253,15 @@ msgstr "Manage"
 
 msgid "管理流量隧道"
 msgstr "Manage tunnels"
+
+msgid "下载测速"
+msgstr "Download test"
+
+msgid "停止测速"
+msgstr "Stop test"
+
+msgid "测下载速度 {}"
+msgstr "Download test {}"
+
+msgid "点一下测下载速度"
+msgstr "Click to test the download speed"

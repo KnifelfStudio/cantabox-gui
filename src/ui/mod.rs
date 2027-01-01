@@ -33,7 +33,10 @@ use model::{
     settle, usage, used_ratio,
 };
 use notice::Shown;
-use proxies::{explain_auto, render, render_proxies, test_group, test_node};
+use proxies::{
+    explain_auto, render, render_proxies, stop_node_speed, test_group, test_group_speed, test_node,
+    test_node_speed,
+};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -67,6 +70,8 @@ struct State {
     testing: bool,
     /// 正在单独测速的节点
     testing_nodes: HashSet<String>,
+    /// 节点的下载测速
+    speeds: proxies::Speeds,
     /// 正在更新的订阅
     updating: HashSet<SharedString>,
     /// 设置页填的测速地址，空 = 缺省
@@ -301,6 +306,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             s.active = st.active.clone();
             s.delays.clear();
             s.testing_nodes.clear();
+            s.speeds.clear();
             sets::reset();
             s.group.clear();
             // 刚做完的事在这之后才给提示（见 `reload`），清不到它
@@ -651,6 +657,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     {
         let wk = wk.clone();
         bridge.on_test_node(move |name| test_node(&wk, name.into()));
+    }
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        bridge.on_test_group_speed(move || test_group_speed(&wk, &l));
+    }
+    {
+        let (wk, l) = (wk.clone(), link.clone());
+        bridge.on_test_node_speed(move |name| test_node_speed(&wk, &l, name.into()));
+    }
+    {
+        let wk = wk.clone();
+        bridge.on_stop_node_speed(move || stop_node_speed(&wk));
     }
     {
         let wk = wk.clone();

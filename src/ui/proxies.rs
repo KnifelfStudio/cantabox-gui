@@ -1,11 +1,99 @@
 //! 代理页：组和节点的行、测速。首页的当前节点也在这里算，两处看的是同一份 `State`。
-use super::model::{self, Delay, arrange_nodes, keep_group, node_detail};
+use super::model::{self, Delay, arrange_nodes, headline, keep_group, node_detail};
 use super::notice::{self, Shown};
-use super::{STATE, State, sync};
+use super::{Link, STATE, State, ask, speed, sync, traffic};
+use crate::config::SPEED_GROUP;
+use crate::ipc::{Req, Resp};
 use crate::kernel::groups::{current_node, proxy_groups, set_of, testable};
-use crate::kernel::{TEST_TIMEOUT_MS, test_url};
+use crate::kernel::{Api, TEST_TIMEOUT_MS, test_url};
 use slint::{ComponentHandle, Model};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
+
+/// 一个节点的下载测速
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NodeSpeed {
+    /// 现在的字节每秒，0 = 还没有数
+    Testing(u64),
+    Done(u64),
+    Failed,
+}
+
+/// 测速结果和正在跑的那一轮。内核里只有一个测速组，同一时刻只能测一个节点。结果只在内存里
+#[derive(Default)]
+pub(super) struct Speeds {
+    results: HashMap<String, NodeSpeed>,
+    /// 正在跑的那一轮的停止标志
+    run: Option<Arc<AtomicBool>>,
+}
+
+impl Speeds {
+    /// 开始一轮；正在测的话是 None
+    fn start(&mut self) -> Option<Arc<AtomicBool>> {
+        if self.running() {
+            return None;
+        }
+        let run: Arc<AtomicBool> = Arc::default();
+        self.run = Some(run.clone());
+        Some(run)
+    }
+
+    fn running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    fn current(&self, run: &Arc<AtomicBool>) -> bool {
+        self.run.as_ref().is_some_and(|r| Arc::ptr_eq(r, run))
+    }
+
+    fn set(&mut self, run: &Arc<AtomicBool>, name: &str, now: NodeSpeed) {
+        if self.current(run) {
+            self.results.insert(name.into(), now);
+        }
+    }
+
+    fn finish(&mut self, run: &Arc<AtomicBool>) {
+        if self.current(run) {
+            self.stop();
+        }
+    }
+
+    /// 测完的留着，没测完的清掉
+    fn stop(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.store(true, Relaxed);
+        }
+        self.results
+            .retain(|_, s| !matches!(s, NodeSpeed::Testing(_)));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.stop();
+        self.results.clear();
+    }
+
+    /// 排序用
+    fn rate(&self, name: &str) -> Option<u64> {
+        match self.results.get(name) {
+            Some(NodeSpeed::Done(rate)) => Some(*rate),
+            _ => None,
+        }
+    }
+
+    fn text(&self, name: &str) -> String {
+        match self.results.get(name) {
+            None => String::new(),
+            Some(NodeSpeed::Testing(0)) => "…".into(),
+            Some(NodeSpeed::Testing(rate) | NodeSpeed::Done(rate)) => {
+                let (value, unit) = traffic::speed(*rate);
+                format!("{value} {unit}")
+            }
+            Some(NodeSpeed::Failed) => tr!("失败", "Failed").into(),
+        }
+    }
+}
 
 /// 首页的当前节点和代理页整个按 `State` 重算一遍（测速结果回来、换组、定时刷新都走这里）
 pub(super) fn render(b: &crate::Bridge<'_>, s: &mut State) {
@@ -37,7 +125,7 @@ pub(super) fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
     let mut names: Vec<_> = selected
         .into_iter()
         .flat_map(|g| &g.all)
-        .map(|name| (name.clone(), delay(name), None))
+        .map(|name| (name.clone(), delay(name), s.speeds.rate(name)))
         .collect();
     arrange_nodes(&mut names, &b.get_nodes_filter(), &b.get_node_sort());
     let nodes = names
@@ -53,6 +141,7 @@ pub(super) fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
                 level,
                 current: selected.is_some_and(|g| g.now == name),
                 testable: testable(proxy(&name)),
+                speed: s.speeds.text(&name).into(),
                 name: name.into(),
             }
         })
@@ -60,6 +149,7 @@ pub(super) fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
     b.set_group(s.group.as_str().into());
     b.set_group_manual(selected.is_some_and(|g| g.manual));
     b.set_testing(s.testing);
+    b.set_speeding(s.speeds.running());
     let groups = groups
         .iter()
         .map(|g| crate::GroupRow {
@@ -188,6 +278,121 @@ pub(super) fn test_node(w: &slint::Weak<crate::MainWindow>, name: String) {
     });
 }
 
+/// 代理页选中的组里能测速的节点，挨个测下载
+pub(super) fn test_group_speed(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let names = STATE.with_borrow(|s| {
+        let groups = proxy_groups(&s.proxies);
+        let group = groups.into_iter().find(|g| g.name == s.group);
+        let all = group.map(|g| g.all).unwrap_or_default();
+        all.into_iter()
+            .filter(|n| testable(&s.proxies["proxies"][n.as_str()]))
+            .collect()
+    });
+    test_speed(w, l, names);
+}
+
+pub(super) fn test_node_speed(w: &slint::Weak<crate::MainWindow>, l: &Link, name: String) {
+    test_speed(w, l, vec![name]);
+}
+
+pub(super) fn stop_node_speed(w: &slint::Weak<crate::MainWindow>) {
+    let Some(ui) = w.upgrade() else { return };
+    STATE.with_borrow_mut(|s| {
+        s.speeds.stop();
+        render_proxies(&ui.global::<crate::Bridge>(), s);
+    });
+}
+
+/// 先向托盘问测速入口的端口，再起一个线程挨个测
+fn test_speed(w: &slint::Weak<crate::MainWindow>, l: &Link, names: Vec<String>) {
+    let Some(ui) = w.upgrade() else { return };
+    if names.is_empty() {
+        let note = tr!("这个组里没有能测速的节点", "This group has no node to test");
+        return notice::show(&ui, Shown::info(note.to_string()));
+    }
+    let started = STATE.with_borrow_mut(|s| {
+        let api = s.api.clone()?;
+        let run = s.speeds.start();
+        render_proxies(&ui.global::<crate::Bridge>(), s);
+        Some((api, run))
+    });
+    let Some((api, run)) = started else { return };
+    let Some(run) = run else {
+        let note = tr!(
+            "正在测速，测完或停止后再试",
+            "A speed test is running. Try again when it finishes or after stopping it"
+        );
+        return notice::show(&ui, Shown::info(note.to_string()));
+    };
+    let wk = w.clone();
+    ask(w, l, Req::SpeedPort, move |w, resp| match resp {
+        Ok(Resp::Port(port)) => measure_each(wk, api, port, names, run),
+        other => {
+            let e = other.err().unwrap_or_default();
+            end_run(w, &run, &e);
+        }
+    });
+}
+
+/// 收掉这一轮；`error` 非空就说出来。已经停掉的那一轮什么都不做
+fn end_run(w: &crate::MainWindow, run: &Arc<AtomicBool>, error: &str) {
+    let current = STATE.with_borrow_mut(|s| {
+        let current = s.speeds.current(run);
+        s.speeds.finish(run);
+        render_proxies(&w.global::<crate::Bridge>(), s);
+        current
+    });
+    if current && !error.is_empty() {
+        let e = headline(error);
+        notice::show(
+            w,
+            Shown::error(trf!("测速失败：{e}", "Delay test failed: {e}")),
+        );
+    }
+}
+
+fn measure_each(
+    w: slint::Weak<crate::MainWindow>,
+    api: Api,
+    port: u16,
+    names: Vec<String>,
+    run: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let post = |name: &str, now: NodeSpeed| {
+            let (w, run, name) = (w.clone(), run.clone(), name.to_string());
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = w.upgrade() else { return };
+                STATE.with_borrow_mut(|s| {
+                    s.speeds.set(&run, &name, now);
+                    render_proxies(&w.global::<crate::Bridge>(), s);
+                });
+            });
+        };
+        let mut error = String::new();
+        for name in &names {
+            if run.load(Relaxed) {
+                break;
+            }
+            post(name, NodeSpeed::Testing(0));
+            // 切不过去多半是内核停了或换了：剩下的也测不成，整轮停下
+            if let Err(e) = api.select(SPEED_GROUP, name) {
+                error = e;
+                break;
+            }
+            let mut live = |rate| post(name, NodeSpeed::Testing(rate));
+            let dir = speed::Dir::Down;
+            let got = speed::measure(port, speed::BASE, dir, speed::NODE_LIMITS, &run, &mut live);
+            if run.load(Relaxed) {
+                break;
+            }
+            post(name, got.map_or(NodeSpeed::Failed, NodeSpeed::Done));
+        }
+        let run = run.clone();
+        let _ = w.upgrade_in_event_loop(move |w| end_run(&w, &run, &error));
+    });
+}
+
 /// 自动组里的节点点了不会切，得说为什么
 pub(super) fn explain_auto(w: &slint::Weak<crate::MainWindow>) {
     let Some(ui) = w.upgrade() else { return };
@@ -249,6 +454,42 @@ mod tests {
             s.enter();
             assert_eq!(picked.take(), "戊");
         });
+    }
+
+    /// 内核里只有一个测速组，同一时刻只能测一轮；停下后没测完的清掉，那一轮迟到的结果不要
+    #[test]
+    fn one_speed_run_at_a_time() {
+        use NodeSpeed::{Done, Failed, Testing};
+        let mut s = Speeds::default();
+        let run = s.start().unwrap();
+        assert!(s.start().is_none(), "测着时再开始无效");
+        s.set(&run, "甲", Done(5 << 20));
+        s.set(&run, "乙", Testing(0));
+        assert_eq!(
+            (s.text("甲"), s.text("乙")),
+            ("5.0 MB/s".into(), "…".into())
+        );
+        s.set(&run, "乙", Testing(2048));
+        // 排序只认测完的：边测边动的数会让卡片跳来跳去
+        assert_eq!((s.rate("甲"), s.rate("乙")), (Some(5 << 20), None));
+        s.stop();
+        assert!(run.load(Relaxed) && !s.running());
+        assert_eq!(
+            (s.text("甲"), s.text("乙")),
+            ("5.0 MB/s".into(), String::new())
+        );
+        s.set(&run, "乙", Done(1));
+        assert_eq!(s.text("乙"), "", "停掉的那一轮");
+        let next = s.start().unwrap();
+        s.set(&run, "丙", Failed);
+        s.finish(&run);
+        assert!(s.running(), "旧的一轮收尾不算数");
+        s.set(&next, "丙", Failed);
+        s.finish(&next);
+        assert!(!s.running());
+        assert_eq!(s.text("丙"), "失败");
+        s.clear();
+        assert_eq!((s.text("甲"), s.text("丙")), (String::new(), String::new()));
     }
 
     /// 纯品红的图，界面自己没有这个颜色
@@ -380,7 +621,8 @@ mod tests {
         assert_eq!(requests.filter(|r| r.contains("GET /i.svg ")).count(), 1);
     }
 
-    /// 自动组里的节点选不了：点了说清由内核挑、去哪自己选。延迟文字还是单独测速，键盘只停在它上面
+    /// 自动组里的节点选不了：点了说清由内核挑、去哪自己选。延迟文字还是单独测速，下面是下载测速，
+    /// 键盘只停在这两个上面
     #[test]
     fn an_auto_group_says_who_picks() {
         on_screen(|s| {
@@ -392,6 +634,8 @@ mod tests {
             let tested = Rc::new(RefCell::new(Vec::<String>::new()));
             let log = tested.clone();
             b.on_test_node(move |name| log.borrow_mut().push(name.into()));
+            let log = tested.clone();
+            b.on_test_node_speed(move |name| log.borrow_mut().push(format!("下载 {name}")));
             s.open(1);
             for x in [440., 620.] {
                 notice::clear(&s.w);
@@ -400,11 +644,13 @@ mod tests {
                 assert_eq!((b.get_notice_kind(), &*b.get_notice()), (3, want), "{x}");
             }
             notice::clear(&s.w);
-            s.click(711., 134.);
-            assert_eq!(b.get_notice_kind(), 0, "点延迟不是选节点");
+            s.click(711., 124.);
+            s.click(711., 144.);
+            assert_eq!(b.get_notice_kind(), 0, "点延迟、点网速都不是选节点");
+            assert_eq!(tested.take(), ["日本", "下载 日本"]);
             s.back_and_enter(1);
             s.back_and_enter(1);
-            assert_eq!(tested.take(), ["日本", "日本", "香港"]);
+            assert_eq!(tested.take(), ["下载 日本", "日本"]);
         });
     }
 }

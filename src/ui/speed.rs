@@ -32,6 +32,13 @@ pub const LIMITS: Limits = Limits {
     up_max: 4 << 20,
 };
 
+/// 一个节点测多久、最多多少。节点多时挨个测，比测试页短
+pub const NODE_LIMITS: Limits = Limits {
+    time: Duration::from_secs(5),
+    bytes: 100_000_000,
+    ..LIMITS
+};
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Dir {
     Down,
