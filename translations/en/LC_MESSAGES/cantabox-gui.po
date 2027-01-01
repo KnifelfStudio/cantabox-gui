@@ -89,6 +89,12 @@ msgstr "Filter by host, program, rule or node"
 msgid "筛选连接"
 msgstr "Filter connections"
 
+msgid "按速度"
+msgstr "By speed"
+
+msgid "按速度排序"
+msgstr "Sort by speed"
+
 msgid "继续"
 msgstr "Resume"
 
