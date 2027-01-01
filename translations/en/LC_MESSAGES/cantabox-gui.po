@@ -1242,7 +1242,7 @@ msgstr "Manage tunnels"
 msgid "下载测速"
 msgstr "Download test"
 
-msgid "停止测速"
+msgid "停止下载测速"
 msgstr "Stop test"
 
 msgid "测下载速度 {}"

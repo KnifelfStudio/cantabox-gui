@@ -134,7 +134,7 @@ export component ProxiesPage inherits VerticalLayout {
         VerticalLayout {
             alignment: center;
             AppButton {
-                text: Bridge.speeding ? @tr("停止测速") : @tr("下载测速");
+                text: Bridge.speeding ? @tr("停止下载测速") : @tr("下载测速");
                 enabled: Bridge.speeding || (Bridge.running && Bridge.group != "");
                 clicked => {
                     if (Bridge.speeding) { Bridge.stop-node-speed(); } else { Bridge.test-group-speed(); }
