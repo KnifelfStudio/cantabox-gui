@@ -1043,6 +1043,8 @@ mod tests {
             silent_start: false,
             close_on_switch: true,
             tray_speed: false,
+            tray_inline_modes: false,
+            tray_inline_groups: false,
             backup_every_h: 0,
             backup_error: None,
             webdav: None,
@@ -1639,6 +1641,7 @@ mod tests {
             manual,
             now: String::new(),
             all: vec![],
+            icon: String::new(),
         };
         let auto = "“自动选择”是自动组，由内核挑节点";
         let pick = "“自动选择”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组";

@@ -688,6 +688,18 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
         }
         act(&wk, &l, Req::SetTraySpeed(on), "", "");
     });
+    hook!(on_set_tray_inline_modes, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_tray_inline_modes(on);
+        }
+        act(&wk, &l, Req::SetTrayInlineModes(on), "", "");
+    });
+    hook!(on_set_tray_inline_groups, |wk, l, on| {
+        if let Some(w) = wk.upgrade() {
+            w.global::<crate::Bridge>().set_tray_inline_groups(on);
+        }
+        act(&wk, &l, Req::SetTrayInlineGroups(on), "", "");
+    });
     hook!(on_set_auto_check, |wk, l, on| {
         if let Some(w) = wk.upgrade() {
             w.global::<crate::Bridge>().set_auto_check(on);

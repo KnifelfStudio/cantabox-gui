@@ -582,6 +582,27 @@ msgstr "Show only the tray icon on launch"
 msgid "托盘显示网速"
 msgstr "Speed in the tray"
 
+msgid "规则模式"
+msgstr "Rule mode"
+
+msgid "全局模式"
+msgstr "Global mode"
+
+msgid "直连模式"
+msgstr "Direct mode"
+
+msgid "托盘菜单直接列出模式"
+msgstr "Modes on the tray menu"
+
+msgid "关着时收在“模式”子菜单里"
+msgstr "When off, they are in the “Mode” submenu"
+
+msgid "托盘菜单直接列出节点组"
+msgstr "Groups on the tray menu"
+
+msgid "关着时收在“节点”子菜单里"
+msgstr "When off, they are in the “Nodes” submenu"
+
 msgid "在菜单栏图标旁边显示下载和上传速度"
 msgstr "Show download and upload speed next to the menu bar icon"
 

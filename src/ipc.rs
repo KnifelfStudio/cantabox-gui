@@ -92,6 +92,8 @@ pub enum Req {
     SetSilentStart(bool),
     SetCloseOnSwitch(bool),
     SetTraySpeed(bool),
+    SetTrayInlineModes(bool),
+    SetTrayInlineGroups(bool),
     SetNodeSort(String),
     /// 分钟，0 = 关
     SetAutoTest(u32),
@@ -330,6 +332,8 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::SetSilentStart(on) => unit(e.set_silent_start(on)),
         Req::SetCloseOnSwitch(on) => unit(e.set_close_on_switch(on)),
         Req::SetTraySpeed(on) => unit(e.set_tray_speed(on)),
+        Req::SetTrayInlineModes(on) => unit(e.set_tray_inline_modes(on)),
+        Req::SetTrayInlineGroups(on) => unit(e.set_tray_inline_groups(on)),
         Req::SetNodeSort(s) => unit(e.set_node_sort(&s)),
         Req::SetAutoTest(minutes) => unit(e.set_auto_test(minutes)),
         // 开窗是托盘的事，见 `After::ShowWindow`
@@ -516,7 +520,7 @@ mod tests {
             "proxy_bypass":[],"proxy_error":null,"compat":null,"relay":null,"mode_switch":true,"tun":false,
             "service":"NotInstalled","script":false,"script_error":null,"override_error":null,
             "sub_override_error":null,"import":null,"theme":"dark","lang":"zh","test_url":"","test_sites":[],
-            "silent_start":false,"close_on_switch":true,"tray_speed":false,"backup_every_h":0,"backup_error":null,
+            "silent_start":false,"close_on_switch":true,"tray_speed":false,"tray_inline_modes":false,"tray_inline_groups":false,"backup_every_h":0,"backup_error":null,
             "webdav":null,"webdav_error":null,"auto_check":true,"can_upgrade":false,"upgrading":false,
             "upgrade_error":null,"updates":[],"geo_at":null,"node_sort":"default","auto_test_min":0,
             "hotkeys":{},"hotkey_errors":{}}}"#,
@@ -593,6 +597,8 @@ mod tests {
             (Req::Subs, After::Nothing),
             (Req::SetSilentStart(true), After::Changed),
             (Req::SetTraySpeed(true), After::Changed),
+            (Req::SetTrayInlineModes(true), After::Changed),
+            (Req::SetTrayInlineGroups(true), After::Changed),
             (Req::SetBackupEvery(24), After::Changed),
             (Req::Backups, After::Nothing),
             (Req::RestoreBackup("../x".into()), After::Hotkeys),
@@ -627,6 +633,8 @@ mod tests {
             assert_eq!(rx.try_recv(), Ok(want), "{req:?}");
         }
         assert!(store.load_settings().silent_start && store.load_settings().tray_speed);
+        assert!(store.load_settings().tray_inline_modes);
+        assert!(store.load_settings().tray_inline_groups);
         assert_eq!(store.load_settings().backup_every_h, 24);
     }
 

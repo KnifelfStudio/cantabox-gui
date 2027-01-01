@@ -264,7 +264,7 @@ pub(crate) fn io_err(e: std::io::Error) -> String {
     trf!("写文件失败：{e}", "Cannot write the files: {e}")
 }
 
-fn hex(d: digest::Digest) -> String {
+pub(crate) fn hex(d: digest::Digest) -> String {
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 

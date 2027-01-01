@@ -13,7 +13,7 @@ use crate::portable::{self, Touch};
 use crate::service::ServiceState;
 use crate::store::{Secret, Store, SubMeta, acquire_lock};
 use crate::subscription::hide_urls;
-use crate::ui::model::{effective_mode, icon_state};
+use crate::ui::model::{auto_note, effective_mode, icon_state};
 use crate::ui::traffic;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use slint::{ModelRc, VecModel};
@@ -184,6 +184,7 @@ fn tray_groups(groups: &[Group]) -> Vec<crate::TrayGroup> {
     let group = |g: &Group| crate::TrayGroup {
         title: fit_name(&g.name).into(),
         name: g.name.as_str().into(),
+        manual: g.manual,
         nodes: ModelRc::new(VecModel::from_iter(g.all.iter().map(|n| node(&g.now, n)))),
     };
     groups.iter().map(group).collect()
@@ -301,6 +302,8 @@ fn refresh(engine: &Arc<Engine>, tray: &slint::Weak<crate::TrayApp>) {
                 t.set_update_text(update_text(&s.updates).into());
                 t.set_service_installed(service_installed(s.service));
                 set_subs(&t, subs);
+                t.set_inline_modes(s.tray_inline_modes);
+                t.set_inline_groups(s.tray_inline_groups);
                 set_groups(&t, groups);
                 follow_speed(s.tray_speed, &e, &t);
             }
@@ -607,6 +610,9 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
         };
         a(Did::Node, Box::new(f));
     });
+    tray.on_explain_auto(|group| {
+        crate::platform::notify("CantaBox", &auto_note(&group, &[], ""));
+    });
     let a = action();
     tray.on_set_mode(move |m| {
         let mode = m.to_string();
@@ -752,6 +758,7 @@ mod tests {
             manual: true,
             now: long.into(),
             all: vec![long.into(), "日本".into()],
+            icon: String::new(),
         }];
         let got = tray_groups(&groups);
         assert_eq!((&*got[0].title, &*got[0].name), ("节点选择", "节点\n选择"));
@@ -762,6 +769,33 @@ mod tests {
         );
         assert!(nodes[0].current && !nodes[1].current);
         assert_eq!((&*nodes[1].title, &*nodes[1].name), ("日本", "日本"));
+    }
+
+    /// 自动组照样列出来，但里面的节点点了不切换：切换归内核管（issue 5）。
+    /// 光置灰挡不住：Slint 没关 NSMenu 的自动启用，macOS 上灰不掉；而 mihomo 接受给自动组指定节点，一点就固定住了
+    #[test]
+    fn tray_groups_mark_auto_groups() {
+        let group = |manual| Group {
+            name: "组".into(),
+            manual,
+            now: "甲".into(),
+            all: vec!["甲".into()],
+            icon: String::new(),
+        };
+        let got = tray_groups(&[group(true), group(false)]);
+        assert_eq!((got[0].manual, got[1].manual), (true, false));
+        let menu = include_str!("../../ui/tray.slint");
+        assert_eq!(
+            menu.matches("title: n.title;").count(),
+            menu.matches("enabled: g.manual;").count(),
+            "两处节点菜单项都要按组能不能手动选置灰"
+        );
+        assert_eq!(
+            menu.matches("root.select-node(g.name, n.name)").count(),
+            menu.matches("if g.manual { root.select-node(g.name, n.name); }")
+                .count(),
+            "自动组不许真的去切"
+        );
     }
 
     #[test]

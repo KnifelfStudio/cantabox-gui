@@ -9,6 +9,8 @@ license = "GPL-3.0-only"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 getrandom = "0.4.4"
 global-hotkey = "0.11"
+# 策略组图标：卡尺寸上限、缩到显示大小（软件渲染器缩放是最近邻）。Slint 本来就带着这两种解码
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 interprocess = "2.4.11"
 # 选文件只在窗口进程用，提示框（`portable.rs`）托盘也用；Linux 默认走 xdg-portal，不引 gtk
 rfd = "0.18"
@@ -24,6 +26,8 @@ slint = { version = "~1.19.1", features = ["raw-window-handle-06", "unstable-win
 # 问系统首选语言；Slint 本来就带着它
 sys-locale = "0.3"
 ureq = "3.6.0"
+# 策略组图标：SVG 缺省能按 `<image href>` 读本机文件，要换掉它的解析器。resvg（Slint 带着）用的同一个
+usvg = { version = "0.49", default-features = false }
 
 [build-dependencies]
 slint-build = "1.19.1"

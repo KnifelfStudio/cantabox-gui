@@ -14,6 +14,14 @@ impl Engine {
         self.set_pref(|s| s.tray_speed = on)
     }
 
+    pub fn set_tray_inline_modes(&self, on: bool) -> Result<(), String> {
+        self.set_pref(|s| s.tray_inline_modes = on)
+    }
+
+    pub fn set_tray_inline_groups(&self, on: bool) -> Result<(), String> {
+        self.set_pref(|s| s.tray_inline_groups = on)
+    }
+
     pub fn set_close_on_switch(&self, on: bool) -> Result<(), String> {
         self.set_pref(|s| s.close_on_switch = on)
     }

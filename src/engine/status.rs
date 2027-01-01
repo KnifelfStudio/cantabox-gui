@@ -84,6 +84,8 @@ pub struct Status {
     pub silent_start: bool,
     pub close_on_switch: bool,
     pub tray_speed: bool,
+    pub tray_inline_modes: bool,
+    pub tray_inline_groups: bool,
     pub backup_every_h: u32,
     /// 定时备份没存成的原因，存成了才清掉
     pub backup_error: Option<String>,
@@ -255,6 +257,8 @@ impl Engine {
             silent_start: s.silent_start,
             close_on_switch: s.close_on_switch,
             tray_speed: s.tray_speed,
+            tray_inline_modes: s.tray_inline_modes,
+            tray_inline_groups: s.tray_inline_groups,
             backup_every_h: s.backup_every_h,
             backup_error,
             webdav: webdav::Config::load(self.store.dir()).map(|c| DavInfo {

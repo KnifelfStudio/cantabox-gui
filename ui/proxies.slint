@@ -148,12 +148,21 @@ export component ProxiesPage inherits VerticalLayout {
                         activated => { Bridge.pick-group(g.name); }
                         border-radius: Theme.radius;
                         background: g.name == Bridge.group ? Theme.raised : self.hovered ? Theme.raised.with-alpha(0.5) : transparent;
-                        VerticalLayout {
+                        HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
-                            alignment: center;
-                            Label { accessible-role: none; text: g.name; overflow: elide; font-weight: g.name == Bridge.group ? 700 : 400; }
-                            Muted { accessible-role: none; text: g.detail; overflow: elide; }
+                            spacing: 8px;
+                            // 没配、认不出的图标是空图，不占地方
+                            if g.icon.width > 0: VerticalLayout {
+                                alignment: center;
+                                Image { accessible-role: none; source: g.icon; width: 20px; height: 20px; image-fit: contain; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Label { accessible-role: none; text: g.name; overflow: elide; font-weight: g.name == Bridge.group ? 700 : 400; }
+                                Muted { accessible-role: none; text: g.detail; overflow: elide; }
+                            }
                         }
                     }
                 }
