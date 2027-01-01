@@ -441,6 +441,36 @@ export component SettingsPage inherits VerticalLayout {
                                     }
                                 }
                             }
+                            Divider { }
+                            SettingRow {
+                                title: @tr("托盘菜单直接列出模式");
+                                note: @tr("关着时收在“模式”子菜单里");
+                                focused: flat-modes.focused;
+                                reveal(y, h) => { root.show(y, h); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    flat-modes := Switch {
+                                        label: @tr("托盘菜单直接列出模式");
+                                        checked: Bridge.tray-inline-modes;
+                                        toggled(on) => { Bridge.set-tray-inline-modes(on); }
+                                    }
+                                }
+                            }
+                            Divider { }
+                            SettingRow {
+                                title: @tr("托盘菜单直接列出节点组");
+                                note: @tr("关着时收在“节点”子菜单里");
+                                focused: flat-groups.focused;
+                                reveal(y, h) => { root.show(y, h); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    flat-groups := Switch {
+                                        label: @tr("托盘菜单直接列出节点组");
+                                        checked: Bridge.tray-inline-groups;
+                                        toggled(on) => { Bridge.set-tray-inline-groups(on); }
+                                    }
+                                }
+                            }
                         }
                     }
                     Heading { text: @tr("从网页导入"); }

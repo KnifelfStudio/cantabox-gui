@@ -1030,6 +1030,8 @@ mod tests {
             silent_start: false,
             close_on_switch: true,
             tray_speed: false,
+            tray_inline_modes: false,
+            tray_inline_groups: false,
             backup_every_h: 0,
             backup_error: None,
             webdav: None,

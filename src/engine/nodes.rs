@@ -123,15 +123,14 @@ impl Engine {
         g.kernel.as_ref().filter(|_| running).map(|k| k.api.clone())
     }
 
-    /// 能手动选节点的组和现在走的节点，托盘的菜单与悬停提示用（5b 设计 §3、7d 设计 §4）。内核没跑返回空
+    /// 全部策略组和现在走的节点，托盘的菜单与悬停提示用（5b 设计 §3、7d 设计 §4）。内核没跑返回空
     pub fn groups(&self, mode: &str) -> (Vec<Group>, Option<String>) {
         // 请求在锁外发
         let Some(proxies) = self.api().and_then(|a| a.proxies().ok()) else {
             return (vec![], None);
         };
-        let groups = proxy_groups(&proxies).into_iter().filter(|g| g.manual);
         let node = current_node(&proxies, mode).map(|(_, node)| node);
-        (groups.collect(), node)
+        (proxy_groups(&proxies), node)
     }
 
     /// 设置了间隔就定时给正在用的节点测一次速，结果进内核历史，窗口从那里读（7a 设计 §1.5）。
@@ -548,9 +547,9 @@ mod tests {
         assert_eq!(tests(), [0, 2], "直连没有节点可测");
     }
 
-    /// 托盘节点菜单的数据：只有能手动选的组，内核没起就没有
+    /// 托盘节点菜单的数据：自动组也列出来（issue 5），内核没起就没有
     #[test]
-    fn groups_lists_manual_groups_only() {
+    fn groups_lists_auto_groups_too() {
         let Some(t) = t() else { return };
         assert_eq!(t.eng.groups("rule"), (vec![], None));
         let (url, _) = serve(
@@ -563,7 +562,7 @@ mod tests {
         };
         let node = |mode: &str| t.eng.groups(mode).1;
         assert_eq!(now("PROXY").as_deref(), Some("a"));
-        assert_eq!(now("AUTO"), None);
+        assert_eq!(now("AUTO").as_deref(), Some("a"));
         t.eng.select("PROXY", "b").unwrap();
         assert_eq!(now("PROXY").as_deref(), Some("b"));
         // 悬停提示里的当前节点

@@ -273,6 +273,8 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_silent_start(st.silent_start);
     b.set_close_on_switch(st.close_on_switch);
     b.set_tray_speed(st.tray_speed);
+    b.set_tray_inline_modes(st.tray_inline_modes);
+    b.set_tray_inline_groups(st.tray_inline_groups);
     b.set_node_sort(st.node_sort.as_str().into());
     b.set_auto_test(i32::try_from(st.auto_test_min).unwrap_or(0));
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);

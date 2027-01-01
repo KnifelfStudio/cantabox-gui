@@ -76,6 +76,9 @@ pub struct Settings {
     pub proxy_bypass: Vec<String>,
     /// 托盘上显示网速（7d 设计 §4）。关着时托盘一个 `/traffic` 连接都没有
     pub tray_speed: bool,
+    /// 托盘菜单里的模式、节点组直接放在第一层，不收进子菜单
+    pub tray_inline_modes: bool,
+    pub tray_inline_groups: bool,
     /// 每隔几小时存一份备份（7e 设计 §5.1），0 = 关，取值见 `BACKUP_EVERY`
     pub backup_every_h: u32,
     /// 后台每天查一次有没有新版本（打开窗口时不管它，总会查一次应用自己）
@@ -262,6 +265,8 @@ impl Default for Settings {
             proxy_guard: false,
             proxy_bypass: Vec::new(),
             tray_speed: false,
+            tray_inline_modes: false,
+            tray_inline_groups: false,
             backup_every_h: 0,
             auto_check: false,
             tunnels: Vec::new(),
@@ -933,6 +938,7 @@ mod tests {
         assert!(old.close_on_switch, "缺省是开的，不能跟着 bool 的缺省值");
         assert!(!old.allow_lan && !old.proxy_guard && old.proxy_bypass.is_empty());
         assert!(!old.tray_speed);
+        assert!(!old.tray_inline_modes && !old.tray_inline_groups);
         assert_eq!(old.ports(), [7001, 0, 0]);
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();
         assert_eq!(s.load_settings().mixed_port, 9527);

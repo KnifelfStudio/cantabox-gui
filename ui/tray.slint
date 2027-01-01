@@ -3,7 +3,8 @@ import { Palette } from "std-widgets.slint";
 /// `title` 是截过的，切换时要用完整的 `name`
 export struct TrayNode { title: string, name: string, current: bool }
 export struct TraySub { id: string, name: string, current: bool }
-export struct TrayGroup { title: string, name: string, nodes: [TrayNode] }
+/// `manual` 为假的是自动组：节点由内核选，菜单里只看不点
+export struct TrayGroup { title: string, name: string, manual: bool, nodes: [TrayNode] }
 
 /// 流量现在怎么走
 export enum TrayState { off, proxy, tun }
@@ -44,9 +45,14 @@ export component TrayApp inherits SystemTrayIcon {
     in property <bool> mode-switch: true;
     in-out property <bool> tun;
     in property <bool> service-installed;
-    /// 能手动选节点的组；内核没跑时为空
+    /// 策略组；内核没跑时为空
     in property <[TrayGroup]> groups;
     callback select-node(string, string);
+    /// macOS 上置灰不起作用（Slint 没关菜单项的自动启用），自动组里的节点还点得动：说一声为什么不切
+    callback explain-auto(string);
+    /// 模式、节点组直接放在第一层（设置里开）
+    in property <bool> inline-modes;
+    in property <bool> inline-groups;
     in property <[TraySub]> subs;
     callback select-sub(string);
     in property <bool> running;
@@ -89,7 +95,30 @@ export component TrayApp inherits SystemTrayIcon {
             activated => { root.tun = !root.tun; root.toggle-tun(); }
         }
         MenuSeparator { }
-        Menu {
+        // 模式、节点组各有两种摆法（第一层或子菜单），由设置挑一种
+        if root.inline-modes: MenuItem {
+            title: @tr("规则模式");
+            enabled: root.mode-switch;
+            checkable: true;
+            checked <=> root.mode-rule;
+            activated => { root.mode-rule = !root.mode-rule; root.set-mode("rule"); }
+        }
+        if root.inline-modes: MenuItem {
+            title: @tr("全局模式");
+            enabled: root.mode-switch;
+            checkable: true;
+            checked <=> root.mode-global;
+            activated => { root.mode-global = !root.mode-global; root.set-mode("global"); }
+        }
+        if root.inline-modes: MenuItem {
+            title: @tr("直连模式");
+            enabled: root.mode-switch;
+            checkable: true;
+            checked <=> root.mode-direct;
+            activated => { root.mode-direct = !root.mode-direct; root.set-mode("direct"); }
+        }
+        if root.inline-modes: MenuSeparator { }
+        if !root.inline-modes: Menu {
             title: @tr("模式");
             MenuItem {
                 title: @tr("mode" => "规则");
@@ -123,16 +152,33 @@ export component TrayApp inherits SystemTrayIcon {
                 activated => { s.current = !s.current; root.select-sub(s.id); }
             }
         }
-        Menu {
+        for g in (root.inline-groups ? root.groups : []): Menu {
+            title: g.title;
+            for n in g.nodes: MenuItem {
+                title: n.title;
+                enabled: g.manual;
+                checkable: true;
+                checked <=> n.current;
+                activated => {
+                    n.current = !n.current;
+                    if g.manual { root.select-node(g.name, n.name); } else { root.explain-auto(g.name); }
+                }
+            }
+        }
+        if !root.inline-groups: Menu {
             title: @tr("节点");
             enabled: root.groups.length > 0;
             for g in root.groups: Menu {
                 title: g.title;
                 for n in g.nodes: MenuItem {
                     title: n.title;
+                    enabled: g.manual;
                     checkable: true;
                     checked <=> n.current;
-                    activated => { n.current = !n.current; root.select-node(g.name, n.name); }
+                    activated => {
+                        n.current = !n.current;
+                        if g.manual { root.select-node(g.name, n.name); } else { root.explain-auto(g.name); }
+                    }
                 }
             }
         }
