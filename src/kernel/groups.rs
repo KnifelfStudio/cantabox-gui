@@ -1,4 +1,5 @@
 //! 从内核的 `/proxies` 应答里读策略组和节点，纯函数。引擎、托盘菜单、窗口共用。
+use crate::config::SPEED_GROUP;
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +28,9 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
         let members = g["all"]
             .as_array()?
             .iter()
-            .filter_map(|x| x.as_str().map(String::from))
+            .filter_map(Value::as_str)
+            .filter(|n| *n != SPEED_GROUP)
+            .map(String::from)
             .collect();
         Some(Group {
             name: name.into(),
@@ -43,7 +46,7 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
         .into_iter()
         .flatten()
         .filter_map(|n| n.as_str())
-        .filter(|n| *n != "GLOBAL")
+        .filter(|n| *n != "GLOBAL" && *n != SPEED_GROUP)
         .filter_map(group)
         .collect();
     out.extend(group("GLOBAL").filter(|g| g.manual));
@@ -95,6 +98,21 @@ mod tests {
 
     fn v(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    /// 节点测速的组是我们塞进去的：不列出来，别的组（全局模式的 GLOBAL）里也看不到它
+    #[test]
+    fn speed_group_is_hidden() {
+        let m = v(r#"{"proxies":{
+          "CANTABOX-SPEEDTEST":{"type":"Selector","now":"a","all":["a"]},
+          "a":{"type":"Socks5"},
+          "GLOBAL":{"type":"Selector","now":"a","all":["CANTABOX-SPEEDTEST","a"]}}}"#);
+        let g = proxy_groups(&m);
+        assert_eq!(g.len(), 1);
+        assert_eq!(
+            (g[0].name.as_str(), &g[0].all[..]),
+            ("GLOBAL", &["a".to_string()][..])
+        );
     }
 
     #[test]
