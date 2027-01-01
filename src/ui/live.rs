@@ -8,6 +8,7 @@ use crate::kernel::Api;
 use crate::kernel::follow::Follow;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::rc::Rc;
@@ -611,10 +612,10 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
         None => (&book.active, &book.closed, now_secs()),
     };
     // 指针停在活动列表上、或键盘焦点在某一行时定住顺序：新连接插进来行会下移，
-    // 指着的 × 就换成了别的连接。“加规则”的表单开着时也定住：那条连接断了行还在，关掉表单焦点才有处可回
-    let hold = v.frozen.is_none()
-        && !closed_tab
-        && (v.conns_hover || !v.conns_focus.is_empty() || b.get_rule_open())
+    // 指着的 × 就换成了别的连接。“加规则”的表单开着时也定住：那条连接断了行还在，关掉表单焦点才有处可回。
+    // 暂停着也定住：按速度排时，自己断开的那行速度归零，重排的话下面的行就上移了
+    let hold = !closed_tab
+        && (v.frozen.is_some() || v.conns_hover || !v.conns_focus.is_empty() || b.get_rule_open())
         && !v.shown_conns.is_empty();
     if hold {
         conns::refresh(&mut v.shown_conns, active, closed, now);
@@ -625,6 +626,11 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
         } else {
             active.iter().filter(shown).cloned().collect()
         };
+        // 稳定排序：一样快的（多半都是 0，已关闭的全是）还是原来的新到旧
+        if b.get_conns_by_speed() {
+            v.shown_conns
+                .sort_by_key(|e| Reverse(e.up_speed.saturating_add(e.down_speed)));
+        }
         v.shown_seq = book.seq();
     }
     b.set_conns_paused(v.frozen.is_some());
@@ -1097,6 +1103,76 @@ mod tests {
             // 兜底的没有开关，硬来也不发
             b.invoke_set_rule(3, false);
             assert_eq!((b.get_rules_switching(), sent()), (0, vec![]));
+        });
+    }
+
+    /// 连接页的“按速度”：上下行合计从高到低，一样快的还是新到旧；指针停着、暂停时行不挪
+    #[test]
+    fn connections_can_be_ordered_by_speed() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            // 不用 `wire`：它的读取线程会拿空快照盖掉下面喂进去的
+            let shared = VIEW.with_borrow(|v| {
+                b.set_conns(ModelRc::from(v.conns.clone()));
+                v.shared.clone()
+            });
+            wire_conns(&s.w);
+            let start = Instant::now();
+            // （名字，累计上传，累计下载），越靠后的连接越新
+            let feed = |secs, list: [(u64, u64); 5]| {
+                let list = ["a", "b", "c", "d", "e"]
+                    .into_iter()
+                    .zip(list)
+                    .zip(1..)
+                    .map(|((id, (up, down)), at)| conns::Conn {
+                        id: id.into(),
+                        host: id.into(),
+                        chain: String::new(),
+                        detail: String::new(),
+                        up,
+                        down,
+                        start: Some(at),
+                        key: conns::Key::default(),
+                    })
+                    .collect();
+                let mut c = shared.conns.lock().unwrap();
+                c.0.update(list, start + Duration::from_secs(secs), 100);
+            };
+            let draw = || VIEW.with_borrow_mut(|v| render_conns(&b, v));
+            let shown = || {
+                let rows = b.get_conns();
+                rows.iter().map(|r| r.id.to_string()).collect::<String>()
+            };
+            let by_speed = |on| {
+                b.set_conns_by_speed(on);
+                b.invoke_conns_changed();
+            };
+
+            feed(0, [(0, 0); 5]);
+            feed(1, [(0, 300), (200, 200), (0, 0), (0, 0), (300, 0)]);
+            draw();
+            assert_eq!(shown(), "edcba");
+            by_speed(true);
+            assert_eq!(shown(), "beadc");
+
+            // 指针停着：c 最快了也不挪，移开才重排
+            b.invoke_conns_hover(true);
+            feed(2, [(0, 300), (200, 200), (0, 9000), (0, 0), (300, 0)]);
+            draw();
+            assert_eq!(shown(), "beadc");
+            b.invoke_conns_hover(false);
+            assert_eq!(shown(), "cedba");
+
+            // 暂停着断开一条：它的速度归零了，也得留在原位
+            feed(3, [(0, 600), (400, 400), (0, 9000), (0, 0), (600, 0)]);
+            b.invoke_conns_pause();
+            assert_eq!(shown(), "beadc");
+            b.invoke_conns_close("b".into());
+            assert_eq!(shown(), "beadc");
+            assert!(b.get_conns().row_data(0).unwrap().closed);
+
+            by_speed(false);
+            assert_eq!(shown(), "edcba");
         });
     }
 

@@ -332,6 +332,8 @@ export global Bridge {
     in property <int> conns-closed-count;
     in-out property <bool> conns-closed-tab;
     in-out property <string> conns-filter;
+    /// 活动连接按上下行合计速度排，不开按新到旧
+    in-out property <bool> conns-by-speed;
     in property <bool> conns-paused;
     /// 暂停或定住顺序之后当前页签里多了几条
     in property <int> conns-added;
