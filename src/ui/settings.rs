@@ -114,6 +114,7 @@ pub(super) fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_restore_file("".into());
     b.set_webdav_pass("".into());
     b.set_webdav_bad("".into());
+    // ponytail: Windows 上查计划任务要起一次 `schtasks`（几十毫秒），在 UI 线程上；卡得明显再挪到后台
     b.set_autostart(crate::platform::autostart_enabled());
     edit_links(|row| row.error = "".into());
     load_links(w);

@@ -21,6 +21,59 @@ pub fn run_value(exe: &str) -> String {
     format!("\"{exe}\"")
 }
 
+/// 开机启动用登录时触发的计划任务：`Run` 项会被系统排到登录后好一阵才起。
+/// 任务库是整台机器共用的，名字带上 SID，两个用户不撞
+#[cfg(windows)]
+fn task_name(sid: &str) -> String {
+    format!("CantaBox-{sid}")
+}
+
+/// 任务指着哪个程序的记号，放在说明里。全是 ASCII：`schtasks` 按控制台代码页输出，中文路径会花
+fn task_mark(exe: &str) -> String {
+    format!("cantabox:{}", crate::update::sha256(exe.as_bytes()))
+}
+
+/// 缺省值里会坏事的几项写死：优先级 7 低于正常、跑满三天被停掉、用电池时不启动
+#[cfg_attr(not(windows), allow(dead_code))]
+fn task_xml(exe: &str, sid: &str) -> String {
+    let (mark, exe) = (task_mark(exe), xml_escape(exe));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>{mark}</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><UserId>{sid}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author">
+    <UserId>{sid}</UserId>
+    <LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel>
+  </Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command></Exec></Actions>
+</Task>
+"#
+    )
+}
+
+/// `schtasks /query /xml` 的输出是不是指着 `exe`、且没被停用。输出可能是 UTF-16：去掉 0 再找
+#[cfg_attr(not(windows), allow(dead_code))]
+fn task_is_ours(out: &[u8], exe: &str) -> bool {
+    let bytes: Vec<u8> = out.iter().copied().filter(|b| *b != 0).collect();
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains(&task_mark(exe)) && !text.contains("<Enabled>false</Enabled>")
+}
+
+/// 任务管理器“启动应用”里的开关（没有文档，实际如此）：第一个字节是奇数 = 停用
+#[cfg_attr(not(windows), allow(dead_code))]
+fn startup_disabled(value: &[u8]) -> bool {
+    value.first().is_some_and(|b| b & 1 == 1)
+}
+
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -28,7 +81,108 @@ fn wide(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 pub fn autostart_enabled(exe: &str) -> bool {
+    run_entry_is(exe) || task_output().is_some_and(|out| task_is_ours(&out, exe))
+}
+
+/// 老版本写的、以及计划任务建不成时退回的 `Run` 项
+#[cfg(windows)]
+fn run_entry_is(exe: &str) -> bool {
     reg_get_sz(RUN_KEY, "CantaBox").is_some_and(|v| v == run_value(exe))
+}
+
+#[cfg(windows)]
+fn own_sid() -> Result<&'static str, String> {
+    static SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(sid) = SID.get() {
+        return Ok(sid);
+    }
+    let sid = current_owner()?;
+    Ok(SID.get_or_init(|| sid))
+}
+
+#[cfg(windows)]
+fn schtasks(args: &[&std::ffi::OsStr]) -> std::io::Result<std::process::Output> {
+    quiet(&mut std::process::Command::new(system32("schtasks.exe")))
+        .args(args)
+        .output()
+}
+
+/// 我们那个任务的定义；没有这个任务是 None
+#[cfg(windows)]
+fn task_output() -> Option<Vec<u8>> {
+    let name = task_name(own_sid().ok()?);
+    let out = schtasks(&[
+        "/query".as_ref(),
+        "/tn".as_ref(),
+        name.as_ref(),
+        "/xml".as_ref(),
+    ]);
+    out.ok().filter(|o| o.status.success()).map(|o| o.stdout)
+}
+
+#[cfg(windows)]
+fn create_task(exe: &str) -> Result<(), String> {
+    let sid = own_sid()?;
+    let cannot = |e: String| {
+        trf!(
+            "建计划任务失败：{e}",
+            "Cannot create the scheduled task: {e}"
+        )
+    };
+    // `schtasks` 要 UTF-16
+    let xml: Vec<u8> = std::iter::once(0xfeff)
+        .chain(task_xml(exe, sid).encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let file = std::env::temp_dir().join(format!("cantabox-task-{}.xml", std::process::id()));
+    std::fs::write(&file, xml).map_err(|e| cannot(e.to_string()))?;
+    let name = task_name(sid);
+    let out = schtasks(&[
+        "/create".as_ref(),
+        "/tn".as_ref(),
+        name.as_ref(),
+        "/xml".as_ref(),
+        file.as_os_str(),
+        "/f".as_ref(),
+    ]);
+    let _ = std::fs::remove_file(&file);
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(cannot(
+            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        )),
+        Err(e) => Err(cannot(e.to_string())),
+    }
+}
+
+/// 本来就没有也算删掉了
+#[cfg(windows)]
+fn delete_task() -> Result<(), String> {
+    if task_output().is_none() {
+        return Ok(());
+    }
+    let name = task_name(own_sid()?);
+    let out = schtasks(&[
+        "/delete".as_ref(),
+        "/tn".as_ref(),
+        name.as_ref(),
+        "/f".as_ref(),
+    ]);
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        _ => Err(tr!("删计划任务失败", "Cannot delete the scheduled task").into()),
+    }
+}
+
+/// 老版本开着的是 `Run` 项：换成计划任务。在任务管理器里停用了的不动；换不成就留着原样
+#[cfg(windows)]
+pub fn migrate_autostart(exe: &str) {
+    const APPROVED: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    let disabled = reg_get_binary(APPROVED, "CantaBox").is_some_and(|v| startup_disabled(&v));
+    if run_entry_is(exe) && !disabled && create_task(exe).is_ok() {
+        reg_delete(RUN_KEY, "CantaBox");
+    }
 }
 
 /// 打开链接的命令行，`%1` 是链接
@@ -134,6 +288,31 @@ pub fn reg_get_sz(key: &str, name: &str) -> Option<String> {
     };
     let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
     (code == 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+/// 读 `HKCU\<key>` 下的一个二进制值，读不到是 None
+#[cfg(windows)]
+fn reg_get_binary(key: &str, name: &str) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW,
+    };
+    let (key, name) = (wide(key), wide(name));
+    let mut buf = vec![0u8; 64];
+    let mut bytes = buf.len() as u32;
+    // SAFETY: 名字都以 0 结尾；`bytes` 是 `buf` 的长度，函数最多写这么多
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    buf.truncate(bytes as usize);
+    (code == 0).then_some(buf)
 }
 
 /// 读 `HKCU\<key>` 下的一个整数，读不到是 None
@@ -271,10 +450,15 @@ pub fn reg_delete(key: &str, name: &str) -> u32 {
 
 #[cfg(windows)]
 pub fn set_autostart(exe: &str, on: bool) -> Result<(), String> {
-    let code = if on {
-        reg_set(RUN_KEY, "CantaBox", Reg::Sz(&run_value(exe)))
-    } else {
+    let code = if !on {
+        delete_task()?;
         reg_delete(RUN_KEY, "CantaBox")
+    } else if create_task(exe).is_ok() {
+        // 两个都在会起两遍
+        reg_delete(RUN_KEY, "CantaBox")
+    } else {
+        // 建不了任务（组策略之类）：照原来的写 `Run` 项，晚点起总比不起强
+        reg_set(RUN_KEY, "CantaBox", Reg::Sz(&run_value(exe)))
     };
     if code == 0 {
         Ok(())
@@ -1278,6 +1462,117 @@ mod tests {
         assert!(own_name(&name).is_some());
     }
 
+    /// 登录时触发、当前用户、普通权限；缺省值里会坏事的几项（低优先级、跑满三天被停、用电池不启动）写死
+    #[test]
+    fn logon_task_definition() {
+        let exe = r"C:\Program Files\A & B\cantabox-gui.exe";
+        let xml = task_xml(exe, "S-1-5-21-1-2-3-1001");
+        for want in [
+            "<LogonTrigger>",
+            "<UserId>S-1-5-21-1-2-3-1001</UserId>",
+            "<LogonType>InteractiveToken</LogonType>",
+            "<RunLevel>LeastPrivilege</RunLevel>",
+            "<Priority>5</Priority>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            r"<Command>C:\Program Files\A &amp; B\cantabox-gui.exe</Command>",
+        ] {
+            assert!(xml.contains(want), "{want}");
+        }
+        assert!(task_is_ours(xml.as_bytes(), exe));
+        // `schtasks` 可能按 UTF-16 输出
+        let wide: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(task_is_ours(&wide, exe));
+        assert!(!task_is_ours(xml.as_bytes(), r"D:\other.exe"));
+        let off = xml.replace("</Settings>", "<Enabled>false</Enabled></Settings>");
+        assert!(!task_is_ours(off.as_bytes(), exe), "停用了");
+    }
+
+    /// 任务管理器里停用了启动项的，不能因为换成计划任务又给打开
+    #[test]
+    fn startup_apps_switch_is_respected() {
+        for (value, disabled) in [
+            (&[2u8, 0, 0, 0][..], false),
+            (&[6, 0, 0, 0], false),
+            (&[3, 0, 0, 0], true),
+            (&[7, 0, 0, 0], true),
+            (&[], false),
+        ] {
+            assert_eq!(startup_disabled(value), disabled, "{value:?}");
+        }
+    }
+
+    /// 真的建、查、删一遍。只在 CI 上跑：会动当前用户的启动项
+    #[cfg(windows)]
+    #[test]
+    fn logon_task_roundtrip() {
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        let exe = r"C:\测 试\cantabox-gui.exe";
+        set_autostart(exe, true).unwrap();
+        assert!(autostart_enabled(exe));
+        assert_eq!(reg_get_sz(RUN_KEY, "CantaBox"), None, "退回了 `Run` 项");
+        assert!(!autostart_enabled(r"C:\other.exe"));
+        set_autostart(exe, false).unwrap();
+        assert!(!autostart_enabled(exe));
+        // 老版本的 `Run` 项换成任务
+        assert_eq!(reg_set(RUN_KEY, "CantaBox", Reg::Sz(&run_value(exe))), 0);
+        migrate_autostart(exe);
+        assert_eq!(reg_get_sz(RUN_KEY, "CantaBox"), None);
+        assert!(autostart_enabled(exe));
+        set_autostart(exe, false).unwrap();
+        assert!(!autostart_enabled(exe));
+    }
+
+    /// 开机启动起来的托盘做应用内升级时先退出、由子进程（收尾进程）接手：计划任务不能在主进程退出时
+    /// 把子进程一起结束。只在 CI 上跑；那里没有交互会话，任务改用 SYSTEM 起，别的设置原样
+    #[cfg(windows)]
+    #[test]
+    fn children_outlive_the_logon_task_action() {
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (script, mark) = (dir.path().join("run.cmd"), dir.path().join("alive"));
+        let child = format!(
+            "@start \"\" /min cmd /c \"ping -n 8 127.0.0.1 >nul & type nul > \"{}\"\"\r\n",
+            mark.display()
+        );
+        std::fs::write(&script, child).unwrap();
+        let xml = task_xml(&script.to_string_lossy(), "S-1-5-18")
+            .replace("<LogonType>InteractiveToken</LogonType>", "")
+            .replace("<RunLevel>LeastPrivilege</RunLevel>", "");
+        let file = dir.path().join("task.xml");
+        let utf16: Vec<u8> = std::iter::once(0xfeff)
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&file, utf16).unwrap();
+        let name = format!("CantaBoxTest-{}", std::process::id());
+        let run = |args: &[&str]| {
+            let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
+            let out = schtasks(&args).unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+        };
+        run(&[
+            "/create",
+            "/tn",
+            &name,
+            "/xml",
+            file.to_str().unwrap(),
+            "/f",
+        ]);
+        run(&["/run", "/tn", &name]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !mark.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        run(&["/delete", "/tn", &name, "/f"]);
+        assert!(mark.exists(), "子进程跟着任务一起没了");
+    }
+
     /// 安装程序是静态脚本：卸载应用要删的服务与开机启动项得和这里一致；
     /// 应用不能装进服务目录（卸载服务会整个删掉它）
     #[test]
@@ -1288,6 +1583,7 @@ mod tests {
             r#"!define SERVICE_DIR "$PROGRAMFILES64\CantaBox""#.into(),
             r#"InstallDir "$PROGRAMFILES64\CantaBox GUI""#.into(),
             format!("DeleteRegValue HKCU \"{RUN_KEY}\" \"CantaBox\""),
+            r#"nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-ScheduledTask -TaskName 'CantaBox-*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$$false"`"#.into(),
         ] {
             assert!(nsi.lines().any(|l| l.trim() == line), "缺: {line}");
         }

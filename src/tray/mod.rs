@@ -367,6 +367,10 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
     {
         eprintln!("cantabox-gui: 复制地理数据失败: {e}");
     }
+    // 起外部命令，别挡着启动。开发实例不碰启动项；绿色版往系统里写东西要先问，等下次开关时再换
+    if !crate::platform::dev_instance() && !portable::on() {
+        std::thread::spawn(crate::platform::migrate_autostart);
+    }
     let upgraded = crate::update::upgrade::startup(&dir);
     let engine = Engine::new(store.clone());
     let came_back = upgraded != Default::default();
