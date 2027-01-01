@@ -555,7 +555,7 @@ pub fn fetcher(port: u16, timeout: Duration, limit: u64) -> impl Fn(&Request) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -584,7 +584,9 @@ mod tests {
 
     /// 假代理：应答 `CONNECT` 后按 `reply(请求)` 回一段原始应答。收到的每个请求（带上
     /// `CONNECT` 那行）交给测试查看
-    fn proxy(reply: impl Fn(&str) -> String + Send + 'static) -> (u16, Receiver<String>) {
+    pub(in crate::ui) fn proxy(
+        reply: impl Fn(&str) -> String + Send + 'static,
+    ) -> (u16, Receiver<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let (tx, rx) = channel();
@@ -605,7 +607,7 @@ mod tests {
         (port, rx)
     }
 
-    fn answer(status: &str, headers: &str, body: &str) -> String {
+    pub(in crate::ui) fn answer(status: &str, headers: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()

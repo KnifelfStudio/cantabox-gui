@@ -4,7 +4,7 @@ use super::notice::{self, Shown};
 use super::{STATE, State, sync};
 use crate::kernel::groups::{current_node, proxy_groups, set_of, testable};
 use crate::kernel::{TEST_TIMEOUT_MS, test_url};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::time::Instant;
 
 /// 首页的当前节点和代理页整个按 `State` 重算一遍（测速结果回来、换组、定时刷新都走这里）
@@ -74,10 +74,23 @@ pub(super) fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
                 g.now
             )
             .into(),
+            icon: s.icons.get(&g.icon),
         })
         .collect();
     sync(&s.groups, groups);
     sync(&s.nodes, nodes);
+}
+
+/// 下载来的图标补到已经画着的行上
+pub(super) fn show_icons(s: &mut State) {
+    for (i, g) in proxy_groups(&s.proxies).iter().enumerate() {
+        if let Some(mut row) = s.groups.row_data(i)
+            && row.name == g.name.as_str()
+        {
+            row.icon = s.icons.get(&g.icon);
+            s.groups.set_row_data(i, row);
+        }
+    }
 }
 
 /// 整组测速放后台线程，结果按节点名记下
@@ -236,6 +249,135 @@ mod tests {
             s.enter();
             assert_eq!(picked.take(), "戊");
         });
+    }
+
+    /// 纯品红的图，界面自己没有这个颜色
+    const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">\
+        <path d=\"M0 0h8v8H0z\" fill=\"#ff00ff\"/></svg>";
+    const SVG_B64: &str = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI4IiBoZWlnaHQ9IjgiPjxwYXRoIGQ9Ik0wIDBoOHY4SDB6IiBmaWxsPSIjZmYwMGZmIi8+PC9zdmc+";
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEUlEQVR42mP4z/AfjhiI4wAAPSEf4aXOOfwAAAAASUVORK5CYII=";
+    /// 2048×16：宽超过上限
+    const WIDE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAACAAAAAAQCAIAAAAN/AibAAAAlElEQVR42u3ZMQ0AAAzDsPIn3ZHoNVkygrxJUwAAAAAA4JlIAAAAAAAABgAAAAAAAGAAAAAAAAAABgAAAAAAAGAAAAAAAAAABgAAAAAAABgAAAAAAACAAQAAAAAAABgAAAAAAACAAQAAAAAAABgAAAAAAABgAKgAAAAAAAAGAAAAAAAAYAAAAAAAAAAGAAAAAAAAsHBf0Q7ykbU+EwAAAABJRU5ErkJggg==";
+
+    /// 只有一个组、带着这个 `icon` 时代理页的样子
+    fn with_icon(s: &crate::ui::tests::Screen, icon: &str) {
+        let b = s.w.global::<crate::Bridge>();
+        b.set_running(true);
+        STATE.with_borrow_mut(|state| {
+            state.mode = "rule".into();
+            state.proxies = serde_json::json!({"proxies": {
+                "GLOBAL": {"type": "Selector", "now": "PROXY", "all": ["PROXY"]},
+                "PROXY": {"type": "Selector", "now": "甲", "all": ["甲"], "icon": icon},
+            }});
+            b.set_groups(ModelRc::from(state.groups.clone()));
+            b.set_nodes(ModelRc::from(state.nodes.clone()));
+            render(&b, state);
+        });
+        s.open(1);
+    }
+
+    fn painted(s: &crate::ui::tests::Screen) -> bool {
+        s.shot().chunks(4).any(|p| p[..3] == [255, 0, 255])
+    }
+
+    /// 订阅给策略组写的 `icon` 画在组名旁边。认不出、太大、想读本机文件的不画
+    #[test]
+    fn group_icons_are_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("local.svg");
+        std::fs::write(&file, SVG).unwrap();
+        let file = file.display();
+        let svg = |body: &str| {
+            format!(
+                "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>{body}</svg>"
+            )
+        };
+        for (what, icon, want) in [
+            ("没配", String::new(), false),
+            (
+                "SVG base64",
+                format!("data:image/svg+xml;base64,{SVG_B64}"),
+                true,
+            ),
+            ("SVG 原文", format!("data:image/svg+xml,{SVG}"), true),
+            (
+                "SVG 百分号编码",
+                format!(
+                    "data:image/svg+xml,{}",
+                    SVG.replace('<', "%3C").replace('#', "%23")
+                ),
+                true,
+            ),
+            ("PNG", format!("data:image/png;base64,{PNG_B64}"), true),
+            (
+                "尺寸超限",
+                format!("data:image/png;base64,{WIDE_PNG_B64}"),
+                false,
+            ),
+            ("不是图", "data:image/png;base64,aGVsbG8=".into(), false),
+            ("不认识的写法", "just text".into(), false),
+            ("本机文件的网址", format!("file://{file}"), false),
+            (
+                "SVG 引用本机文件",
+                svg(&format!("<image href='{file}' width='8' height='8'/>")),
+                false,
+            ),
+            (
+                "SVG 滤镜引用本机文件",
+                svg(&format!(
+                    "<filter id='f' x='0' y='0' width='1' height='1'><feImage href='{file}'/></filter>\
+                     <rect width='8' height='8' filter='url(#f)'/>"
+                )),
+                false,
+            ),
+        ] {
+            let got = on_screen(move |s| {
+                with_icon(s, &icon);
+                painted(s)
+            });
+            assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// 网址写的图标经混合端口下载一次，以后读盘上的；下载不成、太大的不画也不存
+    #[test]
+    fn url_icons_are_downloaded_once() {
+        use crate::ui::probe::tests::{answer, proxy};
+        let (port, seen) = proxy(|req| {
+            let status = match req.contains("GET /gone ") {
+                true => "404 Not Found",
+                false => "200 OK",
+            };
+            let padding = match req.contains("GET /big ") {
+                true => " ".repeat(600 << 10),
+                false => String::new(),
+            };
+            answer(status, "", &format!("{SVG}{padding}"))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("icons");
+        let stored = || std::fs::read_dir(&cache).map_or(0, |d| d.count());
+        let open = |path: &'static str, want: bool| {
+            let cache = cache.clone();
+            on_screen(move |s| {
+                STATE.with_borrow_mut(|state| {
+                    (state.icons.port, state.icons.dir) = (port, Some(cache));
+                });
+                with_icon(s, &format!("http://a.invalid/{path}"));
+                assert!(!painted(s), "还没下完");
+                s.one_job();
+                s.settle();
+                assert_eq!(painted(s), want, "{path}");
+            });
+        };
+        open("gone", false);
+        open("big", false);
+        assert_eq!(stored(), 0);
+        open("i.svg", true);
+        assert_eq!(stored(), 1);
+        open("i.svg", true);
+        let requests = std::iter::from_fn(|| seen.try_recv().ok());
+        assert_eq!(requests.filter(|r| r.contains("GET /i.svg ")).count(), 1);
     }
 
     /// 自动组里的节点选不了：点了说清由内核挑、去哪自己选。延迟文字还是单独测速，键盘只停在它上面

@@ -2,6 +2,7 @@ mod addrule;
 mod backups;
 mod conns;
 mod exitip;
+mod icons;
 pub(crate) mod live;
 mod logs;
 // 托盘的菜单和图标复用 `headline`、`icon_state`
@@ -52,6 +53,7 @@ thread_local! {
 struct State {
     subs: Rc<VecModel<crate::SubRow>>,
     groups: Rc<VecModel<crate::GroupRow>>,
+    icons: icons::Icons,
     nodes: Rc<VecModel<crate::Node>>,
     hotkeys: Rc<VecModel<crate::HotkeyRow>>,
     scripts: Rc<VecModel<crate::ScriptRow>>,
@@ -303,6 +305,8 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             notice::sub_changed(w);
         }
         s.api = api_of(&st);
+        s.icons.port = st.mixed_port;
+        s.icons.px = (20.0 * w.window().scale_factor()).round() as u32;
         s.mode = effective_mode(&st).into();
         s.service = Some(st.service);
         s.test_url = st.test_url.clone();
@@ -561,6 +565,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let w = crate::MainWindow::new()?;
     prefer_han_fonts();
     crate::i18n::select_ui();
+    STATE.with_borrow_mut(|s| s.icons.dir = Some(link.dir.join("icons")));
     let bridge = w.global::<crate::Bridge>();
     answer_system_light(&w);
     bridge.set_theme(settings.theme.into());

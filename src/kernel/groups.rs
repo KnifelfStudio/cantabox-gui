@@ -8,6 +8,8 @@ pub struct Group {
     pub manual: bool,
     pub now: String,
     pub all: Vec<String>,
+    /// 配置里给组写的图标，原样（`data:` 或网址），没写是空。sing-box 没有
+    pub icon: String,
 }
 
 /// 顺序跟 GLOBAL 组里的列表一致（即配置文件里的顺序）。GLOBAL 只有能手动选时才列（mihomo），排最后
@@ -32,6 +34,7 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
             manual,
             now: g["now"].as_str().unwrap_or("").into(),
             all: members,
+            icon: g["icon"].as_str().unwrap_or("").into(),
         })
     };
     let mut out: Vec<Group> = all

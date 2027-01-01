@@ -752,6 +752,7 @@ mod tests {
             manual: true,
             now: long.into(),
             all: vec![long.into(), "日本".into()],
+            icon: String::new(),
         }];
         let got = tray_groups(&groups);
         assert_eq!((&*got[0].title, &*got[0].name), ("节点选择", "节点\n选择"));

@@ -1626,6 +1626,7 @@ mod tests {
             manual,
             now: String::new(),
             all: vec![],
+            icon: String::new(),
         };
         let auto = "“自动选择”是自动组，由内核挑节点";
         let pick = "“自动选择”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组";
