@@ -16,6 +16,9 @@ const LISTS: [(&str, &str, bool); 6] = [
 ];
 /// 逐层合并的键
 const MAPS: [&str; 3] = ["dns", "hosts", "tun"];
+/// 单个值的键：内核什么时候查一条连接是哪个程序发的
+const LOOKUP: &str = "find-process-mode";
+const LOOKUP_MODES: [&str; 3] = ["always", "strict", "off"];
 
 /// 校验过的一份覆写
 #[derive(Debug, Default)]
@@ -45,8 +48,17 @@ pub fn parse(text: &str) -> Result<Overlay, String> {
         let key = scalar(key).unwrap_or_default();
         if let Some((_, target, _)) = LISTS.iter().find(|l| l.0 == key) {
             check_list(&key, target, value)?;
+        } else if key == LOOKUP {
+            // 写错的值会被 `config` 当成没写、悄悄换成 `always`，所以在这里就说
+            let known = |v: &str| LOOKUP_MODES.iter().any(|m| v.eq_ignore_ascii_case(m));
+            if !value.is_null() && !value.as_str().is_some_and(known) {
+                return Err(trf!(
+                    "{key} 只能写 always、strict、off",
+                    "{key} must be always, strict or off"
+                ));
+            }
         } else if !MAPS.contains(&key.as_str()) {
-            let known = LISTS.map(|l| l.0).into_iter().chain(MAPS);
+            let known = LISTS.map(|l| l.0).into_iter().chain(MAPS).chain([LOOKUP]);
             let known = known.collect::<Vec<_>>().join(", ");
             return Err(trf!(
                 "不认识的键 {key}，只能写 {known}",
@@ -111,7 +123,7 @@ pub fn apply(root: &mut Mapping, o: Overlay) {
             continue;
         }
         let Some((_, target, front)) = LISTS.iter().find(|l| key == l.0) else {
-            if value.as_mapping().is_some_and(|m| !m.is_empty()) {
+            if value.as_mapping().is_none_or(|m| !m.is_empty()) {
                 merge(root.entry(key).or_insert(Value::Null), value);
             }
             continue;
@@ -466,6 +478,9 @@ mod tests {
             ("dns: 5", "dns"),
             ("hosts: [a]", "hosts"),
             ("tun: true", "tun"),
+            ("find-process-mode: fast", "find-process-mode"),
+            ("find-process-mode: true", "find-process-mode"),
+            ("find-process-mode: {}", "find-process-mode"),
             ("dns: {}\ndns: {}", "YAML"),
             ("dns: {", "YAML"),
             ("dns: !x {listen: '0.0.0.0:53'}", "标签"),
@@ -480,6 +495,10 @@ mod tests {
             "---\n",
             "{}",
             "prepend-rules:\ndns:\n",
+            "find-process-mode: always",
+            "find-process-mode: Strict",
+            "find-process-mode: off",
+            "find-process-mode:",
             "prepend-rules: [a]\nappend-rules: [b]\nprepend-proxies: [{name: a}]\nappend-proxies: [{name: 5}]\nprepend-proxy-groups: []\nappend-proxy-groups: []\ndns: {}\nhosts: {}\ntun: {}\n",
             "append-proxy-groups: [&t {name: a, type: select}, {<<: *t, name: b}]",
         ] {
@@ -538,6 +557,18 @@ mod tests {
                 "{dns: {enable: true, nameserver: [a, b], policy: {x: [1], y: 2}}, tun: {stack: gvisor}, hosts: {h: 1}}",
                 "{dns: {nameserver: [c], policy: {x: [3], z: 4}, enable: }, tun: {stack: system, mtu: 1400}, hosts: {i: 2}}",
                 "{dns: {enable: , nameserver: [c], policy: {x: [3], y: 2, z: 4}}, tun: {stack: system, mtu: 1400}, hosts: {h: 1, i: 2}}",
+            ),
+            (
+                "单个值整个换掉",
+                "{find-process-mode: always}",
+                "find-process-mode: strict",
+                "{find-process-mode: strict}",
+            ),
+            (
+                "单个值空着不动订阅的",
+                "{find-process-mode: off}",
+                "find-process-mode:",
+                "{find-process-mode: off}",
             ),
             (
                 "形状不对的留给内核自检报错",

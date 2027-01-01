@@ -279,6 +279,19 @@ pub enum Part {
     Script(usize),
 }
 
+/// 去掉订阅自带的 `find-process-mode: strict`：它是内核的缺省值，mihomo 的示例配置里就写着，不算用户选的。
+/// 要在覆写和脚本之前做，之后还写着 `strict` 的才是用户自己写的（`apply_settings` 照它的）
+pub fn without_default_lookup(sub_yaml: String) -> Result<String, String> {
+    let mut v = parse(&sub_yaml)?;
+    let m = v.as_mapping_mut().expect("parse 已确认是映射");
+    let mode = m.get("find-process-mode").and_then(Value::as_str);
+    if !mode.is_some_and(|v| v.eq_ignore_ascii_case("strict")) {
+        return Ok(sub_yaml);
+    }
+    m.remove("find-process-mode");
+    serde_yaml_ng::to_string(&v).map_err(|e| e.to_string())
+}
+
 /// 用户自己的改动，按顺序作用于解析后的订阅：全局覆写 → 订阅自己的覆写 → 全局脚本 → 订阅自己的脚本。
 /// 返回值再交给 `build` / `build_cantabox`，端口、密钥、TUN 由它们最后写入，这里改不了。
 pub fn customize(
@@ -1125,9 +1138,11 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
     if !m.contains_key("unified-delay") {
         m.insert("unified-delay".into(), true.into());
     }
-    // 连接页要说是哪个程序；缺省的 `strict` 只在有进程类规则时才查
+    // 连接页要说是哪个程序；内核缺省的 `strict` 只在有进程类规则时才查，没人选过就设成 `always`。
+    // 到这里还写着 `strict` 的是用户的覆写或脚本（订阅自带的已由 `without_default_lookup` 去掉）
     let mode = m.get("find-process-mode").and_then(Value::as_str);
-    if !mode.is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+    let chosen = |v: &str| ["strict", "off"].iter().any(|m| v.eq_ignore_ascii_case(m));
+    if !mode.is_some_and(chosen) {
         m.insert("find-process-mode".into(), "always".into());
     }
     if s.tun {
@@ -1301,14 +1316,16 @@ mod tests {
         }
     }
 
-    /// 连接页要显示程序名：缺省的 `strict` 只在有进程类规则时才查。订阅明说不查的照它的
+    /// 连接页要显示程序名：缺省的 `strict` 只在有进程类规则时才查，没写的设成 `always`。
+    /// 写明了 `strict`、`off` 的照它的
     #[test]
     fn process_lookup_is_on() {
         for (mode, want) in [
             ("", "always"),
-            ("find-process-mode: strict\n", "always"),
+            ("find-process-mode: strict\n", "strict"),
             ("find-process-mode: off\n", "off"),
             // 内核读它不分大小写
+            ("find-process-mode: Strict\n", "Strict"),
             ("find-process-mode: Off\n", "Off"),
         ] {
             let out = built(&format!("{mode}proxies: []"), &Settings::default());
@@ -1332,6 +1349,60 @@ mod tests {
             let out = sb(&format!(r#"{{{route} "outbounds": []}}"#));
             assert_eq!(out["route"], want, "{route}");
         }
+    }
+
+    /// 订阅自带的 `strict` 去掉，别的原样返回（一个字节都不动）
+    #[test]
+    fn default_lookup_is_dropped() {
+        for (sub, kept) in [
+            ("find-process-mode: strict\na: 1\n", false),
+            ("{find-process-mode: STRICT, a: 1}", false),
+            ("x: &x {find-process-mode: strict}\n<<: *x\na: 1\n", false),
+            ("find-process-mode: off\na: 1\n", true),
+            ("find-process-mode: always\na: 1\n", true),
+            ("find-process-mode:\na: 1\n", true),
+            ("a: 1\n", true),
+        ] {
+            let out = without_default_lookup(sub.into()).unwrap();
+            if kept {
+                assert_eq!(out, sub);
+            } else {
+                let v: Value = serde_yaml_ng::from_str(&out).unwrap();
+                assert!(v.get("find-process-mode").is_none(), "{sub}: {out}");
+                assert_eq!(v["a"], 1, "{sub}: {out}");
+            }
+        }
+        assert!(without_default_lookup("- a".into()).is_err());
+        // 去掉之后是重新输出的一份，长得像数字、日期、布尔的字符串读回来还得是字符串
+        let tricky = [
+            "1_000",
+            "2024-01-01",
+            "0x1F",
+            "0o17",
+            "0b11",
+            "012",
+            "+12",
+            "1e3",
+            "12:30",
+            ".inf",
+            ".nan",
+            "null",
+            "Null",
+            "~",
+            "true",
+            "TRUE",
+            "yes",
+            "on",
+            "off",
+            "",
+            "<<",
+        ];
+        let list = tricky.map(|v| format!("'{v}'")).join(", ");
+        let sub = format!("find-process-mode: strict\nv: [{list}]\n");
+        let out = without_default_lookup(sub).unwrap();
+        let v: Value = serde_yaml_ng::from_str(&out).unwrap();
+        let want: Vec<Value> = tricky.map(Value::from).to_vec();
+        assert_eq!(v["v"], Value::from(want), "{out}");
     }
 
     /// 这些字段都按订阅选的地址开监听，不受 `bind-address`/`allow-lan` 约束：
