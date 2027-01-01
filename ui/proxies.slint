@@ -39,13 +39,27 @@ component NodeCard inherits Rectangle {
                     vertical-alignment: center;
                     font-weight: root.node.current ? 700 : 400;
                 }
-                detail := Muted {
-                    accessible-role: none;
-                    text: root.node.detail;
-                    color: Theme.level(root.node.level);
-                    max-width: 100px;
-                    overflow: elide;
-                    vertical-alignment: center;
+                // 两行：上面延迟，下面下载网速（没测过是个下载图标）。并排放的话窄卡片里名字就没地方了
+                side := VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    detail := Muted {
+                        accessible-role: none;
+                        text: root.node.detail;
+                        color: Theme.level(root.node.level);
+                        max-width: 100px;
+                        overflow: elide;
+                        horizontal-alignment: right;
+                    }
+                    if root.node.testable && root.node.speed == "": HorizontalLayout {
+                        alignment: end;
+                        Icon { commands: "M12 4V15M7 11L12 16L17 11M5 20H19"; tint: Theme.muted; width: 14px; height: 14px; }
+                    }
+                    if root.node.speed != "": Muted {
+                        accessible-role: none;
+                        text: root.node.speed;
+                        horizontal-alignment: right;
+                    }
                 }
             }
         }
@@ -56,8 +70,9 @@ component NodeCard inherits Rectangle {
     // 测速中不禁用：禁用会丢掉键盘焦点，重复点由 Rust 挡
     if root.node.testable: Rectangle {
         x: root.width - self.width - 4px;
-        width: max(detail.width + 16px, 44px);
-        height: 32px;
+        y: 0;
+        width: max(side.width + 16px, 44px);
+        height: root.height / 2;
         accessible-role: button;
         accessible-label: @tr("测速 {}", root.node.name);
         accessible-action-default => { Bridge.test-node(root.node.name); }
@@ -68,6 +83,23 @@ component NodeCard inherits Rectangle {
             background: self.hovered ? Theme.primary.with-alpha(0.14) : transparent;
         }
         Tooltip { Tip { text: @tr("点一下单独测速"); } }
+    }
+    // 下半边：下载测速
+    if root.node.testable: Rectangle {
+        x: root.width - self.width - 4px;
+        y: root.height / 2;
+        width: max(side.width + 16px, 44px);
+        height: root.height / 2;
+        accessible-role: button;
+        accessible-label: @tr("测下载速度 {}", root.node.name);
+        accessible-action-default => { Bridge.test-node-speed(root.node.name); }
+        forward-focus: download;
+        download := Pressable {
+            activated => { Bridge.test-node-speed(root.node.name); }
+            border-radius: 6px;
+            background: self.hovered ? Theme.primary.with-alpha(0.14) : transparent;
+        }
+        Tooltip { Tip { text: @tr("点一下测下载速度"); } }
     }
 }
 
@@ -99,6 +131,16 @@ export component ProxiesPage inherits VerticalLayout {
                 clicked => { Bridge.test-group(); }
             }
         }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: Bridge.speeding ? @tr("停止下载测速") : @tr("下载测速");
+                enabled: Bridge.speeding || (Bridge.running && Bridge.group != "");
+                clicked => {
+                    if (Bridge.speeding) { Bridge.stop-node-speed(); } else { Bridge.test-group-speed(); }
+                }
+            }
+        }
     }
 
     if !Bridge.running: CoreDown { open-subs => { root.open-subs(); } }
@@ -119,6 +161,7 @@ export component ProxiesPage inherits VerticalLayout {
                 Segment { compact: true; text: @tr("默认"); current: Bridge.node-sort == "default"; picked => { Bridge.set-node-sort("default"); } }
                 Segment { compact: true; text: @tr("延迟"); current: Bridge.node-sort == "delay"; picked => { Bridge.set-node-sort("delay"); } }
                 Segment { compact: true; text: @tr("名称"); current: Bridge.node-sort == "name"; picked => { Bridge.set-node-sort("name"); } }
+                Segment { compact: true; text: @tr("网速"); current: Bridge.node-sort == "speed"; picked => { Bridge.set-node-sort("speed"); } }
             }
         }
     }

@@ -40,6 +40,8 @@ export struct Node {
     current: bool,
     /// 能单独测速（`detail` 是延迟）
     testable: bool,
+    /// 下载网速，没测过是空
+    speed: string,
 }
 export struct ConnRow {
     id: string,
@@ -301,6 +303,11 @@ export global Bridge {
     callback explain-auto();
     callback test-group();
     callback test-node(string);
+    /// 下载测速：有一轮在跑时其余的不开始
+    in property <bool> speeding;
+    callback test-group-speed();
+    callback test-node-speed(string);
+    callback stop-node-speed();
     /// 换组也留着，窗口关了才清
     in-out property <string> nodes-filter;
     callback nodes-filtered();
@@ -423,14 +430,6 @@ export global Bridge {
     callback remove-script(string);
 
     /// 测试页（5d）。结果只在内存里
-    /// 测试页的网速测试：两个方向各一行文字和颜色等级
-    in property <string> speed-down;
-    in property <int> speed-down-level;
-    in property <string> speed-up;
-    in property <int> speed-up-level;
-    in property <bool> speed-busy;
-    callback start-speed();
-    callback cancel-speed();
     in property <[SiteRow]> sites;
     in property <[UnlockRow]> unlocks;
     in property <bool> sites-busy;

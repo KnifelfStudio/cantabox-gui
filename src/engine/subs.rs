@@ -175,7 +175,7 @@ impl Engine {
     ) -> Result<Added, String> {
         check_kind(kind)?;
         subscription::check_url(url)?;
-        let url = url.trim();
+        let url = &subscription::portable_form(url.trim());
         if let Some(exists) = self.same_sub(url, kind) {
             return Ok(exists);
         }
@@ -394,7 +394,7 @@ impl Engine {
         };
         let mut wanted = old.clone();
         if let Some(url) = url {
-            wanted.url = url;
+            wanted.url = subscription::portable_form(&url);
         }
         (wanted.kind, wanted.ua) = (edit.kind.clone(), ua);
         if (&wanted.url, &wanted.kind, &wanted.ua) == (&old.url, &old.kind, &old.ua) {
@@ -571,6 +571,50 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::Ordering::Relaxed;
+
+    /// 绿色版里程序目录下的文件存相对路径，整个文件夹挪走照样更新；目录外的还是绝对路径
+    #[test]
+    fn portable_keeps_files_beside_the_program_relative() {
+        let Some(t) = t() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::write(app.join("a.yaml"), GOOD).unwrap();
+        crate::portable::APP_DIR.set(Some(app.clone()));
+        let full = app.join("a.yaml").to_string_lossy().into_owned();
+        let id = t.eng.add_sub("x", &full, "mihomo", None).unwrap().id();
+        assert_eq!(t.eng.sub_url(&id).as_deref(), Ok("a.yaml"));
+        // 同一个文件再按绝对路径加：认得出已经有了
+        let again = t.eng.add_sub("y", &full, "mihomo", None).unwrap();
+        assert!(matches!(again, Added::Exists { .. }), "{again:?}");
+
+        let moved = root.path().join("moved");
+        std::fs::rename(&app, &moved).unwrap();
+        crate::portable::APP_DIR.set(Some(moved));
+        t.eng.update_sub(&id).unwrap();
+
+        let outside = root.path().join("b.yaml");
+        std::fs::write(&outside, GOOD_BA).unwrap();
+        let outside = outside.to_string_lossy().into_owned();
+        let other = t.eng.add_sub("z", &outside, "mihomo", None).unwrap().id();
+        assert_eq!(t.eng.sub_url(&other).as_deref(), Ok(&*outside));
+        // 编辑页改地址也一样
+        std::fs::write(root.path().join("moved/c.yaml"), GOOD_BA).unwrap();
+        let edit = SubEdit {
+            name: "z".into(),
+            url: Some(
+                root.path()
+                    .join("moved/c.yaml")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            kind: "mihomo".into(),
+            ua: None,
+            interval: None,
+        };
+        t.eng.edit_sub(&other, edit).unwrap();
+        assert_eq!(t.eng.sub_url(&other).as_deref(), Ok("c.yaml"));
+    }
 
     #[test]
     fn wrong_superset_version_does_not_overwrite() {

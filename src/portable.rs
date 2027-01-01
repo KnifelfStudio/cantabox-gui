@@ -20,10 +20,22 @@ pub fn data_dir() -> Option<PathBuf> {
     data_beside(&exe.ok()?)
 }
 
+/// 绿色版程序所在的目录；安装版、别的平台是 None
+pub fn app_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if true {
+        return APP_DIR.with_borrow(Clone::clone);
+    }
+    data_dir()?.parent().map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 thread_local! {
     /// 测试里的回答，不真的弹出来。None = 不是绿色版
     pub static ANSWER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// 测试里的程序目录
+    pub static APP_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub fn on() -> bool {

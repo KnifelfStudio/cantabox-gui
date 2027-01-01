@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Escape, Label, Muted, Input, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, Escape, Label, Muted, Input } from "widgets.slint";
 import { Bridge, UnlockRow } from "bridge.slint";
 
 component Divider inherits Rectangle { height: 1px; background: Theme.line; }
@@ -63,8 +63,6 @@ export component TestPage inherits VerticalLayout {
     /// 在等确认删除的网站；取消或确认之后焦点放回谁的“删除”。换页时整页重建，不用另外清
     property <string> asked;
     property <string> back;
-    /// 0 延迟与解锁、1 网速。换页回来从头一个开始；测着的照常测，结果在 Rust 里
-    property <int> tab;
     spacing: 12px;
 
     /// `top` 是控件在窗口里的纵坐标；在视野外就滚过去
@@ -87,19 +85,11 @@ export component TestPage inherits VerticalLayout {
         vertical-stretch: 0;
         spacing: 12px;
         Label { text: @tr("测试"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
-        VerticalLayout {
-            alignment: center;
-            Segmented {
-                Segment { compact: true; text: @tr("延迟与解锁"); current: root.tab == 0; picked => { root.tab = 0; } }
-                Segment { compact: true; text: @tr("网速"); current: root.tab == 1; picked => { root.tab = 1; } }
-            }
-        }
         Muted {
             horizontal-stretch: 1;
             vertical-alignment: center;
             overflow: elide;
             text: !root.ready ? (Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"))
-                : root.tab == 1 ? @tr("按当前模式和规则走")
                 : @tr("按当前模式和规则走；延迟含建连和握手，比代理页的测速值大");
         }
     }
@@ -115,53 +105,7 @@ export component TestPage inherits VerticalLayout {
                 spacing: 8px;
                 padding-right: Theme.gutter;
 
-                if root.tab == 1: Card {
-                    VerticalLayout {
-                        padding: 1px;
-                        ResultRow {
-                            name: @tr("下载");
-                            result: Bridge.speed-down;
-                            level: Bridge.speed-down-level;
-                            armed: false;
-                        }
-                        ResultRow {
-                            name: @tr("上传");
-                            result: Bridge.speed-up;
-                            level: Bridge.speed-up-level;
-                            armed: false;
-                            divider: true;
-                        }
-                        Divider { }
-                        HorizontalLayout {
-                            padding-left: Theme.inset;
-                            padding-right: Theme.inset;
-                            padding-top: 10px;
-                            padding-bottom: 10px;
-                            spacing: 8px;
-                            Muted {
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
-                                wrap: word-wrap;
-                                text: @tr("会消耗代理流量：每个方向测 10 秒，最多 1 GB");
-                            }
-                            // 出在“开始测速”左边：连点两下不会刚开始就取消
-                            if Bridge.speed-busy: AppButton {
-                                text: @tr("取消");
-                                label: @tr("取消测速");
-                                clicked => { Bridge.cancel-speed(); }
-                            }
-                            // 测着时不禁用：禁用会丢键盘焦点，重复点由 Rust 挡掉
-                            AppButton {
-                                text: @tr("开始测速");
-                                primary: true;
-                                enabled: root.ready;
-                                clicked => { Bridge.start-speed(); }
-                            }
-                        }
-                    }
-                }
-
-                if root.tab == 0: VerticalLayout {
+                VerticalLayout {
                     spacing: 8px;
 
                     sites-head := SectionHead {

@@ -442,9 +442,21 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
             if let Err(err) = e.start() {
                 eprintln!("cantabox-gui: 启动内核失败: {}", hide_urls(&err));
             }
+            // 开机启动项换成计划任务。开发实例不碰；绿色版往系统里写东西要先问，等下次开关时再换。
+            // 刚升级上来的要等报到完：新版起不来会退回旧版，旧版认不出计划任务、关不掉它
+            let migrate = || {
+                if !crate::platform::dev_instance() && !portable::on() {
+                    crate::platform::migrate_autostart();
+                }
+            };
             // 走到这里就算新版起来了。内核没起来不算：多半是订阅的事，换回旧版也一样
-            if upgraded.upgraded {
-                std::thread::spawn(move || crate::update::upgrade::settle(&data));
+            if !upgraded.upgraded {
+                std::thread::spawn(migrate);
+            } else {
+                std::thread::spawn(move || {
+                    crate::update::upgrade::settle(&data);
+                    migrate();
+                });
                 // 授权框可能一直开着，别耽误下面看护内核、也别拖住收尾进程
                 let e2 = e.clone();
                 std::thread::spawn(move || e2.after_upgrade());

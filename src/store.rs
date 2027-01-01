@@ -234,7 +234,7 @@ pub fn check_bypass(list: &[String]) -> Result<(), String> {
 pub const THEMES: [&str; 3] = ["dark", "light", "system"];
 /// 界面语言。`system` = 中文系统用中文，其他用英文
 pub const LANGS: [&str; 3] = ["system", "zh", "en"];
-pub const NODE_SORTS: [&str; 3] = ["default", "delay", "name"];
+pub const NODE_SORTS: [&str; 4] = ["default", "delay", "name", "speed"];
 pub const AUTO_TESTS: [u32; 5] = [0, 5, 15, 30, 60];
 pub const BACKUP_EVERY: [u32; 6] = [0, 6, 12, 24, 72, 168];
 

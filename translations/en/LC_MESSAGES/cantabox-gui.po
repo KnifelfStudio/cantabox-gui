@@ -1188,23 +1188,8 @@ msgstr "View update"
 msgid "后台每天查一次，只提示不下载；打开窗口时总会查"
 msgstr "Checks once a day in the background and only notifies; opening the window always checks"
 
-msgid "开始测速"
-msgstr "Start"
-
-msgid "取消测速"
-msgstr "Cancel the speed test"
-
-msgid "延迟与解锁"
-msgstr "Delay & unlock"
-
 msgid "网速"
 msgstr "Speed"
-
-msgid "按当前模式和规则走"
-msgstr "Follows the current mode and rules"
-
-msgid "会消耗代理流量：每个方向测 10 秒，最多 1 GB"
-msgstr "Uses proxy traffic: 10 seconds each way, at most 1 GB"
 
 msgid "流量隧道"
 msgstr "Tunnels"
@@ -1253,3 +1238,15 @@ msgstr "Manage"
 
 msgid "管理流量隧道"
 msgstr "Manage tunnels"
+
+msgid "下载测速"
+msgstr "Download test"
+
+msgid "停止下载测速"
+msgstr "Stop download test"
+
+msgid "测下载速度 {}"
+msgstr "Download test {}"
+
+msgid "点一下测下载速度"
+msgstr "Click to test the download speed"

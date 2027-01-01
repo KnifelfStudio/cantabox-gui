@@ -6,9 +6,10 @@
 //! 输出一律是“解析后重新序列化”的结果：我们检查的就是内核读到的，数字写法（`010` 之类）、
 //! 重复键这类解析器差异在重新序列化后不复存在。
 use crate::config::{
-    LAN_V4, LOOPBACK, RunParams, STRIPPED, block_easytier, check_size, clean_tun,
-    clean_tun_inbound, drop_provider_paths, expand_merge, reject_endpoint_inbound,
-    sanitize_singbox, set_listen, to_mihomo, tunnel_value,
+    LAN_V4, LOOPBACK, RunParams, SPEED_TAG, STRIPPED, add_speed_listener, block_easytier,
+    check_size, clean_tun, clean_tun_inbound, drop_provider_paths, expand_merge, mihomo_speed_port,
+    reject_endpoint_inbound, sanitize_singbox, set_listen, singbox_speed_port, to_mihomo,
+    tunnel_value,
 };
 use crate::kernel::Flavor;
 use crate::store::{MAX_TUNNELS, Tunnel, check_tunnels};
@@ -93,6 +94,8 @@ fn mihomo(config: &str, p: &RunParams) -> Result<String, String> {
     })?;
     // 托盘生成配置时已做过这一步；服务不信调用方，再做一遍
     expand_merge(&mut v)?;
+    // 订阅外放行的第二样监听：节点测速的入口，照托盘写的样子重新拼
+    let speed = mihomo_speed_port(&v).filter(|p| *p >= 1024);
     let m = v.as_mapping_mut().ok_or(tr!(
         "配置顶层不是映射",
         "The top level of the config is not a mapping"
@@ -170,6 +173,9 @@ fn mihomo(config: &str, p: &RunParams) -> Result<String, String> {
     // 局域网开关是用户的选择，只收布尔值；听在哪由服务写
     let lan = m.get("allow-lan") == Some(&Value::Bool(true));
     set_listen(m, lan, &p.lan);
+    if let Some(port) = speed {
+        add_speed_listener(m, port);
+    }
     m.insert(
         "external-controller".into(),
         format!("127.0.0.1:{port}").into(),
@@ -195,6 +201,7 @@ fn singbox(config: &str, p: &RunParams) -> Result<String, String> {
     // 入站由服务重建：只放 tun（白名单）与三种入口端口（≥ 1024，只听本机或全部 IPv4 地址），
     // 每种至多一个，沿用原顺序与 tag
     let mut seen = Vec::new();
+    let mut speed = false;
     let mut inbounds = Vec::new();
     let given = match v.get("inbounds") {
         None | Some(J::Null) => &[][..],
@@ -206,6 +213,16 @@ fn singbox(config: &str, p: &RunParams) -> Result<String, String> {
             .get("type")
             .and_then(J::as_str)
             .ok_or(tr!("入站缺少 type", "An inbound has no type"))?;
+        // 节点测速的入口不占 `mixed` 的名额
+        if let Some(port) = singbox_speed_port(i)
+            && !std::mem::replace(&mut speed, true)
+        {
+            let port = user_port(SPEED_TAG, Some(port.into()))?;
+            inbounds.push(
+                json!({"type": "mixed", "tag": SPEED_TAG, "listen": LOOPBACK, "listen_port": port}),
+            );
+            continue;
+        }
         if seen.contains(&kind) {
             return Err(trf!(
                 "{kind} 入站最多一个",
@@ -339,6 +356,46 @@ mod tests {
         ] {
             let out = hm(&format!("tunnels: [{bad}]\n"));
             assert!(out.get("tunnels").is_none(), "{bad}");
+        }
+    }
+
+    /// 节点测速的入口：只认托盘写的那种只听本机、指给测速组的，多出来的键不带过去
+    #[test]
+    fn only_the_speed_entry_survives() {
+        let ours = "{name: cantabox-speedtest, type: mixed, listen: 127.0.0.1, port: 6100, udp: false, proxy: CANTABOX-SPEEDTEST}";
+        let more = ours.replace("udp: false", "udp: true, users: [{username: u}]");
+        for given in [ours.to_string(), more] {
+            let out = hm(&format!("listeners: [{given}]\n"));
+            assert_eq!(out["listeners"], y(&format!("[{ours}]")), "{given}");
+        }
+        for (from, to) in [
+            ("127.0.0.1", "0.0.0.0"),
+            ("6100", "80"),
+            ("6100", "'6100'"),
+            ("name: cantabox-speedtest", "name: other"),
+            ("type: mixed", "type: tproxy"),
+            ("proxy: CANTABOX-SPEEDTEST", "proxy: DIRECT"),
+        ] {
+            let out = hm(&format!("listeners: [{}]\n", ours.replace(from, to)));
+            assert!(out.get("listeners").is_none(), "{to}");
+        }
+
+        let user = r#"{"type": "mixed", "tag": "m", "listen_port": 7890}"#;
+        let speed = r#"{"type": "mixed", "tag": "cantabox-speedtest", "listen": "127.0.0.1", "listen_port": 6100}"#;
+        let with = |second: &str| format!(r#"{{"inbounds": [{user}, {second}]}}"#);
+        let more = speed.replace("6100", r#"6100, "set_system_proxy": true"#);
+        for given in [speed.to_string(), more] {
+            let want: J = serde_json::from_str(speed).unwrap();
+            assert_eq!(hs(&with(&given))["inbounds"][1], want, "{given}");
+        }
+        // 对外听的、换了名字的按普通入站算：已经有一个 mixed 了
+        for bad in [
+            speed.replace("127.0.0.1", "0.0.0.0"),
+            speed.replace("cantabox-speedtest", "other"),
+            speed.replace("6100", "80"),
+            format!("{speed}, {speed}"),
+        ] {
+            hs_err(&with(&bad));
         }
     }
 
@@ -893,7 +950,7 @@ proxies: []
         let sb = r#"{
           "log": {"level": "info", "output": "/tmp/x"},
           "inbounds": [{"type": "tun", "tag": "t", "stack": "gvisor", "auto_redirect": true}, {"type": "mixed", "tag": "m"}],
-          "outbounds": [{"type": "direct", "tag": "d"}, {"type": "block", "tag": "b"}],
+          "outbounds": [{"type": "direct", "tag": "d"}, {"type": "block", "tag": "b"}, {"type": "socks", "tag": "n", "server": "127.0.0.1", "server_port": 1}],
           "route": {"final": "d", "rules": [{"inbound": "t", "outbound": "d"}]},
           "ntp": {"enabled": true, "write_to_system": true},
           "experimental": {"cache_file": {"path": "/tmp/c.db", "store_fakeip": true}}
@@ -909,6 +966,7 @@ proxies: []
             }
             let params = || RunParams {
                 gateway,
+                speed_port: 6100,
                 ..gw(gateway)
             };
             let s = Settings {

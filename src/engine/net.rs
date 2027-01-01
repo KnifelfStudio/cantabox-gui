@@ -1,5 +1,5 @@
 //! 入口端口、局域网、系统代理，以及后两样的看护。
-use super::{Engine, Inner, TunnelsView};
+use super::{Engine, Inner, SB_GOOD, TunnelsView};
 use crate::config;
 use crate::kernel::{self, Flavor};
 use crate::store::{PortKind, Settings, Tunnel, check_bypass, check_ports, check_tunnels};
@@ -80,6 +80,27 @@ impl Engine {
             let _ = self.resync_proxy(&mut g);
         }
         Ok(())
+    }
+
+    /// 节点测速的入口端口，窗口开始测速时问。读在跑的那份配置
+    pub fn speed_port(&self) -> Result<u16, String> {
+        let mut g = self.g();
+        let port = Self::running(&mut g)
+            .then(|| {
+                let (f, good) = match Self::main_is(&g, Flavor::SingBox) {
+                    true => (Flavor::SingBox, self.store.singbox_dir().join(SB_GOOD)),
+                    false => (Flavor::Mihomo, self.store.mihomo_dir().join("good.yaml")),
+                };
+                config::speed_port(f, &std::fs::read_to_string(good).ok()?)
+            })
+            .flatten();
+        port.ok_or_else(|| {
+            tr!(
+                "内核没在运行，或这份订阅里没有能测速的节点",
+                "The core is not running, or the subscription has no node to test"
+            )
+            .into()
+        })
     }
 
     /// 设置页“流量隧道”要的东西。名单从正在用的那份配置里取，和写不写得进去是同一个判断

@@ -195,6 +195,14 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     return own_exe().and_then(|exe| imp::set_autostart(&exe, on));
 }
 
+/// Windows 上老版本写的 `Run` 项换成计划任务；别的平台什么都不做。托盘启动时调
+pub fn migrate_autostart() {
+    #[cfg(windows)]
+    if let Ok(exe) = own_exe() {
+        imp::migrate_autostart(&exe);
+    }
+}
+
 // ---- `clash://` 之类的链接交给谁打开（第七阶段设计 §3.3）：安装包只声明能处理，用户点了按钮才设为默认 ----
 
 /// 这种链接（`deeplink::SCHEMES` 里的）现在是不是交给我们。Linux 上要起外部命令，别在 UI 线程上调

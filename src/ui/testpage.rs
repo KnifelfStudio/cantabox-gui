@@ -2,7 +2,6 @@
 
 use super::model::headline;
 use super::notice::{self, Shown};
-use super::speed::{self, Dir, speed_text};
 use super::{Link, act, ask, reload, sync};
 use crate::engine::Status;
 use crate::ipc::{Req, Resp};
@@ -12,8 +11,6 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,19 +23,6 @@ enum Cell<T> {
     Idle,
     Busy,
     Done(T),
-}
-
-/// 网速测试一个方向
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-enum Speed {
-    #[default]
-    Idle,
-    /// 等另一个方向测完
-    Waiting,
-    /// 现在的字节每秒，0 = 还没有数
-    Measuring(u64),
-    Done(u64),
-    Failed,
 }
 
 #[derive(Default)]
@@ -55,10 +39,6 @@ struct Page {
     unlocks: [Cell<Verdict>; Service::ALL.len()],
     site_rows: Rc<VecModel<crate::SiteRow>>,
     unlock_rows: Rc<VecModel<crate::UnlockRow>>,
-    /// 下载、上传
-    speed: [Speed; 2],
-    /// 正在跑的那一次的停止标志；结果按它认是不是过期的
-    speed_run: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -72,8 +52,6 @@ impl Page {
             self.generation += 1;
             self.latency.clear();
             self.unlocks = Default::default();
-            self.speed_run.store(true, Relaxed);
-            self.speed = Default::default();
         }
     }
 
@@ -111,37 +89,6 @@ impl Page {
             }
         }
         jobs
-    }
-
-    fn speed_busy(&self) -> bool {
-        let busy = |s: &Speed| matches!(s, Speed::Waiting | Speed::Measuring(_));
-        self.speed.iter().any(busy)
-    }
-
-    /// 开始一次网速测试，返回它的停止标志；正在测的话是 None
-    fn start_speed(&mut self) -> Option<Arc<AtomicBool>> {
-        if self.speed_busy() {
-            return None;
-        }
-        self.speed = [Speed::Measuring(0), Speed::Waiting];
-        self.speed_run = Arc::default();
-        Some(self.speed_run.clone())
-    }
-
-    fn speed_update(&mut self, run: &Arc<AtomicBool>, dir: Dir, now: Speed) {
-        if Arc::ptr_eq(run, &self.speed_run) && !run.load(Relaxed) {
-            self.speed[dir as usize] = now;
-        }
-    }
-
-    /// 测完的留着，没测完的清掉
-    fn cancel_speed(&mut self) {
-        self.speed_run.store(true, Relaxed);
-        for s in &mut self.speed {
-            if matches!(s, Speed::Waiting | Speed::Measuring(_)) {
-                *s = Speed::Idle;
-            }
-        }
     }
 
     fn finish_unlock(&mut self, generation: u64, row: usize, verdict: Verdict) {
@@ -182,24 +129,7 @@ fn verdict_text(c: &Cell<Verdict>) -> (String, i32) {
     }
 }
 
-/// (文字, 颜色等级)
-fn speed_cell(s: Speed) -> (String, i32) {
-    match s {
-        Speed::Idle | Speed::Waiting => ("—".into(), 0),
-        Speed::Measuring(0) => (tr!("测试中…", "Testing…").into(), 0),
-        Speed::Measuring(rate) | Speed::Done(rate) => (speed_text(rate), 0),
-        Speed::Failed => (tr!("失败", "Failed").into(), 3),
-    }
-}
-
 fn render(b: &crate::Bridge<'_>, p: &Page) {
-    let (down, level) = speed_cell(p.speed[0]);
-    b.set_speed_down(down.into());
-    b.set_speed_down_level(level);
-    let (up, level) = speed_cell(p.speed[1]);
-    b.set_speed_up(up.into());
-    b.set_speed_up_level(level);
-    b.set_speed_busy(p.speed_busy());
     let idle = Cell::Idle;
     let sites = p.sites.iter().map(|s| {
         let cell = p.latency.get(&s.url).unwrap_or(&idle);
@@ -324,56 +254,12 @@ fn add(w: &slint::Weak<crate::MainWindow>, l: &Link, name: String, url: String) 
     });
 }
 
-/// 一个线程里先测下载再测上传，进度投回 UI 线程
-fn start_speed(w: &slint::Weak<crate::MainWindow>) {
-    let Some(ui) = w.upgrade() else { return };
-    let started = PAGE.with_borrow_mut(|p| {
-        let run = p.start_speed();
-        render(&ui.global::<crate::Bridge>(), p);
-        run.map(|run| (run, p.port))
-    });
-    let Some((run, port)) = started else { return };
-    notice::clear(&ui);
-    let w = w.clone();
-    std::thread::spawn(move || {
-        let post = |dir: Dir, now: Speed| {
-            let (w, run) = (w.clone(), run.clone());
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(w) = w.upgrade() else { return };
-                PAGE.with_borrow_mut(|p| {
-                    p.speed_update(&run, dir, now);
-                    render(&w.global::<crate::Bridge>(), p);
-                });
-            });
-        };
-        for dir in [Dir::Down, Dir::Up] {
-            post(dir, Speed::Measuring(0));
-            let mut live = |rate| post(dir, Speed::Measuring(rate));
-            let got = speed::measure(port, speed::BASE, dir, speed::LIMITS, &run, &mut live);
-            post(dir, got.map_or(Speed::Failed, Speed::Done));
-            if run.load(Relaxed) {
-                return;
-            }
-        }
-    });
-}
-
 pub fn wire(w: &crate::MainWindow, l: &Link) {
     let b = w.global::<crate::Bridge>();
     PAGE.with_borrow(|p| {
         b.set_sites(ModelRc::from(p.site_rows.clone()));
         b.set_unlocks(ModelRc::from(p.unlock_rows.clone()));
         render(&b, p);
-    });
-    let wk = w.as_weak();
-    b.on_start_speed(move || start_speed(&wk));
-    let wk = w.as_weak();
-    b.on_cancel_speed(move || {
-        let Some(w) = wk.upgrade() else { return };
-        PAGE.with_borrow_mut(|p| {
-            p.cancel_speed();
-            render(&w.global::<crate::Bridge>(), p);
-        });
     });
     let wk = w.as_weak();
     b.on_test_site(move |name| test_sites(&wk, &name));
@@ -391,31 +277,6 @@ pub fn wire(w: &crate::MainWindow, l: &Link) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_speed_test_runs_once_and_stale_results_are_dropped() {
-        use Speed::{Done, Idle, Measuring, Waiting};
-        let mut p = Page::default();
-        p.switch(Some("a".into()));
-        let run = p.start_speed().unwrap();
-        assert_eq!(p.speed, [Measuring(0), Waiting]);
-        assert!(p.start_speed().is_none(), "测着时再点无效");
-        p.speed_update(&run, Dir::Down, Done(10));
-        p.speed_update(&run, Dir::Up, Measuring(5));
-        // 取消：测完的留着，没测完的清掉，那次的结果不再要
-        p.cancel_speed();
-        assert!(run.load(Relaxed));
-        assert_eq!(p.speed, [Done(10), Idle]);
-        p.speed_update(&run, Dir::Up, Done(7));
-        assert_eq!(p.speed, [Done(10), Idle]);
-        // 换订阅：旧的停掉，结果清掉
-        let run = p.start_speed().unwrap();
-        p.switch(Some("b".into()));
-        assert!(run.load(Relaxed));
-        assert_eq!(p.speed, [Idle; 2]);
-        p.speed_update(&run, Dir::Down, Done(7));
-        assert_eq!(p.speed, [Idle; 2]);
-    }
 
     #[test]
     fn result_texts() {

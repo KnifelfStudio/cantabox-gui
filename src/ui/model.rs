@@ -336,17 +336,18 @@ pub fn node_detail(proxy: &Value, delay: Delay) -> (String, i32) {
     }
 }
 
-/// 代理页的搜索与排序（取值见 `store::NODE_SORTS`）。没有延迟可比的排最后，其余一样的保持配置里的先后
+/// 代理页的搜索与排序（取值见 `store::NODE_SORTS`）。没有延迟、网速可比的排最后，其余一样的保持配置里的先后
 /// ponytail: 名称按字符编码比，中文不是拼音顺序、“2”排在“10”后面；要讲究就得引排序库
-pub fn arrange_nodes(nodes: &mut Vec<(String, Delay)>, filter: &str, sort: &str) {
+pub fn arrange_nodes(nodes: &mut Vec<(String, Delay, Option<u64>)>, filter: &str, sort: &str) {
     let needle = filter.trim().to_lowercase();
-    nodes.retain(|(name, _)| name.to_lowercase().contains(&needle));
+    nodes.retain(|(name, ..)| name.to_lowercase().contains(&needle));
     match sort {
-        "delay" => nodes.sort_by_key(|(_, d)| match d {
+        "delay" => nodes.sort_by_key(|(_, d, _)| match d {
             Delay::Ms(ms) => *ms,
             Delay::Timeout | Delay::Unknown => u32::MAX,
         }),
-        "name" => nodes.sort_by_cached_key(|(name, _)| name.to_lowercase()),
+        "name" => nodes.sort_by_cached_key(|(name, ..)| name.to_lowercase()),
+        "speed" => nodes.sort_by_key(|(.., speed)| std::cmp::Reverse(*speed)),
         _ => {}
     }
 }
@@ -913,23 +914,28 @@ mod tests {
     fn arrange_nodes_cases() {
         use Delay::{Ms, Timeout, Unknown};
         let all = [
-            ("香港 02", Ms(300)),
-            ("自动选择", Unknown),
-            ("HK b", Timeout),
-            ("hk A", Ms(20)),
-            ("日本", Unknown),
-            ("香港 01", Ms(20)),
+            ("香港 02", Ms(300), Some(5)),
+            ("自动选择", Unknown, None),
+            ("HK b", Timeout, None),
+            ("hk A", Ms(20), Some(9)),
+            ("日本", Unknown, Some(5)),
+            ("香港 01", Ms(20), None),
         ];
         for (filter, sort, want) in [
             ("", "default", "香港 02,自动选择,HK b,hk A,日本,香港 01"),
             // 没有延迟的都排最后，一样的保持原来的先后
             ("", "delay", "hk A,香港 01,香港 02,自动选择,HK b,日本"),
             ("", "name", "hk A,HK b,日本,自动选择,香港 01,香港 02"),
+            // 快的在前；没测过、没测成的排最后
+            ("", "speed", "hk A,香港 02,日本,自动选择,HK b,香港 01"),
             ("Hk", "default", "HK b,hk A"),
             (" 香港 ", "delay", "香港 01,香港 02"),
             ("没有", "name", ""),
         ] {
-            let mut nodes: Vec<_> = all.iter().map(|(n, d)| (n.to_string(), *d)).collect();
+            let mut nodes: Vec<_> = all
+                .iter()
+                .map(|(n, d, v)| (n.to_string(), *d, *v))
+                .collect();
             arrange_nodes(&mut nodes, filter, sort);
             let got: Vec<&str> = nodes.iter().map(|n| n.0.as_str()).collect();
             assert_eq!(got.join(","), want, "{filter:?} {sort}");

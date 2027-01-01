@@ -141,6 +141,7 @@ Section "Uninstall"
   RMDir /r "${SERVICE_DIR}"
   ; 开机启动项（提权的是当前用户时才删得到；换了管理员账户提权的话留着，指向的程序已经没了）
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CantaBox"
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-ScheduledTask -TaskName 'CantaBox-*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$$false"`
   ; 链接还指着我们才删：用户后来可能把它交给了别的客户端
   ReadRegStr $0 HKCU "Software\Classes\clash\shell\open\command" ""
   ${If} $0 == '"$INSTDIR\cantabox-gui.exe" "%1"'
