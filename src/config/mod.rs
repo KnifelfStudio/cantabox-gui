@@ -26,6 +26,8 @@ pub struct RunParams {
     pub gateway: bool,
     /// 旁路由时内核不接管的网卡（选定的以外，见 `service::gateway::exclude`）
     pub other_nics: Vec<String>,
+    /// 节点测速入口的端口，0 = 不开
+    pub speed_port: u16,
 }
 
 impl RunParams {
@@ -748,6 +750,9 @@ pub fn build_singbox(
         }
     }
     out.insert("inbounds".into(), J::Array(list));
+    if r.speed_port != 0 {
+        add_speed_singbox(&mut out, r.speed_port);
+    }
     reject_endpoint_inbound(&mut out);
     // 连接页要说是哪个程序；缺省只在有进程类规则时才查。没写的补上；形状不对的原样留着，让自检拒掉、
     // 保住旧配置，换成空的等于把订阅的路由丢了还照样加载
@@ -965,6 +970,113 @@ pub(crate) const LOOPBACK: &str = "127.0.0.1";
 /// sing-box 的入站对局域网开着时听这个
 pub(crate) const LAN_V4: &str = "0.0.0.0";
 
+/// 节点测速的组和入口：专用端口固定走这个组，窗口切组里的节点再下载，用户选着的不动。
+/// 订阅自己占了这个组名就不开
+pub(crate) const SPEED_GROUP: &str = "CANTABOX-SPEEDTEST";
+pub(crate) const SPEED_TAG: &str = "cantabox-speedtest";
+
+/// 配置里的测速端口，只认我们写的那个样子
+pub(crate) fn speed_port(f: Flavor, config: &str) -> Option<u16> {
+    match f {
+        Flavor::Mihomo => mihomo_speed_port(&serde_yaml_ng::from_str(config).ok()?),
+        Flavor::SingBox => {
+            let v: J = serde_json::from_str(config).ok()?;
+            v["inbounds"]
+                .as_array()?
+                .iter()
+                .find_map(singbox_speed_port)
+        }
+    }
+}
+
+pub(crate) fn mihomo_speed_port(v: &Value) -> Option<u16> {
+    let ours = v.get("listeners")?.as_sequence()?.iter().find(|l| {
+        let is = |k: &str, want: &str| l.get(k).and_then(Value::as_str) == Some(want);
+        is("name", SPEED_TAG)
+            && is("type", "mixed")
+            && is("listen", LOOPBACK)
+            && is("proxy", SPEED_GROUP)
+    })?;
+    u16::try_from(ours.get("port")?.as_u64()?).ok()
+}
+
+pub(crate) fn singbox_speed_port(inbound: &J) -> Option<u16> {
+    let ours =
+        inbound["tag"] == SPEED_TAG && inbound["type"] == "mixed" && inbound["listen"] == LOOPBACK;
+    u16::try_from(inbound["listen_port"].as_u64()?)
+        .ok()
+        .filter(|_| ours)
+}
+
+/// 缺省选中 `REJECT`：还没选节点时是不通，不是直连，量不出假的网速
+fn add_speed_group(m: &mut Mapping) -> bool {
+    if ["proxy-groups", "proxies"]
+        .iter()
+        .filter_map(|k| m.get(*k)?.as_sequence())
+        .flatten()
+        .any(|p| p.get("name").and_then(Value::as_str) == Some(SPEED_GROUP))
+    {
+        return false;
+    }
+    let group = format!(
+        "{{name: {SPEED_GROUP}, type: select, proxies: [REJECT], include-all: true, hidden: true}}"
+    );
+    let groups = m
+        .entry("proxy-groups".into())
+        .or_insert_with(|| Value::Sequence(vec![]));
+    let Some(groups) = groups.as_sequence_mut() else {
+        return false;
+    };
+    groups.push(serde_yaml_ng::from_str(&group).expect("常量 YAML"));
+    true
+}
+
+/// 接在局域网的监听后面，所以在 `set_listen` 之后调。服务 `harden` 也照它拼
+pub(crate) fn add_speed_listener(m: &mut Mapping, port: u16) {
+    let listener = format!(
+        "{{name: {SPEED_TAG}, type: mixed, listen: {LOOPBACK}, port: {port}, udp: false, proxy: {SPEED_GROUP}}}"
+    );
+    let list = m
+        .entry("listeners".into())
+        .or_insert_with(|| Value::Sequence(vec![]));
+    if let Some(list) = list.as_sequence_mut() {
+        list.push(serde_yaml_ng::from_str(&listener).expect("常量 YAML"));
+    }
+}
+
+/// sing-box 的同一件事：一个可选出站、一个入站、一条把入站指给它的规则
+fn add_speed_singbox(out: &mut Map<String, J>, port: u16) {
+    let list = |k: &str| out.get(k).and_then(J::as_array).into_iter().flatten();
+    let taken = list("outbounds")
+        .chain(list("endpoints"))
+        .any(|o| o["tag"] == SPEED_GROUP);
+    let nodes: Vec<J> = list("outbounds")
+        .filter(|o| {
+            !matches!(
+                o["type"].as_str(),
+                Some("selector" | "urltest" | "direct" | "block")
+            )
+        })
+        .chain(list("endpoints"))
+        .filter_map(|o| o["tag"].as_str().map(J::from))
+        .collect();
+    if taken || nodes.is_empty() {
+        return;
+    }
+    let group = json!({"type": "selector", "tag": SPEED_GROUP, "outbounds": nodes});
+    let inbound =
+        json!({"type": "mixed", "tag": SPEED_TAG, "listen": LOOPBACK, "listen_port": port});
+    for (key, value) in [("outbounds", group), ("inbounds", inbound)] {
+        if let Some(list) = out.get_mut(key).and_then(J::as_array_mut) {
+            list.push(value);
+        }
+    }
+    route_rules(out).insert(
+        0,
+        json!({"inbound": [SPEED_TAG], "action": "route", "outbound": SPEED_GROUP}),
+    );
+}
+
 /// 三个入口端口听在哪（7b 设计 §2.2），端口写好之后调。托盘生成配置与服务 `harden` 都调它，
 /// 订阅和调用方写的地址一律不算（`STRIPPED` 先删掉 `listeners`）。
 /// 端口自己永远只听本机，局域网开着时再按 `addrs` 逐个加监听。不能听通配地址：mihomo 会连 IPv6 一起听
@@ -1008,6 +1120,8 @@ pub(crate) fn lan_listens(config: &str) -> BTreeSet<Ipv4Addr> {
     let list = v.get("listeners").and_then(Value::as_sequence);
     list.into_iter()
         .flatten()
+        // 测速入口听本机，不是局域网地址
+        .filter(|l| l.get("name").and_then(Value::as_str) != Some(SPEED_TAG))
         .filter_map(|l| l.get("listen")?.as_str()?.parse().ok())
         .collect()
 }
@@ -1059,6 +1173,7 @@ fn names(m: &Mapping) -> impl Iterator<Item = &str> {
         .filter_map(|k| m.get(*k)?.as_sequence())
         .flatten()
         .filter_map(|p| p.get("name")?.as_str())
+        .filter(|n| *n != SPEED_GROUP)
 }
 
 /// 已经生成好的 mihomo 配置里可以当隧道出口的名字
@@ -1102,6 +1217,8 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
         m.remove(*k);
     }
     drop_provider_paths(m);
+    // 在 `block_easytier` 之前：它是 `include-all` 组
+    let speed = r.speed_port != 0 && add_speed_group(m);
     block_easytier(m)?;
     reject_leftover(m);
     let mut set = |k: &str, val: Value| {
@@ -1114,6 +1231,9 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
         }
     }
     set_listen(m, s.allow_lan, &r.lan);
+    if speed {
+        add_speed_listener(m, r.speed_port);
+    }
     let mut set = |k: &str, val: Value| {
         m.insert(k.into(), val);
     };
@@ -1552,6 +1672,82 @@ mod tests {
                 &rp(),
             );
             assert!(e.is_err(), "{input}");
+        }
+    }
+
+    /// 测速通道：专用端口固定走一个隐藏的可选组，只听本机；两种内核都是
+    #[test]
+    fn speed_channel_is_added_for_both_kernels() {
+        const PORT: u16 = 23456;
+        let p = |speed_port| RunParams {
+            speed_port,
+            ..params()
+        };
+        let mihomo = |sub: &str, port| {
+            let out = build(sub, &with(true, 0, 0), &p(port)).unwrap();
+            (serde_yaml_ng::from_str::<Value>(&out).unwrap(), out)
+        };
+        let sub = "proxies: [{name: a, type: direct}]\n";
+        let (v, out) = mihomo(sub, PORT);
+        let group: Value = serde_yaml_ng::from_str(
+            "{name: CANTABOX-SPEEDTEST, type: select, proxies: [REJECT], include-all: true, hidden: true}",
+        )
+        .unwrap();
+        let groups = v["proxy-groups"].as_sequence().unwrap();
+        let mut got = groups.last().unwrap().clone();
+        // 和别的 `include-all` 组一样要挡 easytier
+        got.as_mapping_mut().unwrap().remove("exclude-type");
+        assert_eq!(got, group);
+        let listener: Value = serde_yaml_ng::from_str(
+            "{name: cantabox-speedtest, type: mixed, listen: 127.0.0.1, port: 23456, udp: false, proxy: CANTABOX-SPEEDTEST}",
+        )
+        .unwrap();
+        let listeners = v["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.last(), Some(&listener));
+        assert!(listeners.len() > 1, "局域网的监听还在");
+        assert_eq!(speed_port(Flavor::Mihomo, &out), Some(PORT));
+        assert!(!lan_listens(&out).contains(&Ipv4Addr::LOCALHOST));
+        assert!(!outbounds(&out).contains(&SPEED_GROUP.to_string()));
+        // 端口没分配、订阅自己占了名字：什么都不加
+        let taken = "proxies: [{name: CANTABOX-SPEEDTEST, type: direct}]\n";
+        for (sub, port) in [(sub, 0), (taken, PORT)] {
+            let (_, out) = mihomo(sub, port);
+            assert_eq!(speed_port(Flavor::Mihomo, &out), None, "{sub} {port}");
+        }
+
+        let single = |body: &str, port| {
+            let out = build_singbox(body, &Settings::default(), &p(port), "s").unwrap();
+            (serde_json::from_str::<J>(&out).unwrap(), out)
+        };
+        let body = r#"{"outbounds": [
+            {"type": "selector", "tag": "sel", "outbounds": ["n"]},
+            {"type": "urltest", "tag": "auto", "outbounds": ["n"]},
+            {"type": "direct", "tag": "d"}, {"type": "block", "tag": "b"},
+            {"type": "socks", "tag": "n", "server": "127.0.0.1", "server_port": 1}],
+            "endpoints": [{"type": "wireguard", "tag": "wg"}],
+            "route": {"rules": [{"domain": ["a.invalid"], "outbound": "d"}]}}"#;
+        let (v, out) = single(body, PORT);
+        assert_eq!(
+            v["outbounds"].as_array().unwrap().last().unwrap(),
+            &json!({"type": "selector", "tag": SPEED_GROUP, "outbounds": ["n", "wg"]})
+        );
+        assert_eq!(
+            v["inbounds"].as_array().unwrap().last().unwrap(),
+            &json!({"type": "mixed", "tag": SPEED_TAG, "listen": LOOPBACK, "listen_port": PORT})
+        );
+        let rules = v["route"]["rules"].as_array().unwrap();
+        // 端点进来的连接仍然先被拒，然后才轮到测速，订阅的规则在后面
+        assert_eq!(rules[0]["action"], "reject");
+        assert_eq!(
+            rules[1],
+            json!({"inbound": [SPEED_TAG], "action": "route", "outbound": SPEED_GROUP})
+        );
+        assert_eq!(speed_port(Flavor::SingBox, &out), Some(PORT));
+        let none = r#"{"outbounds": [{"type": "direct", "tag": "d"}]}"#;
+        let taken = r#"{"outbounds": [{"type": "socks", "tag": "CANTABOX-SPEEDTEST"}]}"#;
+        for (body, port) in [(body, 0), (none, PORT), (taken, PORT)] {
+            let (_, out) = single(body, port);
+            assert_eq!(speed_port(Flavor::SingBox, &out), None, "{body} {port}");
         }
     }
 

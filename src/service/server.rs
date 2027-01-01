@@ -49,6 +49,8 @@ fn params(port: u16, secret: String, gateway: Option<&Side>) -> RunParams {
         no_ipv6: platform::no_ipv6(),
         gateway: gateway.is_some(),
         other_nics: gateway.map(|g| g.others.clone()).unwrap_or_default(),
+        // 测速端口跟着配置走（见 `harden`）
+        speed_port: 0,
     }
 }
 
