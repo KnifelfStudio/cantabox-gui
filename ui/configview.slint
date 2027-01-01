@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, ListKeys, Muted, Placeholder, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, Label, ListKeys, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 /// 当前交给内核的配置（口令已在托盘里遮盖），只读
@@ -50,6 +50,40 @@ export component ConfigPage inherits VerticalLayout {
         }
     }
 
+    if Bridge.config-state == 1: HorizontalLayout {
+        spacing: 8px;
+        vertical-stretch: 0;
+        SearchBox {
+            horizontal-stretch: 1;
+            placeholder: @tr("查找配置");
+            label: @tr("查找配置");
+            text <=> Bridge.config-find;
+            edited => { Bridge.find-config(); }
+            // 回车：下一处
+            accepted => { Bridge.step-config(1); }
+        }
+        if Bridge.config-find != "": Muted {
+            text: Bridge.config-hit-count == 0 ? @tr("没有匹配") : @tr("{} / {} 行", Bridge.config-hit + 1, Bridge.config-hit-count);
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("上一个");
+                enabled: Bridge.config-hit-count > 0;
+                clicked => { Bridge.step-config(-1); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            AppButton {
+                text: @tr("下一个");
+                enabled: Bridge.config-hit-count > 0;
+                clicked => { Bridge.step-config(1); }
+            }
+        }
+    }
+
     Card {
         vertical-stretch: 1;
         VerticalLayout {
@@ -65,26 +99,38 @@ export component ConfigPage inherits VerticalLayout {
                 content-height: rows.content-height;
                 accessible-role: AccessibleRole.list;
                 accessible-label: @tr("最终配置内容");
+                // 查到的那一行放到中间。横向回到开头
+                property <int> jump: Bridge.config-jump;
+                changed jump => {
+                    if (Bridge.config-hit-line >= 0) {
+                        self.offset-x = 0px;
+                        self.to-y(rows.visible-height / 2 - (Bridge.config-hit-line + 0.5) * 18px);
+                    }
+                }
                 rows := ListView {
-                    for line[i] in Bridge.config-lines: HorizontalLayout {
+                    for line[i] in Bridge.config-lines: Rectangle {
                         height: 18px;
                         // 所有行同宽，横向滚动范围不随纵向滚动变
                         width: max(rows.visible-width, root.gutter + Bridge.config-columns * 7.3px + 16px);
-                        alignment: start;
-                        spacing: 12px;
-                        Text {
-                            width: root.gutter - 12px;
-                            text: i + 1;
-                            color: Theme.muted;
-                            font-family: Bridge.mono-font;
-                            font-size: 12px;
-                            horizontal-alignment: right;
-                        }
-                        Text {
-                            text: line;
-                            color: Theme.fg;
-                            font-family: Bridge.mono-font;
-                            font-size: 12px;
+                        background: !Bridge.config-hits[i] ? transparent
+                            : Theme.primary.with-alpha(i == Bridge.config-hit-line ? 0.4 : 0.15);
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 12px;
+                            Text {
+                                width: root.gutter - 12px;
+                                text: i + 1;
+                                color: Theme.muted;
+                                font-family: Bridge.mono-font;
+                                font-size: 12px;
+                                horizontal-alignment: right;
+                            }
+                            Text {
+                                text: line;
+                                color: Theme.fg;
+                                font-family: Bridge.mono-font;
+                                font-size: 12px;
+                            }
                         }
                     }
                 }
