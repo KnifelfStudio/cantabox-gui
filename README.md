@@ -148,7 +148,7 @@ scripts/check-cross.sh   # 对 Linux、Windows 目标做类型检查
 
 感谢提交 PR 的朋友：
 
-- <img src="https://github.com/BIMiracle.png?size=40" width="20" height="20" alt=""> [@BIMiracle](https://github.com/BIMiracle)：发现并实测了订阅里显式写的 `find-process-mode: strict` 被改成 `always` 的问题（[#10](https://github.com/KnifelfStudio/cantabox-gui/pull/10)）
+<a href="https://github.com/BIMiracle"><img src="docs/images/contributors/BIMiracle.svg" width="64" height="64" alt="BIMiracle" title="BIMiracle"></a>
 
 ## Star 趋势
 
