@@ -332,7 +332,8 @@ export component SearchBox inherits HorizontalLayout {
     in property <string> label;
     in-out property <string> text <=> edit.text;
     callback edited();
-    // ⌘F。有这个框的四页同时只有一页在，不用说是哪个；选中旧的，直接打字就换掉
+    callback accepted();
+    // ⌘F。有这个框的几页同时只有一页在，不用说是哪个；选中旧的，直接打字就换掉
     property <int> find: Bridge.find;
     changed find => {
         edit.focus();
@@ -348,6 +349,7 @@ export component SearchBox inherits HorizontalLayout {
         placeholder: root.placeholder;
         label: root.label;
         edited => { root.edited(); }
+        accepted => { root.accepted(); }
     }
 }
 
@@ -557,7 +559,7 @@ export component ListKeys inherits FocusScope {
     vertical-stretch: 1;
     horizontal-stretch: 1;
 
-    function to-y(v: length) {
+    public function to-y(v: length) {
         self.offset-y = max(min(v, 0px), min(0px, self.view-height - self.content-height));
     }
     function to-x(v: length) {

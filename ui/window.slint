@@ -82,7 +82,8 @@ export component MainWindow inherits Window {
             MenuItem {
                 title: @tr("筛选当前页");
                 shortcut: root.keyed ? @keys(Control + F) : @keys();
-                enabled: Bridge.running && !root.show-sets && (root.page == 1 || root.page == 3 || root.page == 4 || root.page == 5);
+                enabled: Bridge.running && !root.show-sets && (root.page == 1 || root.page == 3 || root.page == 4 || root.page == 5
+                    || (root.page == 7 && root.show-config));
                 activated => { Bridge.find += 1; }
             }
         }

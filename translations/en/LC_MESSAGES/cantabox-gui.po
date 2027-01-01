@@ -20,6 +20,21 @@ msgstr "Read only · passwords and keys masked · scroll with arrows and page ke
 msgid "最终配置内容"
 msgstr "Final config content"
 
+msgid "查找配置"
+msgstr "Find in config"
+
+msgid "没有匹配"
+msgstr "No matches"
+
+msgid "{} / {} 行"
+msgstr "{} / {} lines"
+
+msgid "上一个"
+msgstr "Previous"
+
+msgid "下一个"
+msgstr "Next"
+
 msgid "读取中…"
 msgstr "Loading…"
 

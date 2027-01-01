@@ -822,6 +822,19 @@ pub fn config_lines(s: &str) -> (Vec<String>, usize) {
     (lines, columns)
 }
 
+/// 最终配置里查找：含这段字的是哪几行，不分大小写。空的什么都不算
+pub fn config_matches(lines: impl Iterator<Item = impl AsRef<str>>, query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    lines
+        .enumerate()
+        .filter(|(_, l)| l.as_ref().to_lowercase().contains(&query))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1683,6 +1696,14 @@ mod tests {
         // 中日韩字占两列
         assert_eq!(cols, 9);
         assert_eq!(config_lines(""), (vec![], 0));
+    }
+
+    #[test]
+    fn config_matches_cases() {
+        let lines = ["\"DNS\": {", "  香港 dns dns", "x"];
+        for (query, want) in [("dns", &[0, 1][..]), ("香港", &[1]), ("无", &[]), ("", &[])] {
+            assert_eq!(config_matches(lines.iter(), query), want, "{query}");
+        }
     }
 
     /// 快用完、快到期要看得出，不只靠颜色：字也跟着换

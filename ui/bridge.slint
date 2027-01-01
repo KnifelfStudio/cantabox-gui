@@ -646,6 +646,16 @@ export global Bridge {
     /// 有中转配置时给切换
     in property <bool> config-relay;
     in property <bool> config-show-relay;
+    /// 在配置里查找。`hits` 每行一个；`hit` 是停在第几处（从 0 起），`hit-line` 是它的行号，没有是 -1
+    in-out property <string> config-find;
+    in property <[bool]> config-hits;
+    in property <int> config-hit-count;
+    in property <int> config-hit;
+    in property <int> config-hit-line;
+    /// 每查一次加一，界面据此滚到 `hit-line`
+    in property <int> config-jump;
+    callback find-config();
+    callback step-config(int);
     callback open-config();
     callback pick-config(bool);
     callback close-config();

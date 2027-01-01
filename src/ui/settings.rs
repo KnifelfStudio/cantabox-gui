@@ -55,6 +55,24 @@ fn show_lines(b: &crate::Bridge<'_>, relay: bool) {
     b.set_config_show_relay(relay);
     b.set_config_columns(i32::try_from(columns).unwrap_or(i32::MAX));
     b.set_config_lines(ModelRc::new(VecModel::from(lines)));
+    find_config(b, 0);
+}
+
+/// 按查找框里的字重查一遍，停在第 `at` 处（两头绕回来），并让界面滚过去
+fn find_config(b: &crate::Bridge<'_>, at: i32) {
+    let lines = b.get_config_lines();
+    let found = model::config_matches(lines.iter(), &b.get_config_find());
+    let count = i32::try_from(found.len()).unwrap_or(i32::MAX);
+    let at = at.checked_rem_euclid(count).unwrap_or(0);
+    let mut hits = vec![false; lines.row_count()];
+    found.iter().for_each(|&i| hits[i] = true);
+    let line = found.get(at as usize).map_or(-1, |&i| i as i32);
+    b.set_config_hits(ModelRc::new(VecModel::from(hits)));
+    b.set_config_hit_count(count);
+    b.set_config_hit(at);
+    b.set_config_hit_line(line);
+    // 停的还是那一行（只有一处）也要滚回去，所以另记一个次数
+    b.set_config_jump(b.get_config_jump().wrapping_add(1));
 }
 
 fn open_config(w: &slint::Weak<crate::MainWindow>, l: &Link) {
@@ -64,6 +82,8 @@ fn open_config(w: &slint::Weak<crate::MainWindow>, l: &Link) {
         b.set_config_state(2);
         return;
     }
+    // 上次查的字不留：列表还没建出来，滚不过去
+    b.set_config_find("".into());
     b.set_config_state(0);
     ask(w, l, Req::Config, |w, resp| {
         let b = w.global::<crate::Bridge>();
@@ -707,13 +727,31 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             }
         });
     }
+    {
+        let wk = w.as_weak();
+        b.on_find_config(move || {
+            if let Some(w) = wk.upgrade() {
+                find_config(&w.global::<crate::Bridge>(), 0);
+            }
+        });
+    }
+    {
+        let wk = w.as_weak();
+        b.on_step_config(move |by| {
+            if let Some(w) = wk.upgrade() {
+                let b = w.global::<crate::Bridge>();
+                find_config(&b, b.get_config_hit() + by);
+            }
+        });
+    }
     let wk = w.as_weak();
     b.on_close_config(move || {
         // 配置可能有几万行，离开就丢掉
         CONFIG.set(None);
         if let Some(w) = wk.upgrade() {
-            w.global::<crate::Bridge>()
-                .set_config_lines(ModelRc::default());
+            let b = w.global::<crate::Bridge>();
+            b.set_config_lines(ModelRc::default());
+            b.set_config_hits(ModelRc::default());
         }
     });
 }
@@ -972,6 +1010,74 @@ pub(super) mod tests {
             s.settle();
             s.enter();
             assert_eq!(got.take(), ["gateway true"], "焦点丢了");
+        });
+    }
+
+    /// 最终配置里能查找：⌘F 进查找框，敲字就滚到第一处
+    #[test]
+    fn the_final_config_can_be_searched() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            open(s, &nobody(), 4);
+            b.on_open_config(|| ());
+            // 侧栏八个、页签五个，然后是“查看”
+            for _ in 0..8 + 5 + 1 {
+                s.press(Key::Tab);
+            }
+            s.enter();
+            let lines: Vec<SharedString> = (0..200)
+                .map(|i| match i {
+                    90 | 150 => format!("  \"Needle\": {i}").into(),
+                    _ => format!("line {i}").into(),
+                })
+                .collect();
+            b.set_config_lines(ModelRc::new(VecModel::from(lines)));
+            b.set_config_state(1);
+            s.settle();
+            // 菜单项只在内核运行时可用
+            b.set_running(true);
+            s.settle();
+            let control = SharedString::from(Key::Control);
+            let key = |down| {
+                let text = control.clone();
+                s.w.window().dispatch_event(match down {
+                    true => slint::platform::WindowEvent::KeyPressed { text },
+                    false => slint::platform::WindowEvent::KeyReleased { text },
+                });
+            };
+            key(true);
+            s.press("f");
+            key(false);
+            s.settle();
+            "needle"
+                .chars()
+                .for_each(|c| s.press(SharedString::from(c)));
+            s.settle();
+            // 停在第几处、哪一行；停着的那行在不在画面上（去掉底色看变不变）
+            let at = || {
+                let hits = b.get_config_hits();
+                let seen = s.changed_rows(|| b.set_config_hits(ModelRc::default()));
+                b.set_config_hits(hits);
+                s.settle();
+                let found = (b.get_config_hit(), b.get_config_hit_count());
+                // 只看列表那一块：查找框里的光标也在闪
+                let seen = seen.is_some_and(|(_, bottom)| bottom > 160);
+                (found, b.get_config_hit_line(), seen)
+            };
+            assert_eq!(at(), ((0, 2), 90, true));
+            s.enter();
+            assert_eq!(at(), ((1, 2), 150, true));
+            // 到头绕回来，往回走也一样
+            s.enter();
+            assert_eq!(at(), ((0, 2), 90, true));
+            b.invoke_step_config(-1);
+            s.settle();
+            assert_eq!(at(), ((1, 2), 150, true));
+            // 查不到
+            b.set_config_find("nothing".into());
+            b.invoke_find_config();
+            s.settle();
+            assert_eq!(at(), ((0, 0), -1, false));
         });
     }
 
