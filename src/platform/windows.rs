@@ -1522,8 +1522,21 @@ mod tests {
         migrate_autostart(exe);
         assert_eq!(reg_get_sz(RUN_KEY, "CantaBox"), None);
         assert!(autostart_enabled(exe));
-        set_autostart(exe, false).unwrap();
-        assert!(!autostart_enabled(exe));
+        // 卸载程序里删任务的那一句，原样跑一遍。它是 32 位的，起的是 SysWOW64 里的 PowerShell
+        let (_, rest) = include_str!("../../packaging/windows/installer.nsi")
+            .lines()
+            .find_map(|l| l.split_once(r#"-Command "Get-ScheduledTask"#))
+            .unwrap();
+        let script = rest.trim_end_matches(['`', '"']).replace("$$", "$");
+        let powershell = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap())
+            .join(r"SysWOW64\WindowsPowerShell\v1.0\powershell.exe");
+        let status = std::process::Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("Get-ScheduledTask{script}"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!autostart_enabled(exe), "卸载没删掉任务");
     }
 
     /// 开机启动起来的托盘做应用内升级时先退出、由子进程（收尾进程）接手：计划任务不能在主进程退出时
