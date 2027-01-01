@@ -144,6 +144,21 @@ cargo clippy --all-targets
 scripts/check-cross.sh   # 对 Linux、Windows 目标做类型检查
 ```
 
+## 贡献者
+
+感谢提交 PR 的朋友：
+
+- <img src="https://github.com/BIMiracle.png?size=40" width="20" height="20" alt=""> [@BIMiracle](https://github.com/BIMiracle)：发现并实测了订阅里显式写的 `find-process-mode: strict` 被改成 `always` 的问题（[#10](https://github.com/KnifelfStudio/cantabox-gui/pull/10)）
+
+## Star 趋势
+
+<a href="https://star-history.com/#KnifelfStudio/cantabox-gui&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=KnifelfStudio/cantabox-gui&type=Date&theme=dark">
+    <img alt="Star 趋势图" src="https://api.star-history.com/svg?repos=KnifelfStudio/cantabox-gui&type=Date">
+  </picture>
+</a>
+
 ## 许可证与致谢
 
 [GPL-3.0](LICENSE)。安装包另带 [mihomo](https://github.com/MetaCubeX/mihomo)、[sing-box](https://github.com/SagerNet/sing-box) 和 [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)，解锁检测的判定方法移植自 [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev)。完整清单见 [`packaging/THIRD-PARTY.md`](packaging/THIRD-PARTY.md)。
