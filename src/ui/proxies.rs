@@ -381,8 +381,7 @@ fn measure_each(
                 break;
             }
             let mut live = |rate| post(name, NodeSpeed::Testing(rate));
-            let dir = speed::Dir::Down;
-            let got = speed::measure(port, speed::BASE, dir, speed::NODE_LIMITS, &run, &mut live);
+            let got = speed::measure(port, speed::BASE, speed::LIMITS, &run, &mut live);
             if run.load(Relaxed) {
                 break;
             }
