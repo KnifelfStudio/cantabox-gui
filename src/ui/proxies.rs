@@ -37,12 +37,12 @@ pub(super) fn render_proxies(b: &crate::Bridge<'_>, s: &mut State) {
     let mut names: Vec<_> = selected
         .into_iter()
         .flat_map(|g| &g.all)
-        .map(|name| (name.clone(), delay(name)))
+        .map(|name| (name.clone(), delay(name), None))
         .collect();
     arrange_nodes(&mut names, &b.get_nodes_filter(), &b.get_node_sort());
     let nodes = names
         .into_iter()
-        .map(|(name, delay)| {
+        .map(|(name, delay, _)| {
             let (detail, level) = if s.testing_nodes.contains(&name) {
                 ("…".into(), 0)
             } else {
