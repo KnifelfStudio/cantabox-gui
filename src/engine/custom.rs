@@ -62,6 +62,8 @@ impl Engine {
         body: String,
     ) -> Result<String, String> {
         g.custom_seen = self.read_custom(s, sub);
+        // 记下看过的覆写之后再做：订阅内容坏了在这里返回的话，`poll_custom` 不会当成覆写又改了
+        let body = config::without_default_lookup(body)?;
         let c = &g.custom_seen;
         if *c == Custom::default() {
             return Ok(body);
@@ -234,6 +236,36 @@ mod tests {
         let id = t.eng.add_script(name).unwrap();
         std::fs::write(t.store.script_file(&id).unwrap(), source).unwrap();
         id
+    }
+
+    /// 交给内核的配置里 `find-process-mode` 是什么
+    fn lookup_of(t: &T) -> String {
+        let good = std::fs::read_to_string(t.store.mihomo_dir().join("good.yaml")).unwrap();
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&good).unwrap();
+        v["find-process-mode"].as_str().unwrap().into()
+    }
+
+    /// 订阅自带的 `strict` 是缺省值，照旧设成 `always`；用户在覆写、脚本里写的才照办
+    #[test]
+    fn strict_lookup_is_only_the_users_choice() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(&format!("find-process-mode: strict\n{GOOD}"));
+        let id = t.eng.add_sub("sub", &url, "mihomo", None).unwrap().id();
+        assert_eq!(lookup_of(&t), "always", "订阅自带的不算");
+        for own in [None, Some(id.as_str())] {
+            let mode = Some("find-process-mode: strict\n");
+            t.store.write_override(own, mode).unwrap();
+            assert!(t.eng.poll_custom());
+            assert_eq!(t.eng.status().error, None);
+            assert_eq!(lookup_of(&t), "strict", "覆写写的 {own:?}");
+            t.store.write_override(own, None).unwrap();
+            assert!(t.eng.poll_custom());
+            assert_eq!(lookup_of(&t), "always");
+        }
+        let script = "function main(c) { c['find-process-mode'] = 'strict'; return c }";
+        add_script(&t, "s", script);
+        assert!(t.eng.poll_custom());
+        assert_eq!(lookup_of(&t), "strict", "脚本写的");
     }
 
     #[test]

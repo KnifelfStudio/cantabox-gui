@@ -22,3 +22,6 @@
 #   nas.example.com: 192.168.1.2
 # tun:
 #   mtu: 1400
+
+## When the kernel looks up which program a connection belongs to. Default: always. strict looks it up only when a rule needs it: less CPU, but the connections page may show no program name
+# find-process-mode: strict

@@ -22,3 +22,6 @@
 #   nas.example.com: 192.168.1.2
 # tun:
 #   mtu: 1400
+
+## 内核什么时候查连接是哪个程序发的。不写是 always；strict 只在规则用得到时查，省 CPU，但连接页可能看不到程序名
+# find-process-mode: strict
