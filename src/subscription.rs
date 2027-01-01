@@ -1,4 +1,5 @@
 //! 订阅拉取与内容判断（设计 §4）。报错里只出现域名，订阅地址等同密码（§8）。
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -38,7 +39,12 @@ pub fn check_url(url: &str) -> Result<(), String> {
         )
         .into());
     }
-    if !is_local(url) && host(url).is_none() && crate::links::text(url).is_none() {
+    // 相对路径要文件在才算：不然漏写了 `http://` 的网址也成了本地文件
+    let local = match beside_program(url) {
+        Some(path) => path.is_file(),
+        None => is_local(url),
+    };
+    if !local && host(url).is_none() && crate::links::text(url).is_none() {
         return Err(tr!(
             "地址要以 http:// 或 https:// 开头，或是节点链接、本地文件的完整路径",
             "The address must start with http:// or https://, or be a node link or the full path of a local file"
@@ -62,9 +68,34 @@ pub fn is_http(url: &str) -> bool {
     after_scheme(url).is_some()
 }
 
-/// 不是 http(s) 开头的绝对路径视为本地文件（设计 §4 允许导入本地文件）。
+/// 不是 http(s) 开头的绝对路径视为本地文件（设计 §4 允许导入本地文件）。绿色版还认相对程序目录的
 fn is_local(url: &str) -> bool {
-    !is_http(url) && std::path::Path::new(url).is_absolute()
+    !is_http(url) && (Path::new(url).is_absolute() || beside_program(url).is_some())
+}
+
+/// 绿色版里的相对路径指到哪。不许指到程序目录外面
+fn beside_program(url: &str) -> Option<PathBuf> {
+    let base = crate::portable::app_dir()?;
+    let path = Path::new(url);
+    let inside = path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    // 链接（`ss://…`、`https://…`）不是路径
+    (inside && !url.contains("://")).then(|| base.join(path))
+}
+
+/// 存之前：绿色版里程序目录下的文件改存相对路径，整个文件夹挪走、U 盘换了盘符还读得到
+pub fn portable_form(url: &str) -> String {
+    let relative = || {
+        let base = crate::portable::app_dir()?.canonicalize().ok()?;
+        let path = Path::new(url);
+        if !path.is_absolute() {
+            return None;
+        }
+        let file = path.canonicalize().ok()?;
+        file.strip_prefix(base).ok()?.to_str().map(String::from)
+    };
+    relative().unwrap_or_else(|| url.into())
 }
 
 fn host(url: &str) -> Option<String> {
@@ -232,10 +263,11 @@ pub fn fetch(url: &str, ua: &str, proxy_port: Option<u16>) -> Result<Fetched, St
     }
     if is_local(url) {
         // 报错只带文件名：路径里可能有用户名，与订阅地址一样不外泄（§8）
-        let name = std::path::Path::new(url)
+        let path = beside_program(url).unwrap_or_else(|| url.into());
+        let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let body = std::fs::read_to_string(url).map_err(|e| {
+        let body = std::fs::read_to_string(path).map_err(|e| {
             trf!(
                 "读取本地文件 {name} 失败：{e}",
                 "Cannot read local file {name}: {e}"
@@ -850,6 +882,37 @@ mod tests {
         assert!(err("{\"log\":{}}").contains("outbounds"));
         assert!(err("{broken").contains("JSON"));
         assert!(err("port: 1").contains("JSON"));
+    }
+
+    /// 相对路径只有绿色版认：以程序目录为准，文件要在，不许指到外面
+    #[test]
+    fn relative_paths_only_in_portable() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        std::fs::create_dir_all(app.join("subs")).unwrap();
+        std::fs::write(app.join("subs/a.yaml"), "proxies: []\n").unwrap();
+        std::fs::write(d.path().join("outside.yaml"), "proxies: []\n").unwrap();
+        assert!(check_url("subs/a.yaml").is_err(), "安装版");
+        crate::portable::APP_DIR.set(Some(app));
+        for (url, ok) in [
+            ("subs/a.yaml", true),
+            ("./subs/a.yaml", true),
+            ("subs/none.yaml", false),
+            ("subs", false),
+            ("../outside.yaml", false),
+            ("example.com/sub", false),
+            ("http://a.example/sub", true),
+        ] {
+            assert_eq!(check_url(url).is_ok(), ok, "{url}");
+        }
+        assert_eq!(host_of("subs/a.yaml"), "本地文件");
+        assert_eq!(
+            fetch("subs/a.yaml", "ua", None).unwrap().body,
+            "proxies: []\n"
+        );
+        // 文件没了：说读不到，别当网址去连
+        let e = fetch("subs/none.yaml", "ua", None).unwrap_err();
+        assert!(e.contains("读取本地文件 none.yaml 失败"), "{e}");
     }
 
     #[test]
