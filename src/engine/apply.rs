@@ -41,6 +41,14 @@ fn keep_good(files: &[(&Path, &Path)]) {
     }
 }
 
+/// 节点测速入口的端口：内核在跑就沿用可用配置里的，换了端口 sing-box 得重启
+fn speed_port_for(f: Flavor, good: &Path, running: bool) -> u16 {
+    running
+        .then(|| config::speed_port(f, &std::fs::read_to_string(good).ok()?))
+        .flatten()
+        .unwrap_or_else(kernel::free_port)
+}
+
 fn same_json(new: &str, path: &Path) -> bool {
     let (Ok(a), Some(b)) = (
         serde_json::from_str::<serde_json::Value>(new),
@@ -172,6 +180,7 @@ impl Engine {
             home.join("good.yaml"),
             home.join("mihomo.log"),
         );
+        params.speed_port = speed_port_for(Flavor::Mihomo, &good, running);
         let (scand, sgood) = (sdir.join("candidate.json"), sdir.join("good.json"));
         let build = |rp: &RelayParams| -> Result<(String, Option<config::relay::Relay>), String> {
             match sub.kind.as_str() {
@@ -325,6 +334,7 @@ impl Engine {
         params.no_ipv6 = crate::platform::no_ipv6();
         params.gateway = side.is_some();
         params.other_nics = side.map(|x| x.others).unwrap_or_default();
+        params.speed_port = speed_port_for(Flavor::SingBox, &dir.join(SB_GOOD), running);
         let json = config::build_singbox(body, s, &params, id)?;
         let (cand, good, log) = (
             dir.join("main-candidate.json"),
@@ -643,6 +653,29 @@ mod tests {
             good.contains("mixed-port") && !good.contains("EVIL"),
             "{good}"
         );
+    }
+
+    /// 测速入口的端口在重新应用时不变（变了 sing-box 得重启、长连接就断了）；两种内核都有
+    #[test]
+    fn speed_port_survives_reapply() {
+        let Some(t) = t2() else { return };
+        assert!(t.eng.speed_port().is_err(), "还没有内核");
+        // 直连出站不算节点
+        let sb = SB.replace(
+            r#""direct","tag":"a""#,
+            r#""socks","tag":"a","server":"127.0.0.1","server_port":1"#,
+        );
+        for (kind, body) in [("mihomo", GOOD), ("singbox", &*sb)] {
+            let (url, _) = serve(body);
+            let id = t.eng.add_sub(kind, &url, kind, None).unwrap().id();
+            t.eng.activate(&id).unwrap();
+            let port = t.eng.speed_port().unwrap();
+            assert!(crate::kernel::wait_port(port), "{kind} 没听 {port}");
+            let pid = main_of(&t.eng).0;
+            t.eng.apply().unwrap();
+            assert_eq!(t.eng.speed_port(), Ok(port), "{kind}");
+            assert_eq!(main_of(&t.eng).0, pid, "{kind} 不该重启");
+        }
     }
 
     #[test]

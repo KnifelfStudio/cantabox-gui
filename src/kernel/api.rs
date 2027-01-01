@@ -632,6 +632,47 @@ mod tests {
         .filter_map(|(f, b, direct)| Some((f, b?, direct)))
     }
 
+    /// 节点测速的入口：经它出去的走测速组里选中的节点，没选时不通；用户的组不受影响
+    #[test]
+    fn speed_channel_against_real_kernels() {
+        let url = no_content();
+        for (flavor, bin, _) in real_kernels() {
+            let speed = free_port();
+            let (_d, k, _) = real_with(flavor, &bin, |settings, params| {
+                let params = RunParams {
+                    speed_port: speed,
+                    ..params.clone()
+                };
+                if flavor == Flavor::Mihomo {
+                    let sub = "proxies: [{name: live, type: direct}, {name: dead, type: socks5, server: 127.0.0.1, port: 1}]\n";
+                    return build(sub, settings, &params).unwrap();
+                }
+                // sing-box 的直连不算节点：活节点是绕回自己混合端口的 socks
+                let sub = serde_json::json!({"outbounds": [
+                    {"type": "socks", "tag": "live", "server": "127.0.0.1",
+                        "server_port": settings.mixed_port},
+                    {"type": "socks", "tag": "dead", "server": "127.0.0.1", "server_port": 1},
+                    {"type": "direct", "tag": "direct"},
+                ], "route": {"final": "direct"}});
+                crate::config::build_singbox(&sub.to_string(), settings, &params, "s").unwrap()
+            });
+            assert!(wait_port(speed), "{flavor:?} 测速端口没开");
+            let through = || {
+                let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{speed}")).unwrap();
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .proxy(Some(proxy))
+                    .timeout_global(Some(Duration::from_secs(5)))
+                    .build()
+                    .into();
+                agent.get(&url).call().map(|r| r.status().as_u16()).ok()
+            };
+            k.api.select(crate::config::SPEED_GROUP, "live").unwrap();
+            assert_eq!(through(), Some(204), "{flavor:?}");
+            k.api.select(crate::config::SPEED_GROUP, "dead").unwrap();
+            assert_eq!(through(), None, "{flavor:?}");
+        }
+    }
+
     /// 两个内核测速和“流量”的应答形状（4a 设计 §4）
     #[test]
     fn delays_and_traffic_against_real_kernels() {

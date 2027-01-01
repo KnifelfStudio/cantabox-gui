@@ -40,6 +40,8 @@ pub enum Req {
     RemoveSub(String),
     /// 这份订阅的完整地址。只在编辑页点了小眼睛时问
     SubUrl(String),
+    /// 开始节点测速时问端口
+    SpeedPort,
     SetMode(String),
     SetSystemProxy(bool),
     SetTun(bool),
@@ -167,6 +169,8 @@ pub enum Resp {
     Status(Status),
     Subs(Vec<SubMeta>),
     SubUrl(Secret),
+    /// 节点测速的入口端口
+    Port(u16),
     /// 新加的订阅、脚本
     Id(String),
     /// 要加的订阅已经有了。只有编号和名称，不带地址
@@ -215,6 +219,7 @@ fn after(req: &Req) -> After {
         Req::Status
         | Req::Subs
         | Req::SubUrl(_)
+        | Req::SpeedPort
         | Req::Config
         | Req::About
         | Req::CheckUpdates
@@ -302,6 +307,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
         Req::EditSub { id, edit } => unit(e.edit_sub(&id, edit)),
         Req::Activate(id) => unit(e.activate(&id)),
         Req::RemoveSub(id) => unit(e.remove_sub(&id)),
+        Req::SpeedPort => e.speed_port().map_or_else(Resp::Err, Resp::Port),
         Req::SubUrl(id) => e
             .sub_url(&id)
             .map_or_else(Resp::Err, |url| Resp::SubUrl(Secret(url))),
