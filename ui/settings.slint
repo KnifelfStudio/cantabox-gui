@@ -5,27 +5,7 @@ import { Bridge, BackupRow } from "bridge.slint";
 import { SettingRow, Divider, Heading } from "rows.slint";
 import { McpTab } from "mcp.slint";
 import { ConfigView } from "configview.slint";
-
-/// 选项是几个数的下拉框（五档以上的分段控件在右栏里放不下）。下拉框自己改过选中项之后绑定就断了：
-/// 托盘那边的值变了（没存成、恢复了备份）要自己换回来
-component IntSelect inherits Select {
-    /// 5 或 6 个
-    in property <[int]> choices;
-    in property <int> now;
-    callback picked(int);
-    width: 120px;
-    // 不在选项里的（手改的设置文件）哪个都不选
-    function show-now() {
-        self.current-index = self.now == self.choices[0] ? 0 : self.now == self.choices[1] ? 1 : self.now == self.choices[2] ? 2
-            : self.now == self.choices[3] ? 3 : self.now == self.choices[4] ? 4 : self.now == self.choices[5] ? 5 : -1;
-    }
-    changed now => { self.show-now(); }
-    init => { self.show-now(); }
-    // 只认用户选的：用 `changed current-index` 的话，换语言时下拉框把 -1 挪到第一项也会写回去
-    selected => {
-        if (self.choices[self.current-index] != self.now) { self.picked(self.choices[self.current-index]); }
-    }
-}
+import { Choice } from "pick.slint";
 
 /// 一个入口端口。三个用同一套应用中、报错状态，`kind` 说是谁的
 component PortRow inherits SettingRow {
@@ -756,11 +736,12 @@ export component SettingsPage inherits VerticalLayout {
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
                                         alignment: center;
-                                        auto-test := IntSelect {
+                                        auto-test := Choice {
+                                            width: 120px;
                                             label: @tr("自动测速");
-                                            choices: [0, 5, 15, 30, 60];
-                                            model: [@tr("关"), @tr("{} 分钟", 5), @tr("{} 分钟", 15), @tr("{} 分钟", 30), @tr("{} 分钟", 60)];
-                                            now: Bridge.auto-test;
+                                            values: [0, 5, 15, 30, 60];
+                                            options: [@tr("关"), @tr("{} 分钟", 5), @tr("{} 分钟", 15), @tr("{} 分钟", 30), @tr("{} 分钟", 60)];
+                                            value: Bridge.auto-test;
                                             picked(m) => { Bridge.set-auto-test(m); }
                                         }
                                     }
@@ -940,11 +921,12 @@ export component SettingsPage inherits VerticalLayout {
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
                                         alignment: center;
-                                        every := IntSelect {
+                                        every := Choice {
+                                            width: 120px;
                                             label: @tr("隔多久存一份");
-                                            choices: [0, 6, 12, 24, 72, 168];
-                                            model: [@tr("关"), @tr("{} 小时", 6), @tr("{} 小时", 12), @tr("每天"), @tr("{} 天", 3), @tr("每周")];
-                                            now: Bridge.backup-every;
+                                            values: [0, 6, 12, 24, 72, 168];
+                                            options: [@tr("关"), @tr("{} 小时", 6), @tr("{} 小时", 12), @tr("每天"), @tr("{} 天", 3), @tr("每周")];
+                                            value: Bridge.backup-every;
                                             picked(h) => { Bridge.set-backup-every(h); }
                                         }
                                     }

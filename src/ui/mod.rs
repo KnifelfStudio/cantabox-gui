@@ -891,6 +891,17 @@ mod tests {
             self.send(WindowEvent::PointerReleased { position, button });
         }
 
+        /// 滚轮滚一格。隔够久再滚下一格：紧跟着的几格 Flickable 会直接截走，轮不到里面的控件
+        pub fn wheel(&self, x: f32, y: f32, delta_y: f32) {
+            let position = slint::LogicalPosition::new(x, y);
+            self.send(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.,
+                delta_y,
+            });
+            self.settle();
+        }
+
         /// 打开一页，画过之后按钮才在那里、才能聚焦
         pub fn open(&self, page: i32) {
             self.w.set_page(page);
@@ -1155,7 +1166,43 @@ mod tests {
         });
     }
 
-    /// 下拉框跟着存着的值走：托盘那边的值变了（没存成、恢复了备份）要换回来，换回来不算用户又选了一次
+    /// 下拉框有焦点时在它上面滚轮，滚的是页面，设置一点不动（自带的下拉框一格换一项，定时备份滚几格就关了）
+    #[test]
+    fn scrolling_past_a_dropdown_changes_nothing() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_auto_test(move |m| log.borrow_mut().push(m));
+            let log = got.clone();
+            b.on_set_backup_every(move |h| log.borrow_mut().push(h));
+            b.set_auto_test(15);
+            b.set_backup_every(24);
+            s.open(7);
+            // （页签，从最后往回几个是下拉框）：隔多久存一份、自动测速
+            for (tab, back) in [(3, 5), (1, 2)] {
+                s.w.set_settings_tab(tab);
+                s.settle();
+                (0..back).for_each(|_| s.press(Key::Backtab));
+                s.settle();
+                let ((left, right), (top, bottom)) = s.focused_box();
+                let (x, y) = ((left + right) / 2., (top + bottom) / 2.);
+                s.point(x, y);
+                s.settle();
+                // 往上两格、往下两格。一格 6：挪两格鼠标还在框上
+                for delta in [6., -6.] {
+                    let before = s.shot();
+                    s.wheel(x, y, delta);
+                    s.wheel(x, y, delta);
+                    assert_eq!(got.take(), [0; 0], "页签 {tab}");
+                    assert!(s.shot() != before, "页签 {tab}：页面没滚");
+                }
+            }
+        });
+    }
+
+    /// 下拉框跟着存着的值走：托盘那边的值变了（没存成、恢复了备份）要换回来，换回来不算用户又选了一次。
+    /// 打开之后回车、空格才算选，Esc、点外面关掉不改
     #[test]
     fn a_dropdown_follows_the_saved_value() {
         on_screen(|s| {
@@ -1170,9 +1217,18 @@ mod tests {
             s.open(7);
             // 从最后往回：切换后断开旧连接、自动测速
             (0..2).for_each(|_| s.press(Key::Backtab));
+            s.enter();
             s.press(Key::DownArrow);
             s.settle();
+            assert_eq!(got.take(), [0; 0], "挪高亮就算选了");
+            s.enter();
             assert_eq!(got.take(), [30], "自动测速");
+            // 关掉之后焦点回到框上，接着能打开；高亮从存着的那一项起
+            s.press(" ");
+            s.press(Key::UpArrow);
+            s.press(" ");
+            s.settle();
+            assert_eq!(got.take(), [5], "空格、向上");
 
             s.w.set_settings_tab(3);
             s.settle();
@@ -1181,9 +1237,15 @@ mod tests {
             (0..5).for_each(|_| s.press(Key::Backtab));
             s.settle();
             let daily = s.shot();
+            // 关着时向下键只打开
             s.press(Key::DownArrow);
             s.settle();
+            assert!(s.shot() != daily, "没打开");
+            assert_eq!(got.take(), [0; 0]);
+            s.press(Key::DownArrow);
+            s.enter();
             assert_eq!(got.take(), [72]);
+            assert!(s.shot() == daily, "没关上，或焦点没回来");
             // 托盘还没应答：存着的值没变，再报一次也不算又选了一次
             b.set_backup_every(24);
             s.settle();
@@ -1195,15 +1257,69 @@ mod tests {
             s.settle();
             assert!(s.shot() == daily, "没换回来");
             assert_eq!(got.take(), [0; 0]);
+            // Esc：挪了高亮也不算选
+            s.enter();
+            s.press(Key::DownArrow);
+            s.press(Key::Escape);
+            s.settle();
+            assert!(s.shot() == daily, "Esc 没关上，或焦点没回来");
+            // 关着时按回车打开的是它自己，说明焦点在；选的就是现在这一项，只关掉
+            s.enter();
+            assert!(s.shot() != daily);
+            s.enter();
+            assert!(s.shot() == daily, "选当前项没关上");
+            // 点外面
+            s.enter();
+            s.press(Key::DownArrow);
+            s.click(1., 1.);
+            s.settle();
+            assert!(s.shot() == daily, "点外面没关上，或焦点没回来");
+            assert_eq!(got.take(), [0; 0]);
             // 不在选项里的值（手改的设置文件）：不能顺手写回别的
             b.set_backup_every(5);
             s.settle();
             assert!(s.shot() != daily);
+            // 打开时哪一项都没高亮，回车什么也不选
+            s.enter();
+            s.enter();
             assert_eq!(got.take(), [0; 0]);
-            // 换语言时选项文字跟着变，下拉框会自己把“哪个都没选”挪到第一项：也不是用户选的
+            // 换语言时选项文字跟着变：也不是用户选的
             slint::select_bundled_translation("en").unwrap();
             s.settle();
             assert_eq!(got.take(), [0; 0], "换语言把“关”写回去了");
+        });
+    }
+
+    /// 框在窗口底下打开：列表整个挪进窗口，最后一项点得到
+    #[test]
+    fn a_dropdown_near_the_bottom_stays_inside_the_window() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_auto_test(move |m| log.borrow_mut().push(m));
+            s.w.set_settings_tab(1);
+            s.open(7);
+            // 从最后往回：切换后断开旧连接、自动测速
+            (0..2).for_each(|_| s.press(Key::Backtab));
+            s.settle();
+            // 把框滚到可见区域的最下面（页面到 480 为止，下面是提示条的位置）
+            let ((left, right), (top, bottom)) = s.focused_box();
+            let x = (left + right) / 2.;
+            s.wheel(x, (top + bottom) / 2., 470. - bottom);
+            let (_, (top, bottom)) = s.focused_box();
+            assert!(bottom > 460., "框不在最下面：{bottom}");
+            s.click(x, (top + bottom) / 2.);
+            s.settle();
+            // 最后一项的中间：列表贴着窗口底边（520），内边距 4，一项高 30
+            s.click(x, 501.);
+            s.settle();
+            assert_eq!(got.take(), [60]);
+            // 鼠标选完，焦点也回到框上
+            s.press(Key::DownArrow);
+            s.press(Key::DownArrow);
+            s.enter();
+            assert_eq!(got.take(), [5]);
         });
     }
 

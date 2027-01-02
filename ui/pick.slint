@@ -1,0 +1,167 @@
+// 不接滚轮的下拉框。自带的 `ComboBox` 有焦点时，在它上面滚一格就换一项并当作用户选了，没有属性关得掉；
+// 盖一层会连点击一起挡掉。选了就存的设置用这里的
+import { Theme } from "theme.slint";
+import { Icon, Label, Pressable } from "widgets.slint";
+
+/// 关着时的那个框。不处理滚轮，事件照常给页面
+export component PickFrame inherits Rectangle {
+    /// 读屏名称
+    in property <string> label;
+    in property <string> text;
+    in property <bool> enabled: true;
+    /// 列表开着没有，给读屏
+    in property <bool> open;
+    out property <bool> focused: press.focused;
+    callback activated();
+    height: 32px;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.activate(); }
+    accessible-action-expand => { root.activate(); }
+    forward-focus: press;
+
+    function activate() {
+        if (root.enabled) {
+            // 鼠标点开的也要拿焦点：列表关掉时焦点回到打开前的地方
+            press.focus();
+            root.activated();
+        }
+    }
+
+    // 只接里面送出来的向下键，自己不要焦点
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.DownArrow) {
+                root.activate();
+                return accept;
+            }
+            return reject;
+        }
+
+        press := Pressable {
+            enabled: root.enabled;
+            activated => { root.activate(); }
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.input;
+            background: Theme.fg.with-alpha(0.03 + 0.03 * self.hover);
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 6px;
+                opacity: root.enabled ? 1 : 0.5;
+                Label {
+                    accessible-role: none;
+                    text: root.text;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Icon { commands: "M8 10L12 14L16 10"; }
+                }
+            }
+        }
+    }
+}
+
+/// 几项写死的选项。打开后上下键只挪高亮，回车、空格、点击才选中；Esc、点外面关掉不改。
+/// 靠近窗口底边时 Slint 自己把列表挪进窗口，不用另算位置
+export component Choice inherits PickFrame {
+    in property <[string]> options;
+    /// 和 `options` 一一对应
+    in property <[int]> values;
+    /// 存着的值。这里不改它：选了只往外报。不在 `values` 里的（手改的设置文件）框里空着
+    in property <int> value;
+    callback picked(int);
+    // ponytail: 最多 6 项。按值找下标要数组的 `index-of`，Slint 1.19.1 里还是实验功能，转正了换成它
+    pure function holds(i: int) -> bool { return i < root.values.length && root.values[i] == root.value; }
+    property <int> now: self.holds(0) ? 0 : self.holds(1) ? 1 : self.holds(2) ? 2
+        : self.holds(3) ? 3 : self.holds(4) ? 4 : self.holds(5) ? 5 : -1;
+    text: root.now < 0 ? "" : root.options[root.now];
+    open: popup.is-open;
+    activated => { popup.show(); }
+
+    popup := PopupWindow {
+        y: root.height + 4px;
+        width: root.width;
+        height: root.options.length * 30px + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+
+        keys := FocusScope {
+            // 焦点在整个列表上
+            accessible-role: list;
+            accessible-label: root.label;
+            /// 高亮的那一项。弹窗每次打开都是新的，从现在这一项起
+            property <int> at: root.now;
+            function pick(i: int) {
+                if (i >= 0 && i != root.now) { root.picked(root.values[i]); }
+                popup.close();
+            }
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    self.at = max(0, self.at - 1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    self.at = min(root.options.length - 1, self.at + 1);
+                    return accept;
+                }
+                if (event.text == Key.Return || event.text == " ") {
+                    self.pick(self.at);
+                    return accept;
+                }
+                // 不接的话会往外冒，外面正等确认的行会把它当成自己的“取消”
+                if (event.text == Key.Escape) {
+                    popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.input;
+                border-radius: Theme.radius;
+            }
+            VerticalLayout {
+                padding: 4px;
+                for option[i] in root.options: Rectangle {
+                    height: 30px;
+                    border-radius: Theme.radius-chip;
+                    background: i == keys.at ? Theme.raised : transparent;
+                    accessible-role: list-item;
+                    accessible-label: option;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: i == root.now;
+                    accessible-item-index: i;
+                    accessible-action-default => { keys.pick(i); }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => { if (self.has-hover) { keys.at = i; } }
+                        clicked => { keys.pick(i); }
+                    }
+                    Label {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        accessible-role: none;
+                        text: option;
+                        font-weight: i == root.now ? 700 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

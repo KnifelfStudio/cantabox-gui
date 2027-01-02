@@ -348,15 +348,12 @@ export component Select inherits Rectangle {
     in-out property <string> current-value <=> box.current-value;
     in-out property <int> current-index <=> box.current-index;
     out property <bool> focused: box.has-focus;
-    /// 用户选了一项（下拉框自己挪选中项时不叫）
-    callback selected();
     height: 32px;
     forward-focus: box;
     HorizontalLayout {
         box := ComboBox {
             min-width: 40px;
             accessible-label: root.label;
-            selected => { root.selected(); }
         }
     }
     Edge { }
