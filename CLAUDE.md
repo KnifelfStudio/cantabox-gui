@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 当前进度：第一到第七阶段都已完成，已发布到 0.4.0。验证情况：
 
 - macOS 真机上还没做的：从真的 0.2.0 发布做应用内升级；0.2.1、0.2.2 两轮整改的检查（系统通知、下载取消、托盘两行网速、规则启停、多个全局脚本、`cantabox://` 等）。
-- `service::PROTO` 是 9（`harden` 放行只听本机的节点测速入口；0.4.0 带的是 8，0.3.0 是 7）、备份格式是 4（订阅带自己的脚本）。
+- `service::PROTO` 是 10（`harden` 放行给节点集打开 UDP 的那一句；0.4.0 带的是 8，0.3.0 是 7）、备份格式是 4（订阅带自己的脚本）。
 - 改了升级、安装包或提权脚本，要在分支上手动跑一次 `release.yml`（它们的冒烟脚本只在那里跑，不打标签不会发布）。
 
 下一步：做上面那次真的升级。
@@ -71,7 +71,7 @@ scripts/measure.sh <pid>              # macOS footprint / Linux PSS，输出 MB�
 - 订阅处理流程单一入口：拉取 → 解析 → 覆写 → 全局脚本 → 写入客户端设置 → 拆出中转节点 → 内核自检 → 启动/重载；失败换回上一份可用配置。端口、TUN、控制接口、密钥在脚本之后写入，脚本改不了。
 - 兼容模式：哪些节点交给 sing-box 由**一张表**决定，加协议就加一行。mihomo 里中转节点换成同名 socks5 且**一律 `udp: true`**（`udp: false` 在规则模式会直连，泄漏真实 IP，实测过）；sing-box 用 `auto_detect_interface`，不写死网卡名。
 - 写给 mihomo 的配置一律经 `config::to_mihomo` 写成 JSON：serde_yaml_ng 重新输出 YAML 会丢掉 `"1_000"`、`"2024-01-01"` 这类字符串的引号，内核读成数字、日期。外来的 YAML 先过 `config::check_size`（别名展开能撑爆内存）。
-- 流量不许悄悄直连：mihomo 把节点不收的 UDP 接着往下匹配规则，都不中就直连，所以有兜底的配置末尾另加 `MATCH,REJECT`（`config::reject_leftover`）；TUN 两种内核都强制接管 IPv6。停旧起新期间没有断网保护是取舍，写在设置页和 README 里。旁路由下的设备反过来：内核没在跑就该断网，所以内核自己退出、服务收到 SIGTERM（重装、更新内核）都不还原系统，还原只走 `Stop` 请求、不带旁路由的 `Start` 和卸载脚本、`prerm`；引擎换内核时也别先发 `Stop`（见 `Engine::make_way`）。
+- 流量不许悄悄直连：mihomo 把节点不收的 UDP 接着往下匹配规则，都不中就直连，所以有兜底的配置末尾另加 `MATCH,REJECT`（`config::end_rules`；用户可在 `Settings.leftover_udp` 里改成打开节点的 UDP 或放它直连）；TUN 两种内核都强制接管 IPv6。停旧起新期间没有断网保护是取舍，写在设置页和 README 里。旁路由下的设备反过来：内核没在跑就该断网，所以内核自己退出、服务收到 SIGTERM（重装、更新内核）都不还原系统，还原只走 `Stop` 请求、不带旁路由的 `Start` 和卸载脚本、`prerm`；引擎换内核时也别先发 `Stop`（见 `Engine::make_way`）。
 - 超集订阅格式（`docs/subscription-format.md`）里 `cantabox` 键交给 mihomo 前要去掉；订阅 UA 对 mihomo/sing-box 类型不能含 `cantabox`。
 - 安全：服务只信安装它的用户，会写文件/对外监听的字段由服务再次强制覆盖；订阅 URL 等同密码，日志里只显示域名。
 - 持久化：设置一个文件、订阅各一个文件，不用数据库；不拆 workspace，单 crate 按模块划分。

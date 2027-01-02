@@ -2,7 +2,7 @@
 use super::{Engine, Inner};
 use crate::config;
 use crate::config::overlay::{self, Match};
-use crate::store::RuleOff;
+use crate::store::{LEFTOVER_UDP, RuleOff};
 use serde::{Deserialize, Serialize};
 
 /// 给一条连接加的规则
@@ -126,6 +126,21 @@ impl Engine {
             g.undo = Some(undo);
         }
         r
+    }
+
+    /// 节点不收的 UDP 怎么办（`LEFTOVER_UDP`）。应用失败换回原来的
+    pub fn set_leftover_udp(&self, choice: &str) -> Result<(), String> {
+        if !LEFTOVER_UDP.contains(&choice) {
+            return Err(trf!("未知选项：{choice}", "Unknown choice: {choice}"));
+        }
+        let mut g = self.g();
+        let mut s = self.store.load_settings();
+        let prev = std::mem::replace(&mut s.leftover_udp, choice.into());
+        self.store.save_settings(&s).map_err(|e| e.to_string())?;
+        if s.active.is_none() || prev == choice {
+            return Ok(());
+        }
+        self.apply_or_revert(&mut g, |s| s.leftover_udp = prev)
     }
 
     /// 规则页的“删除”：从这份订阅的覆写里去掉内容就是 `line` 的那条
@@ -252,7 +267,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::ServiceCfg;
-    use crate::engine::testing::{GOOD, T, bare, rules_of, serve, t};
+    use crate::engine::testing::{GOOD, NAIVE, T, bare, rules_of, serve, t};
     use std::net::TcpListener;
     use std::time::Duration;
 
@@ -372,6 +387,42 @@ mod tests {
         })
     }
 
+    /// 节点不收的 UDP 怎么办：设了马上生效；乱填不收；应用失败退回原来的
+    #[test]
+    fn leftover_udp_is_saved_and_applied() {
+        let Some(t) = t() else { return };
+        // 没有订阅时只记设置
+        t.eng.set_leftover_udp("proxy").unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let end = || t.eng.rule_book().lines.pop().unwrap();
+        let saved = || t.store.load_settings().leftover_udp;
+        assert_eq!(
+            (end().as_str(), saved().as_str()),
+            ("MATCH,REJECT", "proxy")
+        );
+        t.eng.set_leftover_udp("direct").unwrap();
+        assert_eq!(
+            (end().as_str(), saved().as_str()),
+            ("MATCH,DIRECT", "direct")
+        );
+        assert_eq!(t.eng.status().leftover_udp, "direct");
+        let e = t.eng.set_leftover_udp("drop").unwrap_err();
+        assert!(e.contains("drop"), "{e}");
+        assert_eq!(saved(), "direct");
+
+        let m = t.store.list_subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        // 没变就不重新应用
+        t.eng.set_leftover_udp("direct").unwrap();
+        // 应用失败：设置、配置都是原来的
+        assert!(t.eng.set_leftover_udp("reject").is_err());
+        assert_eq!(
+            (end().as_str(), saved().as_str()),
+            ("MATCH,DIRECT", "direct")
+        );
+    }
+
     /// 撤销：文件回到加之前，一字不差，内核里的规则也跟着回去；只能撤销最近一次
     #[test]
     fn undo_puts_the_override_back() {
@@ -484,7 +535,7 @@ mod tests {
         };
         let lines = t.eng.rule_book().lines;
         let b_line = "DOMAIN-SUFFIX, b.example, a";
-        // 最后一条是我们加的，见 `config::reject_leftover`
+        // 最后一条是我们加的，见 `config::end_rules`
         let ends = ["MATCH,PROXY", "MATCH,REJECT"];
         assert_eq!(lines, ["DOMAIN,a.example,DIRECT", b_line, ends[0], ends[1]]);
 

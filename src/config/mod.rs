@@ -906,6 +906,7 @@ pub(crate) fn drop_provider_paths(m: &mut Mapping) {
 /// 开监听（实测 1.19.35）。同类的 tailscale、zerotier 没有入向通道（看过同版本源码），照常放行。
 /// provider 的正文由内核自己下载、我们看不到，靠 `exclude-type` 让内核筛掉。但内核先筛、再执行 `override`，
 /// `override-expr` 能在筛过之后把类型改回来（实测），表达式又能拼字符串、没法静态判断，所以有它就整份拒绝。
+/// 只放行 `force_udp` 写的那一句原文（`[FORCE_UDP]`）：它只改 `udp`，改不了类型。
 /// 键名不区分大小写的理由同 `drop_provider_paths`。托盘生成配置与服务 `harden` 都调它
 pub(crate) fn block_easytier(m: &mut Mapping) -> Result<(), String> {
     const TYPE: &str = "easytier";
@@ -927,9 +928,13 @@ pub(crate) fn block_easytier(m: &mut Mapping) -> Result<(), String> {
     fn has_expr(v: &Value) -> bool {
         match v {
             Value::Mapping(m) => m.iter().any(|(k, v)| {
-                k.as_str()
+                if k.as_str()
                     .is_some_and(|k| k.eq_ignore_ascii_case("override-expr"))
-                    || has_expr(v)
+                {
+                    !matches!(v.as_sequence().map(Vec::as_slice), Some([e]) if e.as_str() == Some(FORCE_UDP))
+                } else {
+                    has_expr(v)
+                }
             }),
             Value::Sequence(s) => s.iter().any(has_expr),
             _ => false,
@@ -965,6 +970,11 @@ pub(crate) fn block_easytier(m: &mut Mapping) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// 给节点集里能走 UDP 的节点打开它。集的内容由内核下载、我们看不到，只能写成表达式。
+/// snell v1、v2（没写版本就是 v1）打开了会让整个集都用不了，跳过（实测 1.19.35）。
+/// 服务只放行这一句原文（见 `block_easytier`），改它要让 `service::PROTO` 加一
+pub(crate) const FORCE_UDP: &str = r#"(select(.type != "snell" or .version == 3 or .version == 4 or .version == 5) | .udp) = true"#;
 
 pub(crate) const LOOPBACK: &str = "127.0.0.1";
 /// sing-box 的入站对局域网开着时听这个
@@ -1148,21 +1158,73 @@ pub(crate) fn is_fake_ip(config: &str, ip: IpAddr) -> bool {
     })
 }
 
-/// 兜底的 `MATCH` 之后再加一条拒绝。选中的节点不收 UDP（没写 `udp: true`，或是 http、ssh 这类）时，
+/// 兜底的 `MATCH` 之后再接一条。选中的节点不收 UDP（没写 `udp: true`，或是 http、ssh 这类）时，
 /// mihomo 跳过这条规则接着往下找，规则走完就直连（实测 1.19.35）：QUIC、WebRTC 会带着真实 IP 出去。
-/// 别的流量在前一条就命中了，走不到这里
+/// 所以缺省接 `MATCH,REJECT`，用户选了 `direct` 才接 `MATCH,DIRECT`。别的流量在前一条就命中了，走不到这里
 // ponytail: 只管走完规则的。兜底是 `MATCH,DIRECT` 的订阅里，指给节点的 UDP 节点不收就落到它上面，
-// 照样直连；要管得给每条指向节点的规则各配一条拒绝
-fn reject_leftover(m: &mut Mapping) {
-    const REJECT: &str = "MATCH,REJECT";
+// 照样直连，接什么都到不了；要管得给每条指向节点的规则各配一条
+fn end_rules(m: &mut Mapping, choice: &str) {
+    let ours = if choice == "direct" {
+        "DIRECT"
+    } else {
+        "REJECT"
+    };
     let Some(rules) = m.get_mut("rules").and_then(Value::as_sequence_mut) else {
         return;
     };
-    let added = rules.last().and_then(Value::as_str);
-    if has_fallback(rules.iter().filter_map(Value::as_str))
-        && !added.is_some_and(|r| same_rule(r, REJECT))
-    {
-        rules.push(REJECT.into());
+    if !has_fallback(rules.iter().filter_map(Value::as_str)) {
+        return;
+    }
+    // 末尾是 `MATCH` 时它的去向。类型内核不分大小写，去向的名字分
+    let last = rules.last().and_then(Value::as_str);
+    let last = last.filter(|r| is_match(r)).and_then(|r| r.split_once(','));
+    let last = last.map(|(_, to)| to.trim());
+    if last == Some(ours) {
+        return;
+    }
+    // 订阅自己在兜底后面接的那条，换成用户选的。它是唯一的 `MATCH` 时是订阅的兜底，不能换
+    let theirs = matches!(last, Some("REJECT" | "DIRECT"));
+    let earlier = rules[..rules.len() - 1].iter().filter_map(Value::as_str);
+    if theirs && has_fallback(earlier) {
+        rules.pop();
+    }
+    rules.push(format!("MATCH,{ours}").into());
+}
+
+/// 给节点和节点集打开 UDP，节点不支持的 UDP 就走节点。打开了也收不了的（http、ssh）照样落到末尾的拒绝。
+/// 节点集不能用 `override: {udp: true}`：集里有一个老 snell 整个集就变空，用它的组退回直连（实测）
+fn force_udp(m: &mut Mapping) {
+    // 内核不分键名大小写，订阅写的别的写法留着会盖过我们的
+    let is = |k: &Value, want: &str| k.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+    if let Some(nodes) = m.get_mut("proxies").and_then(Value::as_sequence_mut) {
+        for p in nodes.iter_mut().filter_map(Value::as_mapping_mut) {
+            let snell = p.iter().any(|(k, v)| is(k, "type") && is(v, "snell"));
+            // snell v1、v2 打开了整份配置自检失败（实测）。版本写成字符串内核也认
+            let new_snell = p.iter().any(|(k, v)| {
+                let version = v.as_u64().or_else(|| v.as_str()?.parse().ok());
+                is(k, "version") && matches!(version, Some(3..=5))
+            });
+            if snell && !new_snell {
+                continue;
+            }
+            p.retain(|k, _| !is(k, "udp"));
+            p.insert("udp".into(), true.into());
+        }
+    }
+    let Some(all) = m.get_mut("proxy-providers").and_then(Value::as_mapping_mut) else {
+        return;
+    };
+    for p in all.values_mut().filter_map(Value::as_mapping_mut) {
+        if !p.keys().any(|k| is(k, "override")) {
+            p.insert("override".into(), Value::Null);
+        }
+        for (_, o) in p.iter_mut().filter(|(k, _)| is(k, "override")) {
+            // `null`、不是表的当没有
+            let mut new = o.as_mapping().cloned().unwrap_or_default();
+            new.retain(|k, _| !is(k, "udp") && !is(k, "override-expr"));
+            new.insert("override-expr".into(), vec![Value::from(FORCE_UDP)].into());
+            *o = new.into();
+        }
     }
 }
 
@@ -1220,7 +1282,10 @@ fn apply_settings(m: &mut Mapping, s: &Settings, r: &RunParams) -> Result<(), St
     // 在 `block_easytier` 之前：它是 `include-all` 组
     let speed = r.speed_port != 0 && add_speed_group(m);
     block_easytier(m)?;
-    reject_leftover(m);
+    if s.leftover_udp == "proxy" {
+        force_udp(m);
+    }
+    end_rules(m, &s.leftover_udp);
     let mut set = |k: &str, val: Value| {
         m.insert(k.into(), val);
     };
@@ -2020,6 +2085,146 @@ mod tests {
         }
         for sub in ["proxies: []", "rules: null", "rules: 5"] {
             build(sub, &Settings::default(), &params()).unwrap();
+        }
+    }
+
+    fn leftover(choice: &str) -> Settings {
+        Settings {
+            leftover_udp: choice.into(),
+            ..Default::default()
+        }
+    }
+
+    /// 节点不收的 UDP 怎么办由用户定：`direct` 放它直连，其余照旧拒绝。订阅自己接的那条换成用户选的
+    #[test]
+    fn leftover_udp_goes_where_the_user_says() {
+        for (choice, rules, want) in [
+            (
+                "direct",
+                "['MATCH,PROXY']",
+                &["MATCH,PROXY", "MATCH,DIRECT"][..],
+            ),
+            (
+                "direct",
+                "['MATCH,PROXY', 'MATCH, REJECT']",
+                &["MATCH,PROXY", "MATCH,DIRECT"],
+            ),
+            (
+                "reject",
+                "['MATCH,PROXY', 'match , DIRECT']",
+                &["MATCH,PROXY", "MATCH,REJECT"],
+            ),
+            // 一样的不重复添
+            (
+                "direct",
+                "['MATCH,PROXY', 'MATCH, DIRECT']",
+                &["MATCH,PROXY", "MATCH, DIRECT"],
+            ),
+            ("direct", "['MATCH,DIRECT']", &["MATCH,DIRECT"]),
+            // 订阅只有这一条兜底时不是它“接的”，不能换掉
+            (
+                "reject",
+                "['MATCH,DIRECT']",
+                &["MATCH,DIRECT", "MATCH,REJECT"],
+            ),
+            (
+                "direct",
+                "['MATCH,REJECT']",
+                &["MATCH,REJECT", "MATCH,DIRECT"],
+            ),
+            // 没有兜底的不动
+            (
+                "direct",
+                "['DOMAIN,a.example,PROXY']",
+                &["DOMAIN,a.example,PROXY"],
+            ),
+            ("proxy", "['MATCH,PROXY']", &["MATCH,PROXY", "MATCH,REJECT"]),
+            // 认不出的值按拒绝算
+            ("", "['MATCH,PROXY']", &["MATCH,PROXY", "MATCH,REJECT"]),
+        ] {
+            let sub = format!("cantabox: 1\nproxies: []\nrules: {rules}\n");
+            let s = leftover(choice);
+            let relay = build_cantabox(&sub, &s, &params(), &rp());
+            for text in [build(&sub, &s, &params()).unwrap(), relay.unwrap().mihomo] {
+                let v = parse(&text).unwrap();
+                let got: Vec<_> = v["rules"].as_sequence().unwrap().iter().collect();
+                assert_eq!(got, want.iter().collect::<Vec<_>>(), "{choice} {rules}");
+            }
+        }
+    }
+
+    /// 选“走节点”时给认得出能走 UDP 的节点打开它；snell v1、v2 打开了整份配置自检失败（实测）
+    #[test]
+    fn udp_is_forced_on_nodes_that_can() {
+        for (node, forced) in [
+            ("type: ss", true),
+            ("type: ss, udp: false", true),
+            ("type: ss, UDP: false", true),
+            ("type: ss, udp: false, Udp: false", true),
+            ("type: snell", false),
+            ("type: snell, version: 1", false),
+            ("type: snell, version: '2'", false),
+            ("type: Snell, Version: 2", false),
+            ("type: snell, version: 3", true),
+            ("type: snell, version: '4'", true),
+            ("type: snell, version: 5", true),
+        ] {
+            let sub = format!("proxies: [{{name: a, {node}}}]\n");
+            let given = &parse(&sub).unwrap()["proxies"][0];
+            let got = built(&sub, &leftover("proxy"))["proxies"][0].clone();
+            if forced {
+                let m = got.as_mapping().unwrap();
+                let udp: Vec<_> = m
+                    .iter()
+                    .filter(|(k, _)| k.as_str().unwrap().eq_ignore_ascii_case("udp"))
+                    .collect();
+                assert_eq!(udp, [(&Value::from("udp"), &Value::from(true))], "{node}");
+            } else {
+                assert_eq!(&got, given, "{node}");
+            }
+            for choice in ["reject", "direct"] {
+                let kept = built(&sub, &leftover(choice));
+                assert_eq!(&kept["proxies"][0], given, "{choice} {node}");
+            }
+        }
+    }
+
+    /// 节点集的内容由内核下载，只能靠 `override` 里的表达式打开；别的覆盖项要留着
+    #[test]
+    fn udp_is_forced_on_node_sets() {
+        let expr = format!("override-expr: ['{FORCE_UDP}']");
+        for (given, key, want) in [
+            (
+                ", override: {udp: false, skip-cert-verify: true}",
+                "override",
+                format!("{{skip-cert-verify: true, {expr}}}"),
+            ),
+            ("", "override", format!("{{{expr}}}")),
+            (", override: null", "override", format!("{{{expr}}}")),
+            (", override: 5", "override", format!("{{{expr}}}")),
+            (
+                ", Override: {UDP: false, additional-prefix: x}",
+                "Override",
+                format!("{{additional-prefix: x, {expr}}}"),
+            ),
+        ] {
+            let sub = format!("proxy-providers: {{p: {{type: http, url: u{given}}}, q: 5}}\n");
+            let out = built(&sub, &leftover("proxy"));
+            let p = out["proxy-providers"]["p"].as_mapping().unwrap();
+            let want: Value = serde_yaml_ng::from_str(&want).unwrap();
+            assert_eq!(p[key], want, "{given}");
+            let overrides = p
+                .keys()
+                .filter(|k| k.as_str().unwrap().eq_ignore_ascii_case("override"));
+            assert_eq!(overrides.count(), 1, "{given}");
+            for choice in ["reject", "direct"] {
+                let kept = built(&sub, &leftover(choice));
+                let p = &kept["proxy-providers"]["p"];
+                assert_eq!(
+                    p.get(key),
+                    parse(&sub).unwrap()["proxy-providers"]["p"].get(key)
+                );
+            }
         }
     }
 

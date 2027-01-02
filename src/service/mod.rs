@@ -36,7 +36,8 @@ use std::time::Duration;
 /// Linux 旁路由（`Start.gateway`、`Started.note`，都带缺省值）也算在这一版：7 发布前加的，不再加一
 /// 8：`harden` 放行只听本机的流量隧道
 /// 9：`harden` 放行只听本机的节点测速入口
-pub const PROTO: u32 = 9;
+/// 10：`harden` 放行 `config::FORCE_UDP` 这一句
+pub const PROTO: u32 = 10;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Req {

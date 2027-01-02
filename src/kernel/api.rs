@@ -929,7 +929,7 @@ mod tests {
         }
     }
 
-    /// http 节点不收 UDP：指给它的 UDP 包要丢掉，不能从本机直接发出去（`config::reject_leftover`）
+    /// http 节点不收 UDP：指给它的 UDP 包要丢掉，不能从本机直接发出去（`config::end_rules`）
     #[test]
     fn udp_the_node_cannot_carry_is_not_sent_directly() {
         let Some(bin) = bin() else { return };
@@ -944,6 +944,51 @@ mod tests {
         assert!(socks_udp("127.0.0.1", port, open, "direct", long));
         socks_udp("127.0.0.1", port, to, "leak", Duration::from_millis(500));
         assert!(got.lock().unwrap().is_empty(), "UDP 直连出去了");
+    }
+
+    /// 节点不收的 UDP 由设置决定：`direct` 放它直连出去；`proxy` 给节点打开 UDP，打不开的照样拒绝
+    #[test]
+    fn leftover_udp_against_the_real_kernel() {
+        let Some(bin) = bin() else { return };
+        let with = |choice: &str, sub: &str| {
+            real_with(Flavor::Mihomo, &bin, |settings, params| {
+                let settings = Settings {
+                    leftover_udp: choice.into(),
+                    ..settings.clone()
+                };
+                build(sub, &settings, params).unwrap()
+            })
+        };
+        let long = Duration::from_secs(5);
+        for (choice, sent) in [("direct", true), ("proxy", false)] {
+            let ((open, _), (to, got)) = (udp_echo(), udp_echo());
+            let sub = format!(
+                "proxies: [{{name: n, type: http, server: 127.0.0.1, port: 1}}]\n\
+                 rules: ['DST-PORT,{open},DIRECT', 'MATCH,n']\n"
+            );
+            let (_d, _k, port) = with(choice, &sub);
+            assert!(socks_udp("127.0.0.1", port, open, "open", long), "{choice}");
+            let wait = if sent {
+                long
+            } else {
+                Duration::from_millis(500)
+            };
+            socks_udp("127.0.0.1", port, to, "out", wait);
+            assert_eq!(
+                got.lock().unwrap().contains(&"out".into()),
+                sent,
+                "{choice}"
+            );
+        }
+        // 节点集里有个老 snell：整个集还得能用（`override: {udp: true}` 会让它整个变空、退回直连）
+        let sub = "proxy-providers: {p: {type: inline, payload: [\
+                   {name: s, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: p, udp: false}, \
+                   {name: old, type: snell, server: 127.0.0.1, port: 1, psk: k}]}}\n\
+                   proxy-groups: [{name: G, type: select, use: [p]}]\nrules: ['MATCH,G']\n";
+        let (_d, k, _) = with("proxy", sub);
+        let nodes = k.api.nodes().unwrap().proxies;
+        assert_eq!(nodes["proxies"]["s"]["udp"], true, "{nodes}");
+        assert!(nodes["proxies"]["old"].is_object(), "{nodes}");
     }
 
     /// 两个内核“连接、规则、日志”的应答形状（4b 设计 §3）：界面按这些字段解析

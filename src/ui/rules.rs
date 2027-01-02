@@ -53,7 +53,7 @@ pub fn parse(v: &Value, providers: &Value, geoip: impl Fn(&str) -> Option<u64>) 
                     .and_then(|name| providers["providers"][name.as_str()]["ruleCount"].as_u64()),
             };
             let payload = if kind == "Match" && std::mem::replace(&mut matched, true) {
-                // 前一条什么都收，走得到这里的只有它的节点不收的 UDP（见 `config::reject_leftover`）
+                // 前一条什么都收，走得到这里的只有它的节点不收的 UDP（见 `config::end_rules`）
                 tr!("节点不支持的 UDP", "UDP the node cannot carry").into()
             } else if kind == "Match" {
                 tr!("其余全部", "Everything else").into()

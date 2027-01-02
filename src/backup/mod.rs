@@ -3,9 +3,9 @@ pub(crate) mod webdav;
 
 use crate::hotkey;
 use crate::store::{
-    AUTO_TESTS, BACKUP_EVERY, LANGS, NODE_SORTS, OLD_SCRIPT, Settings, Store, SubMeta, THEMES,
-    check_bypass, check_ports, check_sites, check_tunnels, is_script_id, valid_test_url,
-    write_private,
+    AUTO_TESTS, BACKUP_EVERY, LANGS, LEFTOVER_UDP, NODE_SORTS, OLD_SCRIPT, Settings, Store,
+    SubMeta, THEMES, check_bypass, check_ports, check_sites, check_tunnels, is_script_id,
+    valid_test_url, write_private,
 };
 use crate::update::sha256;
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,7 @@ pub fn check(bytes: &[u8]) -> Result<Backup, String> {
         || !THEMES.contains(&s.theme.as_str())
         || !LANGS.contains(&s.lang.as_str())
         || !NODE_SORTS.contains(&s.node_sort.as_str())
+        || !LEFTOVER_UDP.contains(&s.leftover_udp.as_str())
         || !AUTO_TESTS.contains(&s.auto_test_min)
         || !BACKUP_EVERY.contains(&s.backup_every_h)
         || !valid_test_url(&s.test_url)
@@ -838,6 +839,7 @@ mod tests {
             ),
             ("语言", with("/settings/lang", json!("fr"))),
             ("排序", with("/settings/node_sort", json!("x"))),
+            ("漏网 UDP", with("/settings/leftover_udp", json!("x"))),
             ("自动测速", with("/settings/auto_test_min", json!(1))),
             ("备份间隔", with("/settings/backup_every_h", json!(1))),
             ("测速地址", with("/settings/test_url", json!("ftp://x"))),

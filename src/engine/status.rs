@@ -105,6 +105,9 @@ pub struct Status {
     /// 地理数据是什么时候的，Unix 秒
     pub geo_at: Option<u64>,
     pub node_sort: String,
+    /// 节点不收的 UDP 怎么办，见 `store::LEFTOVER_UDP`
+    #[serde(default)]
+    pub leftover_udp: String,
     pub auto_test_min: u32,
     pub hotkeys: BTreeMap<String, String>,
     /// 动作 → 注册不上的原因
@@ -288,6 +291,7 @@ impl Engine {
             download: self.progress(),
             geo_at: geo::updated_at(&self.store.mihomo_dir()),
             node_sort: s.node_sort,
+            leftover_udp: s.leftover_udp,
             auto_test_min: s.auto_test_min,
             hotkeys: s.hotkeys,
             hotkey_errors: self

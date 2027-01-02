@@ -1140,6 +1140,7 @@ mod tests {
             download: None,
             geo_at: None,
             node_sort: "default".into(),
+            leftover_udp: "reject".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
