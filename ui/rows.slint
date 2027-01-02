@@ -52,6 +52,8 @@ export component SettingRow inherits Escape {
                 color: root.busy ? Theme.primary : Theme.muted;
                 wrap: word-wrap;
                 font-family: root.mono-note ? Bridge.mono-font : "";
+                // 路径、文件名常是一整个长词，会把页面撑宽。elide 的文字最小宽度可以很小，放不下时照样换行、从词中间断开
+                overflow: root.mono-note ? TextOverflow.elide : TextOverflow.clip;
             }
         }
         VerticalLayout {
