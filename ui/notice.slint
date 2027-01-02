@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { AppButton, Icon, IconButton } from "widgets.slint";
+import { AppButton, Icon, IconButton, Icons } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 /// 三个点轮流亮：还在做。软件渲染器转不了图形，做不成转圈的。
@@ -50,9 +50,7 @@ export component NoticeBar inherits FocusScope {
                 Icon {
                     width: 14px;
                     height: 14px;
-                    commands: Bridge.notice-kind == 2 ? "M5 12L10 17L19 6"
-                        : root.failed ? "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5M12 8V13M12 16V16.1"
-                        : "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5M12 11V16M12 8V8.1";
+                    commands: Bridge.notice-kind == 2 ? Icons.check : root.failed ? Icons.alert : Icons.info;
                     tint: Bridge.notice-kind == 2 ? Theme.ok : root.failed ? Theme.bad : Theme.primary;
                 }
             }
@@ -88,7 +86,7 @@ export component NoticeBar inherits FocusScope {
             close := IconButton {
                 y: (root.line - self.height) / 2;
                 label: @tr("关闭提示");
-                icon: "M6 6L18 18M18 6L6 18";
+                icon: Icons.close;
                 clicked => {
                     if (self.focused) { root.focus(); }
                     Bridge.dismiss-notice();

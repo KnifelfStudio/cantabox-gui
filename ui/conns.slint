@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Escape, FormItem, Label, Muted, Placeholder, RowIcon, SearchBox, Segment, Segmented, Select } from "widgets.slint";
+import { AppButton, Card, Escape, FormItem, Icons, Label, Muted, Placeholder, RowIcon, SearchBox, Segment, Segmented, Select } from "widgets.slint";
 import { Bridge, ConnRow } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
 import { PickBox } from "pick.slint";
@@ -75,7 +75,7 @@ component ConnItem inherits Rectangle {
                     if self.focused { self.held-id = root.conn.id; }
                     Bridge.conns-focus(self.held-id, self.focused);
                 }
-                icon: "M4 6H20M4 12H11M4 18H11M17 11V19M13 15H21";
+                icon: Icons.add-rule;
                 label: @tr("给 {} 加规则", root.conn.host);
                 clicked => { Bridge.open-rule(root.conn.id); }
             }
@@ -91,7 +91,7 @@ component ConnItem inherits Rectangle {
                     Bridge.conns-focus(self.held-id, self.focused);
                 }
                 dimmed: root.gone;
-                icon: "M5 5L19 19M19 5L5 19";
+                icon: Icons.close;
                 label: root.gone ? @tr("{} 已关闭", root.conn.host) : @tr("断开 {}", root.conn.host);
                 clicked => { if !root.gone { Bridge.conns-close(root.conn.id); } }
             }

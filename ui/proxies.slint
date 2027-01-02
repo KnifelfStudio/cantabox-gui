@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Icon, Label, Muted, Placeholder, Pressable, SearchBox, Segment, Segmented, Tip } from "widgets.slint";
+import { AppButton, Card, Icon, Icons, Label, Muted, Placeholder, Pressable, SearchBox, Segment, Segmented, Tip } from "widgets.slint";
 import { Bridge, Node } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
 
@@ -29,7 +29,7 @@ component NodeCard inherits Rectangle {
                 spacing: 8px;
                 if root.node.current: VerticalLayout {
                     alignment: center;
-                    Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 16px; height: 16px; stroke-width: 2.5px; }
+                    Icon { commands: Icons.check; tint: Theme.primary; width: 16px; height: 16px; stroke-width: 2.5px; }
                 }
                 Label {
                     accessible-role: none;
@@ -53,7 +53,7 @@ component NodeCard inherits Rectangle {
                     }
                     if root.node.testable && root.node.speed == "": HorizontalLayout {
                         alignment: end;
-                        Icon { commands: "M12 4V15M7 11L12 16L17 11M5 20H19"; tint: Theme.muted; width: 14px; height: 14px; }
+                        Icon { commands: Icons.download; tint: Theme.muted; width: 14px; height: 14px; }
                     }
                     if root.node.speed != "": Muted {
                         accessible-role: none;

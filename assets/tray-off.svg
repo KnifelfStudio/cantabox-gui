@@ -1,9 +1,8 @@
-<!-- Windows、Linux 托盘：系统代理和 TUN 都没开。形状和 tray-mac-off.svg 是同一套，改一张要一起改，这里只多了颜色。改完跑 swift packaging/icon.swift -->
+<!-- Windows、Linux 托盘：系统代理和 TUN 都没开。灰得深浅任务栏上都看得见。形状和 tray-mac-off.svg 是同一套，改一张要一起改，这里只多了颜色。改完跑 swift packaging/icon.swift -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18">
-  <g fill="none" stroke="#c4843f" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
-    <!-- 箱盖、箱身、闭着的眼 -->
-    <rect x="1.75" y="3.25" width="14.5" height="3.5" rx="1.25"/>
-    <path d="M3.25 6.75V14.25A2 2 0 0 0 5.25 16.25H12.75A2 2 0 0 0 14.75 14.25V6.75"/>
-    <path d="M5.7 10.9Q6.75 12.1 7.8 10.9M10.2 10.9Q11.25 12.1 12.3 10.9" stroke-width="1.2"/>
-  </g>
+  <!-- 空箱子，里面没有声音 -->
+  <path fill="none" stroke="#8d91a1" stroke-width="1.5" d="M4.45 1.25H13.55A3.2 3.2 0 0 1 16.75 4.45V13.55A3.2 3.2 0 0 1 13.55 16.75H4.45A3.2 3.2 0 0 1 1.25 13.55V4.45A3.2 3.2 0 0 1 4.45 1.25Z"/>
+  <path fill="#8d91a1" d="M4.5 9A1 1 0 1 1 6.5 9A1 1 0 1 1 4.5 9Z
+    M8 9A1 1 0 1 1 10 9A1 1 0 1 1 8 9Z
+    M11.5 9A1 1 0 1 1 13.5 9A1 1 0 1 1 11.5 9Z"/>
 </svg>

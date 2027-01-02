@@ -1,6 +1,6 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { NavItem, Label, Muted } from "widgets.slint";
+import { Icons, NavItem, Label, Muted } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 import { SubsPage } from "subs.slint";
 import { ProxiesPage } from "proxies.slint";
@@ -179,56 +179,56 @@ export component MainWindow inherits Window {
                 }
                 first := NavItem {
                     text: @tr("首页");
-                    icon: "M4 11L12 4L20 11M6 10V20H18V10";
+                    icon: Icons.home;
                     index: 0;
                     current: root.page == 0;
                     clicked => { root.page = 0; }
                 }
                 NavItem {
                     text: @tr("代理");
-                    icon: "M12 4A8 8 0 1 0 12 20A8 8 0 1 0 12 4M4 12H20M12 4C14.5 6.5 14.5 17.5 12 20M12 4C9.5 6.5 9.5 17.5 12 20";
+                    icon: Icons.globe;
                     index: 1;
                     current: root.page == 1;
                     clicked => { root.page = 1; }
                 }
                 NavItem {
                     text: @tr("订阅");
-                    icon: "M5 7H19M5 12H19M5 17H14";
+                    icon: Icons.feed;
                     index: 2;
                     current: root.page == 2;
                     clicked => { root.page = 2; }
                 }
                 NavItem {
                     text: @tr("连接");
-                    icon: "M7 4V16M3 12L7 16L11 12M17 20V8M13 12L17 8L21 12";
+                    icon: Icons.swap;
                     index: 3;
                     current: root.page == 3;
                     clicked => { root.page = 3; }
                 }
                 NavItem {
                     text: @tr("规则");
-                    icon: "M11 6H20M11 12H20M11 18H20M3 6L4.5 7.5L7 4.5M3 12L4.5 13.5L7 10.5M3 18L4.5 19.5L7 16.5";
+                    icon: Icons.split;
                     index: 4;
                     current: root.page == 4;
                     clicked => { root.page = 4; }
                 }
                 NavItem {
                     text: @tr("日志");
-                    icon: "M6 3H15L19 7V21H6ZM15 3V7H19M9 12H16M9 16H16";
+                    icon: Icons.page;
                     index: 5;
                     current: root.page == 5;
                     clicked => { root.page = 5; }
                 }
                 NavItem {
                     text: @tr("测试");
-                    icon: "M9 3H15M10 3V9L5 19A1.5 1.5 0 0 0 6.4 21H17.6A1.5 1.5 0 0 0 19 19L14 9V3M7.5 15H16.5";
+                    icon: Icons.gauge;
                     index: 6;
                     current: root.page == 6;
                     clicked => { root.page = 6; }
                 }
                 NavItem {
                     text: @tr("设置");
-                    icon: "M4 7H14M18 7H20M4 17H8M12 17H20M16 5V9M10 15V19";
+                    icon: Icons.sliders;
                     index: 7;
                     current: root.page == 7;
                     clicked => { root.page = 7; }

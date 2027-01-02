@@ -62,7 +62,7 @@ component SubItem inherits Escape {
                                 spacing: 3px;
                                 VerticalLayout {
                                     alignment: center;
-                                    Icon { commands: "M5 12L10 17L19 6"; tint: Theme.primary; width: 12px; height: 12px; stroke-width: 2px; }
+                                    Icon { commands: Icons.check; tint: Theme.primary; width: 12px; height: 12px; stroke-width: 2px; }
                                 }
                                 Text { text: @tr("当前"); color: Theme.primary; font-size: 12px; }
                             }
@@ -121,7 +121,7 @@ component SubItem inherits Escape {
                     // 按钮自己在图标两边各留了 6px，不用再隔开；隔开的话最窄的窗口放不下六个
                     spacing: 0px;
                     RowIcon {
-                        icon: "M12 3A9 9 0 1 0 12 21A9 9 0 1 0 12 3M8 12L11 15L16 9";
+                        icon: Icons.use;
                         label: @tr("把 {} 设为当前", root.sub.name);
                         // 切换中不禁用：禁用会丢键盘焦点，重复点击（点别的行也算）由 Rust 挡
                         enabled: !root.sub.active;
@@ -132,7 +132,7 @@ component SubItem inherits Escape {
                         clicked => { Bridge.activate-sub(root.sub.id); }
                     }
                     RowIcon {
-                        icon: "M20 11A8 8 0 0 0 5.5 7.5L4 9M4 5V9H8M4 13A8 8 0 0 0 18.5 16.5L20 15M20 19V15H16";
+                        icon: Icons.refresh;
                         label: @tr("更新 {}", root.sub.name);
                         enabled: !root.sub.busy && !root.locked;
                         reason: @tr("更新中…");
@@ -147,7 +147,7 @@ component SubItem inherits Escape {
                         clicked => { root.edit(); }
                     }
                     RowIcon {
-                        icon: "M9 4C6.5 4 6.5 5.5 6.5 8S6 11.5 4 12C6 12.5 6.5 13.5 6.5 16S6.5 20 9 20M15 4C17.5 4 17.5 5.5 17.5 8S18 11.5 20 12C18 12.5 17.5 13.5 17.5 16S17.5 20 15 20";
+                        icon: Icons.layers;
                         label: @tr("覆写 {}", root.sub.name);
                         // 它的配置结构不同，不过覆写
                         enabled: root.sub.kind != "sing-box";
@@ -156,7 +156,7 @@ component SubItem inherits Escape {
                         clicked => { Bridge.edit-override(root.sub.id); }
                     }
                     RowIcon {
-                        icon: "M8 7L3 12L8 17M16 7L21 12L16 17";
+                        icon: Icons.code;
                         label: @tr("脚本 {}", root.sub.name);
                         // 脚本改的也是 mihomo 那种结构
                         enabled: root.sub.kind != "sing-box";
@@ -337,7 +337,7 @@ component AddForm inherits VerticalLayout {
                 width: 32px;
                 height: 32px;
                 bordered: true;
-                icon: "M3 6H10L12 8H21V19H3Z";
+                icon: Icons.folder;
                 label: @tr("选择本地文件");
                 clicked => { Bridge.pick-file(false); }
             }
