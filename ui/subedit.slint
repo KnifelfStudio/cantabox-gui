@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { AppButton, Card, FormItem, IconButton, Label, Input, Select } from "widgets.slint";
+import { AppButton, Card, FormItem, IconButton, Icons, Label, Input, Select } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 /// 有改动没保存就要走：在刚点的按钮那里问一次
@@ -116,8 +116,7 @@ export component SubEditor inherits VerticalLayout {
                         bordered: true;
                         // 改过的不收，免得把草稿丢了
                         enabled: !Bridge.edit-url-dirty;
-                        icon: "M2 12C4.5 7.5 8 5.5 12 5.5S19.5 7.5 22 12C19.5 16.5 16 18.5 12 18.5S4.5 16.5 2 12ZM9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12Z"
-                            + (Bridge.edit-url-shown ? "M4 20L20 4" : "");
+                        icon: Bridge.edit-url-shown ? Icons.eye-off : Icons.eye;
                         label: Bridge.edit-url-shown ? @tr("收起现在的地址") : @tr("显示现在的地址");
                         clicked => { Bridge.toggle-url(); }
                     }
@@ -125,7 +124,7 @@ export component SubEditor inherits VerticalLayout {
                         width: 32px;
                         height: 32px;
                         bordered: true;
-                        icon: "M3 6H10L12 8H21V19H3Z";
+                        icon: Icons.folder;
                         label: @tr("选择本地文件");
                         clicked => { Bridge.pick-file(true); }
                     }
