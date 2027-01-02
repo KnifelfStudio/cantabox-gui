@@ -716,7 +716,7 @@ mod tests {
             for x in [440., 620.] {
                 notice::clear(&s.w);
                 s.click(x, 134.);
-                let want = "“自动选择”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组";
+                let want = "“自动选择”自动选节点；要自己选，点左侧“手动”的组";
                 assert_eq!((b.get_notice_kind(), &*b.get_notice()), (3, want), "{x}");
             }
             notice::clear(&s.w);

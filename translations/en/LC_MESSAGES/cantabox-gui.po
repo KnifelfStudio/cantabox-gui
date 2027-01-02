@@ -872,11 +872,11 @@ msgstr "This program"
 msgid "去向"
 msgstr "Send to"
 
-msgid "写进这份订阅的覆写，排在所有规则最前面"
-msgstr "Saved in this subscription's override, ahead of all other rules"
+msgid "写入本订阅的覆写，排在最前"
+msgstr "Saved to this subscription's override, listed first"
 
-msgid "现在不是规则模式，切回规则模式才生效"
-msgstr "Not in rule mode; the rule takes effect in rule mode"
+msgid "仅规则模式下生效"
+msgstr "Only takes effect in rule mode"
 
 msgid "这个链接用不了"
 msgstr "This link cannot be used"

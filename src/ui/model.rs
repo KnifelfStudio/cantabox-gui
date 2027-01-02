@@ -65,13 +65,13 @@ pub fn auto_note(group: &str, groups: &[Group], mode: &str) -> String {
     let helps = |g: &Group| g.manual && (g.name != "GLOBAL" || mode == "global");
     if groups.iter().any(helps) {
         trf!(
-            "“{group}”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组",
-            "“{group}” is an automatic group, so the core picks the node. To choose one yourself, click a group marked “Manual” on the left"
+            "“{group}”自动选节点；要自己选，点左侧“手动”的组",
+            "“{group}” picks its node automatically; to choose one yourself, click a “Manual” group on the left"
         )
     } else {
         trf!(
-            "“{group}”是自动组，由内核挑节点",
-            "“{group}” is an automatic group, so the core picks the node"
+            "“{group}”自动选节点",
+            "“{group}” picks its node automatically"
         )
     }
 }
@@ -1722,8 +1722,8 @@ pub(super) mod tests {
             all: vec![],
             icon: String::new(),
         };
-        let auto = "“自动选择”是自动组，由内核挑节点";
-        let pick = "“自动选择”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组";
+        let auto = "“自动选择”自动选节点";
+        let pick = "“自动选择”自动选节点；要自己选，点左侧“手动”的组";
         for (other, mode, want) in [
             (None, "rule", auto),
             (Some(group("备用", false)), "rule", auto),

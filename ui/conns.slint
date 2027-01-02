@@ -153,10 +153,10 @@ component RuleForm inherits Card {
         }
         if root.crowded: TargetItem { }
         FormItem {
-            title: @tr("写进这份订阅的覆写，排在所有规则最前面");
+            title: @tr("写入本订阅的覆写，排在最前");
             Label { text: Bridge.rule-preview; font-family: Bridge.mono-font; font-size: 12px; wrap: word-wrap; }
         }
-        if Bridge.mode != "rule": Muted { text: @tr("现在不是规则模式，切回规则模式才生效"); wrap: word-wrap; }
+        if Bridge.mode != "rule": Muted { text: @tr("仅规则模式下生效"); wrap: word-wrap; }
         if Bridge.rule-error != "": Text { text: Bridge.rule-error; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
         HorizontalLayout {
             alignment: end;
