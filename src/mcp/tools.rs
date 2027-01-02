@@ -1523,13 +1523,13 @@ fn check_updates(ctx: &Ctx, _: &Args) -> Result<Value, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::{ProxyCtl, ServiceCfg};
     use crate::store::{Settings, Site, Store, SubMeta};
     use std::collections::HashSet;
 
-    fn bare() -> (tempfile::TempDir, Store, Arc<Engine>) {
+    pub(crate) fn bare() -> (tempfile::TempDir, Store, Arc<Engine>) {
         let d = tempfile::tempdir().unwrap();
         let store = Store::new(d.path().to_path_buf()).unwrap();
         store.save_settings(&Settings::default()).unwrap();
