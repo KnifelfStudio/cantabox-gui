@@ -8,10 +8,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 开发过程中的设计文档、实施计划、实测报告和真机清单已于 2026-12-26 从仓库删除，需要时从 git 历史取：`git show baa43c6:docs/superpowers/<路径>`（列目录用 `git ls-tree -r --name-only baa43c6 docs/superpowers`）。代码注释里的“设计 §x”指其中的 `specs/2026-12-21-cantabox-gui-design.md`，“phase1 报告”“3a 报告”等指 `phase<N>/report*.md`。CantaBox 订阅格式见 `docs/subscription-format.md`。
 
-当前进度：第一到第七阶段都已完成，已发布到 0.4.0。验证情况：
+当前进度：第一到第七阶段都已完成，已发布到 1.0.0。验证情况：
 
 - macOS 真机上还没做的：从真的 0.2.0 发布做应用内升级；0.2.1、0.2.2 两轮整改的检查（系统通知、下载取消、托盘两行网速、规则启停、多个全局脚本、`cantabox://` 等）。
-- `service::PROTO` 是 10（`harden` 放行给节点集打开 UDP 的那一句 `config::FORCE_UDP`；0.4.0 带的是 8，0.3.0 是 7）、备份格式是 4（订阅带自己的脚本）。
+- `service::PROTO` 是 10（`harden` 放行给节点集打开 UDP 的那一句 `config::FORCE_UDP`；1.0.0 带的是 10，0.4.0 是 8，0.3.0 是 7）、备份格式是 4（订阅带自己的脚本）。
 - 改了升级、安装包或提权脚本，要在分支上手动跑一次 `release.yml`（它们的冒烟脚本只在那里跑，不打标签不会发布）。
 
 下一步：做上面那次真的升级。
