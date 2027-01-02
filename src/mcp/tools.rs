@@ -1264,7 +1264,7 @@ fn get_exit_ip(ctx: &Ctx, _: &Args) -> Result<Value, String> {
     }
     let fetch = probe::fetcher(status.mixed_port, TIMEOUT, LIMIT);
     let exit = probe::exit_ip(&fetch).ok_or(tr!(
-        "查询失败，两个网站都没有结果",
+        "查询失败，两个网站都没结果",
         "Lookup failed: neither site answered"
     ))?;
     Ok(json!({"ip": exit.ip, "country": exit.country, "city": exit.city, "isp": exit.isp}))

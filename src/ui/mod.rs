@@ -29,7 +29,6 @@ mod updates;
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
-use crate::kernel::groups::home_group;
 use crate::portable::{self, Touch};
 use crate::service::ServiceState;
 use model::{
@@ -72,6 +71,8 @@ struct State {
     group: String,
     /// 首页挑的组（见 `kernel::groups::home_group`），和代理页的各记各的
     home_group: String,
+    /// 首页打开节点列表时列的那个组，选中时发给它
+    listed_group: String,
     delays: Tested,
     testing: bool,
     /// 正在单独测速的节点
@@ -541,10 +542,9 @@ fn wire_home(w: &crate::MainWindow, l: &Link) {
     });
     let (wk, l) = (w.as_weak(), l.clone());
     b.on_select_home_node(move |name| {
-        let group = STATE.with_borrow(|s| home_group(&s.proxies, &s.mode, &s.home_group));
-        let Some(group) = group else { return };
+        // 不在这时重算：列表开着时换了模式，算出来的是另一个组
         let req = Req::Select {
-            group,
+            group: STATE.with_borrow(|s| s.listed_group.clone()),
             name: name.to_string(),
         };
         act(&wk, &l, req, "", tr!("已切换节点", "Node switched"));
@@ -1414,29 +1414,35 @@ mod tests {
         });
     }
 
-    /// 框在窗口底下打开：列表整个挪进窗口，最后一项点得到
+    /// “自动测速”框滚到页面可见区域的最下面。给出它的横向中点、上下边，和报上来的选择
+    fn low_dropdown(s: &Screen) -> (f32, (f32, f32), Rc<RefCell<Vec<i32>>>) {
+        let b = s.w.global::<crate::Bridge>();
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let log = got.clone();
+        b.on_set_auto_test(move |m| log.borrow_mut().push(m));
+        s.w.set_settings_tab(1);
+        s.open(7);
+        // 从最后往回：切换后断开旧连接、自动测速
+        (0..2).for_each(|_| s.press(Key::Backtab));
+        s.settle();
+        // 页面到 480 为止，下面是提示条的位置
+        let ((left, right), (top, bottom)) = s.focused_box();
+        let x = (left + right) / 2.;
+        s.wheel(x, (top + bottom) / 2., 470. - bottom);
+        let (_, (top, bottom)) = s.focused_box();
+        assert!(bottom > 460., "框不在最下面：{bottom}");
+        (x, (top, bottom), got)
+    }
+
+    /// 框在窗口底下：列表开在框的上方，最后一项点得到
     #[test]
-    fn a_dropdown_near_the_bottom_stays_inside_the_window() {
+    fn a_dropdown_near_the_bottom_opens_above() {
         on_screen(|s| {
-            let b = s.w.global::<crate::Bridge>();
-            let got = Rc::new(RefCell::new(Vec::new()));
-            let log = got.clone();
-            b.on_set_auto_test(move |m| log.borrow_mut().push(m));
-            s.w.set_settings_tab(1);
-            s.open(7);
-            // 从最后往回：切换后断开旧连接、自动测速
-            (0..2).for_each(|_| s.press(Key::Backtab));
-            s.settle();
-            // 把框滚到可见区域的最下面（页面到 480 为止，下面是提示条的位置）
-            let ((left, right), (top, bottom)) = s.focused_box();
-            let x = (left + right) / 2.;
-            s.wheel(x, (top + bottom) / 2., 470. - bottom);
-            let (_, (top, bottom)) = s.focused_box();
-            assert!(bottom > 460., "框不在最下面：{bottom}");
+            let (x, (top, bottom), got) = low_dropdown(s);
             s.click(x, (top + bottom) / 2.);
             s.settle();
-            // 最后一项的中间：列表贴着窗口底边（520），内边距 4，一项高 30
-            s.click(x, 501.);
+            // 最后一项的中间：列表离框 4，内边距 4，一项高 30
+            s.click(x, top - 4. - 4. - 15.);
             s.settle();
             assert_eq!(got.take(), [60]);
             // 鼠标选完，焦点也回到框上
@@ -1444,6 +1450,19 @@ mod tests {
             s.press(Key::DownArrow);
             s.enter();
             assert_eq!(got.take(), [5]);
+        });
+    }
+
+    /// 列表不能盖住框：框上快速点两下，第二下会选中一项并存下
+    #[test]
+    fn double_clicking_a_low_dropdown_saves_nothing() {
+        on_screen(|s| {
+            let (x, (top, bottom), got) = low_dropdown(s);
+            s.click(x, (top + bottom) / 2.);
+            s.shot();
+            s.click(x, (top + bottom) / 2.);
+            s.settle();
+            assert_eq!(got.take(), [0; 0]);
         });
     }
 
@@ -1710,32 +1729,42 @@ mod tests {
         });
     }
 
+    /// 记下来的切节点请求：（组, 节点）
+    type Selected = std::sync::Arc<Mutex<Vec<(String, String)>>>;
+
+    /// 首页接上假托盘，打开节点列表。目录里是假托盘的套接字，要留到测试结束
+    fn open_home_nodes(s: &Screen) -> (tempfile::TempDir, Selected) {
+        let b = s.w.global::<crate::Bridge>();
+        let sent = Selected::default();
+        let log = sent.clone();
+        let dir = tempfile::tempdir().unwrap();
+        crate::ipc::fake(dir.path(), move |req| match req {
+            Req::Select { group, name } => {
+                log.lock().unwrap().push((group, name));
+                Resp::Ok
+            }
+            _ => Resp::Err("假的".into()),
+        });
+        let link = Link {
+            dir: dir.path().into(),
+            token: String::new(),
+        };
+        pick::wire(&s.w);
+        wire_home(&s.w, &link);
+        full_home(&b);
+        auto_group(&b);
+        s.open(0);
+        // 从最后往回：直连、全局、规则、TUN、系统代理、查询、节点框
+        s.back_and_enter(7);
+        (dir, sent)
+    }
+
     /// 首页的两个下拉：选组只换首页看的组，选节点发给托盘，组是首页的那个
     #[test]
     fn home_switches_group_and_node() {
         on_screen(|s| {
             let b = s.w.global::<crate::Bridge>();
-            let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
-            let log = sent.clone();
-            let dir = tempfile::tempdir().unwrap();
-            crate::ipc::fake(dir.path(), move |req| match req {
-                Req::Select { group, name } => {
-                    log.lock().unwrap().push((group, name));
-                    Resp::Ok
-                }
-                _ => Resp::Err("假的".into()),
-            });
-            let link = Link {
-                dir: dir.path().into(),
-                token: String::new(),
-            };
-            pick::wire(&s.w);
-            wire_home(&s.w, &link);
-            full_home(&b);
-            auto_group(&b);
-            s.open(0);
-            // 从最后往回：直连、全局、规则、TUN、系统代理、查询、节点框
-            s.back_and_enter(7);
+            let (_dir, sent) = open_home_nodes(s);
             s.press(Key::DownArrow);
             s.enter();
             s.until(|| sent.lock().unwrap().len() == 1);
@@ -1763,6 +1792,25 @@ mod tests {
             s.enter();
             s.until(|| sent.lock().unwrap().len() == 2);
             assert_eq!(sent.lock().unwrap()[1], ("备用".into(), "香港".into()));
+        });
+    }
+
+    /// 节点列表开着时换了模式：选中的节点仍切到列出它的那个组
+    #[test]
+    fn a_node_pick_goes_to_the_group_it_was_listed_for() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let (_dir, sent) = open_home_nodes(s);
+            STATE.with_borrow_mut(|s| {
+                s.mode = "global".into();
+                render(&b, s);
+            });
+            s.settle();
+            assert_eq!(b.get_current_group(), "GLOBAL");
+            s.press(Key::DownArrow);
+            s.enter();
+            s.until(|| !sent.lock().unwrap().is_empty());
+            assert_eq!(sent.lock().unwrap()[0], ("PROXY".into(), "香港".into()));
         });
     }
 
@@ -1909,6 +1957,33 @@ mod tests {
             b.on_logs_copy(|| "一行\n两行".into());
             s.enter();
             assert_eq!(*s.clipboard.borrow(), "一行\n两行");
+        });
+    }
+
+    /// 还没读到状态时不说不确定的话：订阅、模式两张卡片只有标题
+    #[test]
+    fn home_claims_nothing_before_the_status_arrives() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_mode(move |m| log.borrow_mut().push(m.to_string()));
+            s.open(0);
+            let bare = s.shot();
+            // 两张卡片标题下面（左, 上），取 240×70
+            for (left, top) in [(208, 112), (486, 252)] {
+                let row = |y: usize| &bare[(y * 760 + left) * 4..][..240 * 4];
+                let blank = row(top)[..4].repeat(240);
+                assert!((top..top + 70).all(|y| row(y) == blank), "{left},{top}");
+            }
+            b.set_mode("global".into());
+            s.settle();
+            assert!(s.shot() == bare, "模式变了画面也变了");
+            // 分段控件本来在的地方
+            for x in [531., 607., 683.] {
+                s.click(x, 268.);
+            }
+            assert!(got.borrow().is_empty(), "{:?}", got.borrow());
         });
     }
 

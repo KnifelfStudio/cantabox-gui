@@ -2,7 +2,7 @@
 // 盖一层会连点击一起挡掉。选了就存的设置用这里的
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Icon, Input, Label, Pressable } from "widgets.slint";
+import { Icon, Icons, Input, Label, Pressable } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
 /// 关着时的那个框。不处理滚轮，事件照常给页面
@@ -80,7 +80,7 @@ export component PickFrame inherits Rectangle {
                 }
                 VerticalLayout {
                     alignment: center;
-                    Icon { commands: "M8 10L12 14L16 10"; }
+                    Icon { commands: Icons.chevron; }
                 }
             }
         }
@@ -88,7 +88,6 @@ export component PickFrame inherits Rectangle {
 }
 
 /// 几项写死的选项。打开后上下键只挪高亮，回车、空格、点击才选中；Esc、点外面关掉不改。
-/// 靠近窗口底边时 Slint 自己把列表挪进窗口，不用另算位置
 export component Choice inherits PickFrame {
     in property <[string]> options;
     /// 和 `options` 一一对应
@@ -96,18 +95,26 @@ export component Choice inherits PickFrame {
     /// 存着的值。这里不改它：选了只往外报。不在 `values` 里的（手改的设置文件）框里空着
     in property <int> value;
     callback picked(int);
+    /// 列表最低能画到哪（窗口里的纵坐标），下面放不下就整个开在框上方。不能留给 Slint 往上挪：
+    /// 挪完盖住了框，双击的第二下会选中一项并存下。缺省是最矮窗口的高度，六项时上下总有一边放得下
+    in property <length> floor: 520px;
+    property <length> list-height: self.options.length * 30px + 8px;
+    property <bool> above;
     // ponytail: 最多 6 项。按值找下标要数组的 `index-of`，Slint 1.19.1 里还是实验功能，转正了换成它
     pure function holds(i: int) -> bool { return i < root.values.length && root.values[i] == root.value; }
     property <int> now: self.holds(0) ? 0 : self.holds(1) ? 1 : self.holds(2) ? 2
         : self.holds(3) ? 3 : self.holds(4) ? 4 : self.holds(5) ? 5 : -1;
     text: root.now < 0 ? "" : root.options[root.now];
     open: popup.is-open;
-    activated => { popup.show(); }
+    activated => {
+        root.above = root.absolute-position.y + root.height + 4px + root.list-height > root.floor;
+        popup.show();
+    }
 
     popup := PopupWindow {
-        y: root.height + 4px;
+        y: root.above ? -self.height - 4px : root.height + 4px;
         width: root.width;
-        height: root.options.length * 30px + 8px;
+        height: root.list-height;
         close-policy: close-on-click-outside;
         forward-focus: keys;
 

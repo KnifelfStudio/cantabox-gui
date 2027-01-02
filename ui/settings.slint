@@ -261,6 +261,9 @@ export component SettingsPage inherits VerticalLayout {
         }
     }
 
+    /// 下拉列表最低画到滚动区的底边
+    property <length> floor: scroll.absolute-position.y + scroll.visible-height;
+
     Label { text: @tr("设置"); font-size: 20px; font-weight: 700; height: 36px; vertical-alignment: center; }
 
     HorizontalLayout {
@@ -742,6 +745,7 @@ export component SettingsPage inherits VerticalLayout {
                                             values: [0, 5, 15, 30, 60];
                                             options: [@tr("关"), @tr("{} 分钟", 5), @tr("{} 分钟", 15), @tr("{} 分钟", 30), @tr("{} 分钟", 60)];
                                             value: Bridge.auto-test;
+                                            floor: root.floor;
                                             picked(m) => { Bridge.set-auto-test(m); }
                                         }
                                     }
@@ -927,6 +931,7 @@ export component SettingsPage inherits VerticalLayout {
                                             values: [0, 6, 12, 24, 72, 168];
                                             options: [@tr("关"), @tr("{} 小时", 6), @tr("{} 小时", 12), @tr("每天"), @tr("{} 天", 3), @tr("每周")];
                                             value: Bridge.backup-every;
+                                            floor: root.floor;
                                             picked(h) => { Bridge.set-backup-every(h); }
                                         }
                                     }

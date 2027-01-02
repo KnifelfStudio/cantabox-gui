@@ -74,7 +74,7 @@ impl Look {
                 return (e.ip.clone(), place);
             }
             Some(None) => tr!(
-                "查询失败，两个网站都没有结果",
+                "查询失败，两个网站都没结果",
                 "Lookup failed: neither site answered"
             ),
             None if self.busy => tr!("查询中…", "Looking up…"),
@@ -204,7 +204,7 @@ mod tests {
         for (l, ip, detail) in [
             (Look::default(), "", "点击后向 api.ip.sb 或 ipwho.is 查询"),
             (busy, "", "查询中…"),
-            (done(None), "", "查询失败，两个网站都没有结果"),
+            (done(None), "", "查询失败，两个网站都没结果"),
             (
                 done(found("203.0.113.7")),
                 "203.0.113.7",

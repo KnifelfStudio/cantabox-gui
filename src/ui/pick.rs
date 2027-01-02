@@ -51,8 +51,9 @@ fn group_items(s: &State) -> Vec<PickItem> {
 }
 
 /// 首页的节点框：首页那个组的成员，右边是延迟（成员是组的话是它现在选的）
-fn node_items(s: &State) -> Vec<PickItem> {
+fn node_items(s: &mut State) -> Vec<PickItem> {
     let chosen = home_group(&s.proxies, &s.mode, &s.home_group);
+    s.listed_group = chosen.clone().unwrap_or_default();
     let groups = proxy_groups(&s.proxies);
     let Some(group) = groups
         .into_iter()
@@ -90,7 +91,7 @@ pub(super) fn wire(w: &crate::MainWindow) {
         let items = match kind.as_str() {
             "exit" => STATE.with_borrow(|s| exit_items(&s.proxies, &b.get_conns_exit())),
             "group" => STATE.with_borrow(group_items),
-            "node" => STATE.with_borrow(node_items),
+            "node" => STATE.with_borrow_mut(node_items),
             _ => Vec::new(),
         };
         let at = items.iter().position(|i| i.on).unwrap_or(0);

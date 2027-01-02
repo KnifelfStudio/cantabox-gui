@@ -149,7 +149,7 @@ component TrafficCard inherits Card {
         padding-bottom: root.compact ? 8px : 14px;
         spacing: 8px;
         if !root.compact: CardHead {
-            icon: "M4 18L9 11L13 14L20 5";
+            icon: Icons.chart;
             title: @tr("流量");
             Muted { text: @tr("最近 60 秒"); vertical-alignment: center; }
         }
@@ -252,7 +252,7 @@ export component HomePage inherits VerticalLayout {
             width: grid.half;
             height: 128px;
             CardHead {
-                icon: "M5 7H19M5 12H19M5 17H14";
+                icon: Icons.feed;
                 title: @tr("订阅");
                 // 抵消链接内边距，文字和卡片内容右对齐
                 padding-right: -4px;
@@ -265,7 +265,7 @@ export component HomePage inherits VerticalLayout {
                     clicked => { Bridge.update-sub(Bridge.active-sub.id); }
                 }
             }
-            if Bridge.active-sub.name == "": Muted { text: @tr("还没选订阅"); }
+            if Bridge.loaded && Bridge.active-sub.name == "": Muted { text: @tr("还没选订阅"); }
             if Bridge.active-sub.name != "": HorizontalLayout {
                 spacing: 8px;
                 Label { text: Bridge.active-sub.name; font-weight: 700; overflow: elide; horizontal-stretch: 1; }
@@ -304,7 +304,7 @@ export component HomePage inherits VerticalLayout {
             width: grid.half;
             height: 128px;
             CardHead {
-                icon: "M12 4A8 8 0 1 0 12 20A8 8 0 1 0 12 4M4 12H20M12 4C14.5 6.5 14.5 17.5 12 20M12 4C9.5 6.5 9.5 17.5 12 20";
+                icon: Icons.globe;
                 title: @tr("当前节点");
                 padding-right: -4px;
                 AppButton { text: @tr("代理页"); link: true; height: 28px; clicked => { root.open-proxies(); } }
@@ -367,7 +367,7 @@ export component HomePage inherits VerticalLayout {
                     if Bridge.exit-ip != "": VerticalLayout {
                         alignment: center;
                         IconButton {
-                            icon: "M9 9H20V20H9ZM5 15H4V4H15V5";
+                            icon: Icons.copy;
                             label: @tr("复制出口 IP");
                             changed focused => { root.on-copy = self.focused; }
                             clicked => {
@@ -382,7 +382,7 @@ export component HomePage inherits VerticalLayout {
                     VerticalLayout {
                         alignment: center;
                         IconButton {
-                            icon: "M19 12A7 7 0 1 1 16.9 7M17 3V7.5H12.5";
+                            icon: Icons.refresh;
                             label: @tr("查询出口 IP");
                             enabled: Bridge.running && !Bridge.exit-busy;
                             clicked => {
@@ -402,7 +402,7 @@ export component HomePage inherits VerticalLayout {
             width: grid.half;
             height: 140px;
             CardHead {
-                icon: "M7 4V16M3 12L7 16L11 12M17 20V8M13 12L17 8L21 12";
+                icon: Icons.swap;
                 title: @tr("接管方式");
                 if root.loose: Muted {
                     text: @tr("系统流量没有走代理");
@@ -432,10 +432,10 @@ export component HomePage inherits VerticalLayout {
             width: grid.half;
             height: 140px;
             CardHead {
-                icon: "M11 6H20M11 12H20M11 18H20M3 6L4.5 7.5L7 4.5M3 12L4.5 13.5L7 10.5M3 18L4.5 19.5L7 16.5";
+                icon: Icons.split;
                 title: @tr("模式");
             }
-            if Bridge.mode-switch: VerticalLayout {
+            if Bridge.loaded && Bridge.mode-switch: VerticalLayout {
                 padding-top: 4px;
                 padding-bottom: 6px;
                 Segmented {
@@ -444,7 +444,7 @@ export component HomePage inherits VerticalLayout {
                     Segment { text: @tr("直连"); compact: true; current: Bridge.mode == "direct"; picked => { Bridge.set-mode("direct"); } }
                 }
             }
-            Muted {
+            if Bridge.loaded: Muted {
                 text: !Bridge.mode-switch ? @tr("这份订阅不能切换模式")
                     : Bridge.global-direct ? @tr("全局模式现在走直连")
                     : Bridge.mode == "global" ? @tr("全部流量走同一个节点")

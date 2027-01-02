@@ -111,10 +111,10 @@ fn home_node(s: &State) -> (String, String, String, i32) {
     let last = leaf(&s.proxies, &group);
     let proxy = &s.proxies["proxies"][last.as_str()];
     let (delay, level) = node_detail(proxy, s.delay_of(&last, proxy));
-    // 组里选着的是另一个组：光写叶子的话，点开列表里找不到它
+    // 组里选着的是另一个组：光写叶子的话，点开列表里找不到它。节点在前，框窄时截掉的是组名
     let node = match now.is_empty() || now == last {
         true => last,
-        false => format!("{now} · {last}"),
+        false => format!("{last} · {now}"),
     };
     (group, node, delay, level)
 }
@@ -500,7 +500,7 @@ mod tests {
                 )
             };
             let shows = |g: &str, n: &str, d: &str| (g.to_string(), n.to_string(), d.to_string());
-            assert_eq!(home(), shows("PROXY", "自动选择 · 香港", "88 ms"));
+            assert_eq!(home(), shows("PROXY", "香港 · 自动选择", "88 ms"));
             b.invoke_pick_home_group("视频".into());
             assert_eq!(home(), shows("视频", "日本", "99 ms"));
             assert_eq!(b.get_group(), "PROXY", "代理页的组跟着换了");
