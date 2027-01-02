@@ -2,78 +2,8 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { AppButton, Card, CopyButton, Escape, IconButton, Icons, Label, Muted, RowTools, Segment, Segmented, Select, Input, Switch } from "widgets.slint";
 import { Bridge, BackupRow } from "bridge.slint";
-
-/// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野。
-/// 有行内确认的，确认时让它 `armed`，`escaped` 里做“取消”做的事
-export component SettingRow inherits Escape {
-    armed: false;
-    in property <string> title;
-    in property <string> note;
-    /// 非 0 时名称前带一个状态点，颜色等级见 `Theme.level`
-    in property <int> dot: -1;
-    in property <bool> mono-note;
-    /// 字段下面的红字
-    in property <string> error;
-    in property <bool> focused;
-    /// 至少这么高。说明临时换成一句短的时，用它留住原来的高度，下面的内容不跳
-    in property <length> at-least;
-    /// 说明说的是正在进行的事
-    in property <bool> busy;
-    callback reveal(length, length);
-    /// 行内确认时“取消”至少这么宽：盖住刚点的按钮，同一处连点两下才不会点到“确认”
-    out property <length> cover;
-    /// `left` 是刚点的按钮的左边在窗口里的横坐标；控件都靠右，离内边距多远就盖多宽
-    public function cover-from(left: length) {
-        root.cover = root.absolute-position.x + root.width - Theme.inset - left;
-    }
-    public function show-self() { root.reveal(self.absolute-position.y, self.height); }
-    changed focused => { if (self.focused) { self.show-self(); } }
-
-    HorizontalLayout {
-        padding-left: Theme.inset;
-        padding-right: Theme.inset;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 12px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 3px;
-            HorizontalLayout {
-                spacing: 8px;
-                if root.dot >= 0: VerticalLayout {
-                    alignment: center;
-                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.level(root.dot); }
-                }
-                Label { text: root.title; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
-            }
-            if root.note != "": Muted {
-                text: root.note;
-                color: root.busy ? Theme.primary : Theme.muted;
-                wrap: word-wrap;
-                font-family: root.mono-note ? Bridge.mono-font : "";
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            spacing: 4px;
-            HorizontalLayout {
-                alignment: end;
-                spacing: 8px;
-                @children
-            }
-            if root.error != "": Text {
-                text: root.error;
-                color: Theme.bad;
-                font-size: 12px;
-                horizontal-alignment: right;
-                wrap: word-wrap;
-                max-width: 320px;
-            }
-        }
-    }
-    VerticalLayout { Rectangle { min-height: root.at-least; } }
-}
+import { SettingRow, Divider, Heading } from "rows.slint";
+import { McpTab } from "mcp.slint";
 
 /// 一个入口端口。三个用同一套应用中、报错状态，`kind` 说是谁的
 component PortRow inherits SettingRow {
@@ -132,15 +62,6 @@ component DownloadRow inherits SettingRow {
         clicked => { Bridge.cancel-download(); }
     }
     @children
-}
-
-component Divider inherits Rectangle { height: 1px; background: Theme.line; }
-
-/// 一组的小标题。各组之间隔 8，它上面再加 12：离上一组远、离自己的卡片近，看得出管的是下面
-component Heading inherits VerticalLayout {
-    in property <string> text;
-    padding-top: 12px;
-    Muted { text: root.text; font-weight: 700; }
 }
 
 /// 存着的备份，一份一行。恢复和删除在行内再问一次
@@ -292,7 +213,7 @@ component Scripts inherits Card {
 }
 
 export component SettingsPage inherits VerticalLayout {
-    /// 0 通用、1 网络、2 规则、3 备份、4 更新与关于。存在主窗口上，离开设置页再回来仍在原处
+    /// 0 通用、1 网络、2 规则、3 备份、4 更新与关于、5 MCP（排在备份后面）。存在主窗口上，离开设置页再回来仍在原处
     in-out property <int> tab;
     /// 从最终配置返回：焦点放回“查看”，用过即清
     in-out property <bool> from-config;
@@ -300,6 +221,9 @@ export component SettingsPage inherits VerticalLayout {
     /// 从流量隧道返回：焦点放回“管理”
     in-out property <bool> from-tunnels;
     callback open-tunnels();
+    /// 从 MCP 日志返回：焦点放回“查看”
+    in-out property <bool> from-mcp-log;
+    callback open-mcp-log();
     /// 正在等卸载确认
     property <bool> confirming;
     /// 取消确认后焦点放回“卸载服务”
@@ -352,6 +276,7 @@ export component SettingsPage inherits VerticalLayout {
                     Segment { compact: true; text: @tr("网络"); current: root.tab == 1; picked => { root.tab = 1; } }
                     Segment { compact: true; text: @tr("规则"); current: root.tab == 2; picked => { root.tab = 2; } }
                     Segment { compact: true; text: @tr("备份"); current: root.tab == 3; picked => { root.tab = 3; } }
+                    Segment { compact: true; text: "MCP"; current: root.tab == 5; picked => { root.tab = 5; } }
                     Segment { compact: true; text: @tr("更新与关于"); current: root.tab == 4; picked => { root.tab = 4; } }
                 }
             }
@@ -1168,6 +1093,12 @@ export component SettingsPage inherits VerticalLayout {
                             }
                         }
                     }
+                }
+
+                if root.tab == 5: McpTab {
+                    from-log <=> root.from-mcp-log;
+                    reveal(y, h) => { root.show(y, h); }
+                    open-log => { root.open-mcp-log(); }
                 }
 
                 // 更新与关于

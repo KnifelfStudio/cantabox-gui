@@ -140,6 +140,8 @@ export struct HotkeyRow { action: string, title: string, keys: string, error: st
 
 /// 一份备份，本地存的或 WebDAV 上的。`when` 是“2 小时前”这样的说法
 export struct BackupRow { name: string, when: string, detail: string }
+/// MCP 的一项权限
+export struct McpPermRow { id: string, title: string, note: string, on: bool }
 
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
 export global Bridge {
@@ -664,4 +666,24 @@ export global Bridge {
     callback open-config();
     callback pick-config(bool);
     callback close-config();
+
+    // 设置页的 MCP 页签。令牌不在这里：接入提示词点复制时才拼
+    in property <bool> mcp-on;
+    in property <string> mcp-port;
+    in property <bool> mcp-redact;
+    /// 服务没听上、开关没改成的原因
+    in property <string> mcp-error;
+    in property <string> mcp-port-error;
+    /// 有一项正在改，别的先不接
+    in property <bool> mcp-busy;
+    in property <[McpPermRow]> mcp-basic;
+    in property <[McpPermRow]> mcp-sensitive;
+    in property <[McpPermRow]> mcp-risky;
+    callback set-mcp(bool);
+    callback set-mcp-port(string);
+    callback reset-mcp-token();
+    callback set-mcp-redact(bool);
+    callback set-mcp-perm(string, bool);
+    /// 接入提示词；还没有令牌时是空的
+    callback mcp-prompt() -> string;
 }

@@ -216,8 +216,8 @@ mod tests {
             let b = s.w.global::<crate::Bridge>();
             s.w.set_settings_tab(1);
             s.open(7);
-            // 侧栏 8、页签 5、端口 3、局域网开关 1，然后是“管理”
-            for _ in 0..8 + 5 + 3 + 1 + 1 {
+            // 侧栏 8、页签 6、端口 3、局域网开关 1，然后是“管理”
+            for _ in 0..8 + 6 + 3 + 1 + 1 {
                 s.press(Key::Tab);
             }
             s.settle();

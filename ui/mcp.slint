@@ -1,0 +1,185 @@
+// 设置页的“MCP”页签
+import { AppButton, Card, CopyButton, Input, Muted, Switch } from "widgets.slint";
+import { Bridge, McpPermRow } from "bridge.slint";
+import { SettingRow, Divider, Heading } from "rows.slint";
+
+/// 一组权限，一项一行
+component PermCard inherits Card {
+    in property <[McpPermRow]> rows;
+    callback reveal(length, length);
+    VerticalLayout {
+        padding: 1px;
+        for p[i] in root.rows: VerticalLayout {
+            if i > 0: Divider { }
+            SettingRow {
+                title: p.title;
+                note: p.note;
+                focused: toggle.focused;
+                reveal(y, h) => { root.reveal(y, h); }
+                VerticalLayout {
+                    alignment: center;
+                    toggle := Switch {
+                        label: p.title;
+                        checked: p.on;
+                        toggled(on) => { Bridge.set-mcp-perm(p.id, on); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component McpTab inherits VerticalLayout {
+    /// 从日志页返回：焦点放回“查看”，用过即清
+    in-out property <bool> from-log;
+    callback reveal(length, length);
+    callback open-log();
+    /// 正在等重置令牌的确认
+    property <bool> confirming;
+    /// 确认或取消之后焦点放回“重置”
+    property <bool> refocus;
+    spacing: 8px;
+
+    Card {
+        VerticalLayout {
+            padding: 1px;
+            SettingRow {
+                title: @tr("MCP 服务");
+                note: @tr("让 Claude Code、Codex 这类 AI 工具经本机端口查看和操作 CantaBox");
+                error: Bridge.mcp-error;
+                focused: server.focused;
+                reveal(y, h) => { root.reveal(y, h); }
+                VerticalLayout {
+                    alignment: center;
+                    server := Switch {
+                        label: @tr("MCP 服务");
+                        checked: Bridge.mcp-on;
+                        toggled(on) => { Bridge.set-mcp(on); }
+                    }
+                }
+            }
+            Divider { }
+            port-row := SettingRow {
+                property <string> applied: Bridge.mcp-port;
+                // 输入过的框不再跟着绑定变，应用成了要自己换成记下的写法
+                changed applied => { port.text = self.applied; }
+                title: @tr("端口");
+                note: @tr("只有这台电脑连得上");
+                error: Bridge.mcp-port-error;
+                focused: port.focused || apply.focused;
+                reveal(y, h) => { root.reveal(y, h); }
+                port := Input {
+                    label: @tr("MCP 端口");
+                    text: port-row.applied;
+                    width: 96px;
+                    invalid: port-row.error != "";
+                    accepted => { Bridge.set-mcp-port(self.text); }
+                }
+                apply := AppButton {
+                    height: 32px;
+                    text: @tr("应用");
+                    label: @tr("应用 MCP 端口");
+                    enabled: port.text != port-row.applied;
+                    clicked => { Bridge.set-mcp-port(port.text); }
+                }
+            }
+            Divider { }
+            prompt-row := SettingRow {
+                title: @tr("接入提示词");
+                note: Bridge.mcp-on ? @tr("复制后粘给 AI 工具，它会自己接上。里面有令牌，别发到公开的地方") : @tr("打开 MCP 服务后可以复制");
+                reveal(y, h) => { root.reveal(y, h); }
+                if Bridge.mcp-on: CopyButton {
+                    label: @tr("复制接入提示词");
+                    changed focused => { if (self.focused) { prompt-row.show-self(); } }
+                    take => { Bridge.mcp-prompt() }
+                    copied => { Bridge.done(@tr("已复制接入提示词")); }
+                }
+            }
+            Divider { }
+            token-row := SettingRow {
+                title: @tr("令牌");
+                note: root.confirming ? @tr("旧令牌马上失效") : @tr("重置后，接过的工具要用新的提示词重新接");
+                armed: root.confirming;
+                escaped => { self.cancel(); }
+                function cancel() { root.refocus = true; root.confirming = false; }
+                reveal(y, h) => { root.reveal(y, h); }
+                if !root.confirming: AppButton {
+                    height: 32px;
+                    text: @tr("重置");
+                    label: @tr("重置令牌");
+                    init => { if (root.refocus) { root.refocus = false; self.focus(); } }
+                    changed focused => { if (self.focused) { token-row.show-self(); } }
+                    clicked => { token-row.cover-from(self.absolute-position.x); root.confirming = true; }
+                }
+                if root.confirming: AppButton {
+                    height: 32px;
+                    text: @tr("确认重置");
+                    danger: true;
+                    changed focused => { if (self.focused) { token-row.show-self(); } }
+                    clicked => {
+                        root.refocus = true;
+                        root.confirming = false;
+                        Bridge.reset-mcp-token();
+                    }
+                }
+                if root.confirming: AppButton {
+                    height: 32px;
+                    text: @tr("取消");
+                    label: @tr("取消重置令牌");
+                    min-width: token-row.cover;
+                    init => { self.focus(); }
+                    changed focused => { if (self.focused) { token-row.show-self(); } }
+                    clicked => { token-row.cancel(); }
+                }
+            }
+        }
+    }
+    Card {
+        VerticalLayout {
+            padding: 1px;
+            SettingRow {
+                title: @tr("配置脱敏");
+                note: @tr("隐藏密码、密钥，订阅地址只留域名；脚本里写死的密码认不出来");
+                focused: redact.focused;
+                reveal(y, h) => { root.reveal(y, h); }
+                VerticalLayout {
+                    alignment: center;
+                    redact := Switch {
+                        label: @tr("配置脱敏");
+                        checked: Bridge.mcp-redact;
+                        toggled(on) => { Bridge.set-mcp-redact(on); }
+                    }
+                }
+            }
+        }
+    }
+    Heading { text: @tr("功能权限"); }
+    Muted { text: @tr("改了权限后，要让 AI 工具重新连接才看得到新的工具"); wrap: word-wrap; }
+    PermCard { rows: Bridge.mcp-basic; reveal(y, h) => { root.reveal(y, h); } }
+    Heading { text: @tr("敏感权限"); }
+    PermCard { rows: Bridge.mcp-sensitive; reveal(y, h) => { root.reveal(y, h); } }
+    Heading { text: @tr("高危权限"); }
+    PermCard { rows: Bridge.mcp-risky; reveal(y, h) => { root.reveal(y, h); } }
+    Heading { text: @tr("日志"); }
+    Card {
+        VerticalLayout {
+            padding: 1px;
+            log-row := SettingRow {
+                title: @tr("MCP 日志");
+                note: @tr("每次调用都记在这台电脑上");
+                reveal(y, h) => { root.reveal(y, h); }
+                VerticalLayout {
+                    alignment: center;
+                    AppButton {
+                        height: 32px;
+                        text: @tr("查看");
+                        label: @tr("查看 MCP 日志");
+                        init => { if (root.from-log) { root.from-log = false; self.focus(); } }
+                        changed focused => { if (self.focused) { log-row.show-self(); } }
+                        clicked => { root.open-log(); }
+                    }
+                }
+            }
+        }
+    }
+}
