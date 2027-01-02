@@ -1,52 +1,22 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, ListKeys, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
+import { AppButton, Card, ListKeys, Muted, Placeholder, SearchBox, Segment, Segmented } from "widgets.slint";
 import { Bridge } from "bridge.slint";
 
-/// 当前交给内核的配置（口令已在托盘里遮盖），只读
-export component ConfigPage inherits VerticalLayout {
-    callback back();
-    spacing: 12px;
+/// 当前交给内核的配置（口令已在托盘里遮盖），只读。设置页的一个页签
+export component ConfigView inherits VerticalLayout {
+    spacing: 8px;
     /// 行号列宽
     property <length> gutter: 64px;
 
     init => { Bridge.open-config(); }
 
-    HorizontalLayout {
-        spacing: 8px;
+    if Bridge.config-relay: HorizontalLayout {
+        alignment: start;
         vertical-stretch: 0;
-        Label {
-            text: @tr("最终配置");
-            font-size: 20px;
-            font-weight: 700;
-            height: 36px;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-        VerticalLayout {
-            alignment: center;
-            AppButton {
-                text: @tr("返回设置");
-                init => { self.focus(); }
-                clicked => { root.back(); }
-            }
-        }
-    }
-
-    HorizontalLayout {
-        spacing: 12px;
-        vertical-stretch: 0;
-        height: 32px;
-        if Bridge.config-relay: Segmented {
+        Segmented {
             Segment { text: Bridge.config-kernel; current: !Bridge.config-show-relay; picked => { Bridge.pick-config(false); } }
             Segment { text: @tr("sing-box 中转"); current: Bridge.config-show-relay; picked => { Bridge.pick-config(true); } }
-        }
-        Muted {
-            text: @tr("只读 · 密码与密钥已遮盖 · 方向键、翻页键滚动");
-            horizontal-stretch: 1;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            overflow: elide;
         }
     }
 
@@ -146,5 +116,10 @@ export component ConfigPage inherits VerticalLayout {
                 }
             }
         }
+    }
+
+    Muted {
+        text: @tr("只读 · 密码与密钥已遮盖 · 方向键、翻页键滚动");
+        overflow: elide;
     }
 }

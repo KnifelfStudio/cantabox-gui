@@ -52,6 +52,11 @@ const TAG_LIMIT: usize = 32;
 /// 应用自己发布在哪（6c 设计 §1）
 const APP_REPO: &str = "KnifelfStudio/cantabox-gui";
 
+/// 仓库主页
+pub fn repo_page() -> String {
+    format!("https://github.com/{APP_REPO}")
+}
+
 /// 应用某个版本的下载页。地址自己拼，不用应答里给的
 pub fn app_page(version: &str) -> String {
     format!("https://github.com/{APP_REPO}/releases/tag/v{version}")
@@ -814,6 +819,7 @@ mod tests {
         ] {
             assert_eq!(parse_app_release(json, current).ok(), want, "{json}");
         }
+        assert_eq!(repo_page(), "https://github.com/KnifelfStudio/cantabox-gui");
         assert_eq!(
             app_page("0.2.0"),
             "https://github.com/KnifelfStudio/cantabox-gui/releases/tag/v0.2.0"

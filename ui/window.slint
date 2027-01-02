@@ -9,7 +9,6 @@ import { ConnsPage } from "conns.slint";
 import { RulesPage } from "rules.slint";
 import { LogsPage } from "logs.slint";
 import { SettingsPage } from "settings.slint";
-import { ConfigPage } from "configview.slint";
 import { TunnelsPage } from "tunnels.slint";
 import { McpLogPage } from "mcplog.slint";
 import { TestPage } from "testpage.slint";
@@ -35,10 +34,6 @@ export component MainWindow inherits Window {
     default-font-size: 13px;
     /// 0 首页、1 代理、2 订阅、3 连接、4 规则、5 日志、6 测试、7 设置
     in-out property <int> page;
-    /// 设置页里打开了最终配置
-    property <bool> show-config;
-    /// 从最终配置返回：焦点放回“查看”
-    property <bool> from-config;
     /// 设置页里打开了流量隧道；从那里返回：焦点放回“管理”
     property <bool> show-tunnels;
     property <bool> from-tunnels;
@@ -51,9 +46,8 @@ export component MainWindow inherits Window {
     /// 设置页停在哪个页签
     in-out property <int> settings-tab;
     changed page => {
-        if (root.show-config) { Bridge.close-config(); }
-        root.show-config = false;
-        root.from-config = false;
+        // 最终配置在设置页的一个页签里：离开设置页就丢掉
+        if (root.page != 7) { Bridge.close-config(); }
         root.show-tunnels = false;
         root.from-tunnels = false;
         root.show-mcp-log = false;
@@ -89,7 +83,7 @@ export component MainWindow inherits Window {
                 title: @tr("筛选当前页");
                 shortcut: root.keyed ? @keys(Control + F) : @keys();
                 enabled: Bridge.running && !root.show-sets && (root.page == 1 || root.page == 3 || root.page == 4 || root.page == 5
-                    || (root.page == 7 && root.show-config));
+                    || (root.page == 7 && root.settings-tab == 6));
                 activated => { Bridge.find += 1; }
             }
         }
@@ -104,7 +98,7 @@ export component MainWindow inherits Window {
             MenuItem {
                 role: about;
                 title: @tr("关于 CantaBox");
-                activated => { root.settings-tab = 4; root.page = 7; }
+                activated => { root.settings-tab = 7; root.page = 7; }
             }
             MenuItem { role: preferences; title: @tr("设置…"); activated => { root.page = 7; } }
             MenuItem { role: services; title: @tr("服务"); }
@@ -144,7 +138,7 @@ export component MainWindow inherits Window {
                 // 高度定死：导航的位置不跟着字体动。矮窗口里小一号
                 Rectangle {
                     property <bool> short: root.height < 620px;
-                    height: short ? 70px : 88px;
+                    height: short ? 70px : 100px;
                     VerticalLayout {
                         alignment: center;
                         spacing: 6px;
@@ -305,23 +299,13 @@ export component MainWindow inherits Window {
             }
             if root.page == 5: LogsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
             if root.page == 6: TestPage { vertical-stretch: 1; }
-            if root.page == 7 && !root.show-config && !root.show-tunnels && !root.show-mcp-log: SettingsPage {
+            if root.page == 7 && !root.show-tunnels && !root.show-mcp-log: SettingsPage {
                 vertical-stretch: 1;
-                from-config <=> root.from-config;
                 tab <=> root.settings-tab;
-                open-config => { root.show-config = true; }
                 from-tunnels <=> root.from-tunnels;
                 open-tunnels => { root.show-tunnels = true; }
                 from-mcp-log <=> root.from-mcp-log;
                 open-mcp-log => { root.show-mcp-log = true; }
-            }
-            if root.page == 7 && root.show-config: ConfigPage {
-                vertical-stretch: 1;
-                back => {
-                    Bridge.close-config();
-                    root.from-config = true;
-                    root.show-config = false;
-                }
             }
             if root.page == 7 && root.show-mcp-log: McpLogPage {
                 vertical-stretch: 1;

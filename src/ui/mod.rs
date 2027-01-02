@@ -1120,7 +1120,122 @@ mod tests {
         });
     }
 
-    /// 窗口拉宽了，设置页的名称和它的开关不能隔着整个屏幕；页签跟着卡片走
+    /// 设置页左边八个页签，点哪个是哪个；最终配置点开才要内容，换页签、换页都清掉
+    #[test]
+    fn settings_tabs_stand_on_the_left() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let opened = Rc::new(Cell::new(0));
+            let count = opened.clone();
+            b.on_open_config(move || count.set(count.get() + 1));
+            let closed = Rc::new(Cell::new(0));
+            let count = closed.clone();
+            b.on_close_config(move || count.set(count.get() + 1));
+            s.open(7);
+            // 左栏从 68 起，内边距 6，每项高 36、间隔 2
+            let pick = |i: usize| {
+                s.click(265., 92. + 38. * i as f32);
+                s.settle();
+                s.w.get_settings_tab()
+            };
+            let tabs: Vec<_> = (0..8).map(pick).collect();
+            assert_eq!(tabs, [0, 1, 2, 3, 5, 6, 4, 7]);
+            assert_eq!(opened.get(), 1, "只有“最终配置”要内容");
+            pick(5);
+            closed.set(0);
+            pick(6);
+            assert!(closed.get() > 0, "换页签没清");
+            pick(5);
+            closed.set(0);
+            s.open(0);
+            assert!(closed.get() > 0, "换页没清");
+            opened.set(0);
+            s.open(7);
+            assert_eq!(opened.get(), 1, "回来要重新要一次");
+        });
+    }
+
+    /// 下拉框跟着存着的值走：托盘那边的值变了（没存成、恢复了备份）要换回来，换回来不算用户又选了一次
+    #[test]
+    fn a_dropdown_follows_the_saved_value() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_auto_test(move |m| log.borrow_mut().push(m));
+            let log = got.clone();
+            b.on_set_backup_every(move |h| log.borrow_mut().push(h));
+            s.w.set_settings_tab(1);
+            b.set_auto_test(15);
+            s.open(7);
+            // 从最后往回：切换后断开旧连接、自动测速
+            (0..2).for_each(|_| s.press(Key::Backtab));
+            s.press(Key::DownArrow);
+            s.settle();
+            assert_eq!(got.take(), [30], "自动测速");
+
+            s.w.set_settings_tab(3);
+            s.settle();
+            s.changed_rows(|| b.set_backup_every(24)).expect("没跟着变");
+            // 从最后往回：保存、密码、用户名、地址，然后是下拉框
+            (0..5).for_each(|_| s.press(Key::Backtab));
+            s.settle();
+            let daily = s.shot();
+            s.press(Key::DownArrow);
+            s.settle();
+            assert_eq!(got.take(), [72]);
+            // 托盘还没应答：存着的值没变，再报一次也不算又选了一次
+            b.set_backup_every(24);
+            s.settle();
+            assert_eq!(got.take(), [0; 0]);
+            // 真的界面是先记成选的那档，没存成再改回来
+            b.set_backup_every(72);
+            s.settle();
+            b.set_backup_every(24);
+            s.settle();
+            assert!(s.shot() == daily, "没换回来");
+            assert_eq!(got.take(), [0; 0]);
+            // 不在选项里的值（手改的设置文件）：不能顺手写回别的
+            b.set_backup_every(5);
+            s.settle();
+            assert!(s.shot() != daily);
+            assert_eq!(got.take(), [0; 0]);
+            // 换语言时选项文字跟着变，下拉框会自己把“哪个都没选”挪到第一项：也不是用户选的
+            slint::select_bundled_translation("en").unwrap();
+            s.settle();
+            assert_eq!(got.take(), [0; 0], "换语言把“关”写回去了");
+        });
+    }
+
+    /// “关于”页：版本后面带上两个内核，源代码和数据目录打得开
+    #[test]
+    fn the_about_tab_opens_the_source_and_the_data_dir() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_open_source(move || log.borrow_mut().push("source"));
+            let log = got.clone();
+            b.on_open_data_dir(move || log.borrow_mut().push("data"));
+            b.set_app_version("0.4.0".into());
+            s.w.set_settings_tab(7);
+            s.open(7);
+            let row = |title: &str| crate::KernelRow {
+                title: title.into(),
+                ..Default::default()
+            };
+            let rows = vec![row("mihomo 1.19.35"), row("sing-box 1.13.2")];
+            s.changed_rows(|| b.set_kernels(ModelRc::new(VecModel::from(rows))))
+                .expect("没写内核版本");
+            // 最后是数据目录的“打开”，前一个是源代码的
+            s.back_and_enter(1);
+            s.press(Key::Backtab);
+            s.enter();
+            assert_eq!(got.take(), ["data", "source"]);
+        });
+    }
+
+    /// 窗口拉宽了，设置页的名称和它的开关不能隔着整个屏幕
     #[test]
     fn settings_stay_readable_in_a_wide_window() {
         on_screen(|s| {
@@ -1131,8 +1246,8 @@ mod tests {
             let shot = s.shot();
             let pixel = |x: usize, y: usize| &shot[(y * WIDTH + x) * 4..][..4];
             let edge = |y| (177..1600).rfind(|x| pixel(*x, y) != pixel(190, 200));
-            // 从 197 起 760 宽：一行是页签，一行是卡片
-            assert_eq!([edge(39), edge(145)], [Some(956); 2]);
+            // 左栏从 197 起 136 宽、间隔 12，右边卡片最宽 760
+            assert_eq!([edge(145), edge(160)], [Some(1104); 2]);
         });
     }
 
@@ -2277,7 +2392,7 @@ mod tests {
             for lang in ["", "en"] {
                 slint::select_bundled_translation(lang).unwrap();
                 // 从最后往回数第几个是要点的那个
-                for (what, back) in [("geo", 3), ("mihomo", 4)] {
+                for (what, back) in [("geo", 2), ("mihomo", 3)] {
                     for part in [0., 0.5, 1.] {
                         b.set_download_what("".into());
                         b.set_app_status("".into());
@@ -2370,7 +2485,7 @@ mod tests {
                 s.open(0);
                 s.w.set_settings_tab(4);
                 s.open(7);
-                // 更新与关于最后一个是“查看更新”
+                // “更新”页最后一个是“查看更新”
                 s.press(Key::Backtab);
                 s.settle();
                 let ((left, right), (top, bottom)) = s.focused_box();

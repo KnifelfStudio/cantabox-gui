@@ -413,14 +413,8 @@ msgstr "Cancel uninstalling the service"
 msgid "确认卸载"
 msgstr "Confirm uninstall"
 
-msgid "实际交给内核的配置（密码与密钥已遮盖）"
-msgstr "The config actually given to the core (passwords and keys masked)"
-
 msgid "查看"
 msgstr "View"
-
-msgid "查看最终配置"
-msgstr "View final config"
 
 msgid "数据目录"
 msgstr "Data directory"
@@ -723,8 +717,33 @@ msgstr "Check {}"
 msgid "备份"
 msgstr "Backup"
 
-msgid "更新与关于"
-msgstr "Updates & about"
+msgctxt "tab"
+msgid "更新"
+msgstr "Updates"
+
+msgid "关于"
+msgstr "About"
+
+msgid "源代码"
+msgstr "Source code"
+
+msgid "打开源代码主页"
+msgstr "Open the source code page"
+
+msgid "免责声明"
+msgstr "Disclaimer"
+
+msgid "CantaBox 是通用的代理客户端，为学习和研究网络技术而开发。"
+msgstr "CantaBox is a general-purpose proxy client, made for studying and researching network technology."
+
+msgid "不提供任何节点、订阅或网络接入服务，也不推荐任何服务商。"
+msgstr "It provides no nodes, subscriptions or network access, and recommends no provider."
+
+msgid "请遵守所在地的法律法规，不得用于违法用途。"
+msgstr "Follow the laws where you are. Do not use it for anything illegal."
+
+msgid "按 GPL-3.0 发布，不附带任何担保，使用后果由使用者自行负责。"
+msgstr "Released under GPL-3.0 without any warranty. You are responsible for how you use it."
 
 msgid "切换后断开旧连接"
 msgstr "Close old connections after switching"
@@ -923,6 +942,9 @@ msgstr "Stored in plain text in the data folder, readable only by you. Use an ap
 
 msgid "WebDAV 密码"
 msgstr "WebDAV password"
+
+msgid "已保存"
+msgstr "Saved"
 
 msgid "已保存，不改就留空"
 msgstr "Saved; leave empty to keep it"

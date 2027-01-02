@@ -632,14 +632,18 @@ mod tests {
     /// 几行的说明换成一句进度，那一行还是那么高：下面的按钮不能跳走
     #[test]
     fn a_starting_download_moves_nothing() {
-        // 从最后往回数第几个是它的“更新”
+        // 从最后往回数第几个是它的“更新”。最后一个是“查看更新”，让地理数据下面也有个按钮可查
         for (what, back) in [("geo", 2), ("mihomo", 3)] {
             on_screen(move |s| {
                 let tray = Slow::new(false);
                 let b = s.w.global::<crate::Bridge>();
                 open(s, &tray.link(), 4);
                 one_kernel();
-                KERNELS.with_borrow_mut(|k| k.info[0].path = "/a/long/folder".repeat(9));
+                KERNELS.with_borrow_mut(|k| {
+                    k.info[0].path = "/a/long/folder".repeat(9);
+                    let (version, notes) = ("9.9.9".into(), String::new());
+                    k.app = Some(Ok(AppCheck::Newer { version, notes }));
+                });
                 render_kernels(&b);
                 b.set_geo_note(model::geo_note(Some(0), 1, ServiceState::Ready).into());
                 s.settle();
@@ -702,7 +706,7 @@ mod tests {
     /// “取消”会消失：焦点在它上面的话要有地方去
     #[test]
     fn a_vanishing_cancel_hands_over_the_focus() {
-        for (what, back) in [("CantaBox", 1), ("geo", 3), ("mihomo", 4)] {
+        for (what, back) in [("CantaBox", 1), ("geo", 2), ("mihomo", 3)] {
             on_screen(move |s| {
                 let b = s.w.global::<crate::Bridge>();
                 open(s, &nobody(), 4);
@@ -720,7 +724,7 @@ mod tests {
                 b.on_cancel_download(move || l1.borrow_mut().push("取消"));
                 b.on_check_updates(move || l2.borrow_mut().push("检查更新"));
                 s.settle();
-                // 从最后往回：[应用的取消]、打开数据目录、更新地理数据、[它的取消]、更新内核、[它的取消]
+                // 从最后往回：[应用的取消]、更新地理数据、[它的取消]、更新内核、[它的取消]
                 s.back_and_enter(back);
                 assert_eq!(log.take(), ["取消"], "{what}");
                 KERNELS.with_borrow_mut(|k| k.download = None);

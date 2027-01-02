@@ -222,6 +222,39 @@ export component NavItem inherits Rectangle {
     }
 }
 
+/// 设置页左边的一个页签。照 `NavItem`，没有图标；底色自己画，不滑动
+export component SideTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    in property <int> index;
+    callback clicked();
+    height: 36px;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.current;
+    accessible-item-index: root.index;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: press;
+
+    press := Pressable {
+        activated => { root.clicked(); }
+        border-radius: Theme.radius;
+        background: root.current ? Theme.raised : Theme.raised.with-alpha(0.5 * self.hover);
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            Label {
+                accessible-role: none;
+                text: root.text;
+                vertical-alignment: center;
+                font-weight: root.current ? 700 : 400;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 /// 分段控件的一段
 export component Segment inherits Rectangle {
     in property <string> text;
@@ -315,12 +348,15 @@ export component Select inherits Rectangle {
     in-out property <string> current-value <=> box.current-value;
     in-out property <int> current-index <=> box.current-index;
     out property <bool> focused: box.has-focus;
+    /// 用户选了一项（下拉框自己挪选中项时不叫）
+    callback selected();
     height: 32px;
     forward-focus: box;
     HorizontalLayout {
         box := ComboBox {
             min-width: 40px;
             accessible-label: root.label;
+            selected => { root.selected(); }
         }
     }
     Edge { }
