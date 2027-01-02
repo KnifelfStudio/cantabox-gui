@@ -345,9 +345,13 @@ impl Mcp {
         }
     }
 
-    /// 最近的调用记录，新的在前
+    /// 最近的调用记录，新的在前；原因换成现在的语言
     pub fn log(&self) -> Vec<log::Entry> {
-        log::tail(&self.dir, LOG_SHOWN)
+        let mut all = log::tail(&self.dir, LOG_SHOWN);
+        for e in &mut all {
+            e.note = crate::i18n::localize(&e.note);
+        }
+        all
     }
 
     pub fn clear_log(&self) -> Result<(), String> {
@@ -511,6 +515,26 @@ mod tests {
             let meta = std::fs::metadata(d.path().join("mcp.json")).unwrap();
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    /// 记下来的原因按现在的语言给：英文界面下记的，换回中文看要翻过来
+    #[test]
+    fn logged_reasons_follow_the_language() {
+        let d = tempfile::tempdir().unwrap();
+        // 走一次就登记了这条模板
+        let why = "x";
+        let _ = trf!("探针失败：{why}", "probe failed: {why}");
+        let entry = log::Entry {
+            time: "2027-01-02 12:00:00".into(),
+            client: "t".into(),
+            tool: "get_status".into(),
+            args: Value::Null,
+            ok: false,
+            note: "probe failed: x".into(),
+            ms: 0,
+        };
+        log::append(d.path(), &entry).unwrap();
+        assert_eq!(Mcp::new(d.path()).log()[0].note, "探针失败：x");
     }
 
     #[test]
