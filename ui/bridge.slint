@@ -443,6 +443,9 @@ export global Bridge {
     in property <int> rules-switching;
     callback set-rule(int, bool);
     callback remove-rule(int);
+    /// 节点不支持的 UDP 怎么办，取值见 `store::LEFTOVER_UDP`
+    in property <string> leftover-udp;
+    callback set-leftover-udp(string);
 
     /// 设置页“规则”页签里的全局脚本，按运行顺序
     in property <[ScriptRow]> scripts;

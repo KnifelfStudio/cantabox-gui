@@ -869,7 +869,7 @@ pub fn config_matches(lines: impl Iterator<Item = impl AsRef<str>>, query: &str)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn v(s: &str) -> Value {
@@ -1088,7 +1088,11 @@ mod tests {
         assert_eq!((rows[0].keys.as_str(), rows[0].error.as_str()), ("", ""));
     }
 
-    fn status(running: bool, error: Option<&str>, active: Option<&str>) -> Status {
+    pub(in crate::ui) fn status(
+        running: bool,
+        error: Option<&str>,
+        active: Option<&str>,
+    ) -> Status {
         Status {
             running,
             error: error.map(Into::into),

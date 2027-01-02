@@ -288,6 +288,12 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_tray_inline_modes(st.tray_inline_modes);
     b.set_tray_inline_groups(st.tray_inline_groups);
     b.set_node_sort(st.node_sort.as_str().into());
+    // 旧托盘的应答里没有这个字段
+    let udp = match st.leftover_udp.as_str() {
+        "" => "reject",
+        choice => choice,
+    };
+    b.set_leftover_udp(udp.into());
     b.set_auto_test(i32::try_from(st.auto_test_min).unwrap_or(0));
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
@@ -644,6 +650,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         on_set_mode,
         |m| Req::SetMode(m.to_string()),
         tr!("已切换模式", "Mode switched")
+    );
+    hook!(
+        on_set_leftover_udp,
+        |c| Req::SetLeftoverUdp(c.to_string()),
+        tr!("已应用", "Applied")
     );
     {
         let (wk, l) = (wk.clone(), link.clone());
@@ -2540,7 +2551,7 @@ mod tests {
                 for (what, page, tab, back) in [
                     ("删订阅", 2, 0, 1),
                     ("断开连接", 3, 0, 11),
-                    ("删规则", 4, 0, 2),
+                    ("删规则", 4, 0, 5),
                     ("删脚本", 7, 2, 2),
                     ("删网站", 6, 0, 4),
                     ("卸载服务", 7, 1, 1),
@@ -2579,6 +2590,75 @@ mod tests {
                         assert_eq!(done.take(), [""; 0], "取消 {what} {lang} {part}");
                     }
                 }
+            }
+        });
+    }
+
+    /// 规则页下面选节点不支持的 UDP 怎么办：点哪段发哪个值，点当前的不发。直连用警告色提醒。
+    /// sing-box 订阅用不上，没有这张卡片
+    #[test]
+    fn rules_choose_what_to_do_with_udp() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = sent.clone();
+            b.on_set_leftover_udp(move |c| log.borrow_mut().push(c.into()));
+            b.set_running(true);
+            b.set_can_add_rules(true);
+            b.set_rules_state(1);
+            // 侧栏的图标里本来就有黄色，只看页面
+            let warned = || {
+                s.settle();
+                let shot = s.shot();
+                let mut page = shot.chunks(4).enumerate().filter(|(i, _)| i % 760 >= 177);
+                page.any(|(_, p)| p[0] > 170 && p[1] > 120 && p[2] < 110)
+            };
+            // 焦点顺序里最后三个是这三段
+            let choose = |back| {
+                s.open(0);
+                s.open(4);
+                s.back_and_enter(back);
+                sent.take()
+            };
+            for (current, want) in [
+                ("reject", ["", "proxy", "direct"]),
+                ("proxy", ["reject", "", "direct"]),
+                ("direct", ["reject", "proxy", ""]),
+            ] {
+                b.set_leftover_udp(current.into());
+                for (back, want) in [3, 2, 1].into_iter().zip(want) {
+                    assert_eq!(choose(back).join(" "), want, "{current} 倒数第 {back}");
+                }
+                assert_eq!(warned(), current == "direct", "{current}");
+            }
+            b.set_can_add_rules(false);
+            for back in 1..=3 {
+                assert_eq!(choose(back), [""; 0], "sing-box 倒数第 {back}");
+            }
+            assert!(!warned(), "sing-box");
+        });
+    }
+
+    /// 旧托盘的应答里没有 `leftover_udp`（读出来是空串），按“拦截”显示
+    #[test]
+    fn leftover_udp_comes_from_the_tray() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            for (got, want) in [("direct", "direct"), ("", "reject")] {
+                let mut status = model::tests::status(false, None, None);
+                status.leftover_udp = got.into();
+                let v = Snapshot {
+                    status,
+                    subs: Vec::new(),
+                    proxies: Value::Null,
+                    read_at: Instant::now(),
+                    sets: Vec::new(),
+                    lan: Default::default(),
+                    nics: Default::default(),
+                    backups: Vec::new(),
+                };
+                apply(&s.w, Ok(v));
+                assert_eq!(b.get_leftover_udp(), want, "{got:?}");
             }
         });
     }

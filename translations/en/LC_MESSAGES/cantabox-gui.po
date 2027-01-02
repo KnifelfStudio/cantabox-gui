@@ -308,6 +308,25 @@ msgstr "No rules"
 msgid "没有匹配“{}”的规则"
 msgstr "No rules match “{}”"
 
+msgid "节点不支持的 UDP"
+msgstr "UDP the node cannot carry"
+
+msgid "给节点强制打开 UDP，打不开的拦截"
+msgstr "Forces UDP on for nodes and blocks the rest"
+
+msgid "会暴露真实 IP"
+msgstr "Exposes your real IP"
+
+msgid "程序多半会改用 TCP"
+msgstr "Most apps switch to TCP"
+
+msgid "拦截"
+msgstr "Block"
+
+msgctxt "udp"
+msgid "代理"
+msgstr "Proxy"
+
 msgid "设置"
 msgstr "Settings"
 
