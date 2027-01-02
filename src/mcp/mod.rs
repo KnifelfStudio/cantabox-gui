@@ -1,6 +1,8 @@
 //! MCP 服务（issue 7）：让 AI 工具经本机端口看和操作 CantaBox。
 //! 开关防的是误操作和无意泄漏，不是隔离：同一个系统账号下的程序本来就能读数据目录。
 
+pub mod log;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;

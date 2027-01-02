@@ -483,10 +483,10 @@ fn notification(dev: bool, os: &str, title: &str, body: &str) -> Option<Vec<Stri
     })
 }
 
-/// 本地时间 `时:分:秒`，日志页用。标准库只给 UTC，时区问系统
-pub fn now_hms() -> String {
+/// 本地时间 `年-月-日 时:分:秒`。标准库只给 UTC，时区问系统
+pub fn now_local() -> String {
     #[cfg(unix)]
-    let (h, m, s) = {
+    let (y, mo, d, h, m, s) = {
         // SAFETY: `time` 接受空指针；`localtime_r` 只写传进去的 `tm`，全零是它的合法初值
         let tm = unsafe {
             let now = libc::time(std::ptr::null_mut());
@@ -494,19 +494,28 @@ pub fn now_hms() -> String {
             libc::localtime_r(&now, &mut tm);
             tm
         };
-        (tm.tm_hour, tm.tm_min, tm.tm_sec)
+        let (y, mo) = (tm.tm_year + 1900, tm.tm_mon + 1);
+        (y, mo, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
     };
     #[cfg(windows)]
-    let (h, m, s) = {
+    let (y, mo, d, h, m, s) = {
         // SAFETY: `GetLocalTime` 只写传进去的结构，全零是它的合法初值
         let t = unsafe {
             let mut t = std::mem::zeroed();
             windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
             t
         };
-        (t.wHour, t.wMinute, t.wSecond)
+        (t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
     };
-    format!("{h:02}:{m:02}:{s:02}")
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
+}
+
+/// 本地时间 `时:分:秒`，日志页用
+pub fn now_hms() -> String {
+    let now = now_local();
+    now.get(now.len().saturating_sub(8)..)
+        .unwrap_or(&now)
+        .into()
 }
 
 /// 纯数字且装得进 u32：Unix 的 uid
@@ -1160,6 +1169,28 @@ pub(crate) mod tests {
             let diff = (secs(&parts) - secs(&d)).rem_euclid(86400);
             assert!(diff.min(86400 - diff) <= 3, "{t} {d:?}");
         }
+    }
+
+    #[test]
+    fn now_local_shape() {
+        #[cfg(unix)]
+        let today = || {
+            let out = std::process::Command::new("date").arg("+%F").output();
+            String::from_utf8_lossy(&out.unwrap().stdout)
+                .trim()
+                .to_string()
+        };
+        #[cfg(unix)]
+        let before = today();
+        let t = now_local();
+        let shape: String = t
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "0000-00-00 00:00:00", "{t}");
+        // 正好跨过零点时前后两次的日期不一样
+        #[cfg(unix)]
+        assert!(t.starts_with(&before) || t.starts_with(&today()), "{t}");
     }
 
     #[test]

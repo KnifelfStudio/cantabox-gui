@@ -3,7 +3,7 @@
 use crate::subscription::host_of;
 use serde_yaml_ng::Value;
 
-const MASK: &str = "••••••";
+pub(crate) const MASK: &str = "••••••";
 
 /// 值要整个换掉的键。宁可多遮：漏一个就是把口令摆到屏幕上
 const SECRET_KEYS: &[&str] = &[
@@ -43,7 +43,7 @@ const SECRET_PARTS: &[&str] = &[
 ];
 
 /// `key` 已经转成小写、`_` 换成 `-`：mihomo 用连字符、sing-box 用下划线
-fn is_secret(key: &str) -> bool {
+pub(crate) fn is_secret(key: &str) -> bool {
     SECRET_KEYS.contains(&key) || SECRET_PARTS.iter().any(|p| key.contains(p))
 }
 
