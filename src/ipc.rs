@@ -274,7 +274,15 @@ fn pipe_name(user: &str, dir: &Path) -> String {
     format!("cantabox-gui-{user}-{:016x}", std::hash::Hasher::finish(&h))
 }
 
-fn handle(e: &Engine, req: Req) -> Resp {
+/// 窗口和 MCP 都走这里：做完要托盘做什么一并给出
+pub(crate) fn run(e: &Arc<Engine>, req: Req) -> (Resp, After) {
+    let then = after(&req);
+    let resp = handle(e, req);
+    let then = settled(then, &resp);
+    (resp, then)
+}
+
+fn handle(e: &Arc<Engine>, req: Req) -> Resp {
     let unit = |r: Result<(), String>| r.map_or_else(Resp::Err, |()| Resp::Ok);
     // 应用失败数据也已经换了，语言照换
     let restored = |e: &Engine, r| {
@@ -389,7 +397,7 @@ fn handle(e: &Engine, req: Req) -> Resp {
 }
 
 fn serve_conn(
-    engine: &Engine,
+    engine: &Arc<Engine>,
     token: &str,
     on_after: &dyn Fn(After),
     conn: Stream,
@@ -405,9 +413,7 @@ fn serve_conn(
     if env.token != token {
         return Ok(());
     }
-    let then = after(&env.req);
-    let resp = handle(engine, env.req);
-    let then = settled(then, &resp);
+    let (resp, then) = run(engine, env.req);
     // 退出要放在应答之后，不然窗口还没读到就断了；写不出去也得退，收尾进程在等
     if then != After::Quit {
         on_after(then);

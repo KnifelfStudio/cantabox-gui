@@ -1,7 +1,7 @@
 mod addrule;
 mod backups;
-mod conns;
-mod exitip;
+pub(crate) mod conns;
+pub(crate) mod exitip;
 mod icons;
 pub(crate) mod live;
 mod logs;
@@ -9,7 +9,7 @@ mod logs;
 pub(crate) mod model;
 mod notice;
 mod place;
-mod probe;
+pub(crate) mod probe;
 mod proxies;
 mod rules;
 mod scripts;

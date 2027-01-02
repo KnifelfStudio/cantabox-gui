@@ -15,7 +15,7 @@ mod run;
 mod status;
 mod subs;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod tun;
 mod updates;
 

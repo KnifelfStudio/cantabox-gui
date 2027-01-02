@@ -129,7 +129,7 @@ fn rule_key(metadata: &Value, relay: bool) -> Key {
 }
 
 /// mihomo 直接给程序名；sing-box 只给路径，后面可能跟着“ (用户名)”，查不到时只给一个用户编号
-fn process_name(metadata: &Value) -> String {
+pub(crate) fn process_name(metadata: &Value) -> String {
     let text = |key: &str| metadata[key].as_str().unwrap_or("");
     let mut name = text("process");
     if name.is_empty() {

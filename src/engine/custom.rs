@@ -99,6 +99,8 @@ impl Engine {
         self.doc_text(doc)
     }
 
+    /// 单测用：整份写。MCP 的工具走 `edit_doc`，要在锁里看原来的内容
+    #[cfg(test)]
     pub fn write_doc(&self, doc: &Doc, text: &str) -> Result<bool, String> {
         self.edit_doc(doc, |_| Ok(text.into()))
     }
