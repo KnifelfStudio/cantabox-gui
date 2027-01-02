@@ -69,7 +69,7 @@ component SubItem inherits Escape {
                         }
                     }
                 }
-                if root.confirming: Muted { text: @tr("删除后本地保存的订阅内容和节点选择一并清除"); overflow: elide; }
+                if root.confirming: Muted { text: @tr("订阅内容和节点选择会一并删除"); overflow: elide; }
                 if !root.confirming: HorizontalLayout {
                     alignment: start;
                     Muted { text: root.sub.kind + " · " + root.sub.host; overflow: elide; }
@@ -262,7 +262,7 @@ component ImportCard inherits Card {
         if Bridge.import-bad != "": Label { text: @tr("这个链接用不了"); font-weight: 700; }
         if Bridge.import-bad != "": Text { text: Bridge.import-bad; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
         if Bridge.import-bad == "": Label { text: @tr("从 {} 导入订阅？", Bridge.import-host); font-weight: 700; wrap: word-wrap; }
-        if Bridge.import-bad == "": Muted { text: @tr("这是网页或别的程序要求的。点“添加”之后才会联网下载，不认识的不要加"); wrap: word-wrap; }
+        if Bridge.import-bad == "": Muted { text: @tr("来自网页或其他程序，来源不明不要添加"); wrap: word-wrap; }
         if Bridge.import-bad == "": HorizontalLayout {
             spacing: 8px;
             FormItem {
@@ -465,7 +465,7 @@ export component SubsPage inherits VerticalLayout {
 
     if Bridge.editing.id == "" && Bridge.loaded && Bridge.subs.length == 0: Muted {
         vertical-stretch: 0;
-        text: @tr("还没有订阅。把机场给的订阅地址或节点链接粘贴到上面，或选一个本地配置文件，再点“添加”");
+        text: @tr("粘贴订阅地址、节点链接，或选本地配置文件");
         font-size: 13px;
         wrap: word-wrap;
     }

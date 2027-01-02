@@ -108,7 +108,7 @@ export component ConfigView inherits VerticalLayout {
             if Bridge.config-state != 1: Placeholder {
                 vertical-stretch: 1;
                 text: Bridge.config-state == 0 ? @tr("读取中…")
-                    : Bridge.config-state == 2 ? @tr("内核未运行，没有可看的配置")
+                    : Bridge.config-state == 2 ? @tr("内核运行后才能查看")
                     : @tr("读取失败：{}", Bridge.config-error);
                 if Bridge.config-state == 3: HorizontalLayout {
                     alignment: center;
@@ -119,7 +119,7 @@ export component ConfigView inherits VerticalLayout {
     }
 
     Muted {
-        text: @tr("只读 · 密码与密钥已遮盖 · 方向键、翻页键滚动");
+        text: @tr("只读，密码已遮盖");
         overflow: elide;
     }
 }

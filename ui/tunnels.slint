@@ -55,11 +55,11 @@ export component TunnelsPage inherits VerticalLayout {
                 spacing: 8px;
 
                 Muted {
-                    text: @tr("本机（127.0.0.1）的端口原样转到目标地址，只有这台电脑连得上。增删会重启内核，现有连接会断开");
+                    text: @tr("仅本机可连；增删会重启内核，断开现有连接");
                     wrap: word-wrap;
                 }
                 if Bridge.tunnels-singbox: Text {
-                    text: @tr("当前订阅是 sing-box 类型，隧道不起作用");
+                    text: @tr("sing-box 订阅不支持隧道");
                     color: Theme.bad;
                     font-size: 12px;
                     wrap: word-wrap;
@@ -139,7 +139,7 @@ export component TunnelsPage inherits VerticalLayout {
                             row := SettingRow {
                                 property <bool> waiting: root.asked == tunnel.port;
                                 title: tunnel.title;
-                                note: tunnel.off ? tunnel.note + "\n" + @tr("当前订阅里没有这个出口，这条没生效") : tunnel.note;
+                                note: tunnel.off ? tunnel.note + "\n" + @tr("当前订阅没有这个出口，未生效") : tunnel.note;
                                 // 红点：没生效的那条一眼看得出
                                 dot: tunnel.off ? 3 : -1;
                                 armed: self.waiting;

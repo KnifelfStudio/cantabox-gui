@@ -272,18 +272,15 @@ pub fn core_down(st: Option<&Status>, subs: &[crate::SubRow]) -> (&'static str, 
             tr!("连不上托盘", "Cannot reach the tray app"),
             // 先关窗口：macOS 上窗口还开着时再点图标，只会把它叫到前面
             tr!(
-                "托盘程序没在运行。关掉这个窗口，再重新打开 CantaBox",
-                "The tray app is not running. Close this window, then open CantaBox again"
+                "托盘未运行，请关闭窗口后重新打开 CantaBox",
+                "The tray app is not running; close this window and reopen CantaBox"
             )
             .into(),
             0,
         );
     };
     if subs.is_empty() {
-        let what = tr!(
-            "还没有订阅，加一份就能用",
-            "No subscriptions yet; add one to get started"
-        );
+        let what = tr!("添加订阅后即可使用", "Add a subscription to get started");
         return (what, String::new(), 1);
     }
     let reason = st.error.as_deref().map(headline).unwrap_or_default();
@@ -466,8 +463,8 @@ pub fn service_text(s: ServiceState) -> (&'static str, &'static str, i32, bool) 
         ServiceState::Ready => (
             tr!("已安装，可用", "Installed and ready"),
             tr!(
-                "开关在首页；卸载会先关掉 TUN，并请求管理员授权",
-                "Toggle it on the home page. Uninstalling turns TUN off first and asks for administrator approval"
+                "开关在首页；卸载会关闭 TUN，需管理员授权",
+                "Toggle it on the home page; uninstalling turns TUN off and needs administrator approval"
             ),
             1,
             true,
@@ -475,18 +472,15 @@ pub fn service_text(s: ServiceState) -> (&'static str, &'static str, i32, bool) 
         ServiceState::Outdated => (
             tr!("需要更新", "Needs an update"),
             tr!(
-                "服务里的程序和内核是别的版本装的；更新要管理员授权",
-                "The service still runs another version of the app and cores. Updating needs administrator approval"
+                "服务版本不一致，更新需管理员授权",
+                "The service version differs; updating needs administrator approval"
             ),
             2,
             true,
         ),
         ServiceState::OtherUser => (
             tr!("属于其他用户", "Owned by another user"),
-            tr!(
-                "不能使用，也不能在这里卸载",
-                "It cannot be used or uninstalled here"
-            ),
+            tr!("不能在此使用或卸载", "Cannot be used or uninstalled here"),
             2,
             false,
         ),
@@ -666,16 +660,13 @@ pub fn note_lines(md: &str) -> Vec<crate::NoteLine> {
 /// 点“下载并安装”之后的说明。说的要和实际一样：托盘退出、内核停掉的几秒里流量不走代理
 pub fn upgrade_note(os: &str, version: &str) -> String {
     let what = trf!(
-        "下载 {version} 后 CantaBox 会退出再自动打开，中间几秒流量不走代理",
-        "After downloading {version}, CantaBox quits and reopens by itself; traffic bypasses the proxy for a few seconds"
+        "下载 {version} 后自动重启，其间几秒流量直连",
+        "After downloading {version}, CantaBox restarts; traffic goes direct for a few seconds"
     );
     let ask = match os {
         "macos" => "",
-        "windows" => tr!("；系统会弹出授权框", "; Windows asks for permission"),
-        _ => tr!(
-            "；用 deb 安装的会弹出授权框",
-            "; a deb installation asks for authorization"
-        ),
+        "windows" => tr!("；需授权", "; Windows asks for permission"),
+        _ => tr!("；deb 安装需授权", "; deb installs ask for authorization"),
     };
     format!("{what}{ask}")
 }
@@ -685,7 +676,7 @@ pub fn geo_note(at: Option<u64>, now: u64, service: ServiceState) -> String {
     let have = match at {
         Some(at) => {
             let ago = ago(at, now);
-            trf!("本机这份是{ago}更新的", "local copy updated {ago}")
+            trf!("{ago}更新", "updated {ago}")
         }
         None => tr!("本机还没有", "no local copy yet").into(),
     };
@@ -693,13 +684,13 @@ pub fn geo_note(at: Option<u64>, now: u64, service: ServiceState) -> String {
     let ask = match service {
         ServiceState::NotInstalled | ServiceState::OtherUser => "",
         _ => tr!(
-            "；TUN 服务里的也要换，会弹出授权框",
-            "; the TUN service's copy is replaced too, which asks for authorization"
+            "；TUN 服务里的也换，需授权",
+            "; the TUN service's copy too, with authorization"
         ),
     };
     trf!(
-        "按国家、网站分类的规则用它；{have}{ask}",
-        "Used by rules that match countries and site categories; {have}{ask}"
+        "国家、网站分类规则用它；{have}{ask}",
+        "For country and site rules; {have}{ask}"
     )
 }
 
@@ -736,8 +727,8 @@ pub fn lan_hint(
 ) -> (String, String) {
     if side.is_some() && singbox {
         let none = tr!(
-            "旁路由下 sing-box 订阅不开局域网代理端口",
-            "As a side router, a sing-box subscription opens no proxy port on the network"
+            "旁路由下 sing-box 订阅不开局域网端口",
+            "As a side router, sing-box opens no LAN port"
         );
         return (none.into(), String::new());
     }
@@ -1290,13 +1281,13 @@ pub(super) mod tests {
         let none = status(false, None, None);
         let gave_up = status(false, Some("端口被占用"), None);
         let (cur, other) = ([row("a", "甲", true)], [row("b", "乙", false)]);
-        let offline = "托盘程序没在运行。关掉这个窗口，再重新打开 CantaBox";
+        let offline = "托盘未运行，请关闭窗口后重新打开 CantaBox";
         for (st, subs, want) in [
             (None, &cur[..], ("连不上托盘", offline, 0)),
             (None, &[], ("连不上托盘", offline, 0)),
-            (Some(&none), &[], ("还没有订阅，加一份就能用", "", 1)),
+            (Some(&none), &[], ("添加订阅后即可使用", "", 1)),
             // 订阅文件都没了，设置里还记着
-            (Some(&failed), &[], ("还没有订阅，加一份就能用", "", 1)),
+            (Some(&failed), &[], ("添加订阅后即可使用", "", 1)),
             (Some(&none), &other, ("还没有选用哪份订阅", "", 2)),
             // 头一份加上了但没能启动：没有当前订阅，原因也要说
             (
@@ -1439,7 +1430,7 @@ pub(super) mod tests {
     fn upgrade_note_says_what_will_happen() {
         for (os, password) in [("macos", false), ("linux", true), ("windows", true)] {
             let s = upgrade_note(os, "0.2.0");
-            assert!(s.contains("0.2.0") && s.contains("不走代理"), "{s}");
+            assert!(s.contains("0.2.0") && s.contains("直连"), "{s}");
             assert_eq!(s.contains("授权"), password, "{os}: {s}");
         }
     }
@@ -1705,7 +1696,7 @@ pub(super) mod tests {
             "其他设备填 192.168.1.5:7890 或 10.0.0.2:7890",
             "192.168.1.5:7890",
         );
-        let none = ("旁路由下 sing-box 订阅不开局域网代理端口", "");
+        let none = ("旁路由下 sing-box 订阅不开局域网端口", "");
         for (side, singbox, want) in [
             (None, false, all),
             (None, true, all),

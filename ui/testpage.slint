@@ -90,7 +90,7 @@ export component TestPage inherits VerticalLayout {
             vertical-alignment: center;
             overflow: elide;
             text: !root.ready ? (Bridge.offline ? @tr("内核状态未知") : @tr("内核未运行"))
-                : @tr("按当前模式和规则走；延迟含建连和握手，比代理页的测速值大");
+                : @tr("按当前规则走；含握手，比代理页的值大");
         }
     }
 

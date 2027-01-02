@@ -629,6 +629,25 @@ mod tests {
         }
     }
 
+    /// 版本号再长，侧栏最下面的提醒也不画到右边的页面上
+    #[test]
+    fn a_long_version_stays_inside_the_sidebar() {
+        on_screen(|s| {
+            slint::select_bundled_translation("en").unwrap();
+            let b = s.w.global::<crate::Bridge>();
+            // 侧栏宽 176，最下面那一行在 484..508；右边是分隔线和页面的留白
+            let outside = |version: &str| {
+                b.set_app_newer(version.into());
+                s.settle();
+                let shot = s.shot();
+                let row = |y: usize| shot[(y * 760 + 176) * 4..(y * 760 + 196) * 4].to_vec();
+                (484..508).flat_map(row).collect::<Vec<u8>>()
+            };
+            let long = outside("100.200.300-beta.1");
+            assert!(outside("1.0.0") == long, "画出了侧栏");
+        });
+    }
+
     /// 几行的说明换成一句进度，那一行还是那么高：下面的按钮不能跳走
     #[test]
     fn a_starting_download_moves_nothing() {

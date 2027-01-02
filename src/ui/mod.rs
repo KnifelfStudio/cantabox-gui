@@ -2982,7 +2982,7 @@ mod tests {
             });
             b.set_app_newer("9.9.9".into());
             b.set_can_upgrade(true);
-            b.set_upgrade_note("下载 9.9.9 后 CantaBox 会退出再自动打开".into());
+            b.set_upgrade_note("下载 9.9.9 后自动重启，其间几秒流量直连".into());
             // 侧栏最下面那一行
             let remind = || {
                 s.click(60., 496.);

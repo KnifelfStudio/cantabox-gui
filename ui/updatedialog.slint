@@ -66,6 +66,8 @@ export component VersionLine inherits Rectangle {
                 color: Theme.primary;
                 font-size: 12px;
                 vertical-alignment: center;
+                // 版本号再长也不画出侧栏
+                overflow: elide;
             }
         }
     }
@@ -100,7 +102,7 @@ export component UpdateDialog inherits Rectangle {
                     VerticalLayout {
                         alignment: start;
                         spacing: 6px;
-                        if Bridge.app-notes.length == 0: Muted { text: @tr("没有拿到发布说明，可以到下载页查看"); wrap: word-wrap; }
+                        if Bridge.app-notes.length == 0: Muted { text: @tr("没拿到发布说明，请看下载页"); wrap: word-wrap; }
                         for line in Bridge.app-notes: Label {
                             text: line.text;
                             wrap: word-wrap;
@@ -109,7 +111,7 @@ export component UpdateDialog inherits Rectangle {
                     }
                 }
                 Muted {
-                    text: Bridge.can-upgrade ? Bridge.upgrade-note : @tr("这种安装方式不能在应用里升级，请到下载页下载");
+                    text: Bridge.can-upgrade ? Bridge.upgrade-note : @tr("请到下载页升级");
                     wrap: word-wrap;
                 }
                 if Bridge.app-error != "": Text { text: Bridge.app-error; color: Theme.bad; wrap: word-wrap; }

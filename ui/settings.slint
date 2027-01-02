@@ -91,7 +91,7 @@ component BackupList inherits VerticalLayout {
         row := SettingRow {
             property <bool> waiting: root.asked == f.name;
             title: f.when;
-            note: !self.waiting ? f.detail : root.deleting ? @tr("删掉就找不回来了") : @tr("会覆盖本机全部订阅、覆写、设置和脚本");
+            note: !self.waiting ? f.detail : root.deleting ? @tr("删掉就找不回来了") : @tr("覆盖全部订阅、覆写、设置和脚本");
             mono-note: !self.waiting;
             armed: self.waiting;
             escaped => { self.cancel(); }
@@ -155,7 +155,7 @@ component Scripts inherits Card {
         padding: 1px;
         SettingRow {
             title: @tr("全局脚本");
-            note: Bridge.can-add-rules || Bridge.active-sub.kind == "" ? @tr("依次改写订阅的配置，保存后自动生效") : @tr("对 sing-box 订阅不起作用");
+            note: Bridge.can-add-rules || Bridge.active-sub.kind == "" ? @tr("依次改写订阅配置，保存即生效") : @tr("对 sing-box 订阅不起作用");
             focused: name.focused || add.focused;
             reveal(y, h) => { root.reveal(y, h); }
             name := Input {
@@ -325,7 +325,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("开机启动");
-                                    note: @tr("登录系统后自动启动");
+                                    note: @tr("登录后启动");
                                     focused: login.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -340,7 +340,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("静默启动");
-                                    note: @tr("启动时只显示托盘图标，不打开窗口");
+                                    note: @tr("启动时不打开窗口");
                                     focused: silent.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -355,7 +355,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("托盘显示网速");
-                                    note: Bridge.speed-in-title ? @tr("在菜单栏图标旁边显示下载和上传速度") : @tr("鼠标停在托盘图标上时显示下载和上传速度");
+                                    note: Bridge.speed-in-title ? @tr("显示在菜单栏图标旁") : @tr("鼠标停在图标上时显示");
                                     focused: speed.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -370,7 +370,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("托盘菜单直接列出模式");
-                                    note: @tr("关着时收在“模式”子菜单里");
+                                    note: @tr("关闭时收进“模式”子菜单");
                                     focused: flat-modes.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -385,7 +385,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("托盘菜单直接列出节点组");
-                                    note: @tr("关着时收在“节点”子菜单里");
+                                    note: @tr("关闭时收进“节点”子菜单");
                                     focused: flat-groups.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -407,9 +407,9 @@ export component SettingsPage inherits VerticalLayout {
                                     if i > 0: Divider { }
                                     links := SettingRow {
                                         title: @tr("{}:// 链接", link.scheme);
-                                        note: link.scheme == "clash" ? @tr("网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加")
-                                            : link.scheme == "sing-box" ? @tr("网页上“导入到 sing-box”之类的按钮，singbox:// 的也算；打开后先问你要不要添加")
-                                            : @tr("同样的导入链接，只有 CantaBox 认；不和别的客户端抢");
+                                        note: link.scheme == "clash" ? @tr("网页上的“导入到 Clash”，添加前先询问")
+                                            : link.scheme == "sing-box" ? @tr("网页上的“导入到 sing-box”，含 singbox://，添加前先询问")
+                                            : @tr("CantaBox 专用，不与其他客户端冲突");
                                         error: link.error;
                                         reveal(y, h) => { root.show(y, h); }
                                         AppButton {
@@ -469,7 +469,7 @@ export component SettingsPage inherits VerticalLayout {
                                 PortRow {
                                     kind: 0;
                                     title: @tr("混合端口");
-                                    note: @tr("系统代理与其他程序连 127.0.0.1 的这个端口");
+                                    note: @tr("HTTP 和 SOCKS 共用");
                                     port: Bridge.mixed-port;
                                     reveal(y, h) => { root.show(y, h); }
                                 }
@@ -477,7 +477,7 @@ export component SettingsPage inherits VerticalLayout {
                                 PortRow {
                                     kind: 1;
                                     title: @tr("HTTP 端口");
-                                    note: @tr("另开一个只收 HTTP 代理的端口；留空不开");
+                                    note: @tr("仅 HTTP，留空关闭");
                                     port: Bridge.http-port;
                                     reveal(y, h) => { root.show(y, h); }
                                 }
@@ -485,7 +485,7 @@ export component SettingsPage inherits VerticalLayout {
                                 PortRow {
                                     kind: 2;
                                     title: @tr("SOCKS 端口");
-                                    note: @tr("另开一个只收 SOCKS 代理的端口；留空不开");
+                                    note: @tr("仅 SOCKS，留空关闭");
                                     port: Bridge.socks-port;
                                     reveal(y, h) => { root.show(y, h); }
                                 }
@@ -498,8 +498,8 @@ export component SettingsPage inherits VerticalLayout {
                                     changed can-copy => { if (!self.can-copy && self.on-copy) { self.on-copy = false; lan.focus(); } }
                                     title: @tr("允许局域网连接");
                                     note: Bridge.lan-busy ? @tr("正在应用…")
-                                        : @tr("同一网络里的设备都能用你的代理，没有密码")
-                                        + "\n" + @tr("开关它会重启内核，现有连接会断开")
+                                        : @tr("同一网络的设备都能用，无密码")
+                                        + "\n" + @tr("开关会重启内核，断开现有连接")
                                         + (Bridge.lan-address != "" ? "\n" + Bridge.lan-address : "");
                                     busy: Bridge.lan-busy;
                                     at-least: Bridge.lan-busy ? self.kept : 0px;
@@ -529,7 +529,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 tunnel-row := SettingRow {
                                     title: @tr("流量隧道");
-                                    note: @tr("把本机的一个端口原样转到指定的地址");
+                                    note: @tr("把本机端口转到指定地址");
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
                                         alignment: center;
@@ -556,8 +556,8 @@ export component SettingsPage inherits VerticalLayout {
                                     changed can-copy => { if (!self.can-copy && self.on-copy) { self.on-copy = false; side.focus(); } }
                                     title: @tr("作为旁路由");
                                     note: Bridge.gateway-busy ? @tr("正在应用…")
-                                        : @tr("同一网络里的设备把网关和 DNS 填成这台电脑，就走代理")
-                                        + "\n" + @tr("会一起打开 TUN；开关它会重启内核。内核没在跑时，这些设备上不了网")
+                                        : @tr("其他设备把网关和 DNS 指到本机，即走代理")
+                                        + "\n" + @tr("会打开 TUN 并重启内核；内核停止时这些设备断网")
                                         + (Bridge.gateway-address != "" ? "\n" + Bridge.gateway-address : "");
                                     busy: Bridge.gateway-busy;
                                     at-least: Bridge.gateway-busy ? self.kept : 0px;
@@ -600,7 +600,7 @@ export component SettingsPage inherits VerticalLayout {
                                 if Bridge.gateway-nics.length > 1: nic-row := SettingRow {
                                     property <bool> on-apply;
                                     title: @tr("局域网网卡");
-                                    note: @tr("别的设备接在哪个网络就选哪块；换网卡会重启内核");
+                                    note: @tr("选其他设备所在的网络；更换会重启内核");
                                     focused: nic.focused || (Bridge.gateway && self.on-apply);
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -638,7 +638,7 @@ export component SettingsPage inherits VerticalLayout {
                                 padding: 1px;
                                 SettingRow {
                                     title: @tr("锁定系统代理");
-                                    note: @tr("别的程序改掉系统代理时自动设回来");
+                                    note: @tr("被改掉时自动设回");
                                     error: Bridge.proxy-error;
                                     focused: keep-proxy.focused;
                                     reveal(y, h) => { root.show(y, h); }
@@ -656,7 +656,7 @@ export component SettingsPage inherits VerticalLayout {
                                     property <string> applied: Bridge.proxy-bypass;
                                     changed applied => { bypass.text = self.applied; }
                                     title: @tr("绕过名单");
-                                    note: @tr("本机和内网一直不走代理；另外的域名、IP、网段填在这里，用逗号隔开");
+                                    note: @tr("域名、IP、网段，逗号分隔；本机和内网已包含");
                                     error: Bridge.bypass-error;
                                     focused: bypass.focused || apply-bypass.focused;
                                     reveal(y, h) => { root.show(y, h); }
@@ -680,7 +680,7 @@ export component SettingsPage inherits VerticalLayout {
                                 if Bridge.store-shown: Divider { }
                                 if Bridge.store-shown: SettingRow {
                                     title: @tr("应用商店程序");
-                                    note: @tr("让应用商店装的程序能连上本机代理；代价是它们从此也能访问这台电脑上的其他服务。新装了程序要再点一次");
+                                    note: @tr("允许连接本机代理，它们也能访问本机其他服务；装新程序后再点一次");
                                     error: Bridge.store-error;
                                     focused: allow-store.focused || undo-store.focused;
                                     reveal(y, h) => { root.show(y, h); }
@@ -708,7 +708,7 @@ export component SettingsPage inherits VerticalLayout {
                                     property <string> applied: Bridge.test-url;
                                     changed applied => { url.text = self.applied; }
                                     title: @tr("测速地址");
-                                    note: @tr("测速时访问它；留空用默认");
+                                    note: @tr("留空用默认");
                                     error: Bridge.url-error;
                                     focused: url.focused || apply-url.focused;
                                     reveal(y, h) => { root.show(y, h); }
@@ -731,7 +731,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("自动测速");
-                                    note: @tr("每隔几分钟测一次正在用的节点");
+                                    note: @tr("定时测当前节点");
                                     focused: auto-test.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -749,7 +749,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("切换后断开旧连接");
-                                    note: @tr("换节点或模式后，断开还走着旧节点的连接");
+                                    note: @tr("换节点或模式后生效");
                                     focused: close-old.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
@@ -773,7 +773,7 @@ export component SettingsPage inherits VerticalLayout {
                                     // 更新完按钮会消失：焦点交给上面的输入框，否则键盘用户得从头 Tab
                                     changed outdated => { if (!self.outdated && self.had-focus) { url.focus(); } }
                                     title: Bridge.service-title;
-                                    note: root.confirming ? @tr("会先关掉 TUN，经 TUN 的连接中断") : Bridge.service-note;
+                                    note: root.confirming ? @tr("会关闭 TUN，中断现有连接") : Bridge.service-note;
                                     dot: Bridge.service-level;
                                     armed: root.confirming;
                                     escaped => { self.cancel(); }
@@ -819,7 +819,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("没有断网保护");
-                                    note: @tr("内核重启期间（换订阅类型、改端口、sing-box 订阅有更新等）流量不经代理、直接连出；内核崩溃或起不来时也一样");
+                                    note: @tr("内核重启、崩溃或起不来时，流量会直连");
                                 }
                             }
                         }
@@ -833,7 +833,7 @@ export component SettingsPage inherits VerticalLayout {
                                 padding: 1px;
                                 global-override := SettingRow {
                                     title: @tr("全局覆写");
-                                    note: @tr("给所有 mihomo 与 CantaBox 订阅加规则、节点、策略组，改 DNS；保存后自动生效");
+                                    note: @tr("改写 mihomo、CantaBox 订阅的规则、节点和 DNS，保存即生效");
                                     error: Bridge.override-error;
                                     reveal(y, h) => { root.show(y, h); }
                                     AppButton {
@@ -857,7 +857,7 @@ export component SettingsPage inherits VerticalLayout {
                                 padding: 1px;
                                 export-row := SettingRow {
                                     title: @tr("导出备份");
-                                    note: @tr("设置、订阅、覆写和脚本存成一个文件；订阅地址和节点密码是明文，注意保管");
+                                    note: @tr("含明文的订阅地址和节点密码，注意保管");
                                     reveal(y, h) => { root.show(y, h); }
                                     AppButton {
                                         height: 32px;
@@ -877,8 +877,8 @@ export component SettingsPage inherits VerticalLayout {
                                         Bridge.restore-file = "";
                                     }
                                     title: @tr("从备份恢复");
-                                    note: self.waiting ? @tr("会用 {} 覆盖本机全部订阅、覆写、设置和脚本", Bridge.restore-name)
-                                        : @tr("覆盖本机全部订阅、覆写、设置和脚本；系统代理和 TUN 开关保持现状");
+                                    note: self.waiting ? @tr("用 {} 覆盖全部订阅、覆写、设置和脚本", Bridge.restore-name)
+                                        : @tr("覆盖全部订阅、覆写、设置和脚本；不动系统代理和 TUN");
                                     reveal(y, h) => { root.show(y, h); }
                                     if Bridge.restore-busy: AppButton { text: @tr("恢复中…"); enabled: false; }
                                     if !Bridge.restore-busy && !restore-row.waiting: AppButton {
@@ -915,7 +915,7 @@ export component SettingsPage inherits VerticalLayout {
                                 padding: 1px;
                                 SettingRow {
                                     title: @tr("隔多久存一份");
-                                    note: @tr("存在数据目录里，留最近 10 份；和上一份一样就不存");
+                                    note: @tr("存在数据目录，留 10 份；没变化不存");
                                     error: Bridge.backup-error;
                                     focused: every.focused;
                                     reveal(y, h) => { root.show(y, h); }
@@ -947,7 +947,7 @@ export component SettingsPage inherits VerticalLayout {
                                 padding: 1px;
                                 SettingRow {
                                     title: @tr("地址");
-                                    note: @tr("只收 https；备份放在它下面的 CantaBox 目录里，没有加密");
+                                    note: @tr("仅 https；存到 CantaBox 目录，未加密");
                                     focused: dav-url.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     dav-url := Input {
@@ -989,8 +989,8 @@ export component SettingsPage inherits VerticalLayout {
                                     }
                                     property <length> kept;
                                     title: @tr("密码");
-                                    note: self.waiting ? @tr("地址、用户名、密码都会清掉；网盘里存着的备份不动")
-                                        : @tr("明文存在数据目录里，只有你能读；网盘有应用密码的，用应用密码");
+                                    note: self.waiting ? @tr("清除地址、用户名和密码，网盘里的备份保留")
+                                        : @tr("明文存在数据目录；建议用应用密码");
                                     at-least: self.waiting ? self.kept : 0px;
                                     error: Bridge.webdav-bad;
                                     reveal(y, h) => { root.show(y, h); }
@@ -1072,7 +1072,7 @@ export component SettingsPage inherits VerticalLayout {
                                     remote := SettingRow {
                                         title: @tr("那边存着的备份");
                                         note: Bridge.remote-state == 2 && Bridge.remote-backups.length == 0 ? @tr("还没有备份")
-                                            : @tr("不会自动删旧的：别的电脑可能也存在这里");
+                                            : @tr("不自动删旧的，可能有其他电脑的备份");
                                         focused: load.focused || upload.focused;
                                         reveal(y, h) => { root.show(y, h); }
                                         load := AppButton {
@@ -1114,7 +1114,7 @@ export component SettingsPage inherits VerticalLayout {
                                 padding: 1px;
                                 updates := SettingRow {
                                     title: @tr("软件更新");
-                                    note: @tr("都从 GitHub 官方发布下载，核对摘要后替换");
+                                    note: @tr("从 GitHub 官方发布下载并校验");
                                     reveal(y, h) => { root.show(y, h); }
                                     check := AppButton {
                                         height: 32px;
@@ -1126,7 +1126,7 @@ export component SettingsPage inherits VerticalLayout {
                                 Divider { }
                                 SettingRow {
                                     title: @tr("每天自动检查");
-                                    note: @tr("后台每天查一次，只提示不下载；打开窗口时总会查");
+                                    note: @tr("只提示不下载；打开窗口时也会检查");
                                     focused: auto-check.focused;
                                     reveal(y, h) => { root.show(y, h); }
                                     VerticalLayout {
