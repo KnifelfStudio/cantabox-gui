@@ -693,10 +693,11 @@ mod tests {
             };
             (0..256).map(one).collect()
         };
+        // 只管常驻的三种状态。MCP 的机器人只亮 3 秒，不在里面
         let all = ["tray-off", "tray-proxy", "tray-tun"];
         // macOS 的两套各配一种菜单栏
-        let white = MAC_ICONS.map(|name| format!("{name}-white"));
-        let black = MAC_ICONS.map(|name| format!("{name}-black"));
+        let [white, black] =
+            ["white", "black"].map(|c| [0, 1, 2].map(|i| format!("{}-{c}", MAC_ICONS[i])));
         for (bar, [off, proxy, tun]) in [
             (30., all),
             (240., all),
@@ -715,7 +716,13 @@ mod tests {
         }
     }
 
-    const MAC_ICONS: [&str; 3] = ["tray-mac-off", "tray-mac-proxy", "tray-mac-tun"];
+    const MAC_ICONS: [&str; 4] = [
+        "tray-mac-off",
+        "tray-mac-proxy",
+        "tray-mac-tun",
+        // 不是一种状态：MCP 操作完亮 3 秒
+        "tray-mac-robot",
+    ];
 
     /// macOS 菜单栏上只有一种颜色：深色栏上纯白，浅色栏上纯黑（白的在那里看不见）
     #[test]
@@ -754,7 +761,7 @@ mod tests {
             };
             (0..16).map(row).collect()
         };
-        for state in ["off", "proxy", "tun"] {
+        for state in ["off", "proxy", "tun", "robot"] {
             let mac = edges(&format!("tray-mac-{state}-white"));
             assert_eq!(edges(&format!("tray-{state}")), mac, "{state}");
         }

@@ -23,9 +23,9 @@ func render(
 // 应用图标按 macOS 图标网格留白；icon.png 是窗口图标，显示得小，几乎不留
 try render(size: 1024, margin: 100, to: "assets/app-icon.png")
 try render(size: 64, margin: 24, to: "assets/icon.png")
-// 托盘的三种状态。Windows、Linux 用彩色的，取 64：任务栏上多是 16 或 32 像素。
+// 托盘的三种状态和 MCP 的机器人。Windows、Linux 用彩色的，取 64：任务栏上多是 16 或 32 像素。
 // macOS 菜单栏深色时用白的、浅色时用黑的；那里固定 18 点高，取它的整数倍，缩小后边缘才利落
-for state in ["off", "proxy", "tun"] {
+for state in ["off", "proxy", "tun", "robot"] {
     try render("tray-\(state)", size: 64, margin: 0, to: "assets/tray-\(state).png")
     for (name, tint) in [("white", NSColor.white), ("black", NSColor.black)] {
         let svg = "tray-mac-\(state)"

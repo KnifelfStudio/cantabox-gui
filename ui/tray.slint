@@ -15,7 +15,14 @@ export component TrayApp inherits SystemTrayIcon {
     // 就是菜单栏按钮的；还不知道时当深色。
     // ponytail: 几个屏幕的菜单栏一深一浅时只跟着其中一个；要各画各的得用 NSImage 的 template，等 Slint 支持
     property <bool> light-bar: Palette.color-scheme == ColorScheme.light;
-    icon: Platform.os == OperatingSystemType.macos
+    /// MCP 刚操作过：图标换成机器人几秒（`tray::show_robot`）。叠在 `state` 上面而不是多一个状态：
+    /// 这几秒里状态变了，换回来的就是新的那个
+    in property <bool> robot;
+    icon: root.robot
+        ? (Platform.os == OperatingSystemType.macos
+            ? (light-bar ? @image-url("../assets/tray-mac-robot-black.png") : @image-url("../assets/tray-mac-robot-white.png"))
+            : @image-url("../assets/tray-robot.png"))
+        : Platform.os == OperatingSystemType.macos
         ? (state == TrayState.tun
             ? (light-bar ? @image-url("../assets/tray-mac-tun-black.png") : @image-url("../assets/tray-mac-tun-white.png"))
             : state == TrayState.proxy
