@@ -845,15 +845,24 @@ mod tests {
         let Ok(s) = std::net::UdpSocket::bind((host, 0)) else {
             return false; // 这台机器没有这个地址
         };
-        s.set_read_timeout(Some(wait)).unwrap();
+        // 内核先开监听、后放行流量，中间收到的 UDP 直接丢掉：只发一个包，机器慢时就白等，所以隔一会重发
+        let gap = Duration::from_millis(200);
+        s.set_read_timeout(Some(gap)).unwrap();
         let mut m = vec![0, 0, 0, 4];
         m.extend(std::net::Ipv6Addr::LOCALHOST.octets());
         m.extend(to.to_be_bytes());
         m.extend(text.as_bytes());
-        let _ = s.send_to(&m, (host, port));
         let mut b = [0; 1024];
-        s.recv(&mut b)
-            .is_ok_and(|n| b[..n].ends_with(text.as_bytes()))
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            let _ = s.send_to(&m, (host, port));
+            match s.recv(&mut b) {
+                Ok(n) => return b[..n].ends_with(text.as_bytes()),
+                // Windows 上发到没人听的端口，收的时候立刻报错，不会等满
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        false
     }
 
     /// 代理端口有没有理会这个 TCP 连接
