@@ -42,10 +42,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      # 中文字体：镜像里没有，界面单测画出来的中文是空的，“说没说出来”就验不了
+      # 中文字体：镜像里没有，界面单测画出来的中文是空的，“说没说出来”就验不了；DejaVu 是界面单测用来代表宽字体的
       - name: Linux 编译依赖与字体
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev fonts-noto-cjk
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev fonts-noto-cjk fonts-dejavu-core
       - name: Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c clippy,rustfmt
       - uses: actions/cache@v6
