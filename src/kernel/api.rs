@@ -874,7 +874,8 @@ mod tests {
     fn lan_forwards_nothing_from_ipv6() {
         let Some(bin) = bin() else { return };
         const SOCKS: &[u8] = &[5, 1, 0];
-        const HTTP: &[u8] = b"GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: x\r\n\r\n";
+        // Host 必须是本机：mihomo 的 HTTP 入口照 Host 头去连，写别的名字就要解析、出外网，超时会让这条测试失败
+        const HTTP: &[u8] = b"GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n";
         let mut inside = vec!["127.0.0.1"];
         if std::net::TcpListener::bind("127.0.0.2:0").is_ok() {
             inside.push("127.0.0.2");
