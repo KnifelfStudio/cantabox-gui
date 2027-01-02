@@ -11,7 +11,7 @@ use crate::ipc::After;
 use crate::store::random_hex;
 use crate::subscription::hide_urls;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::net::TcpListener;
@@ -22,6 +22,8 @@ use std::time::Instant;
 pub const DEFAULT_PORT: u16 = 9528;
 
 const FILE: &str = "mcp.json";
+/// 日志页最多给这么多条
+const LOG_SHOWN: usize = 500;
 
 /// 一个权限开关。序列化出来的名字存在 `mcp.json` 里
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -341,6 +343,15 @@ impl Mcp {
             perms: s.config.perms.iter().copied().collect(),
             error: s.error.as_deref().map(crate::i18n::localize),
         }
+    }
+
+    /// 最近的调用记录，新的在前
+    pub fn log(&self) -> Vec<log::Entry> {
+        log::tail(&self.dir, LOG_SHOWN)
+    }
+
+    pub fn clear_log(&self) -> Result<(), String> {
+        log::clear(&self.dir).map_err(|e| trf!("清空日志失败：{e}", "Cannot clear the log: {e}"))
     }
 
     /// 写成了才换内存里的

@@ -6,6 +6,8 @@ use crate::engine::{
     Added, ConfigView, Download, Engine, KernelInfo, NewRule, RuleBook, Status, SubEdit,
     TunnelsView, UpdateCheck,
 };
+use crate::mcp::log::Entry;
+use crate::mcp::{McpView, Perm};
 use crate::service::serve_each;
 use crate::store::{PortKind, Secret, SubMeta, Tunnel};
 use crate::update::{AppCheck, Stop};
@@ -158,6 +160,19 @@ pub enum Req {
         group: String,
         name: String,
     },
+    /// MCP 服务的现状。下面几个改它的只有窗口能发：MCP 的工具表里没有
+    Mcp,
+    SetMcp(bool),
+    SetMcpPort(u16),
+    ResetMcpToken,
+    SetMcpRedact(bool),
+    SetMcpPerm {
+        perm: Perm,
+        on: bool,
+    },
+    /// 最近的调用记录
+    McpLog,
+    ClearMcpLog,
 }
 
 /// 一次性的应答值，构造完就序列化掉，变体大小悬殊无所谓
@@ -190,6 +205,9 @@ pub enum Resp {
     Progress(Option<Download>),
     /// 下载被用户取消了，什么都没换
     Cancelled,
+    Mcp(McpView),
+    /// 新的在前
+    McpLog(Vec<Entry>),
 }
 
 impl From<Stop> for Resp {
@@ -230,7 +248,16 @@ fn after(req: &Req) -> After {
         | Req::Rules
         | Req::Tunnels
         | Req::Progress
-        | Req::CancelDownload => After::Nothing,
+        | Req::CancelDownload
+        // 菜单用不着这些
+        | Req::Mcp
+        | Req::SetMcp(_)
+        | Req::SetMcpPort(_)
+        | Req::ResetMcpToken
+        | Req::SetMcpRedact(_)
+        | Req::SetMcpPerm { .. }
+        | Req::McpLog
+        | Req::ClearMcpLog => After::Nothing,
         Req::ShowWindow | Req::OpenLink(_) => After::ShowWindow,
         Req::Upgrade => After::Quit,
         Req::SetHotkey { .. } | Req::Restore(_) | Req::RestoreBackup(_) | Req::RestoreRemote(_) => {
@@ -291,6 +318,14 @@ fn handle(e: &Arc<Engine>, req: Req) -> Resp {
     };
     match req {
         Req::Status => Resp::Status(e.status()),
+        Req::Mcp => Resp::Mcp(e.mcp.view()),
+        Req::SetMcp(on) => unit(e.mcp.set_on(e, on)),
+        Req::SetMcpPort(port) => unit(e.mcp.set_port(e, port)),
+        Req::ResetMcpToken => unit(e.mcp.reset_token()),
+        Req::SetMcpRedact(on) => unit(e.mcp.set_redact(on)),
+        Req::SetMcpPerm { perm, on } => unit(e.mcp.set_perm(perm, on)),
+        Req::McpLog => Resp::McpLog(e.mcp.log()),
+        Req::ClearMcpLog => unit(e.mcp.clear_log()),
         // 列表用不着完整订阅地址，少一处泄漏；要看的走 `SubUrl`
         Req::Subs => Resp::Subs(
             e.subs()
@@ -770,6 +805,67 @@ mod tests {
     }
 
     /// 读的是当前订阅的那份；删的必须是里面有的
+    #[test]
+    fn mcp_is_managed_over_ipc() {
+        use crate::mcp::{Config, Perm, log};
+        let (d, _s, _e, token) = setup();
+        let ask = |req: Req| call(d.path(), &token, &req).unwrap();
+        let view = || match ask(Req::Mcp) {
+            Resp::Mcp(v) => v,
+            r => panic!("{r:?}"),
+        };
+        let ok = |req: Req| {
+            let resp = ask(req);
+            assert!(matches!(resp, Resp::Ok), "{resp:?}");
+        };
+        assert!(!view().on);
+        let port = crate::kernel::free_port();
+        ok(Req::SetMcpPort(port));
+        ok(Req::SetMcp(true));
+        ok(Req::SetMcpRedact(false));
+        ok(Req::SetMcpPerm {
+            perm: Perm::Tun,
+            on: true,
+        });
+        let v = view();
+        assert_eq!((v.on, v.port, v.redact, v.error), (true, port, false, None));
+        assert_eq!(v.perms, [Perm::Read, Perm::Tun]);
+        let old = Config::load(d.path()).token;
+        ok(Req::ResetMcpToken);
+        let new = Config::load(d.path()).token;
+        assert_ne!(old, new);
+        // 应答里不带令牌
+        let text = serde_json::to_string(&ask(Req::Mcp)).unwrap();
+        assert!(!text.contains(&new) && !text.contains("token"), "{text}");
+        assert!(matches!(ask(Req::SetMcpPort(80)), Resp::Err(_)));
+
+        for tool in ["first", "second"] {
+            let entry = log::Entry {
+                time: "t".into(),
+                client: "c".into(),
+                tool: tool.into(),
+                args: serde_json::json!({}),
+                ok: true,
+                note: String::new(),
+                ms: 1,
+            };
+            log::append(d.path(), &entry).unwrap();
+        }
+        let logged = || match ask(Req::McpLog) {
+            Resp::McpLog(all) => all.into_iter().map(|e| e.tool).collect::<Vec<_>>(),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(logged(), ["second", "first"]);
+        ok(Req::ClearMcpLog);
+        assert!(logged().is_empty());
+        ok(Req::SetMcp(false));
+        assert!(!view().on);
+        // 菜单用不着这些：都不刷新
+        for req in [Req::SetMcp(true), Req::SetMcpRedact(true), Req::ClearMcpLog] {
+            assert_eq!(after(&req), After::Nothing);
+        }
+    }
+
     #[test]
     fn own_rules_over_ipc() {
         let (d, store, _e, token) = setup();

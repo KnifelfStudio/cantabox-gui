@@ -214,6 +214,27 @@ fn register_hotkeys(engine: &Engine) {
     });
 }
 
+/// MCP 每次操作之后图标换成机器人这么久
+const ROBOT: Duration = Duration::from_secs(3);
+
+thread_local! {
+    /// 只在 UI 线程上用
+    static ROBOT_OFF: slint::Timer = slint::Timer::default();
+}
+
+/// 连着来就从最后一次算起：同一个计时器重新开始
+fn show_robot(t: &crate::TrayApp) {
+    t.set_robot(true);
+    let w = t.as_weak();
+    ROBOT_OFF.with(|timer| {
+        timer.start(slint::TimerMode::SingleShot, ROBOT, move || {
+            if let Some(t) = w.upgrade() {
+                t.set_robot(false);
+            }
+        })
+    });
+}
+
 /// 热键和菜单项走同一条回调
 fn press(t: &crate::TrayApp, id: u32) {
     let found = HOTKEYS.with_borrow(|r| r.as_ref().and_then(|r| r.action_of(id)));
@@ -405,12 +426,10 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
         }));
         register_hotkeys(&e);
     });
+    // 窗口经套接字发来的请求和 MCP 的调用，做完要托盘做的事是一样的
     let (e, w) = (engine.clone(), weak.clone());
-    crate::ipc::serve(
-        engine.clone(),
-        &dir,
-        store.token()?,
-        move |then| match then {
+    let after: Arc<dyn Fn(After) + Send + Sync> = Arc::new(move |then| {
+        match then {
             After::Nothing => {}
             After::Changed => refresh(&e, &w),
             After::ShowWindow => {
@@ -431,8 +450,21 @@ pub fn run(link: Option<String>) -> Result<(), Box<dyn Error>> {
                 }
                 refresh(&e, &w);
             }
-        },
-    )?;
+        }
+    });
+    let (a, w) = (after.clone(), weak.clone());
+    engine.mcp.on_called(Box::new(move |c| {
+        let _ = w.upgrade_in_event_loop(|t| show_robot(&t));
+        if let Some((title, body)) = &c.notify {
+            crate::platform::notify(title, body);
+        }
+        a(c.after);
+    }));
+    crate::ipc::serve(engine.clone(), &dir, store.token()?, move |then| {
+        after(then)
+    })?;
+    // 上次开着就接着听
+    engine.mcp.start(&engine);
 
     // 启动用本地上一份订阅，不等网络；之后每 10 秒看护内核、按间隔更新订阅。
     // 中间每 2 秒看一次覆写和全局脚本有没有改过：要在同一个线程里，免得抢在 `start` 接管旧内核之前去应用
