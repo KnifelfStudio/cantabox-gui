@@ -3,6 +3,7 @@ use super::Engine;
 use crate::kernel::groups::{Group, current_node, proxy_groups, set_of, testable};
 use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::store::SubMeta;
+use serde_json::Value;
 use std::time::{Duration, Instant};
 
 /// 全局模式走 GLOBAL 组，mihomo 缺省给它选 DIRECT，不管的话切到全局就成了全部直连：用户没给这份订阅手选过、
@@ -34,21 +35,30 @@ pub(super) fn aim_global(k: &Kernel, sub: &SubMeta) {
     }
 }
 
-/// 断开 `old(chains)` 为真的连接，免得换了节点还走旧的（7a 设计 §1.3）。断不开不算切换失败。
-/// 要逐条发请求，调用时别拿着引擎锁
-fn close_conns(api: &kernel::Api, old: impl Fn(&[&str]) -> bool) -> Result<(), String> {
+/// 断开 `old(连接)` 为真的连接。断不开不算切换失败。要逐条发请求，调用时别拿着引擎锁
+pub(super) fn close_conns(api: &kernel::Api, old: impl Fn(&Value) -> bool) -> Result<(), String> {
     let list = api.connections()?;
     for c in list["connections"].as_array().into_iter().flatten() {
-        let chains = c["chains"].as_array().into_iter().flatten();
-        let chains: Vec<&str> = chains.filter_map(|n| n.as_str()).collect();
-        if let Some(id) = c["id"].as_str().filter(|_| old(&chains)) {
+        if let Some(id) = c["id"].as_str().filter(|_| old(c)) {
             let _ = api.close_connection(id);
         }
     }
     Ok(())
 }
 
-/// `chains` 从节点到最外层的组，组的前一项就是建立连接时它选的那个。只看“经过这个组”的话，
+/// 一条连接的 `chains`：从节点到最外层的组
+fn chains(c: &Value) -> Vec<&str> {
+    let all = c["chains"].as_array().into_iter().flatten();
+    all.filter_map(|n| n.as_str()).collect()
+}
+
+/// 是不是从兜底的 `MATCH,DIRECT`（`config::end_rules`）直连出去的 UDP。订阅自己的兜底就是直连时也认得上，
+/// 断掉只是让它重新建一次
+pub(super) fn leftover_direct(c: &Value) -> bool {
+    c["metadata"]["network"] == "udp" && c["rule"] == "Match" && chains(c) == ["DIRECT"]
+}
+
+/// `chains` 里组的前一项就是建立连接时它选的那个。只看“经过这个组”的话，
 /// 切换之后刚建的连接、又点了一次原来那个节点都会误断
 fn left_behind(chains: &[&str], group: &str, now: &str) -> bool {
     chains.windows(2).any(|w| w[1] == group && w[0] != now)
@@ -100,7 +110,8 @@ impl Engine {
             s.close_on_switch.then_some(api)
         };
         if let Some(api) = api {
-            let _ = close_conns(&api, |chains| left_behind(chains, group, name));
+            // 换了节点还走旧的要断（7a 设计 §1.3）
+            let _ = close_conns(&api, |c| left_behind(&chains(c), group, name));
         }
         Ok(())
     }
@@ -260,6 +271,25 @@ mod tests {
         assert!(alive().is_empty(), "{:?}", alive());
     }
 
+    /// 改掉“直连”时要断的只有从兜底直连出去的 UDP
+    #[test]
+    fn only_udp_from_the_last_rule_counts_as_left_direct() {
+        for (network, rule, chains, cut) in [
+            ("udp", "Match", &["DIRECT"][..], true),
+            ("tcp", "Match", &["DIRECT"], false),
+            // 用户自己的规则要直连的
+            ("udp", "IPCIDR", &["DIRECT"], false),
+            ("udp", "Match", &["a", "PROXY"], false),
+            // 兜底指向的组里手选了直连
+            ("udp", "Match", &["DIRECT", "PROXY"], false),
+        ] {
+            let c = serde_json::json!(
+                {"metadata": {"network": network}, "rule": rule, "chains": chains}
+            );
+            assert_eq!(leftover_direct(&c), cut, "{c}");
+        }
+    }
+
     /// mihomo 的 GLOBAL 缺省选 DIRECT，切到全局就成了全部直连：没手选过的跟着第一个手动组
     #[test]
     fn global_mode_follows_the_main_group_unless_picked() {
@@ -414,28 +444,70 @@ mod tests {
         }
     }
 
+    /// 经混合端口发一个去本机 `to` 端口的 SOCKS5 请求（1 是 CONNECT，3 是 UDP ASSOCIATE），
+    /// 返回控制连接和应答里的端口
+    fn socks(mixed: u16, cmd: u8, to: u16) -> (TcpStream, u16) {
+        assert!(crate::kernel::wait_port(mixed));
+        let mut c = TcpStream::connect(("127.0.0.1", mixed)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let [hi, lo] = to.to_be_bytes();
+        c.write_all(&[5, 1, 0]).unwrap();
+        c.read_exact(&mut [0; 2]).unwrap();
+        c.write_all(&[5, cmd, 0, 1, 127, 0, 0, 1, hi, lo]).unwrap();
+        let mut r = [0; 10];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r[1], 0, "{r:?}");
+        (c, u16::from_be_bytes([r[8], r[9]]))
+    }
+
+    /// 交给 UDP ASSOCIATE 那个端口的包：去本机 `to` 端口，内容一个字节
+    fn datagram(to: u16, body: u8) -> [u8; 11] {
+        let [hi, lo] = to.to_be_bytes();
+        [0, 0, 0, 1, 127, 0, 0, 1, hi, lo, body]
+    }
+
     /// 经混合端口开一条 TCP、一条 UDP，都挂着。返回的东西丢掉连接就断
     fn hold_both(mixed: u16, to: u16) -> (TcpStream, TcpStream, UdpSocket) {
-        assert!(crate::kernel::wait_port(mixed));
-        let open = |cmd: u8| {
-            let mut c = TcpStream::connect(("127.0.0.1", mixed)).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let [hi, lo] = to.to_be_bytes();
-            c.write_all(&[5, 1, 0]).unwrap();
-            c.read_exact(&mut [0; 2]).unwrap();
-            c.write_all(&[5, cmd, 0, 1, 127, 0, 0, 1, hi, lo]).unwrap();
-            let mut r = [0; 10];
-            c.read_exact(&mut r).unwrap();
-            assert_eq!(r[1], 0, "{r:?}");
-            (c, u16::from_be_bytes([r[8], r[9]]))
-        };
-        let (tcp, _) = open(1);
-        let (assoc, port) = open(3);
+        let (tcp, _) = socks(mixed, 1, to);
+        let (assoc, port) = socks(mixed, 3, to);
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let [hi, lo] = to.to_be_bytes();
-        let packet = [0, 0, 0, 1, 127, 0, 0, 1, hi, lo, b'x'];
-        udp.send_to(&packet, ("127.0.0.1", port)).unwrap();
+        udp.send_to(&datagram(to, b'x'), ("127.0.0.1", port))
+            .unwrap();
         (tcp, assoc, udp)
+    }
+
+    /// 从“直连”改回别的：热重载不碰已经建好的会话，不断掉的话真实 IP 还在往外走
+    #[test]
+    fn udp_already_going_direct_is_cut_when_the_choice_changes() {
+        let Some(t) = t() else { return };
+        let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wait = Some(Duration::from_millis(100));
+        target.set_read_timeout(wait).unwrap();
+        let to = target.local_addr().unwrap().port();
+        // http 节点不收 UDP：这类流量落到末尾那条兜底上
+        let (url, _) = serve(
+            "proxies:\n  - {name: h, type: http, server: 127.0.0.1, port: 1}\n\
+             proxy-groups:\n  - {name: PROXY, type: select, proxies: [h]}\nrules: ['MATCH,PROXY']\n",
+        );
+        t.eng.set_leftover_udp("direct").unwrap();
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        // 和切节点时断不断旧连接没关系：那是偏好，这里是防泄漏
+        t.eng.set_close_on_switch(false).unwrap();
+        let (_assoc, port) = socks(t.store.load_settings().mixed_port, 3, to);
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // 一直从同一个本机端口发，看目标收不收得到这一轮的包
+        let reaches = |body: u8| {
+            (0..10).any(|_| {
+                udp.send_to(&datagram(to, body), ("127.0.0.1", port))
+                    .unwrap();
+                let mut got = [0; 16];
+                std::iter::from_fn(|| target.recv(&mut got).ok().map(|n| got[..n].to_vec()))
+                    .any(|p| p == [body])
+            })
+        };
+        assert!(reaches(b'1'), "选了直连却没出去");
+        t.eng.set_leftover_udp("reject").unwrap();
+        assert!(!reaches(b'2'), "改成拦截后还在直连");
     }
 
     /// 连接表里每条是 tcp 还是 udp，等到和 `want` 一样

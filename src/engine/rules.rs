@@ -1,4 +1,5 @@
 //! 自己加的和停用的规则：改的是订阅自己的覆写和停用名单。
+use super::nodes::{close_conns, leftover_direct};
 use super::{Engine, Inner};
 use crate::config;
 use crate::config::overlay::{self, Match};
@@ -133,14 +134,28 @@ impl Engine {
         if !LEFTOVER_UDP.contains(&choice) {
             return Err(trf!("未知选项：{choice}", "Unknown choice: {choice}"));
         }
-        let mut g = self.g();
-        let mut s = self.store.load_settings();
-        let prev = std::mem::replace(&mut s.leftover_udp, choice.into());
-        self.store.save_settings(&s).map_err(|e| e.to_string())?;
-        if s.active.is_none() || prev == choice {
-            return Ok(());
+        let api = {
+            let mut g = self.g();
+            let mut s = self.store.load_settings();
+            let prev = std::mem::replace(&mut s.leftover_udp, choice.into());
+            self.store.save_settings(&s).map_err(|e| e.to_string())?;
+            // sing-box 订阅的配置里没有这一项，存下就行
+            if prev == choice || self.customizable(&s).is_none() {
+                return Ok(());
+            }
+            let was_direct = prev == "direct";
+            self.apply_or_revert(&mut g, |s| s.leftover_udp = prev)?;
+            g.kernel
+                .as_ref()
+                .filter(|_| was_direct)
+                .map(|k| k.api.clone())
+        };
+        // 热重载不碰已经建好的会话，不断掉的话改成不直连之后真实 IP 还在往外走。
+        // 这是防泄漏，不看 `close_on_switch`（那是换节点时的偏好）
+        if let Some(api) = api {
+            let _ = close_conns(&api, leftover_direct);
         }
-        self.apply_or_revert(&mut g, |s| s.leftover_udp = prev)
+        Ok(())
     }
 
     /// 规则页的“删除”：从这份订阅的覆写里去掉内容就是 `line` 的那条
@@ -267,7 +282,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::ServiceCfg;
-    use crate::engine::testing::{GOOD, NAIVE, T, bare, rules_of, serve, t};
+    use crate::engine::testing::{GOOD, NAIVE, SB, T, bare, rules_of, serve, t, t2};
     use std::net::TcpListener;
     use std::time::Duration;
 
@@ -421,6 +436,18 @@ mod tests {
             (end().as_str(), saved().as_str()),
             ("MATCH,DIRECT", "direct")
         );
+    }
+
+    /// sing-box 订阅的配置里没有这一项：只记下来，不重新应用
+    #[test]
+    fn leftover_udp_is_only_saved_for_singbox() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SB);
+        t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let before = t.eng.status().applied;
+        t.eng.set_leftover_udp("direct").unwrap();
+        assert_eq!(t.eng.status().applied, before);
+        assert_eq!(t.store.load_settings().leftover_udp, "direct");
     }
 
     /// 撤销：文件回到加之前，一字不差，内核里的规则也跟着回去；只能撤销最近一次
