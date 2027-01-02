@@ -1457,8 +1457,8 @@ fn write_doc(ctx: &Ctx, a: &Args, doc: Doc) -> Result<Value, String> {
         match times {
             1 => Ok(current.replacen(old, text, 1)),
             n => Err(trf!(
-                "old_text 在原文里要正好出现一次，现在是 {n} 次（遮住的部分匹配不到）",
-                "old_text must occur exactly once in the file; it occurs {n} times (hidden parts never match)"
+                "old_text 在原文里要正好出现一次，现在是 {n} 次（遮住处显示的内容和原文不一样）",
+                "old_text must occur exactly once in the file; it occurs {n} times (what is shown in place of hidden parts is not in the file)"
             )),
         }
     })?;
