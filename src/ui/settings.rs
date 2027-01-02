@@ -4,7 +4,7 @@ use super::updates::{
     KERNELS, cancel_download, check_updates, load_kernels, open_download, render_kernels,
     update_geo, update_kernel, upgrade,
 };
-use super::{Link, STATE, act, act_then, ask, model, reload, subs, sync};
+use super::{Link, STATE, act, act_then, ask, back, model, reload, subs, sync};
 use crate::engine::ConfigView;
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
@@ -12,11 +12,12 @@ use crate::portable::{self, Touch};
 use crate::service::ServiceState;
 use crate::store::{PortKind, Store};
 use model::headline;
-use slint::winit_030::winit::event::{ElementState, WindowEvent};
+use slint::winit_030::winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use slint::winit_030::winit::keyboard::{ModifiersState, PhysicalKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::time::Instant;
 
 thread_local! {
     /// 取回来的配置，切换“主内核 / 中转”时不用再问托盘
@@ -504,6 +505,14 @@ fn open_data_dir(w: &slint::Weak<crate::MainWindow>, dir: &std::path::Path) {
     notice::end(&ui, id, failed.map(Shown::error));
 }
 
+/// 浏览器打开仓库主页。从窗口进程拉起，理由同 `edit`
+fn open_source(w: &slint::Weak<crate::MainWindow>) {
+    let Some(ui) = w.upgrade() else { return };
+    let id = notice::begin(&ui, "");
+    let failed = crate::platform::open_url(&crate::update::repo_page()).err();
+    notice::end(&ui, id, failed.map(Shown::error));
+}
+
 /// 开机启动不经托盘：写的是当前用户的启动项，指向的就是本程序
 fn set_autostart(w: &slint::Weak<crate::MainWindow>, on: bool) {
     let Some(ui) = w.upgrade() else { return };
@@ -528,10 +537,12 @@ fn set_hotkey(w: &slint::Weak<crate::MainWindow>, l: &Link, action: &str, keys: 
     act(w, l, Req::SetHotkey { action, keys }, "", "");
 }
 
-/// 录热键时接管键盘。认物理键位（`KeyP`）：Slint 给界面的是逻辑字符，macOS 上 Option+A 是 `å`
+/// 录热键时接管键盘。认物理键位（`KeyP`）：Slint 给界面的是逻辑字符，macOS 上 Option+A 是 `å`。
+/// 平时认“后退”的鼠标侧键和右滑（一个窗口只能挂一个这样的钩子）
 fn watch_keys(w: &crate::MainWindow, link: &Link) {
     let (wk, link) = (w.as_weak(), link.clone());
     let mut mods = ModifiersState::empty();
+    let mut swipe = back::Swipe::default();
     w.window().on_winit_window_event(move |_, event| {
         if let WindowEvent::ModifiersChanged(m) = event {
             mods = m.state();
@@ -542,6 +553,27 @@ fn watch_keys(w: &crate::MainWindow, link: &Link) {
         let b = w.global::<crate::Bridge>();
         let action = b.get_recording();
         if action.is_empty() {
+            match event {
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Back,
+                    ..
+                } => {
+                    w.invoke_go_back();
+                    return EventResult::PreventDefault;
+                }
+                // 事件照样往下传：页面该滚还滚
+                WindowEvent::MouseWheel {
+                    delta: MouseScrollDelta::PixelDelta(d),
+                    ..
+                } if cfg!(target_os = "macos") => {
+                    let d = d.to_logical::<f64>(w.window().scale_factor().into());
+                    if swipe.feed((d.x, d.y), Instant::now()) {
+                        w.invoke_go_back();
+                    }
+                }
+                _ => {}
+            }
             return EventResult::Propagate;
         }
         let stop = || {
@@ -675,6 +707,7 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
     hook!(on_edit_sub_script, |wk, l, id| edit(&wk, &l, |s| s
         .ensure_sub_script(&id)));
     hook!(on_open_data_dir, |wk, l| open_data_dir(&wk, &l.dir));
+    hook!(on_open_source, |wk, _l| open_source(&wk));
     hook!(on_claim_links, |wk, _l, row| claim_links(&wk, row));
     hook!(on_release_links, |wk, _l, row| change_links(
         &wk,
@@ -835,8 +868,8 @@ pub(super) mod tests {
             b.set_lan_address("其他设备填 192.168.1.5:7890".into());
             s.settle();
             let row = s.changed_rows(|| b.set_allow_lan(true)).unwrap();
-            // 键盘拨一下：侧栏八个、页签六个、端口框三个（没改过，“应用”按不动），然后是它
-            for _ in 0..8 + 6 + 3 + 1 {
+            // 键盘拨一下：侧栏八个、页签八个、端口框三个（没改过，“应用”按不动），然后是它
+            for _ in 0..8 + 8 + 3 + 1 {
                 s.press(Key::Tab);
             }
             s.settle();
@@ -861,7 +894,7 @@ pub(super) mod tests {
             b.on_set_allow_lan(move |on| log.borrow_mut().push(on));
             b.set_lan_copy("192.168.1.5:7890".into());
             s.settle();
-            for _ in 0..8 + 6 + 3 + 1 {
+            for _ in 0..8 + 8 + 3 + 1 {
                 s.press(Key::Tab);
             }
             s.enter();
@@ -987,7 +1020,7 @@ pub(super) mod tests {
                 got.take()
             };
             // 走到局域网开关（同 `the_lan_address_can_be_copied`），再过一个“管理流量隧道”
-            for _ in 0..8 + 6 + 3 + 1 + 1 {
+            for _ in 0..8 + 8 + 3 + 1 + 1 {
                 s.press(Key::Tab);
             }
             assert_eq!(next(), ["guard"], "不能作旁路由的平台没有这张卡片");
@@ -1037,13 +1070,10 @@ pub(super) mod tests {
     fn the_final_config_can_be_searched() {
         on_screen(|s| {
             let b = s.w.global::<crate::Bridge>();
-            open(s, &nobody(), 4);
+            open(s, &nobody(), 0);
             b.on_open_config(|| ());
-            // 侧栏八个、页签六个，然后是“查看”
-            for _ in 0..8 + 6 + 1 {
-                s.press(Key::Tab);
-            }
-            s.enter();
+            s.w.set_settings_tab(6);
+            s.settle();
             let lines: Vec<SharedString> = (0..200)
                 .map(|i| match i {
                     90 | 150 => format!("  \"Needle\": {i}").into(),
@@ -1274,8 +1304,8 @@ pub(super) mod tests {
     fn a_missing_data_folder_is_told() {
         on_screen(|s| {
             let b = s.w.global::<crate::Bridge>();
-            open(s, &nobody(), 4);
-            // 没有新版本时它是最后一个
+            open(s, &nobody(), 7);
+            // “关于”页最后一个
             s.back_and_enter(1);
             assert_eq!(b.get_notice_kind(), 4);
             assert!(b.get_notice().contains("目录不存在"), "{}", b.get_notice());

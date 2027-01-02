@@ -331,6 +331,42 @@ mod tests {
         harden(SingBox, input, &params()).unwrap_err()
     }
 
+    /// 我们自己给节点集打开 UDP 的那句表达式放行（见 `config::FORCE_UDP`）；
+    /// 多一句、少一个字、换个写法照旧整份拒绝
+    #[test]
+    fn only_our_udp_expression_gets_through() {
+        let s = Settings {
+            leftover_udp: "proxy".into(),
+            ..tun(true)
+        };
+        let expr = config::FORCE_UDP;
+        let sub = "proxies: []\nproxy-providers: {p: {type: http, url: u}}\n";
+        let ours = config::build(sub, &s, &params()).unwrap();
+        let out = y(&harden(Mihomo, &ours, &params()).unwrap());
+        let p = &out["proxy-providers"]["p"];
+        assert_eq!(p["override"]["override-expr"][0], expr);
+        for bad in [
+            json!([expr, ".udp = true"]),
+            json!([expr, expr]),
+            json!([&expr[1..]]),
+            json!([format!("{expr} ")]),
+            json!(expr),
+            json!([]),
+        ] {
+            let sub = json!({"proxy-providers": {"p": {
+                "type": "http", "url": "u", "override": {"override-expr": bad},
+            }}})
+            .to_string();
+            for r in [
+                config::build(&sub, &s, &params()),
+                harden(Mihomo, &sub, &params()),
+            ] {
+                let e = r.unwrap_err();
+                assert!(e.contains("override-expr"), "{sub}: {e}");
+            }
+        }
+    }
+
     /// 流量隧道是唯一放行的订阅外监听：只认托盘写的那种样子，只听本机的非特权端口；不合的整条丢掉
     #[test]
     fn only_loopback_tunnels_survive() {

@@ -236,8 +236,8 @@ impl Engine {
         {
             notes.push(
                 tr!(
-                    "主路由在分发 IPv6，别的设备的 IPv6 流量不经过这台电脑。要让它们走代理，请在主路由上关掉 IPv6",
-                    "The main router hands out IPv6, and IPv6 traffic from other devices does not pass through this computer. Turn IPv6 off on the main router to send it through the proxy"
+                    "主路由在分发 IPv6，其他设备的 IPv6 不走代理；请在主路由上关掉 IPv6",
+                    "The main router hands out IPv6, so other devices' IPv6 skips the proxy; turn it off there"
                 )
                 .into(),
             );

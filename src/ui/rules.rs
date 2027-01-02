@@ -53,7 +53,7 @@ pub fn parse(v: &Value, providers: &Value, geoip: impl Fn(&str) -> Option<u64>) 
                     .and_then(|name| providers["providers"][name.as_str()]["ruleCount"].as_u64()),
             };
             let payload = if kind == "Match" && std::mem::replace(&mut matched, true) {
-                // 前一条什么都收，走得到这里的只有它的节点不收的 UDP（见 `config::reject_leftover`）
+                // 前一条什么都收，走得到这里的只有它的节点不收的 UDP（见 `config::end_rules`）
                 tr!("节点不支持的 UDP", "UDP the node cannot carry").into()
             } else if kind == "Match" {
                 tr!("其余全部", "Everything else").into()
@@ -71,7 +71,8 @@ pub fn parse(v: &Value, providers: &Value, geoip: impl Fn(&str) -> Option<u64>) 
         .collect()
 }
 
-/// 规则页的表：内核给的，加上停用的插回停用时的位置。`lines` 是在用的配置里的规则，和内核的一条对一条。
+/// 规则页的表：内核给的，加上停用的插回停用时的位置，去掉我们接在兜底后面的那条。
+/// `lines` 是在用的配置里的规则，和内核的一条对一条。
 /// 正好在换配置时两边会对不上，那样关掉的就不是看着的那条，所以条数、去向都一样才给开关
 pub fn merge(mut rules: Vec<Rule>, lines: Vec<String>, mut off: Vec<RuleOff>) -> Vec<Rule> {
     let fallback = has_fallback(lines.iter().map(String::as_str));
@@ -89,6 +90,15 @@ pub fn merge(mut rules: Vec<Rule>, lines: Vec<String>, mut off: Vec<RuleOff>) ->
     for o in off {
         let at = o.at.min(rules.len());
         rules.insert(at, from_line(&o.line));
+    }
+    // 兜底后面那条（见 `config::end_rules`）在页面下面另有一行让用户选，不列出来。只拿最后的，
+    // 前面各行的位置不变。停用的可能插在它后面，所以按类型找；停用的里没有 `Match`
+    let is_match = |r: &Rule| r.kind == "Match";
+    if let Some(last) = rules.iter().rposition(is_match)
+        && matches!(&*rules[last].target, "REJECT" | "DIRECT")
+        && rules[..last].iter().any(is_match)
+    {
+        rules.remove(last);
     }
     rules
 }
@@ -225,7 +235,7 @@ mod tests {
                 row("GeoIP", "us", "7 条", "PROXY"),
                 row("GeoIP", "xx", "", "PROXY"),
                 row("Match", "其余全部", "", "PROXY"),
-                // 我们接在最后的那条：别让人以为其余的都被拒绝了
+                // 第二条 `MATCH`：别让人以为其余的都被拒绝了。我们接的那条 `merge` 里拿掉
                 row("Match", "节点不支持的 UDP", "", "REJECT"),
             ]
         );
@@ -417,6 +427,57 @@ mod tests {
             let got = merge(two.clone(), lines, off);
             let got: Vec<_> = got.iter().map(|r| (&*r.payload, &*r.line, r.off)).collect();
             assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// 我们接在兜底后面的那条不列出来（页面下面另有一行说它）；订阅自己写的照旧
+    #[test]
+    fn our_last_rule_is_not_listed() {
+        for (what, matches, off, want) in [
+            (
+                "漏下的拦截",
+                &["PROXY", "REJECT"][..],
+                false,
+                &["PROXY"][..],
+            ),
+            ("漏下的直连", &["PROXY", "DIRECT"], false, &["PROXY"]),
+            ("兜底是直连", &["DIRECT", "REJECT"], false, &["DIRECT"]),
+            ("只有订阅的兜底", &["DIRECT"], false, &["DIRECT"]),
+            (
+                "第二条指向策略组",
+                &["PROXY", "UDP"],
+                false,
+                &["PROXY", "UDP"],
+            ),
+            (
+                "两条都有",
+                &["PROXY", "UDP", "REJECT"],
+                false,
+                &["PROXY", "UDP"],
+            ),
+            ("停用的插在它后面", &["PROXY", "REJECT"], true, &["PROXY"]),
+        ] {
+            let row = |kind, to| serde_json::json!({"type": kind, "payload": "", "proxy": to});
+            let mut rows = vec![row("Domain", "P")];
+            rows.extend(matches.iter().map(|to| row("Match", to)));
+            let list = parse(&serde_json::json!({ "rules": rows }), &Value::Null, |_| {
+                None
+            });
+            let mut lines = vec!["DOMAIN,a.example,P".to_string()];
+            lines.extend(matches.iter().map(|to| format!("MATCH,{to}")));
+            // 订阅变短了，记下的位置在末尾之后
+            let off = off.then(|| RuleOff {
+                line: "DOMAIN,b.example,P".into(),
+                at: 9,
+            });
+            let mut expected = vec![("Domain", "P", false)];
+            expected.extend(want.iter().map(|to| ("Match", *to, false)));
+            expected.extend(off.iter().map(|_| ("Domain", "P", true)));
+            let got = merge(list, lines, off.into_iter().collect());
+            let seen: Vec<_> = got.iter().map(|r| (&*r.kind, &*r.target, r.off)).collect();
+            assert_eq!(seen, expected, "{what}");
+            // 拿掉是在认出各行之后：别的规则的开关还在
+            assert_eq!(got[0].line, "DOMAIN,a.example,P", "{what}");
         }
     }
 

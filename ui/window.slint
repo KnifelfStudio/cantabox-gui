@@ -9,7 +9,6 @@ import { ConnsPage } from "conns.slint";
 import { RulesPage } from "rules.slint";
 import { LogsPage } from "logs.slint";
 import { SettingsPage } from "settings.slint";
-import { ConfigPage } from "configview.slint";
 import { TunnelsPage } from "tunnels.slint";
 import { McpLogPage } from "mcplog.slint";
 import { TestPage } from "testpage.slint";
@@ -35,10 +34,6 @@ export component MainWindow inherits Window {
     default-font-size: 13px;
     /// 0 首页、1 代理、2 订阅、3 连接、4 规则、5 日志、6 测试、7 设置
     in-out property <int> page;
-    /// 设置页里打开了最终配置
-    property <bool> show-config;
-    /// 从最终配置返回：焦点放回“查看”
-    property <bool> from-config;
     /// 设置页里打开了流量隧道；从那里返回：焦点放回“管理”
     property <bool> show-tunnels;
     property <bool> from-tunnels;
@@ -50,10 +45,32 @@ export component MainWindow inherits Window {
     property <bool> from-sets;
     /// 设置页停在哪个页签
     in-out property <int> settings-tab;
+    /// 开着二级页：节点集、规则集、流量隧道、MCP 日志、编辑订阅
+    property <bool> second-level: root.show-sets || root.show-tunnels || root.show-mcp-log
+        || (root.page == 2 && Bridge.editing.id != "");
+    // 二级页的“返回”：按钮和后退走同一处，焦点放回入口
+    function leave-sets() { root.from-sets = true; root.show-sets = false; }
+    function leave-tunnels() { root.from-tunnels = true; root.show-tunnels = false; }
+    function leave-mcp-log() { root.from-mcp-log = true; root.show-mcp-log = false; }
+    /// 应用菜单的“关于”“设置…”。设置页的子页开着时 `page` 本来就是 7，`changed page` 不触发，自己收起
+    function open-settings(tab: int) {
+        root.show-tunnels = false;
+        root.show-mcp-log = false;
+        root.settings-tab = tab;
+        root.page = 7;
+    }
+    /// 鼠标侧键、触控板右滑、菜单和快捷键的“后退”
+    public function go-back() {
+        if (Bridge.update-open) { return; }
+        if (root.show-sets) { root.leave-sets(); }
+        else if (root.show-tunnels) { root.leave-tunnels(); }
+        else if (root.show-mcp-log) { root.leave-mcp-log(); }
+        // 编辑页在订阅页里面，够不着：请它当作按了一次 Esc。没开着就没人听
+        else { Bridge.back += 1; }
+    }
     changed page => {
-        if (root.show-config) { Bridge.close-config(); }
-        root.show-config = false;
-        root.from-config = false;
+        // 最终配置在设置页的一个页签里：离开设置页就丢掉
+        if (root.page != 7) { Bridge.close-config(); }
         root.show-tunnels = false;
         root.from-tunnels = false;
         root.show-mcp-log = false;
@@ -76,6 +93,13 @@ export component MainWindow inherits Window {
         visible: Bridge.app-menu;
         Menu {
             title: @tr("前往");
+            MenuItem {
+                title: @tr("后退");
+                shortcut: !root.keyed ? @keys() : Bridge.app-menu ? @keys(Control + "[") : @keys(Alt + LeftArrow);
+                enabled: root.second-level;
+                activated => { root.go-back(); }
+            }
+            MenuSeparator { }
             MenuItem { title: @tr("首页"); shortcut: root.keyed ? @keys(Control + "1") : @keys(); activated => { root.page = 0; } }
             MenuItem { title: @tr("代理"); shortcut: root.keyed ? @keys(Control + "2") : @keys(); activated => { root.page = 1; } }
             MenuItem { title: @tr("订阅"); shortcut: root.keyed ? @keys(Control + "3") : @keys(); activated => { root.page = 2; } }
@@ -89,7 +113,7 @@ export component MainWindow inherits Window {
                 title: @tr("筛选当前页");
                 shortcut: root.keyed ? @keys(Control + F) : @keys();
                 enabled: Bridge.running && !root.show-sets && (root.page == 1 || root.page == 3 || root.page == 4 || root.page == 5
-                    || (root.page == 7 && root.show-config));
+                    || (root.page == 7 && root.settings-tab == 6));
                 activated => { Bridge.find += 1; }
             }
         }
@@ -104,9 +128,9 @@ export component MainWindow inherits Window {
             MenuItem {
                 role: about;
                 title: @tr("关于 CantaBox");
-                activated => { root.settings-tab = 4; root.page = 7; }
+                activated => { root.open-settings(7); }
             }
-            MenuItem { role: preferences; title: @tr("设置…"); activated => { root.page = 7; } }
+            MenuItem { role: preferences; title: @tr("设置…"); activated => { root.open-settings(root.settings-tab); } }
             MenuItem { role: services; title: @tr("服务"); }
             MenuItem { role: hide; title: @tr("隐藏 CantaBox"); }
             MenuItem { role: hide-others; title: @tr("隐藏其他"); }
@@ -136,33 +160,28 @@ export component MainWindow inherits Window {
                 animate y { duration: Theme.slide; easing: ease-out; }
             }
             VerticalLayout {
+                // 图标大小按窗口高度定。定死位置，窗口的尺寸就不从侧栏内容算，免得互相依赖
+                x: 0;
+                y: 0;
                 padding: 12px;
                 spacing: 4px;
-                // 流量有没有被接管，和托盘图标一个样子。中线和右边的页面标题对齐，图标左边和下面的对齐
-                HorizontalLayout {
-                    property <TrayState> way: Bridge.offline ? TrayState.off : Bridge.way;
-                    height: 52px;
-                    padding-left: 10px;
-                    spacing: 10px;
+                // 高度定死：导航的位置不跟着字体动。矮窗口里小一号
+                Rectangle {
+                    property <bool> short: root.height < 620px;
+                    height: short ? 70px : 100px;
                     VerticalLayout {
                         alignment: center;
-                        // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
-                        Image {
-                            source: way == TrayState.tun ? @image-url("../assets/tray-tun.svg")
-                                : way == TrayState.proxy ? @image-url("../assets/tray-proxy.svg")
-                                : @image-url("../assets/tray-off.svg");
-                            width: 32px;
-                            height: 32px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: center;
+                            // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
+                            Image {
+                                source: @image-url("../assets/icon.svg");
+                                width: short ? 40px : 52px;
+                                height: self.width;
+                            }
                         }
-                    }
-                    Label {
-                        text: Bridge.offline ? @tr("内核状态未知") : !Bridge.running ? @tr("内核未运行")
-                            : way == TrayState.tun ? @tr("TUN 接管中")
-                            : way == TrayState.proxy ? @tr("系统代理接管中") : @tr("流量未接管");
-                        font-weight: 700;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
+                        Label { text: "CantaBox GUI"; font-size: 14px; font-weight: 700; horizontal-alignment: center; }
                     }
                 }
                 first := NavItem {
@@ -232,8 +251,18 @@ export component MainWindow inherits Window {
                     }
                     Label { text: Bridge.offline ? @tr("内核状态未知") : Bridge.running ? @tr("内核运行中") : @tr("内核未运行"); font-size: 12px; }
                 }
+                // 流量靠什么接管、走什么模式，和上一行的字对齐。内核在跑不等于走了代理，没接管要显眼
+                if Bridge.running && !Bridge.offline: HorizontalLayout {
+                    padding-left: 26px;
+                    Muted {
+                        text: (Bridge.way == TrayState.tun ? "TUN" : Bridge.way == TrayState.proxy ? @tr("系统代理") : @tr("未接管"))
+                            + " · " + (Bridge.mode == "global" ? @tr("全局") : Bridge.mode == "direct" ? @tr("直连") : @tr("mode" => "规则"));
+                        color: Bridge.way == TrayState.off ? Theme.warn : Theme.muted;
+                        overflow: elide;
+                    }
+                }
                 if Bridge.compat != "": HorizontalLayout {
-                    padding-left: 10px;
+                    padding-left: 26px;
                     Muted { text: @tr("兼容模式 · {}", Bridge.compat); overflow: elide; }
                 }
                 VersionLine { }
@@ -251,7 +280,7 @@ export component MainWindow inherits Window {
                 // 窗口最矮、失败原因又占好几行时放不下：切掉最下面，不叠在提示条上
                 clip: true;
                 HomePage {
-                    // 首页按窗口高度决定放不放出口 IP。定死位置，窗口的尺寸就不从首页内容算，免得互相依赖
+                    // 首页按窗口高度决定流量卡片画多大。定死位置，窗口的尺寸就不从首页内容算，免得互相依赖
                     x: 0;
                     y: 0;
                     width: 100%;
@@ -279,7 +308,7 @@ export component MainWindow inherits Window {
                 back-text: @tr("返回代理");
                 sets: Bridge.node-sets;
                 all-busy: Bridge.node-sets-busy;
-                back => { root.from-sets = true; root.show-sets = false; }
+                back => { root.leave-sets(); }
             }
             if root.page == 2: SubsPage { vertical-stretch: 1; }
             if root.page == 3: ConnsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
@@ -296,41 +325,25 @@ export component MainWindow inherits Window {
                 back-text: @tr("返回规则");
                 sets: Bridge.rule-sets;
                 all-busy: Bridge.rule-sets-busy;
-                back => { root.from-sets = true; root.show-sets = false; }
+                back => { root.leave-sets(); }
             }
             if root.page == 5: LogsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
             if root.page == 6: TestPage { vertical-stretch: 1; }
-            if root.page == 7 && !root.show-config && !root.show-tunnels && !root.show-mcp-log: SettingsPage {
+            if root.page == 7 && !root.show-tunnels && !root.show-mcp-log: SettingsPage {
                 vertical-stretch: 1;
-                from-config <=> root.from-config;
                 tab <=> root.settings-tab;
-                open-config => { root.show-config = true; }
                 from-tunnels <=> root.from-tunnels;
                 open-tunnels => { root.show-tunnels = true; }
                 from-mcp-log <=> root.from-mcp-log;
                 open-mcp-log => { root.show-mcp-log = true; }
             }
-            if root.page == 7 && root.show-config: ConfigPage {
-                vertical-stretch: 1;
-                back => {
-                    Bridge.close-config();
-                    root.from-config = true;
-                    root.show-config = false;
-                }
-            }
             if root.page == 7 && root.show-mcp-log: McpLogPage {
                 vertical-stretch: 1;
-                back => {
-                    root.from-mcp-log = true;
-                    root.show-mcp-log = false;
-                }
+                back => { root.leave-mcp-log(); }
             }
             if root.page == 7 && root.show-tunnels: TunnelsPage {
                 vertical-stretch: 1;
-                back => {
-                    root.from-tunnels = true;
-                    root.show-tunnels = false;
-                }
+                back => { root.leave-tunnels(); }
             }
             NoticeBar { }
         }

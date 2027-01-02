@@ -2,7 +2,7 @@
 use crate::config::overlay::{Match, rule_line, unprintable};
 use crate::kernel::Flavor;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 /// 已关闭的最多留这么多，关窗即清
@@ -17,6 +17,10 @@ pub struct Conn {
     pub chain: String,
     /// 程序 · 命中的规则 · 协议
     pub detail: String,
+    /// 协议是 UDP
+    pub udp: bool,
+    /// 最后从哪个节点出去（不是经过的组），没有是空
+    pub exit: String,
     pub up: u64,
     pub down: u64,
     /// Unix 秒
@@ -41,6 +45,37 @@ impl Conn {
     }
 }
 
+/// 连接页的筛选，几样一起起作用
+#[derive(Default)]
+pub struct Filter<'a> {
+    /// 已转成小写
+    pub needle: &'a str,
+    pub udp: Option<bool>,
+    pub exit: Exit<'a>,
+}
+
+/// 按出口节点筛
+#[derive(Default)]
+pub enum Exit<'a> {
+    #[default]
+    Any,
+    /// 直连：哪些出站算直连
+    Direct(&'a HashSet<String>),
+    Node(&'a str),
+}
+
+impl Filter<'_> {
+    pub fn shows(&self, c: &Conn) -> bool {
+        self.udp.is_none_or(|udp| c.udp == udp)
+            && match self.exit {
+                Exit::Any => true,
+                Exit::Direct(names) => names.contains(&c.exit),
+                Exit::Node(name) => c.exit == name,
+            }
+            && c.matches(self.needle)
+    }
+}
+
 /// `relay`：正用着 sing-box 中转（兼容模式）
 pub fn parse(v: &Value, relay: bool) -> Vec<Conn> {
     v["connections"]
@@ -62,6 +97,8 @@ pub fn parse(v: &Value, relay: bool) -> Vec<Conn> {
                 Value::Number(n) => n.to_string(),
                 other => text(other),
             };
+            // 两个内核的 `chains` 都是第一个是节点、最后一个是组
+            let exit = text(&c["chains"][0]);
             let chain: Vec<String> = c["chains"]
                 .as_array()
                 .into_iter()
@@ -84,6 +121,8 @@ pub fn parse(v: &Value, relay: bool) -> Vec<Conn> {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" · "),
+                udp: network == "UDP",
+                exit,
                 up: c["upload"].as_u64().unwrap_or(0),
                 down: c["download"].as_u64().unwrap_or(0),
                 start: c["start"].as_str().and_then(unix_secs),
@@ -356,6 +395,7 @@ pub fn duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::time::Duration;
 
     fn list(json: &str) -> Vec<Conn> {
@@ -378,6 +418,8 @@ mod tests {
                 host: "www.youtube.com:443".into(),
                 chain: "流媒体 → PROXY → 香港 naive".into(),
                 detail: "DomainSuffix youtube.com · TCP".into(),
+                udp: false,
+                exit: "香港 naive".into(),
                 up: 1,
                 down: 2,
                 start: Some(1797994397),
@@ -409,6 +451,13 @@ mod tests {
                 ("10.0.0.1:80", "", "Match", None),
             ]
         );
+        assert_eq!(
+            s.iter().map(|c| (c.udp, &*c.exit)).collect::<Vec<_>>(),
+            [(true, "direct"), (false, "")]
+        );
+        // 内核给小写，大写也认
+        let upper = list(r#"{"connections":[{"id":"x","metadata":{"network":"UDP"}}]}"#);
+        assert!(upper[0].udp);
         // 没有连接：mihomo 给 null，sing-box 给空数组
         for empty in [r#"{"connections":null}"#, r#"{"connections":[]}"#, "{}"] {
             assert!(list(empty).is_empty(), "{empty}");
@@ -593,6 +642,8 @@ mod tests {
             host: format!("{id}.example:443"),
             chain: "PROXY → hk".into(),
             detail: "Match · TCP".into(),
+            udp: false,
+            exit: "hk".into(),
             up,
             down,
             start: Some(start),
@@ -710,6 +761,48 @@ mod tests {
         ] {
             assert_eq!(c.matches(needle), want, "{needle}");
         }
+    }
+
+    /// 协议、出口、搜索词几样一起起作用
+    #[test]
+    fn filters_work_together() {
+        let list = [
+            ("a", false, "香港", "PROXY → 自动 → 香港"),
+            ("b", true, "direct", "direct"),
+            ("c", false, "COMPATIBLE", "PROXY → COMPATIBLE"),
+            ("d", true, "日本", "PROXY → 日本"),
+        ]
+        .map(|(id, udp, exit, chain)| Conn {
+            udp,
+            exit: exit.into(),
+            chain: chain.into(),
+            ..conn(id, 0, 0, 0)
+        });
+        let direct: HashSet<String> = ["DIRECT", "direct", "COMPATIBLE"].map(String::from).into();
+        let direct = || Exit::Direct(&direct);
+        for (needle, udp, exit, want) in [
+            ("", None, Exit::Any, "abcd"),
+            ("", Some(true), Exit::Any, "bd"),
+            ("", Some(false), Exit::Any, "ac"),
+            ("", None, direct(), "bc"),
+            ("", None, Exit::Node("香港"), "a"),
+            // 按节点，不按经过的组
+            ("", None, Exit::Node("自动"), ""),
+            ("b.example", None, Exit::Any, "b"),
+            ("", Some(true), direct(), "b"),
+            ("d.", Some(true), Exit::Node("日本"), "d"),
+            ("", Some(false), Exit::Node("日本"), ""),
+            ("a.", None, direct(), ""),
+        ] {
+            let filter = Filter { needle, udp, exit };
+            let shown: String = list
+                .iter()
+                .filter(|c| filter.shows(c))
+                .map(|c| &*c.id)
+                .collect();
+            assert_eq!(shown, want, "{needle} {udp:?}");
+        }
+        assert!(list.iter().all(|c| Filter::default().shows(c)));
     }
 
     #[test]

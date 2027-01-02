@@ -125,6 +125,12 @@ export global Icons {
     out property <string> alert: "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5ZM12 7.8V12.5M12 16V16.1";
     // 提示
     out property <string> info: "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5ZM12 11.5V16.2M12 7.9V8";
+    // 流量曲线
+    out property <string> chart: "M4 18L9 11L13 14L20 5";
+    // 复制
+    out property <string> copy: "M11 9H18.5A2 2 0 0 1 20.5 11V18.5A2 2 0 0 1 18.5 20.5H11A2 2 0 0 1 9 18.5V11A2 2 0 0 1 11 9ZM5 15A2 2 0 0 1 3.5 13V5.5A2 2 0 0 1 5.5 3.5H13A2 2 0 0 1 15 5";
+    // 下拉框的箭头
+    out property <string> chevron: "M8 10L12 14L16 10";
 }
 
 /// 24×24 视框的描边图标
@@ -264,6 +270,39 @@ export component NavItem inherits Rectangle {
                 text: root.text;
                 vertical-alignment: center;
                 font-weight: root.current ? 700 : 400;
+            }
+        }
+    }
+}
+
+/// 设置页左边的一个页签。照 `NavItem`，没有图标；底色自己画，不滑动
+export component SideTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    in property <int> index;
+    callback clicked();
+    height: 36px;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.current;
+    accessible-item-index: root.index;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: press;
+
+    press := Pressable {
+        activated => { root.clicked(); }
+        border-radius: Theme.radius;
+        background: root.current ? Theme.raised : Theme.raised.with-alpha(0.5 * self.hover);
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            Label {
+                accessible-role: none;
+                text: root.text;
+                vertical-alignment: center;
+                font-weight: root.current ? 700 : 400;
+                overflow: elide;
             }
         }
     }

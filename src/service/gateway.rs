@@ -464,8 +464,8 @@ pub fn problem(run: &Run) -> Option<String> {
     let list: Vec<String> = found.iter().map(describe).collect();
     let list = list.join(if crate::i18n::en() { "; " } else { "；" });
     Some(trf!(
-        "防火墙不放行转发（{list}），别的设备的 UDP 会不通。要在防火墙里允许这块网卡转发",
-        "The firewall does not allow forwarding ({list}), so UDP from other devices will not get through. Allow forwarding for this network interface in the firewall"
+        "防火墙挡着转发（{list}），其他设备的 UDP 不通；请放行这块网卡的转发",
+        "The firewall blocks forwarding ({list}), so other devices' UDP fails; allow this interface"
     ))
 }
 

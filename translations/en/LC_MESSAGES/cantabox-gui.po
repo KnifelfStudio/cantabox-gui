@@ -14,8 +14,8 @@ msgstr "Back to settings"
 msgid "sing-box 中转"
 msgstr "sing-box relay"
 
-msgid "只读 · 密码与密钥已遮盖 · 方向键、翻页键滚动"
-msgstr "Read only · passwords and keys masked · scroll with arrows and page keys"
+msgid "只读，密码已遮盖"
+msgstr "Read only, passwords masked"
 
 msgid "最终配置内容"
 msgstr "Final config content"
@@ -38,8 +38,8 @@ msgstr "Next"
 msgid "读取中…"
 msgstr "Loading…"
 
-msgid "内核未运行，没有可看的配置"
-msgstr "The core is not running; there is no config to show"
+msgid "内核运行后才能查看"
+msgstr "Available once the core is running"
 
 msgid "读取失败：{}"
 msgstr "Cannot read: {}"
@@ -89,11 +89,32 @@ msgstr "Filter by host, program, rule or node"
 msgid "筛选连接"
 msgstr "Filter connections"
 
-msgid "按速度"
-msgstr "By speed"
+msgid "排序"
+msgstr "Sort"
 
-msgid "按速度排序"
-msgstr "Sort by speed"
+msgid "最新"
+msgstr "Newest"
+
+msgid "下行"
+msgstr "Down"
+
+msgid "上行"
+msgstr "Up"
+
+msgid "全部"
+msgstr "All"
+
+msgid "全部出口"
+msgstr "All exits"
+
+msgid "按出口筛选"
+msgstr "Filter by exit"
+
+msgid "搜索"
+msgstr "Search"
+
+msgid "没有符合筛选的连接"
+msgstr "No connections match the filters"
 
 msgid "继续"
 msgstr "Resume"
@@ -143,17 +164,11 @@ msgstr "Exit IP"
 msgid "可能已变"
 msgstr "May have changed"
 
-msgid "查询"
-msgstr "Look up"
-
 msgid "查询出口 IP"
 msgstr "Look up the exit IP"
 
-msgid "60 秒前"
-msgstr "60 s ago"
-
-msgid "现在"
-msgstr "Now"
+msgid "最近 60 秒"
+msgstr "Last 60 seconds"
 
 msgid "首页"
 msgstr "Home"
@@ -170,8 +185,8 @@ msgstr "Direct"
 msgid "还没有订阅"
 msgstr "No subscriptions yet"
 
-msgid "添加订阅地址、节点链接或本地配置文件，内核随即启动。"
-msgstr "Add a subscription address, node links or a local config file and the core starts."
+msgid "添加后内核自动启动"
+msgstr "The core starts once you add one"
 
 msgid "添加订阅"
 msgstr "Add subscription"
@@ -179,14 +194,29 @@ msgstr "Add subscription"
 msgid "当前节点"
 msgstr "Current node"
 
-msgid "当前节点 · {}"
-msgstr "Current node · {}"
+msgid "还没选订阅"
+msgstr "No subscription selected"
 
-msgid "切换节点 ›"
-msgstr "Change node ›"
+msgid "代理页"
+msgstr "Proxies page"
 
-msgid "切换节点"
-msgstr "Change node"
+msgid "策略组"
+msgstr "Group"
+
+msgid "接管方式"
+msgstr "Capture"
+
+msgid "这份订阅不能切换模式"
+msgstr "This subscription can't switch modes"
+
+msgid "全部流量走同一个节点"
+msgstr "All traffic goes through one node"
+
+msgid "全部流量不走代理"
+msgstr "All traffic goes direct"
+
+msgid "按订阅的规则分流"
+msgstr "Traffic follows the subscription's rules"
 
 msgid "系统代理"
 msgstr "System proxy"
@@ -278,6 +308,25 @@ msgstr "No rules"
 msgid "没有匹配“{}”的规则"
 msgstr "No rules match “{}”"
 
+msgid "节点不支持的 UDP"
+msgstr "UDP the node cannot carry"
+
+msgid "给节点强制打开 UDP，打不开的拦截"
+msgstr "Forces UDP on for nodes and blocks the rest"
+
+msgid "会暴露真实 IP"
+msgstr "Exposes your real IP"
+
+msgid "程序多半会改用 TCP"
+msgstr "Most apps switch to TCP"
+
+msgid "拦截"
+msgstr "Block"
+
+msgctxt "udp"
+msgid "代理"
+msgstr "Proxy"
+
 msgid "设置"
 msgstr "Settings"
 
@@ -305,8 +354,8 @@ msgstr "Network"
 msgid "混合端口"
 msgstr "Mixed port"
 
-msgid "系统代理与其他程序连 127.0.0.1 的这个端口"
-msgstr "The system proxy and other apps connect to this port on 127.0.0.1"
+msgid "HTTP 和 SOCKS 共用"
+msgstr "Serves both HTTP and SOCKS"
 
 msgid "应用中…"
 msgstr "Applying…"
@@ -320,14 +369,14 @@ msgstr "Apply {}"
 msgid "HTTP 端口"
 msgstr "HTTP port"
 
-msgid "另开一个只收 HTTP 代理的端口；留空不开"
-msgstr "An extra port that only takes HTTP proxy traffic; leave empty for none"
+msgid "仅 HTTP，留空关闭"
+msgstr "HTTP only; leave empty to close"
 
 msgid "SOCKS 端口"
 msgstr "SOCKS port"
 
-msgid "另开一个只收 SOCKS 代理的端口；留空不开"
-msgstr "An extra port that only takes SOCKS proxy traffic; leave empty for none"
+msgid "仅 SOCKS，留空关闭"
+msgstr "SOCKS only; leave empty to close"
 
 msgid "允许局域网连接"
 msgstr "Allow LAN connections"
@@ -338,11 +387,11 @@ msgstr "Side router"
 msgid "作为旁路由"
 msgstr "Act as a side router"
 
-msgid "同一网络里的设备把网关和 DNS 填成这台电脑，就走代理"
-msgstr "Devices on the same network go through the proxy once their gateway and DNS are set to this computer"
+msgid "其他设备把网关和 DNS 指到本机，即走代理"
+msgstr "Devices using this computer as gateway and DNS are proxied"
 
-msgid "会一起打开 TUN；开关它会重启内核。内核没在跑时，这些设备上不了网"
-msgstr "This also turns on TUN, and switching it restarts the core. While the core is not running, those devices have no internet access"
+msgid "会打开 TUN 并重启内核；内核停止时这些设备断网"
+msgstr "Turns on TUN and restarts the core; if it stops, they go offline"
 
 msgid "复制这台电脑的地址"
 msgstr "Copy the address of this computer"
@@ -353,20 +402,20 @@ msgstr "LAN interface"
 msgid "应用局域网网卡"
 msgstr "Apply LAN interface"
 
-msgid "别的设备接在哪个网络就选哪块；换网卡会重启内核"
-msgstr "Choose the interface on the network the other devices use; changing it restarts the core"
+msgid "选其他设备所在的网络；更换会重启内核"
+msgstr "Pick their network; changing it restarts the core"
 
 msgid "锁定系统代理"
 msgstr "Lock system proxy"
 
-msgid "别的程序改掉系统代理时自动设回来"
-msgstr "Set the system proxy again when another program changes it"
+msgid "被改掉时自动设回"
+msgstr "Set it back when another program changes it"
 
 msgid "绕过名单"
 msgstr "Bypass list"
 
-msgid "本机和内网一直不走代理；另外的域名、IP、网段填在这里，用逗号隔开"
-msgstr "This computer and private networks always bypass the proxy; add more domains, IPs or subnets, separated by commas"
+msgid "域名、IP、网段，逗号分隔；本机和内网已包含"
+msgstr "Domains, IPs, subnets, comma-separated; local ones are included"
 
 msgid "例如 *.example.com"
 msgstr "e.g. *.example.com"
@@ -380,8 +429,8 @@ msgstr "Delay tests and connections"
 msgid "测速地址"
 msgstr "Test URL"
 
-msgid "测速时访问它；留空用默认"
-msgstr "Delay tests fetch it; empty uses the default"
+msgid "留空用默认"
+msgstr "Leave empty for the default"
 
 msgid "应用测速地址"
 msgstr "Apply test URL"
@@ -389,14 +438,14 @@ msgstr "Apply test URL"
 msgid "TUN 服务"
 msgstr "TUN service"
 
-msgid "会先关掉 TUN，经 TUN 的连接中断"
-msgstr "TUN is turned off first; connections through it will drop"
+msgid "会关闭 TUN，中断现有连接"
+msgstr "Turns TUN off and drops connections"
 
 msgid "没有断网保护"
 msgstr "No kill switch"
 
-msgid "内核重启期间（换订阅类型、改端口、sing-box 订阅有更新等）流量不经代理、直接连出；内核崩溃或起不来时也一样"
-msgstr "While the core restarts (switching subscription types, changing ports, an updated sing-box subscription, etc.), traffic connects directly, not through the proxy. The same happens if the core crashes or cannot start"
+msgid "内核重启、崩溃或起不来时，流量会直连"
+msgstr "Traffic goes direct while the core restarts, crashes or fails to start"
 
 msgid "卸载中…"
 msgstr "Uninstalling…"
@@ -413,14 +462,8 @@ msgstr "Cancel uninstalling the service"
 msgid "确认卸载"
 msgstr "Confirm uninstall"
 
-msgid "实际交给内核的配置（密码与密钥已遮盖）"
-msgstr "The config actually given to the core (passwords and keys masked)"
-
 msgid "查看"
 msgstr "View"
-
-msgid "查看最终配置"
-msgstr "View final config"
 
 msgid "数据目录"
 msgstr "Data directory"
@@ -464,8 +507,8 @@ msgstr "User-Agent (empty for default)"
 msgid "更新间隔（小时）"
 msgstr "Update interval (hours)"
 
-msgid "留空 = 跟随订阅（现为 {}）；0 = 不自动更新"
-msgstr "Empty follows the subscription (now {}); 0 disables auto update"
+msgid "留空跟随订阅（{}），0 不自动更新"
+msgstr "Empty follows the subscription ({}); 0 never updates"
 
 msgid "保存中…"
 msgstr "Saving…"
@@ -476,8 +519,8 @@ msgstr "Save"
 msgid "当前"
 msgstr "Current"
 
-msgid "删除后本地保存的订阅内容和节点选择一并清除"
-msgstr "The saved subscription and node choices are removed too"
+msgid "订阅内容和节点选择会一并删除"
+msgstr "Its saved content and node choices are deleted too"
 
 msgid "把 {} 设为当前"
 msgstr "Use {}"
@@ -555,8 +598,8 @@ msgstr "Rule"
 msgid "全局脚本"
 msgstr "Global scripts"
 
-msgid "依次改写订阅的配置，保存后自动生效"
-msgstr "Run in order, applied when saved"
+msgid "依次改写订阅配置，保存即生效"
+msgstr "Rewrite the config in order; applies on save"
 
 msgid "对 sing-box 订阅不起作用"
 msgstr "No effect on sing-box subscriptions"
@@ -576,14 +619,14 @@ msgstr "Nodes"
 msgid "开机启动"
 msgstr "Start at login"
 
-msgid "登录系统后自动启动"
-msgstr "Launch CantaBox when you log in"
+msgid "登录后启动"
+msgstr "Start after you log in"
 
 msgid "静默启动"
 msgstr "Silent start"
 
-msgid "启动时只显示托盘图标，不打开窗口"
-msgstr "Show only the tray icon on launch"
+msgid "启动时不打开窗口"
+msgstr "Start without opening the window"
 
 msgid "托盘显示网速"
 msgstr "Speed in the tray"
@@ -600,20 +643,20 @@ msgstr "Direct mode"
 msgid "托盘菜单直接列出模式"
 msgstr "Modes on the tray menu"
 
-msgid "关着时收在“模式”子菜单里"
-msgstr "When off, they are in the “Mode” submenu"
+msgid "关闭时收进“模式”子菜单"
+msgstr "Off: kept in a “Mode” submenu"
 
 msgid "托盘菜单直接列出节点组"
 msgstr "Groups on the tray menu"
 
-msgid "关着时收在“节点”子菜单里"
-msgstr "When off, they are in the “Nodes” submenu"
+msgid "关闭时收进“节点”子菜单"
+msgstr "Off: kept in a “Nodes” submenu"
 
-msgid "在菜单栏图标旁边显示下载和上传速度"
-msgstr "Show download and upload speed next to the menu bar icon"
+msgid "显示在菜单栏图标旁"
+msgstr "Shown next to the menu bar icon"
 
-msgid "鼠标停在托盘图标上时显示下载和上传速度"
-msgstr "Show download and upload speed when you point at the tray icon"
+msgid "鼠标停在图标上时显示"
+msgstr "Shown when you hover over the icon"
 
 msgid "热键"
 msgstr "Hotkeys"
@@ -636,8 +679,8 @@ msgstr "Clear the hotkey for {}"
 msgid "软件更新"
 msgstr "Updates"
 
-msgid "都从 GitHub 官方发布下载，核对摘要后替换"
-msgstr "Everything is downloaded from official GitHub releases and checked against the published digest"
+msgid "从 GitHub 官方发布下载并校验"
+msgstr "Downloaded from official GitHub releases and verified"
 
 msgid "地理数据"
 msgstr "Geo data"
@@ -657,8 +700,8 @@ msgstr "Check for updates"
 msgid "导出备份"
 msgstr "Export backup"
 
-msgid "设置、订阅、覆写和脚本存成一个文件；订阅地址和节点密码是明文，注意保管"
-msgstr "Saves settings, subscriptions, overrides and the script to one file. Subscription URLs and node passwords are stored in plain text"
+msgid "含明文的订阅地址和节点密码，注意保管"
+msgstr "Holds subscription URLs and node passwords in plain text; keep it safe"
 
 msgid "导出…"
 msgstr "Export…"
@@ -666,11 +709,11 @@ msgstr "Export…"
 msgid "从备份恢复"
 msgstr "Restore from backup"
 
-msgid "会用 {} 覆盖本机全部订阅、覆写、设置和脚本"
-msgstr "{} will replace every subscription, override, setting and the script"
+msgid "用 {} 覆盖全部订阅、覆写、设置和脚本"
+msgstr "Replace all subscriptions, overrides, settings and scripts with {}"
 
-msgid "覆盖本机全部订阅、覆写、设置和脚本；系统代理和 TUN 开关保持现状"
-msgstr "Replaces every subscription, override, setting and the script; system proxy and TUN stay as they are"
+msgid "覆盖全部订阅、覆写、设置和脚本；不动系统代理和 TUN"
+msgstr "Replaces all subscriptions, overrides, settings and scripts; system proxy and TUN stay as they are"
 
 msgid "恢复中…"
 msgstr "Restoring…"
@@ -687,8 +730,8 @@ msgstr "Confirm restore"
 msgid "测试"
 msgstr "Test"
 
-msgid "按当前模式和规则走；延迟含建连和握手，比代理页的测速值大"
-msgstr "Follows the current mode and rules; latency includes connect and handshake, so it is higher than on the Proxies page"
+msgid "按当前规则走；含握手，比代理页的值大"
+msgstr "Uses your rules; includes handshakes, so higher than on Proxies"
 
 msgid "网站延迟"
 msgstr "Site latency"
@@ -723,14 +766,39 @@ msgstr "Check {}"
 msgid "备份"
 msgstr "Backup"
 
-msgid "更新与关于"
-msgstr "Updates & about"
+msgctxt "tab"
+msgid "更新"
+msgstr "Updates"
+
+msgid "关于"
+msgstr "About"
+
+msgid "源代码"
+msgstr "Source code"
+
+msgid "打开源代码主页"
+msgstr "Open the source code page"
+
+msgid "免责声明"
+msgstr "Disclaimer"
+
+msgid "CantaBox 是通用的代理客户端，为学习和研究网络技术而开发。"
+msgstr "CantaBox is a general-purpose proxy client, made for studying and researching network technology."
+
+msgid "不提供任何节点、订阅或网络接入服务，也不推荐任何服务商。"
+msgstr "It provides no nodes, subscriptions or network access, and recommends no provider."
+
+msgid "请遵守所在地的法律法规，不得用于违法用途。"
+msgstr "Follow the laws where you are. Do not use it for anything illegal."
+
+msgid "按 GPL-3.0 发布，不附带任何担保，使用后果由使用者自行负责。"
+msgstr "Released under GPL-3.0 without any warranty. You are responsible for how you use it."
 
 msgid "切换后断开旧连接"
 msgstr "Close old connections after switching"
 
-msgid "换节点或模式后，断开还走着旧节点的连接"
-msgstr "After changing node or mode, close connections still using the old one"
+msgid "换节点或模式后生效"
+msgstr "Applies when you switch node or mode"
 
 msgid "测速 {}"
 msgstr "Test {}"
@@ -750,8 +818,8 @@ msgstr "No matching nodes"
 msgid "自动测速"
 msgstr "Automatic delay test"
 
-msgid "每隔几分钟测一次正在用的节点"
-msgstr "Tests the node in use every few minutes"
+msgid "定时测当前节点"
+msgstr "Test the current node periodically"
 
 msgid "关"
 msgstr "Off"
@@ -804,11 +872,11 @@ msgstr "This program"
 msgid "去向"
 msgstr "Send to"
 
-msgid "写进这份订阅的覆写，排在所有规则最前面"
-msgstr "Saved in this subscription's override, ahead of all other rules"
+msgid "写入本订阅的覆写，排在最前"
+msgstr "Saved to this subscription's override, listed first"
 
-msgid "现在不是规则模式，切回规则模式才生效"
-msgstr "Not in rule mode; the rule takes effect in rule mode"
+msgid "仅规则模式下生效"
+msgstr "Only takes effect in rule mode"
 
 msgid "这个链接用不了"
 msgstr "This link cannot be used"
@@ -816,8 +884,8 @@ msgstr "This link cannot be used"
 msgid "从 {} 导入订阅？"
 msgstr "Import a subscription from {}?"
 
-msgid "这是网页或别的程序要求的。点“添加”之后才会联网下载，不认识的不要加"
-msgstr "A web page or another app asked for this. Nothing is downloaded until you choose Add. Do not add it if you do not recognize it"
+msgid "来自网页或其他程序，来源不明不要添加"
+msgstr "From a web page or another app; don't add unknown sources"
 
 msgid "知道了"
 msgstr "OK"
@@ -837,17 +905,17 @@ msgstr "Edit the global override"
 msgid "全局覆写"
 msgstr "Global override"
 
-msgid "给所有 mihomo 与 CantaBox 订阅加规则、节点、策略组，改 DNS；保存后自动生效"
-msgstr "Add rules, nodes and groups to every mihomo and CantaBox subscription, or change DNS. Applied when saved"
+msgid "改写 mihomo、CantaBox 订阅的规则、节点和 DNS，保存即生效"
+msgstr "Changes rules, nodes and DNS of mihomo and CantaBox subscriptions on save"
 
 msgid "{}:// 链接"
 msgstr "{}:// links"
 
-msgid "同样的导入链接，只有 CantaBox 认；不和别的客户端抢"
-msgstr "The same import links, but only CantaBox handles them"
+msgid "CantaBox 专用，不与其他客户端冲突"
+msgstr "CantaBox only; no conflict with other clients"
 
-msgid "网页上“导入到 Clash”之类的按钮；打开后先问你要不要添加"
-msgstr "Buttons such as “Import to Clash” on web pages. CantaBox asks before adding anything"
+msgid "网页上的“导入到 Clash”，添加前先询问"
+msgstr "“Import to Clash” buttons on web pages; asks before adding"
 
 msgid "已由 CantaBox 打开"
 msgstr "Opened by CantaBox"
@@ -864,8 +932,8 @@ msgstr "Scheduled backups"
 msgid "隔多久存一份"
 msgstr "Back up every"
 
-msgid "存在数据目录里，留最近 10 份；和上一份一样就不存"
-msgstr "Kept in the data folder, newest 10. Skipped when nothing has changed"
+msgid "存在数据目录，留 10 份；没变化不存"
+msgstr "Keeps 10 in the data folder; skips unchanged ones"
 
 msgid "每天"
 msgstr "Day"
@@ -894,8 +962,8 @@ msgstr "Cancel deleting the backup"
 msgid "删掉就找不回来了"
 msgstr "This cannot be undone"
 
-msgid "会覆盖本机全部订阅、覆写、设置和脚本"
-msgstr "Replaces all subscriptions, overrides, settings and the script on this computer"
+msgid "覆盖全部订阅、覆写、设置和脚本"
+msgstr "Replaces all subscriptions, overrides, settings and scripts"
 
 msgid "处理中…"
 msgstr "Working…"
@@ -903,8 +971,8 @@ msgstr "Working…"
 msgid "地址"
 msgstr "Address"
 
-msgid "只收 https；备份放在它下面的 CantaBox 目录里，没有加密"
-msgstr "https only. Backups go into a CantaBox folder below it, unencrypted"
+msgid "仅 https；存到 CantaBox 目录，未加密"
+msgstr "https only; stored unencrypted in a CantaBox folder"
 
 msgid "WebDAV 地址"
 msgstr "WebDAV address"
@@ -918,11 +986,14 @@ msgstr "WebDAV user name"
 msgid "密码"
 msgstr "Password"
 
-msgid "明文存在数据目录里，只有你能读；网盘有应用密码的，用应用密码"
-msgstr "Stored in plain text in the data folder, readable only by you. Use an app password if your provider has them"
+msgid "明文存在数据目录；建议用应用密码"
+msgstr "Stored in plain text in the data folder; use an app password"
 
 msgid "WebDAV 密码"
 msgstr "WebDAV password"
+
+msgid "已保存"
+msgstr "Saved"
 
 msgid "已保存，不改就留空"
 msgstr "Saved; leave empty to keep it"
@@ -951,8 +1022,8 @@ msgstr "Backups on the server"
 msgid "还没有备份"
 msgstr "No backups yet"
 
-msgid "不会自动删旧的：别的电脑可能也存在这里"
-msgstr "Old ones are never deleted automatically: other computers may use the same folder"
+msgid "不自动删旧的，可能有其他电脑的备份"
+msgstr "Old ones are not deleted; other computers may save here"
 
 msgid "刷新"
 msgstr "Refresh"
@@ -975,8 +1046,8 @@ msgstr "Check every day"
 msgid "应用商店程序"
 msgstr "Microsoft Store apps"
 
-msgid "让应用商店装的程序能连上本机代理；代价是它们从此也能访问这台电脑上的其他服务。新装了程序要再点一次"
-msgstr "Lets apps from the Microsoft Store reach the local proxy. The cost: they can then reach every other service on this computer too. Click again after installing new apps"
+msgid "允许连接本机代理，它们也能访问本机其他服务；装新程序后再点一次"
+msgstr "Lets them reach the proxy and other local services; redo after installing apps"
 
 msgid "等待授权…"
 msgstr "Waiting for authorization…"
@@ -1008,8 +1079,8 @@ msgstr "Update it"
 msgid "去选一份"
 msgstr "Choose one"
 
-msgid "还没有订阅。把机场给的订阅地址或节点链接粘贴到上面，或选一个本地配置文件，再点“添加”"
-msgstr "No subscriptions yet. Paste the address or node link from your provider above, or choose a local config file, then click “Add”"
+msgid "粘贴订阅地址、节点链接，或选本地配置文件"
+msgstr "Paste a subscription URL or node link, or pick a local config file"
 
 msgid "全局模式现在走直连"
 msgstr "Global mode is going direct"
@@ -1032,14 +1103,14 @@ msgstr "Copied {}"
 msgid "正在应用…"
 msgstr "Applying…"
 
-msgid "同一网络里的设备都能用你的代理，没有密码"
-msgstr "Any device on the same network can use your proxy, without a password"
+msgid "同一网络的设备都能用，无密码"
+msgstr "Any device on your network can use it, no password"
 
-msgid "开关它会重启内核，现有连接会断开"
-msgstr "Switching this restarts the core and drops current connections"
+msgid "开关会重启内核，断开现有连接"
+msgstr "Toggling restarts the core and drops connections"
 
-msgid "地址、用户名、密码都会清掉；网盘里存着的备份不动"
-msgstr "Clears the address, user name and password here; the backups on WebDAV stay"
+msgid "清除地址、用户名和密码，网盘里的备份保留"
+msgstr "Clears address, username and password; stored backups are kept"
 
 msgid "取消移除 WebDAV 设置"
 msgstr "Cancel removing WebDAV settings"
@@ -1104,29 +1175,26 @@ msgstr "Enable {}"
 msgid "已停用"
 msgstr "Off"
 
-msgid "TUN 接管中"
-msgstr "TUN active"
-
-msgid "系统代理接管中"
-msgstr "System proxy active"
-
-msgid "流量未接管"
+msgid "未接管"
 msgstr "Not proxied"
 
 msgid "系统流量没有走代理"
 msgstr "System traffic is not proxied"
 
-msgid "本次 {}"
-msgstr "Session {}"
+msgid "本次下载"
+msgstr "Session down"
 
-msgid "本次{}总量 {}"
-msgstr "{} this session {}"
+msgid "本次上传"
+msgstr "Session up"
+
+msgid "内核内存"
+msgstr "Core memory"
 
 msgid "从网页导入"
 msgstr "Import from web pages"
 
-msgid "网页上“导入到 sing-box”之类的按钮，singbox:// 的也算；打开后先问你要不要添加"
-msgstr "Buttons such as “Import to sing-box” on web pages, singbox:// included. CantaBox asks before adding anything"
+msgid "网页上的“导入到 sing-box”，含 singbox://，添加前先询问"
+msgstr "“Import to sing-box” buttons, singbox:// too; asks before adding"
 
 msgid "收起"
 msgstr "Hide"
@@ -1136,6 +1204,9 @@ msgstr "Hide the add form"
 
 msgid "前往"
 msgstr "Go"
+
+msgid "后退"
+msgstr "Back"
 
 msgid "筛选当前页"
 msgstr "Filter This Page"
@@ -1168,16 +1239,16 @@ msgid "关闭面板"
 msgstr "Close Panel"
 
 msgid "有新版本 v{}"
-msgstr "Version {} is available"
+msgstr "Update: v{}"
 
 msgid "当前版本 v{}"
 msgstr "You have v{}"
 
-msgid "没有拿到发布说明，可以到下载页查看"
-msgstr "No release notes available; see the download page"
+msgid "没拿到发布说明，请看下载页"
+msgstr "No release notes; see the download page"
 
-msgid "这种安装方式不能在应用里升级，请到下载页下载"
-msgstr "This installation cannot update itself; get the new version from the download page"
+msgid "请到下载页升级"
+msgstr "Upgrade from the download page"
 
 msgid "以后再说"
 msgstr "Later"
@@ -1185,8 +1256,8 @@ msgstr "Later"
 msgid "查看更新"
 msgstr "View update"
 
-msgid "后台每天查一次，只提示不下载；打开窗口时总会查"
-msgstr "Checks once a day in the background and only notifies; opening the window always checks"
+msgid "只提示不下载；打开窗口时也会检查"
+msgstr "Notifies only, never downloads; also checks when the window opens"
 
 msgid "网速"
 msgstr "Speed"
@@ -1194,11 +1265,11 @@ msgstr "Speed"
 msgid "流量隧道"
 msgstr "Tunnels"
 
-msgid "本机（127.0.0.1）的端口原样转到目标地址，只有这台电脑连得上。增删会重启内核，现有连接会断开"
-msgstr "A port on 127.0.0.1 is forwarded to the target as it is; only this computer can reach it. Adding or deleting one restarts the core and drops current connections"
+msgid "仅本机可连；增删会重启内核，断开现有连接"
+msgstr "This computer only; adding or removing restarts the core and drops connections"
 
-msgid "当前订阅是 sing-box 类型，隧道不起作用"
-msgstr "The active subscription is a sing-box one; tunnels have no effect"
+msgid "sing-box 订阅不支持隧道"
+msgstr "sing-box subscriptions do not support tunnels"
 
 msgid "协议"
 msgstr "Protocol"
@@ -1221,8 +1292,8 @@ msgstr "Outbound"
 msgid "添加隧道"
 msgstr "Add tunnel"
 
-msgid "当前订阅里没有这个出口，这条没生效"
-msgstr "The active subscription has no such outbound; this tunnel is off"
+msgid "当前订阅没有这个出口，未生效"
+msgstr "Not active: this subscription has no such outbound"
 
 msgid "删除隧道 {}"
 msgstr "Delete tunnel {}"
@@ -1230,8 +1301,8 @@ msgstr "Delete tunnel {}"
 msgid "取消删除隧道"
 msgstr "Keep the tunnel"
 
-msgid "把本机的一个端口原样转到指定的地址"
-msgstr "Forward a local port to a fixed address"
+msgid "把本机端口转到指定地址"
+msgstr "Forward local ports to an address"
 
 msgid "管理"
 msgstr "Manage"
@@ -1254,14 +1325,14 @@ msgstr "Click to test the download speed"
 msgid "MCP 服务"
 msgstr "MCP server"
 
-msgid "让 Claude Code、Codex 这类 AI 工具经本机端口查看和操作 CantaBox"
-msgstr "Let AI tools such as Claude Code or Codex view and control CantaBox through a local port"
+msgid "让 AI 工具查看和操作 CantaBox"
+msgstr "Let AI tools view and control CantaBox"
 
 msgid "端口"
 msgstr "Port"
 
-msgid "只有这台电脑连得上"
-msgstr "Only this computer can connect"
+msgid "仅本机可连"
+msgstr "This computer only"
 
 msgid "MCP 端口"
 msgstr "MCP port"
@@ -1272,8 +1343,8 @@ msgstr "Apply the MCP port"
 msgid "接入提示词"
 msgstr "Setup prompt"
 
-msgid "复制后粘给 AI 工具，它会自己接上。里面有令牌，别发到公开的地方"
-msgstr "Paste it into your AI tool and it connects itself. It contains the token, so don’t post it anywhere public"
+msgid "粘给 AI 工具即可接入；含令牌，勿公开"
+msgstr "Paste into your AI tool to connect; has a token, keep it private"
 
 msgid "打开 MCP 服务后可以复制"
 msgstr "Turn the MCP server on to copy it"
@@ -1290,8 +1361,8 @@ msgstr "Token"
 msgid "旧令牌马上失效"
 msgstr "The old token stops working at once"
 
-msgid "重置后，接过的工具要用新的提示词重新接"
-msgstr "After a reset, connected tools need the new prompt"
+msgid "重置后要重新接入"
+msgstr "Connected tools must reconnect after a reset"
 
 msgid "重置"
 msgstr "Reset"
@@ -1308,14 +1379,14 @@ msgstr "Keep the token"
 msgid "配置脱敏"
 msgstr "Redaction"
 
-msgid "隐藏密码、密钥，订阅地址只留域名；脚本里写死的密码认不出来"
-msgstr "Hides passwords and keys and shows only the host of subscription addresses. Passwords written inside scripts are not recognised"
+msgid "隐藏密码和密钥，订阅地址只留域名；认不出脚本里写死的"
+msgstr "Masks secrets, keeps only URL domains; misses ones hard-coded in scripts"
 
 msgid "功能权限"
 msgstr "Features"
 
-msgid "改了权限后，要让 AI 工具重新连接才看得到新的工具"
-msgstr "After changing permissions, reconnect the AI tool so it sees the new tools"
+msgid "改权限后，AI 工具要重新连接"
+msgstr "AI tools must reconnect after you change permissions"
 
 msgid "敏感权限"
 msgstr "Sensitive"
@@ -1326,8 +1397,8 @@ msgstr "High risk"
 msgid "MCP 日志"
 msgstr "MCP log"
 
-msgid "每次调用都记在这台电脑上"
-msgstr "Every call is recorded on this computer"
+msgid "调用记录只存本机"
+msgstr "Calls are logged on this computer only"
 
 msgid "查看 MCP 日志"
 msgstr "View the MCP log"

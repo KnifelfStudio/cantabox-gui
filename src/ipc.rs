@@ -85,6 +85,7 @@ pub enum Req {
     AddTunnel(Tunnel),
     RemoveTunnel(u16),
     SetAllowLan(bool),
+    SetLeftoverUdp(String),
     SetProxyGuard(bool),
     SetProxyBypass(Vec<String>),
     SetTestUrl(String),
@@ -373,6 +374,7 @@ fn handle(e: &Arc<Engine>, req: Req) -> Resp {
         Req::AddTunnel(t) => unit(e.add_tunnel(t)),
         Req::RemoveTunnel(port) => unit(e.remove_tunnel(port)),
         Req::SetAllowLan(on) => unit(e.set_allow_lan(on)),
+        Req::SetLeftoverUdp(c) => unit(e.set_leftover_udp(&c)),
         Req::SetProxyGuard(on) => unit(e.set_proxy_guard(on)),
         Req::SetProxyBypass(list) => unit(e.set_proxy_bypass(list)),
         Req::SetTestUrl(u) => unit(e.set_test_url(&u)),
@@ -647,6 +649,7 @@ mod tests {
             (Req::SetTrayInlineModes(true), After::Changed),
             (Req::SetTrayInlineGroups(true), After::Changed),
             (Req::SetBackupEvery(24), After::Changed),
+            (Req::SetLeftoverUdp("direct".into()), After::Changed),
             (Req::Backups, After::Nothing),
             (Req::RestoreBackup("../x".into()), After::Hotkeys),
             (Req::RestoreRemote("../x".into()), After::Hotkeys),
@@ -683,6 +686,7 @@ mod tests {
         assert!(store.load_settings().tray_inline_modes);
         assert!(store.load_settings().tray_inline_groups);
         assert_eq!(store.load_settings().backup_every_h, 24);
+        assert_eq!(store.load_settings().leftover_udp, "direct");
     }
 
     /// 链接来自任意网页：确认之前不联网，窗口和日志里都看不到完整地址

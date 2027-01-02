@@ -6,7 +6,7 @@ use crate::kernel::groups::{Group, current_node, proxy_groups};
 use crate::service::ServiceState;
 use crate::update::AppCheck;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 fn gb(n: u64) -> String {
@@ -65,13 +65,13 @@ pub fn auto_note(group: &str, groups: &[Group], mode: &str) -> String {
     let helps = |g: &Group| g.manual && (g.name != "GLOBAL" || mode == "global");
     if groups.iter().any(helps) {
         trf!(
-            "“{group}”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组",
-            "“{group}” is an automatic group, so the core picks the node. To choose one yourself, click a group marked “Manual” on the left"
+            "“{group}”自动选节点；要自己选，点左侧“手动”的组",
+            "“{group}” picks its node automatically; to choose one yourself, click a “Manual” group on the left"
         )
     } else {
         trf!(
-            "“{group}”是自动组，由内核挑节点",
-            "“{group}” is an automatic group, so the core picks the node"
+            "“{group}”自动选节点",
+            "“{group}” picks its node automatically"
         )
     }
 }
@@ -85,6 +85,38 @@ pub fn rule_targets(v: &Value) -> Vec<String> {
         .filter(|n| n != "GLOBAL" && crate::config::overlay::usable_target(n))
         .chain(["DIRECT", "REJECT"].map(String::from))
         .collect()
+}
+
+/// 连接页能按哪些出口筛。前一个是当前订阅的全部节点：先按 `GLOBAL` 里的（配置里的）先后，再补上节点集里的；
+/// 后一个是算直连的出站。`v` 是 `Api::nodes` 的 `proxies`
+pub fn exits(v: &Value) -> (Vec<String>, HashSet<String>) {
+    let mut direct = HashSet::from(["DIRECT".to_string()]);
+    let Some(all) = v["proxies"].as_object() else {
+        return (Vec::new(), direct);
+    };
+    // 组里一个节点都没有时，mihomo 用 `COMPATIBLE` 顶上，也是直连
+    let is_direct = |p: &Value| matches!(p["type"].as_str(), Some("Direct" | "Compatible"));
+    direct.extend(
+        all.iter()
+            .filter(|(_, p)| is_direct(p))
+            .map(|(n, _)| n.clone()),
+    );
+    let node = |p: &Value| {
+        !p["all"].is_array()
+            && !is_direct(p)
+            && !matches!(p["type"].as_str(), Some("Reject" | "RejectDrop" | "Pass"))
+    };
+    let mut seen = HashSet::new();
+    let nodes = v["proxies"]["GLOBAL"]["all"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(all.keys().map(String::as_str))
+        .filter(|name| all.get(*name).is_some_and(node) && seen.insert(*name))
+        .map(String::from)
+        .collect();
+    (nodes, direct)
 }
 
 /// 设置页的热键行：每个动作一行
@@ -240,18 +272,15 @@ pub fn core_down(st: Option<&Status>, subs: &[crate::SubRow]) -> (&'static str, 
             tr!("连不上托盘", "Cannot reach the tray app"),
             // 先关窗口：macOS 上窗口还开着时再点图标，只会把它叫到前面
             tr!(
-                "托盘程序没在运行。关掉这个窗口，再重新打开 CantaBox",
-                "The tray app is not running. Close this window, then open CantaBox again"
+                "托盘未运行，请关闭窗口后重新打开 CantaBox",
+                "The tray app is not running; close this window and reopen CantaBox"
             )
             .into(),
             0,
         );
     };
     if subs.is_empty() {
-        let what = tr!(
-            "还没有订阅，加一份就能用",
-            "No subscriptions yet; add one to get started"
-        );
+        let what = tr!("添加订阅后即可使用", "Add a subscription to get started");
         return (what, String::new(), 1);
     }
     let reason = st.error.as_deref().map(headline).unwrap_or_default();
@@ -434,8 +463,8 @@ pub fn service_text(s: ServiceState) -> (&'static str, &'static str, i32, bool) 
         ServiceState::Ready => (
             tr!("已安装，可用", "Installed and ready"),
             tr!(
-                "开关在首页；卸载会先关掉 TUN，并请求管理员授权",
-                "Toggle it on the home page. Uninstalling turns TUN off first and asks for administrator approval"
+                "开关在首页；卸载会关闭 TUN，需管理员授权",
+                "Toggle it on the home page; uninstalling turns TUN off and needs administrator approval"
             ),
             1,
             true,
@@ -443,18 +472,15 @@ pub fn service_text(s: ServiceState) -> (&'static str, &'static str, i32, bool) 
         ServiceState::Outdated => (
             tr!("需要更新", "Needs an update"),
             tr!(
-                "服务里的程序和内核是别的版本装的；更新要管理员授权",
-                "The service still runs another version of the app and cores. Updating needs administrator approval"
+                "服务版本不一致，更新需管理员授权",
+                "The service version differs; updating needs administrator approval"
             ),
             2,
             true,
         ),
         ServiceState::OtherUser => (
             tr!("属于其他用户", "Owned by another user"),
-            tr!(
-                "不能使用，也不能在这里卸载",
-                "It cannot be used or uninstalled here"
-            ),
+            tr!("不能在此使用或卸载", "Cannot be used or uninstalled here"),
             2,
             false,
         ),
@@ -634,16 +660,13 @@ pub fn note_lines(md: &str) -> Vec<crate::NoteLine> {
 /// 点“下载并安装”之后的说明。说的要和实际一样：托盘退出、内核停掉的几秒里流量不走代理
 pub fn upgrade_note(os: &str, version: &str) -> String {
     let what = trf!(
-        "下载 {version} 后 CantaBox 会退出再自动打开，中间几秒流量不走代理",
-        "After downloading {version}, CantaBox quits and reopens by itself; traffic bypasses the proxy for a few seconds"
+        "下载 {version} 后自动重启，其间几秒流量直连",
+        "After downloading {version}, CantaBox restarts; traffic goes direct for a few seconds"
     );
     let ask = match os {
         "macos" => "",
-        "windows" => tr!("；系统会弹出授权框", "; Windows asks for permission"),
-        _ => tr!(
-            "；用 deb 安装的会弹出授权框",
-            "; a deb installation asks for authorization"
-        ),
+        "windows" => tr!("；需授权", "; Windows asks for permission"),
+        _ => tr!("；deb 安装需授权", "; deb installs ask for authorization"),
     };
     format!("{what}{ask}")
 }
@@ -653,7 +676,7 @@ pub fn geo_note(at: Option<u64>, now: u64, service: ServiceState) -> String {
     let have = match at {
         Some(at) => {
             let ago = ago(at, now);
-            trf!("本机这份是{ago}更新的", "local copy updated {ago}")
+            trf!("{ago}更新", "updated {ago}")
         }
         None => tr!("本机还没有", "no local copy yet").into(),
     };
@@ -661,13 +684,13 @@ pub fn geo_note(at: Option<u64>, now: u64, service: ServiceState) -> String {
     let ask = match service {
         ServiceState::NotInstalled | ServiceState::OtherUser => "",
         _ => tr!(
-            "；TUN 服务里的也要换，会弹出授权框",
-            "; the TUN service's copy is replaced too, which asks for authorization"
+            "；TUN 服务里的也换，需授权",
+            "; the TUN service's copy too, with authorization"
         ),
     };
     trf!(
-        "按国家、网站分类的规则用它；{have}{ask}",
-        "Used by rules that match countries and site categories; {have}{ask}"
+        "国家、网站分类规则用它；{have}{ask}",
+        "For country and site rules; {have}{ask}"
     )
 }
 
@@ -704,8 +727,8 @@ pub fn lan_hint(
 ) -> (String, String) {
     if side.is_some() && singbox {
         let none = tr!(
-            "旁路由下 sing-box 订阅不开局域网代理端口",
-            "As a side router, a sing-box subscription opens no proxy port on the network"
+            "旁路由下 sing-box 订阅不开局域网端口",
+            "As a side router, sing-box opens no LAN port"
         );
         return (none.into(), String::new());
     }
@@ -837,7 +860,7 @@ pub fn config_matches(lines: impl Iterator<Item = impl AsRef<str>>, query: &str)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn v(s: &str) -> Value {
@@ -857,6 +880,51 @@ mod tests {
         // GLOBAL 是全局模式用的，规则里写它不对
         assert_eq!(rule_targets(&v), ["PROXY", "自动 选择", "DIRECT", "REJECT"]);
         assert_eq!(rule_targets(&Value::Null), ["DIRECT", "REJECT"]);
+    }
+
+    /// 出口清单：节点按配置里的先后、节点集里的补在后面，组和内建的不列；直连的出站另给一份
+    #[test]
+    fn exits_cases() {
+        let group = |all: &[&str]| serde_json::json!({"type": "Selector", "all": all});
+        let node = |kind: &str| serde_json::json!({"type": kind});
+        let mihomo = serde_json::json!({"proxies": {
+            "GLOBAL": group(&["DIRECT", "REJECT", "香港", "日本", "家里直连", "PROXY", "自动", "没有的"]),
+            "PROXY": group(&["自动"]),
+            "自动": {"type": "URLTest", "all": ["香港"]},
+            "CANTABOX-SPEEDTEST": group(&["REJECT", "香港"]),
+            "香港": node("Vmess"),
+            "日本": node("Shadowsocks"),
+            "家里直连": node("Direct"),
+            "DIRECT": node("Direct"),
+            "REJECT": node("Reject"),
+            "REJECT-DROP": node("RejectDrop"),
+            "COMPATIBLE": node("Compatible"),
+            "PASS": node("Pass"),
+            "集里的": node("Trojan"),
+        }});
+        // sing-box 的直连标签是配置里起的名字，`GLOBAL` 是它合成的
+        let singbox = serde_json::json!({"proxies": {
+            "GLOBAL": {"type": "Fallback", "all": ["PROXY", "hk", "jp"]},
+            "PROXY": group(&["hk", "jp"]),
+            "jp": node("VMess"),
+            "hk": node("Shadowsocks"),
+            "direct": node("Direct"),
+            "block": node("Reject"),
+        }});
+        for (v, nodes, direct) in [
+            (
+                mihomo,
+                &["香港", "日本", "集里的"][..],
+                &["DIRECT", "COMPATIBLE", "家里直连"][..],
+            ),
+            (singbox, &["hk", "jp"], &["DIRECT", "direct"]),
+            // 读不到时直连还认 `DIRECT`
+            (Value::Null, &[], &["DIRECT"]),
+        ] {
+            let (got, names) = exits(&v);
+            assert_eq!(got, nodes);
+            assert_eq!(names, direct.iter().map(|s| s.to_string()).collect());
+        }
     }
 
     #[test]
@@ -1011,7 +1079,11 @@ mod tests {
         assert_eq!((rows[0].keys.as_str(), rows[0].error.as_str()), ("", ""));
     }
 
-    fn status(running: bool, error: Option<&str>, active: Option<&str>) -> Status {
+    pub(in crate::ui) fn status(
+        running: bool,
+        error: Option<&str>,
+        active: Option<&str>,
+    ) -> Status {
         Status {
             running,
             error: error.map(Into::into),
@@ -1063,6 +1135,7 @@ mod tests {
             download: None,
             geo_at: None,
             node_sort: "default".into(),
+            leftover_udp: "reject".into(),
             auto_test_min: 0,
             hotkeys: Default::default(),
             hotkey_errors: Default::default(),
@@ -1208,13 +1281,13 @@ mod tests {
         let none = status(false, None, None);
         let gave_up = status(false, Some("端口被占用"), None);
         let (cur, other) = ([row("a", "甲", true)], [row("b", "乙", false)]);
-        let offline = "托盘程序没在运行。关掉这个窗口，再重新打开 CantaBox";
+        let offline = "托盘未运行，请关闭窗口后重新打开 CantaBox";
         for (st, subs, want) in [
             (None, &cur[..], ("连不上托盘", offline, 0)),
             (None, &[], ("连不上托盘", offline, 0)),
-            (Some(&none), &[], ("还没有订阅，加一份就能用", "", 1)),
+            (Some(&none), &[], ("添加订阅后即可使用", "", 1)),
             // 订阅文件都没了，设置里还记着
-            (Some(&failed), &[], ("还没有订阅，加一份就能用", "", 1)),
+            (Some(&failed), &[], ("添加订阅后即可使用", "", 1)),
             (Some(&none), &other, ("还没有选用哪份订阅", "", 2)),
             // 头一份加上了但没能启动：没有当前订阅，原因也要说
             (
@@ -1357,7 +1430,7 @@ mod tests {
     fn upgrade_note_says_what_will_happen() {
         for (os, password) in [("macos", false), ("linux", true), ("windows", true)] {
             let s = upgrade_note(os, "0.2.0");
-            assert!(s.contains("0.2.0") && s.contains("不走代理"), "{s}");
+            assert!(s.contains("0.2.0") && s.contains("直连"), "{s}");
             assert_eq!(s.contains("授权"), password, "{os}: {s}");
         }
     }
@@ -1623,7 +1696,7 @@ mod tests {
             "其他设备填 192.168.1.5:7890 或 10.0.0.2:7890",
             "192.168.1.5:7890",
         );
-        let none = ("旁路由下 sing-box 订阅不开局域网代理端口", "");
+        let none = ("旁路由下 sing-box 订阅不开局域网端口", "");
         for (side, singbox, want) in [
             (None, false, all),
             (None, true, all),
@@ -1649,8 +1722,8 @@ mod tests {
             all: vec![],
             icon: String::new(),
         };
-        let auto = "“自动选择”是自动组，由内核挑节点";
-        let pick = "“自动选择”是自动组，由内核挑节点；要自己选，点左边标着“手动”的组";
+        let auto = "“自动选择”自动选节点";
+        let pick = "“自动选择”自动选节点；要自己选，点左侧“手动”的组";
         for (other, mode, want) in [
             (None, "rule", auto),
             (Some(group("备用", false)), "rule", auto),

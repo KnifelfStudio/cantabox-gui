@@ -1,4 +1,5 @@
 //! 本地、定时、WebDAV 备份与恢复。
+use super::nodes::{close_conns, direct_to_cut, leftover_direct};
 use super::{CHORE_RETRY, Engine, SB_GOOD, chores, now};
 use crate::backup::webdav::{self, Dav};
 use crate::backup::{self, Backup};
@@ -317,6 +318,13 @@ impl Engine {
             return Err(e);
         }
         let _ = self.resync_proxy(&mut g);
+        let now = self.store.load_settings().leftover_udp;
+        let api = direct_to_cut(&g, &local.leftover_udp, &now);
+        drop(g);
+        // 同 `set_leftover_udp`：这是防泄漏，断不开不算恢复失败
+        if let Some(api) = api {
+            let _ = close_conns(&api, leftover_direct);
+        }
         taken.map_or(Ok(()), Err)
     }
 }
@@ -326,7 +334,8 @@ mod tests {
     use super::*;
     use crate::backup::webdav::testing::{Disk, Server};
     use crate::engine::testing::{
-        GOOD, GOOD_BA, NAIVE, T, bare, main_pid, no_service, now_of, open_port, restarted, serve, t,
+        GOOD, GOOD_BA, NAIVE, T, bare, direct_udp, main_pid, no_service, now_of, open_port,
+        restarted, serve, t,
     };
     use crate::kernel::{bind_soon, free_port};
     use crate::store::{Settings, Store};
@@ -506,6 +515,32 @@ mod tests {
         assert_eq!(t.calls.lock().unwrap().last(), Some(&(port, false)));
         assert!(!t.store.mihomo_dir().join("good.yaml").exists());
         assert!(t.store.load_run().is_none());
+    }
+
+    /// 恢复出来的备份把“直连”换掉了（老备份没有这一项，读成拦截）：热重载不碰已经建好的会话，
+    /// 不断掉的话真实 IP 还在往外走。端口被占、只恢复了别的时也一样
+    #[test]
+    fn restore_cuts_udp_that_was_going_direct() {
+        for port_taken in [false, true] {
+            let Some(t) = t() else { return };
+            let reaches = direct_udp(&t);
+            let file = t.store.dir().join("x.json");
+            t.eng.backup(&file).unwrap();
+            let mut old: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let settings = old["settings"].as_object_mut().unwrap();
+            assert!(settings.remove("leftover_udp").is_some());
+            let other = port_taken.then(|| {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                settings["mixed_port"] = l.local_addr().unwrap().port().into();
+                l
+            });
+            std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+            assert!(reaches(b'1'), "选了直连却没出去");
+            let r = t.eng.restore(&file);
+            assert_eq!(r.is_err(), other.is_some(), "{r:?}");
+            assert!(!reaches(b'2'), "恢复后还在直连，端口被占：{port_taken}");
+        }
     }
 
     // ---- WebDAV（7e 设计 §5.2）----

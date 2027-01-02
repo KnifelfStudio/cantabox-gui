@@ -74,13 +74,13 @@ impl Look {
                 return (e.ip.clone(), place);
             }
             Some(None) => tr!(
-                "没查到：两个查询网站都连不上，或给的内容认不出来",
-                "Not found: neither lookup site gave a usable answer"
+                "查询失败，两个网站都没结果",
+                "Lookup failed: neither site answered"
             ),
             None if self.busy => tr!("查询中…", "Looking up…"),
             None => tr!(
-                "点“查询”才会经当前规则问 api.ip.sb 或 ipwho.is",
-                "Asks api.ip.sb or ipwho.is through the current rules, only when you click"
+                "点击后向 api.ip.sb 或 ipwho.is 查询",
+                "Asks api.ip.sb or ipwho.is on click"
             ),
         };
         (String::new(), note.into())
@@ -202,17 +202,9 @@ mod tests {
         let mut busy = Look::default();
         busy.start();
         for (l, ip, detail) in [
-            (
-                Look::default(),
-                "",
-                "点“查询”才会经当前规则问 api.ip.sb 或 ipwho.is",
-            ),
+            (Look::default(), "", "点击后向 api.ip.sb 或 ipwho.is 查询"),
             (busy, "", "查询中…"),
-            (
-                done(None),
-                "",
-                "没查到：两个查询网站都连不上，或给的内容认不出来",
-            ),
+            (done(None), "", "查询失败，两个网站都没结果"),
             (
                 done(found("203.0.113.7")),
                 "203.0.113.7",

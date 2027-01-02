@@ -1,8 +1,9 @@
 //! 自己加的和停用的规则：改的是订阅自己的覆写和停用名单。
+use super::nodes::{close_conns, direct_to_cut, leftover_direct};
 use super::{Engine, Inner};
 use crate::config;
 use crate::config::overlay::{self, Match};
-use crate::store::RuleOff;
+use crate::store::{LEFTOVER_UDP, RuleOff};
 use serde::{Deserialize, Serialize};
 
 /// 给一条连接加的规则
@@ -126,6 +127,32 @@ impl Engine {
             g.undo = Some(undo);
         }
         r
+    }
+
+    /// 节点不收的 UDP 怎么办（`LEFTOVER_UDP`）。应用失败换回原来的
+    pub fn set_leftover_udp(&self, choice: &str) -> Result<(), String> {
+        if !LEFTOVER_UDP.contains(&choice) {
+            return Err(trf!("未知选项：{choice}", "Unknown choice: {choice}"));
+        }
+        let api = {
+            let mut g = self.g();
+            let mut s = self.store.load_settings();
+            let prev = std::mem::replace(&mut s.leftover_udp, choice.into());
+            self.store.save_settings(&s).map_err(|e| e.to_string())?;
+            // sing-box 订阅的配置里没有这一项，存下就行
+            if prev == choice || self.customizable(&s).is_none() {
+                return Ok(());
+            }
+            let was = prev.clone();
+            self.apply_or_revert(&mut g, |s| s.leftover_udp = prev)?;
+            direct_to_cut(&g, &was, choice)
+        };
+        // 热重载不碰已经建好的会话，不断掉的话改成不直连之后真实 IP 还在往外走。
+        // 这是防泄漏，不看 `close_on_switch`（那是换节点时的偏好）
+        if let Some(api) = api {
+            let _ = close_conns(&api, leftover_direct);
+        }
+        Ok(())
     }
 
     /// 规则页的“删除”：从这份订阅的覆写里去掉内容就是 `line` 的那条
@@ -252,7 +279,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::engine::ServiceCfg;
-    use crate::engine::testing::{GOOD, T, bare, rules_of, serve, t};
+    use crate::engine::testing::{GOOD, NAIVE, SB, T, bare, rules_of, serve, t, t2};
     use std::net::TcpListener;
     use std::time::Duration;
 
@@ -372,6 +399,54 @@ mod tests {
         })
     }
 
+    /// 节点不收的 UDP 怎么办：设了马上生效；乱填不收；应用失败退回原来的
+    #[test]
+    fn leftover_udp_is_saved_and_applied() {
+        let Some(t) = t() else { return };
+        // 没有订阅时只记设置
+        t.eng.set_leftover_udp("proxy").unwrap();
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let end = || t.eng.rule_book().lines.pop().unwrap();
+        let saved = || t.store.load_settings().leftover_udp;
+        assert_eq!(
+            (end().as_str(), saved().as_str()),
+            ("MATCH,REJECT", "proxy")
+        );
+        t.eng.set_leftover_udp("direct").unwrap();
+        assert_eq!(
+            (end().as_str(), saved().as_str()),
+            ("MATCH,DIRECT", "direct")
+        );
+        assert_eq!(t.eng.status().leftover_udp, "direct");
+        let e = t.eng.set_leftover_udp("drop").unwrap_err();
+        assert!(e.contains("drop"), "{e}");
+        assert_eq!(saved(), "direct");
+
+        let m = t.store.list_subs().remove(0);
+        t.store.save_sub(&m, Some(NAIVE)).unwrap();
+        // 没变就不重新应用
+        t.eng.set_leftover_udp("direct").unwrap();
+        // 应用失败：设置、配置都是原来的
+        assert!(t.eng.set_leftover_udp("reject").is_err());
+        assert_eq!(
+            (end().as_str(), saved().as_str()),
+            ("MATCH,DIRECT", "direct")
+        );
+    }
+
+    /// sing-box 订阅的配置里没有这一项：只记下来，不重新应用
+    #[test]
+    fn leftover_udp_is_only_saved_for_singbox() {
+        let Some(t) = t2() else { return };
+        let (url, _) = serve(SB);
+        t.eng.add_sub("x", &url, "singbox", None).unwrap();
+        let before = t.eng.status().applied;
+        t.eng.set_leftover_udp("direct").unwrap();
+        assert_eq!(t.eng.status().applied, before);
+        assert_eq!(t.store.load_settings().leftover_udp, "direct");
+    }
+
     /// 撤销：文件回到加之前，一字不差，内核里的规则也跟着回去；只能撤销最近一次
     #[test]
     fn undo_puts_the_override_back() {
@@ -484,7 +559,7 @@ mod tests {
         };
         let lines = t.eng.rule_book().lines;
         let b_line = "DOMAIN-SUFFIX, b.example, a";
-        // 最后一条是我们加的，见 `config::reject_leftover`
+        // 最后一条是我们加的，见 `config::end_rules`
         let ends = ["MATCH,PROXY", "MATCH,REJECT"];
         assert_eq!(lines, ["DOMAIN,a.example,DIRECT", b_line, ends[0], ends[1]]);
 

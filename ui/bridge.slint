@@ -60,6 +60,14 @@ export struct ConnRow {
     /// 写得出能命中它的规则
     can-rule: bool,
 }
+/// 带搜索的下拉里的一项。`id` 是选中时报回来的值；`note` 是右边的小字，`level` 是它的颜色等级；`on` = 现在选的
+export struct PickItem {
+    id: string,
+    text: string,
+    note: string,
+    level: int,
+    on: bool,
+}
 export struct LogRow {
     time: string,
     /// 0 调试、1 信息、2 警告、3 错误
@@ -190,8 +198,9 @@ export global Bridge {
     in property <bool> global-direct;
     /// name 空 = 没有当前订阅
     in property <SubRow> active-sub;
-    /// 首页标题旁：内核内存与连接数，内核没跑时为空
-    in property <string> core-info;
+    /// 首页流量卡片里的连接数和内核内存，内核没跑、还没读到是“—”
+    in property <string> conns-now: "—";
+    in property <string> core-memory: "—";
     /// 首页的本次总流量：内核启动以来的，包含直连。内核没跑是“—”
     in property <string> total-up: "—";
     in property <string> total-down: "—";
@@ -303,6 +312,9 @@ export global Bridge {
     in property <bool> updating-all;
     callback pick-group(string);
     callback select-node(string);
+    /// 首页的两个下拉：换首页看的组；在它里面选节点
+    callback pick-home-group(string);
+    callback select-home-node(string);
     /// 点了自动组里的节点：说明为什么不能选
     callback explain-auto();
     callback test-group();
@@ -332,6 +344,8 @@ export global Bridge {
     callback page-changed(int);
     /// 每加一，当前页的筛选框就要焦点（⌘F）
     in-out property <int> find;
+    /// 每加一，编辑订阅页当作按了一次 Esc（后退）
+    in-out property <int> back;
     /// 关掉窗口，也就是退出窗口进程；托盘和代理照常
     callback close-window();
     /// 应用的菜单在屏幕顶上，不占窗口的地方（macOS）。别的平台不显示菜单，只用它的快捷键
@@ -343,9 +357,19 @@ export global Bridge {
     in property <int> conns-closed-count;
     in-out property <bool> conns-closed-tab;
     in-out property <string> conns-filter;
-    /// 活动连接按上下行合计速度排，不开按新到旧
-    in-out property <bool> conns-by-speed;
+    /// 活动连接的排法："new" 新到旧、"down"、"up"
+    in-out property <string> conns-sort: "new";
+    /// 按协议筛："" 全部、"tcp"、"udp"
+    in-out property <string> conns-net;
+    /// 按出口节点筛："" 全部、"DIRECT" 直连、其余是节点名
+    in-out property <string> conns-exit;
     in property <bool> conns-paused;
+    /// 带搜索的下拉（`PickBox`）开着的那张表和输入的字，见 `src/ui/pick.rs`。`pick-at` = 打开时高亮第几项
+    in property <[PickItem]> pick-items;
+    in property <int> pick-at;
+    in-out property <string> pick-filter;
+    callback open-pick(string);
+    callback filter-pick();
     /// 暂停或定住顺序之后当前页签里多了几条
     in property <int> conns-added;
     /// 列表里还没关的条数（批量断开作用于它们）
@@ -355,7 +379,7 @@ export global Bridge {
     callback conns-focus(string, bool);
     /// 大于 0 时在等确认断开这么多条
     in property <int> conns-confirm;
-    /// 页签或筛选词变了
+    /// 页签、排法、筛选变了
     callback conns-changed();
     callback conns-pause();
     callback conns-disconnect();
@@ -419,6 +443,9 @@ export global Bridge {
     in property <int> rules-switching;
     callback set-rule(int, bool);
     callback remove-rule(int);
+    /// 节点不支持的 UDP 怎么办，取值见 `store::LEFTOVER_UDP`
+    in property <string> leftover-udp;
+    callback set-leftover-udp(string);
 
     /// 设置页“规则”页签里的全局脚本，按运行顺序
     in property <[ScriptRow]> scripts;
@@ -534,6 +561,8 @@ export global Bridge {
     callback remove-remote(string);
     in property <string> data-dir;
     callback open-data-dir();
+    /// “关于”页：打开仓库主页
+    callback open-source();
     in property <string> app-version;
     /// 当前平台的等宽字体
     in property <string> mono-font;

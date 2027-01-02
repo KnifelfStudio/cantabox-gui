@@ -1,4 +1,5 @@
 mod addrule;
+mod back;
 mod backups;
 pub(crate) mod conns;
 pub(crate) mod exitip;
@@ -9,6 +10,7 @@ mod mcp;
 // 托盘的菜单和图标复用 `headline`、`icon_state`
 pub(crate) mod model;
 mod notice;
+mod pick;
 mod place;
 pub(crate) mod probe;
 mod proxies;
@@ -67,6 +69,10 @@ struct State {
     proxies: Value,
     /// 代理页选中的组
     group: String,
+    /// 首页挑的组（见 `kernel::groups::home_group`），和代理页的各记各的
+    home_group: String,
+    /// 首页打开节点列表时列的那个组，选中时发给它
+    listed_group: String,
     delays: Tested,
     testing: bool,
     /// 正在单独测速的节点
@@ -238,6 +244,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         return;
     };
     let st = v.status;
+    let (nodes, direct) = model::exits(&v.proxies);
     b.set_loaded(true);
     b.set_running(st.running);
     b.set_way(model::icon_state(&st));
@@ -282,6 +289,12 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     b.set_tray_inline_modes(st.tray_inline_modes);
     b.set_tray_inline_groups(st.tray_inline_groups);
     b.set_node_sort(st.node_sort.as_str().into());
+    // 旧托盘的应答里没有这个字段
+    let udp = match st.leftover_udp.as_str() {
+        "" => "reject",
+        choice => choice,
+    };
+    b.set_leftover_udp(udp.into());
     b.set_auto_test(i32::try_from(st.auto_test_min).unwrap_or(0));
     let rows = model::hotkey_rows(&st.hotkeys, &st.hotkey_errors, std::env::consts::OS);
     STATE.with_borrow(|s| sync(&s.hotkeys, rows));
@@ -310,6 +323,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             s.speeds.clear();
             sets::reset();
             s.group.clear();
+            s.home_group.clear();
             // 刚做完的事在这之后才给提示（见 `reload`），清不到它
             notice::sub_changed(w);
         }
@@ -339,6 +353,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     testpage::status(w, &st);
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
+    live::exits(w, &nodes, direct);
     live::applied(w, st.applied);
     b.set_applied(i32::try_from(st.applied).unwrap_or(i32::MAX));
 }
@@ -514,6 +529,28 @@ fn ask(
     });
 }
 
+/// 首页的两个下拉。组只换首页看的那个；节点切到首页显示的组上
+fn wire_home(w: &crate::MainWindow, l: &Link) {
+    let b = w.global::<crate::Bridge>();
+    let wk = w.as_weak();
+    b.on_pick_home_group(move |name| {
+        let Some(w) = wk.upgrade() else { return };
+        STATE.with_borrow_mut(|s| {
+            s.home_group = name.to_string();
+            render(&w.global::<crate::Bridge>(), s);
+        });
+    });
+    let (wk, l) = (w.as_weak(), l.clone());
+    b.on_select_home_node(move |name| {
+        // 不在这时重算：列表开着时换了模式，算出来的是另一个组
+        let req = Req::Select {
+            group: STATE.with_borrow(|s| s.listed_group.clone()),
+            name: name.to_string(),
+        };
+        act(&wk, &l, req, "", tr!("已切换节点", "Node switched"));
+    });
+}
+
 /// 窗口已经开着时又要开窗：托盘往标准输入写一行（见 `tray::WindowHandle`），我们到前台并马上刷新
 fn come_forward_when_told(w: slint::Weak<crate::MainWindow>, l: Link) {
     use slint::winit_030::WinitWindowAccessor;
@@ -614,6 +651,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         |m| Req::SetMode(m.to_string()),
         tr!("已切换模式", "Mode switched")
     );
+    hook!(
+        on_set_leftover_udp,
+        |c| Req::SetLeftoverUdp(c.to_string()),
+        tr!("已应用", "Applied")
+    );
     {
         let (wk, l) = (wk.clone(), link.clone());
         bridge.on_set_system_proxy(move |on| {
@@ -651,6 +693,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             act(&wk, &l, req, "", tr!("已切换节点", "Node switched"));
         });
     }
+    wire_home(&w, &link);
     {
         let wk = wk.clone();
         bridge.on_test_group(move || test_group(&wk));
@@ -706,6 +749,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     tunnels::wire(&w, &link);
     mcp::wire(&w, &link);
     exitip::wire(&w);
+    pick::wire(&w);
     reload(&wk, &link, |_| ());
     updates::check_app(&wk, &link);
     watch_traffic(wk.clone(), link.clone());
@@ -843,6 +887,27 @@ mod tests {
             self.w.window().take_snapshot().unwrap().as_bytes().to_vec()
         }
 
+        /// 这几行里画到最右边的那一列。底色取第一行最右那个点
+        pub fn right_edge(&self, rows: std::ops::Range<usize>) -> Option<usize> {
+            let (shot, width) = (self.shot(), self.w.window().size().width as usize);
+            let px = |x: usize, y: usize| &shot[(y * width + x) * 4..][..4];
+            let right = |y| (0..width).rfind(|&x| px(x, y) != px(width - 1, 0));
+            rows.filter_map(right).max()
+        }
+
+        /// 换一种宽得多的字体，代替 Linux 上的缺省字体：Verdana（macOS、Windows 自带）和 DejaVu Sans（Linux）差不多宽。
+        /// 只改这个线程的这一个窗口，要在画第一帧之前调
+        pub fn wide_font(&self) {
+            use slint::fontique_012::{fontique::GenericFamily, shared_collection};
+            let mut fonts = shared_collection();
+            let mut names = ["Verdana", "DejaVu Sans"].into_iter();
+            let id = names.find_map(|name| fonts.family_id(name));
+            let id = id.expect("没有宽字体");
+            for generic in [GenericFamily::SystemUi, GenericFamily::SansSerif] {
+                fonts.set_generic_families(generic, [id].into_iter());
+            }
+        }
+
         /// 时钟是假的，不真的等
         pub fn pass(&self, time: Duration) {
             self.clock.set(self.clock.get() + time);
@@ -889,6 +954,17 @@ mod tests {
             self.point(x, y);
             self.send(WindowEvent::PointerPressed { position, button });
             self.send(WindowEvent::PointerReleased { position, button });
+        }
+
+        /// 滚轮滚一格。隔够久再滚下一格：紧跟着的几格 Flickable 会直接截走，轮不到里面的控件
+        pub fn wheel(&self, x: f32, y: f32, delta_y: f32) {
+            let position = slint::LogicalPosition::new(x, y);
+            self.send(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.,
+                delta_y,
+            });
+            self.settle();
         }
 
         /// 打开一页，画过之后按钮才在那里、才能聚焦
@@ -1120,7 +1196,326 @@ mod tests {
         });
     }
 
-    /// 窗口拉宽了，设置页的名称和它的开关不能隔着整个屏幕；页签跟着卡片走
+    /// 设置页左边八个页签，点哪个是哪个；最终配置点开才要内容，换页签、换页都清掉
+    #[test]
+    fn settings_tabs_stand_on_the_left() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let opened = Rc::new(Cell::new(0));
+            let count = opened.clone();
+            b.on_open_config(move || count.set(count.get() + 1));
+            let closed = Rc::new(Cell::new(0));
+            let count = closed.clone();
+            b.on_close_config(move || count.set(count.get() + 1));
+            s.open(7);
+            // 左栏从 68 起，内边距 6，每项高 36、间隔 2
+            let pick = |i: usize| {
+                s.click(265., 92. + 38. * i as f32);
+                s.settle();
+                s.w.get_settings_tab()
+            };
+            let tabs: Vec<_> = (0..8).map(pick).collect();
+            assert_eq!(tabs, [0, 1, 2, 3, 5, 6, 4, 7]);
+            assert_eq!(opened.get(), 1, "只有“最终配置”要内容");
+            pick(5);
+            closed.set(0);
+            pick(6);
+            assert!(closed.get() > 0, "换页签没清");
+            pick(5);
+            closed.set(0);
+            s.open(0);
+            assert!(closed.get() > 0, "换页没清");
+            opened.set(0);
+            s.open(7);
+            assert_eq!(opened.get(), 1, "回来要重新要一次");
+        });
+    }
+
+    /// 下拉框有焦点时在它上面滚轮，滚的是页面，设置一点不动（自带的下拉框一格换一项，定时备份滚几格就关了）
+    #[test]
+    fn scrolling_past_a_dropdown_changes_nothing() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_auto_test(move |m| log.borrow_mut().push(m));
+            let log = got.clone();
+            b.on_set_backup_every(move |h| log.borrow_mut().push(h));
+            b.set_auto_test(15);
+            b.set_backup_every(24);
+            s.open(7);
+            // （页签，从最后往回几个是下拉框）：隔多久存一份、自动测速
+            for (tab, back) in [(3, 5), (1, 2)] {
+                s.w.set_settings_tab(tab);
+                s.settle();
+                (0..back).for_each(|_| s.press(Key::Backtab));
+                s.settle();
+                let ((left, right), (top, bottom)) = s.focused_box();
+                let (x, y) = ((left + right) / 2., (top + bottom) / 2.);
+                s.point(x, y);
+                s.settle();
+                // 往上两格、往下两格。一格 6：挪两格鼠标还在框上
+                for delta in [6., -6.] {
+                    let before = s.shot();
+                    s.wheel(x, y, delta);
+                    s.wheel(x, y, delta);
+                    assert_eq!(got.take(), [0; 0], "页签 {tab}");
+                    assert!(s.shot() != before, "页签 {tab}：页面没滚");
+                }
+            }
+        });
+    }
+
+    /// 下拉框跟着存着的值走：托盘那边的值变了（没存成、恢复了备份）要换回来，换回来不算用户又选了一次。
+    /// 打开之后回车、空格才算选，Esc、点外面关掉不改
+    #[test]
+    fn a_dropdown_follows_the_saved_value() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_auto_test(move |m| log.borrow_mut().push(m));
+            let log = got.clone();
+            b.on_set_backup_every(move |h| log.borrow_mut().push(h));
+            s.w.set_settings_tab(1);
+            b.set_auto_test(15);
+            s.open(7);
+            // 从最后往回：切换后断开旧连接、自动测速
+            (0..2).for_each(|_| s.press(Key::Backtab));
+            s.enter();
+            s.press(Key::DownArrow);
+            s.settle();
+            assert_eq!(got.take(), [0; 0], "挪高亮就算选了");
+            s.enter();
+            assert_eq!(got.take(), [30], "自动测速");
+            // 关掉之后焦点回到框上，接着能打开；高亮从存着的那一项起
+            s.press(" ");
+            s.press(Key::UpArrow);
+            s.press(" ");
+            s.settle();
+            assert_eq!(got.take(), [5], "空格、向上");
+
+            s.w.set_settings_tab(3);
+            s.settle();
+            s.changed_rows(|| b.set_backup_every(24)).expect("没跟着变");
+            // 从最后往回：保存、密码、用户名、地址，然后是下拉框
+            (0..5).for_each(|_| s.press(Key::Backtab));
+            s.settle();
+            let daily = s.shot();
+            // 关着时向下键只打开
+            s.press(Key::DownArrow);
+            s.settle();
+            assert!(s.shot() != daily, "没打开");
+            assert_eq!(got.take(), [0; 0]);
+            s.press(Key::DownArrow);
+            s.enter();
+            assert_eq!(got.take(), [72]);
+            assert!(s.shot() == daily, "没关上，或焦点没回来");
+            // 托盘还没应答：存着的值没变，再报一次也不算又选了一次
+            b.set_backup_every(24);
+            s.settle();
+            assert_eq!(got.take(), [0; 0]);
+            // 真的界面是先记成选的那档，没存成再改回来
+            b.set_backup_every(72);
+            s.settle();
+            b.set_backup_every(24);
+            s.settle();
+            assert!(s.shot() == daily, "没换回来");
+            assert_eq!(got.take(), [0; 0]);
+            // Esc：挪了高亮也不算选
+            s.enter();
+            s.press(Key::DownArrow);
+            s.press(Key::Escape);
+            s.settle();
+            assert!(s.shot() == daily, "Esc 没关上，或焦点没回来");
+            // 关着时按回车打开的是它自己，说明焦点在；选的就是现在这一项，只关掉
+            s.enter();
+            assert!(s.shot() != daily);
+            s.enter();
+            assert!(s.shot() == daily, "选当前项没关上");
+            // 点外面
+            s.enter();
+            s.press(Key::DownArrow);
+            s.click(1., 1.);
+            s.settle();
+            assert!(s.shot() == daily, "点外面没关上，或焦点没回来");
+            assert_eq!(got.take(), [0; 0]);
+            // 不在选项里的值（手改的设置文件）：不能顺手写回别的
+            b.set_backup_every(5);
+            s.settle();
+            assert!(s.shot() != daily);
+            // 打开时哪一项都没高亮，回车什么也不选
+            s.enter();
+            s.enter();
+            assert_eq!(got.take(), [0; 0]);
+            // 换语言时选项文字跟着变：也不是用户选的
+            slint::select_bundled_translation("en").unwrap();
+            s.settle();
+            assert_eq!(got.take(), [0; 0], "换语言把“关”写回去了");
+        });
+    }
+
+    /// 全是节点的 `/proxies`，先后照给的
+    fn global_nodes(names: &[String]) -> Value {
+        let node = |n: &String| (n.clone(), serde_json::json!({"type": "Vmess"}));
+        let mut all: serde_json::Map<_, _> = names.iter().map(node).collect();
+        let global = serde_json::json!({"type": "Selector", "all": names});
+        all.insert("GLOBAL".into(), global);
+        serde_json::json!({ "proxies": all })
+    }
+
+    /// 连接页的出口菜单：带搜索，键盘和鼠标都能选，节点多也打得开
+    #[test]
+    fn a_pick_list_searches_and_picks() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            pick::wire(&s.w);
+            let names = ["香港 01", "香港 02", "日本 01"].map(String::from);
+            STATE.with_borrow_mut(|s| s.proxies = global_nodes(&names));
+            b.set_loaded(true);
+            b.set_running(true);
+            s.open(3);
+            let items = || {
+                let rows = b.get_pick_items();
+                rows.iter().map(|i| i.text.to_string()).collect::<Vec<_>>()
+            };
+            let full = ["全部出口", "直连", "香港 01", "香港 02", "日本 01"];
+            // 没有连接行：从最后往回头一个就是出口框
+            s.press(Key::Backtab);
+            s.settle();
+            let ((left, right), (top, bottom)) = s.focused_box();
+            let all = s.shot();
+            s.enter();
+            assert_eq!(items(), full);
+            // 开着时后台换了节点，表不跟着换
+            STATE.with_borrow_mut(|s| s.proxies = Value::Null);
+            s.press("香");
+            s.press("港");
+            s.settle();
+            assert_eq!(items(), ["香港 01", "香港 02"]);
+            STATE.with_borrow_mut(|s| s.proxies = global_nodes(&names));
+            s.press(Key::DownArrow);
+            s.enter();
+            assert_eq!(b.get_conns_exit(), "香港 02");
+            let chosen = s.shot();
+            assert!(chosen != all, "框里没写选的节点");
+            // 焦点回来了：回车又打开，表是完整的
+            s.enter();
+            assert_eq!(items(), full);
+            assert!(s.shot() != chosen, "没打开");
+            // Esc 关掉，挪过高亮也不算选
+            s.press(Key::UpArrow);
+            s.press(Key::Escape);
+            s.settle();
+            assert_eq!(b.get_conns_exit(), "香港 02");
+            assert!(s.shot() == chosen, "没关上，或焦点没回来");
+            // 打开时高亮在现在选的那项上：向上一格是“香港 01”
+            s.enter();
+            s.press(Key::UpArrow);
+            s.enter();
+            assert_eq!(b.get_conns_exit(), "香港 01");
+            // 鼠标：点框打开，点一行选中
+            let x = (left + right) / 2.;
+            let chosen = s.shot();
+            s.click(x, (top + bottom) / 2.);
+            s.settle();
+            assert!(s.shot() != chosen, "没打开");
+            // 框下 4，边距 6，搜索框 32，间隔 6，每行 30：第四行是“香港 02”
+            s.click(x, bottom + 5. + 44. + 105.);
+            s.settle();
+            assert_eq!(b.get_conns_exit(), "香港 02");
+            // 600 个节点
+            let many: Vec<String> = (0..600).map(|i| format!("节点 {i:03}")).collect();
+            STATE.with_borrow_mut(|s| s.proxies = global_nodes(&many));
+            s.enter();
+            assert_eq!(items().len(), 602);
+            (0..10).for_each(|_| s.press(Key::DownArrow));
+            s.enter();
+            assert_eq!(b.get_conns_exit(), "节点 008");
+        });
+    }
+
+    /// “自动测速”框滚到页面可见区域的最下面。给出它的横向中点、上下边，和报上来的选择
+    fn low_dropdown(s: &Screen) -> (f32, (f32, f32), Rc<RefCell<Vec<i32>>>) {
+        let b = s.w.global::<crate::Bridge>();
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let log = got.clone();
+        b.on_set_auto_test(move |m| log.borrow_mut().push(m));
+        s.w.set_settings_tab(1);
+        s.open(7);
+        // 从最后往回：切换后断开旧连接、自动测速
+        (0..2).for_each(|_| s.press(Key::Backtab));
+        s.settle();
+        // 页面到 480 为止，下面是提示条的位置
+        let ((left, right), (top, bottom)) = s.focused_box();
+        let x = (left + right) / 2.;
+        s.wheel(x, (top + bottom) / 2., 470. - bottom);
+        let (_, (top, bottom)) = s.focused_box();
+        assert!(bottom > 460., "框不在最下面：{bottom}");
+        (x, (top, bottom), got)
+    }
+
+    /// 框在窗口底下：列表开在框的上方，最后一项点得到
+    #[test]
+    fn a_dropdown_near_the_bottom_opens_above() {
+        on_screen(|s| {
+            let (x, (top, bottom), got) = low_dropdown(s);
+            s.click(x, (top + bottom) / 2.);
+            s.settle();
+            // 最后一项的中间：列表离框 4，内边距 4，一项高 30
+            s.click(x, top - 4. - 4. - 15.);
+            s.settle();
+            assert_eq!(got.take(), [60]);
+            // 鼠标选完，焦点也回到框上
+            s.press(Key::DownArrow);
+            s.press(Key::DownArrow);
+            s.enter();
+            assert_eq!(got.take(), [5]);
+        });
+    }
+
+    /// 列表不能盖住框：框上快速点两下，第二下会选中一项并存下
+    #[test]
+    fn double_clicking_a_low_dropdown_saves_nothing() {
+        on_screen(|s| {
+            let (x, (top, bottom), got) = low_dropdown(s);
+            s.click(x, (top + bottom) / 2.);
+            s.shot();
+            s.click(x, (top + bottom) / 2.);
+            s.settle();
+            assert_eq!(got.take(), [0; 0]);
+        });
+    }
+
+    /// “关于”页：版本后面带上两个内核，源代码和数据目录打得开
+    #[test]
+    fn the_about_tab_opens_the_source_and_the_data_dir() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_open_source(move || log.borrow_mut().push("source"));
+            let log = got.clone();
+            b.on_open_data_dir(move || log.borrow_mut().push("data"));
+            b.set_app_version("0.4.0".into());
+            s.w.set_settings_tab(7);
+            s.open(7);
+            let row = |title: &str| crate::KernelRow {
+                title: title.into(),
+                ..Default::default()
+            };
+            let rows = vec![row("mihomo 1.19.35"), row("sing-box 1.13.2")];
+            s.changed_rows(|| b.set_kernels(ModelRc::new(VecModel::from(rows))))
+                .expect("没写内核版本");
+            // 最后是数据目录的“打开”，前一个是源代码的
+            s.back_and_enter(1);
+            s.press(Key::Backtab);
+            s.enter();
+            assert_eq!(got.take(), ["data", "source"]);
+        });
+    }
+
+    /// 窗口拉宽了，设置页的名称和它的开关不能隔着整个屏幕
     #[test]
     fn settings_stay_readable_in_a_wide_window() {
         on_screen(|s| {
@@ -1131,8 +1526,8 @@ mod tests {
             let shot = s.shot();
             let pixel = |x: usize, y: usize| &shot[(y * WIDTH + x) * 4..][..4];
             let edge = |y| (177..1600).rfind(|x| pixel(*x, y) != pixel(190, 200));
-            // 从 197 起 760 宽：一行是页签，一行是卡片
-            assert_eq!([edge(39), edge(145)], [Some(956); 2]);
+            // 左栏从 197 起 136 宽、间隔 12，右边卡片最宽 760
+            assert_eq!([edge(145), edge(160)], [Some(1104); 2]);
         });
     }
 
@@ -1168,7 +1563,8 @@ mod tests {
                 check("开关", PAGE, &|| b.set_system_proxy(true));
                 check("分段控件", PAGE, &|| b.set_mode("global".into()));
                 check("流量条", PAGE, &|| ratio(0.8));
-                check("按钮悬停", PAGE, &|| s.point(692., 443.));
+                // 订阅卡片的“更新”
+                check("按钮悬停", PAGE, &|| s.point(433., 90.));
                 check("导航悬停", SIDE, &|| {
                     let (x, y) = nav(3);
                     s.point(x, y);
@@ -1240,8 +1636,8 @@ mod tests {
             b.set_mode("rule".into());
             b.set_system_proxy(true);
             s.open(0);
-            // 停在按钮上：悬停的底色也要一起换
-            s.point(692., 443.);
+            // 停在按钮上（查询出口 IP）：悬停的底色也要一起换
+            s.point(709., 160.);
             for theme in ["light", "dark"] {
                 let all = ((0, 760), (0, 520));
                 assert!(!eases(s, all, || b.set_theme(theme.into())), "{theme}");
@@ -1327,9 +1723,9 @@ mod tests {
         });
     }
 
-    /// 侧栏第几项的中间
+    /// 侧栏第几项的中间。上面是内边距 12、图标和名称 70（窗口不到 620 高时）、间隔 4
     pub(super) fn nav(page: usize) -> (f32, f32) {
-        (88., 86. + 40. * page as f32)
+        (88., 104. + 40. * page as f32)
     }
 
     /// 提示条右边的关闭按钮
@@ -1351,6 +1747,91 @@ mod tests {
             b.set_groups(ModelRc::from(s.groups.clone()));
             b.set_nodes(ModelRc::from(s.nodes.clone()));
             render(b, s);
+        });
+    }
+
+    /// 记下来的切节点请求：（组, 节点）
+    type Selected = std::sync::Arc<Mutex<Vec<(String, String)>>>;
+
+    /// 首页接上假托盘，打开节点列表。目录里是假托盘的套接字，要留到测试结束
+    fn open_home_nodes(s: &Screen) -> (tempfile::TempDir, Selected) {
+        let b = s.w.global::<crate::Bridge>();
+        let sent = Selected::default();
+        let log = sent.clone();
+        let dir = tempfile::tempdir().unwrap();
+        crate::ipc::fake(dir.path(), move |req| match req {
+            Req::Select { group, name } => {
+                log.lock().unwrap().push((group, name));
+                Resp::Ok
+            }
+            _ => Resp::Err("假的".into()),
+        });
+        let link = Link {
+            dir: dir.path().into(),
+            token: String::new(),
+        };
+        pick::wire(&s.w);
+        wire_home(&s.w, &link);
+        full_home(&b);
+        auto_group(&b);
+        s.open(0);
+        // 从最后往回：直连、全局、规则、TUN、系统代理、查询、节点框
+        s.back_and_enter(7);
+        (dir, sent)
+    }
+
+    /// 首页的两个下拉：选组只换首页看的组，选节点发给托盘，组是首页的那个
+    #[test]
+    fn home_switches_group_and_node() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let (_dir, sent) = open_home_nodes(s);
+            s.press(Key::DownArrow);
+            s.enter();
+            s.until(|| sent.lock().unwrap().len() == 1);
+            assert_eq!(sent.lock().unwrap()[0], ("PROXY".into(), "香港".into()));
+
+            STATE.with_borrow_mut(|s| {
+                let group =
+                    serde_json::json!({"type": "Selector", "now": "日本", "all": ["日本", "香港"]});
+                s.proxies["proxies"]["备用"] = group;
+                s.proxies["proxies"]["GLOBAL"]["all"] = serde_json::json!(["PROXY", "备用"]);
+                render(&b, s);
+            });
+            s.settle();
+            // 焦点还在节点框上，左边是组框
+            s.press(Key::Backtab);
+            s.enter();
+            s.press(Key::DownArrow);
+            s.enter();
+            assert_eq!(b.get_current_group(), "备用");
+            assert_eq!(b.get_current_node(), "日本");
+            assert_eq!(sent.lock().unwrap().len(), 1, "选组不是选节点");
+            s.press(Key::Tab);
+            s.enter();
+            s.press(Key::DownArrow);
+            s.enter();
+            s.until(|| sent.lock().unwrap().len() == 2);
+            assert_eq!(sent.lock().unwrap()[1], ("备用".into(), "香港".into()));
+        });
+    }
+
+    /// 节点列表开着时换了模式：选中的节点仍切到列出它的那个组
+    #[test]
+    fn a_node_pick_goes_to_the_group_it_was_listed_for() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let (_dir, sent) = open_home_nodes(s);
+            STATE.with_borrow_mut(|s| {
+                s.mode = "global".into();
+                render(&b, s);
+            });
+            s.settle();
+            assert_eq!(b.get_current_group(), "GLOBAL");
+            s.press(Key::DownArrow);
+            s.enter();
+            s.until(|| !sent.lock().unwrap().is_empty());
+            assert_eq!(sent.lock().unwrap()[0], ("PROXY".into(), "香港".into()));
         });
     }
 
@@ -1441,10 +1922,10 @@ mod tests {
             let count = looked.clone();
             b.on_look_up_exit(move || count.set(count.get() + 1));
             s.open(0);
-            // 从最后往回：订阅的“更新”、“查询”、“复制”
+            // 从最后往回：三个模式、TUN、系统代理、“查询”、“复制”
             b.set_exit_ip("203.0.113.7".into());
             s.settle();
-            s.back_and_enter(3);
+            s.back_and_enter(7);
             assert_eq!(*s.clipboard.borrow(), "203.0.113.7");
             // 是用户真实的地址，提示里不再写一遍
             assert_eq!(
@@ -1455,7 +1936,7 @@ mod tests {
             let (top, bottom) = s.changed_rows(|| b.set_exit_busy(true)).unwrap();
             b.set_exit_busy(false);
             s.settle();
-            s.click(700., (top + bottom) as f32 / 2.);
+            s.click(709., (top + bottom) as f32 / 2.);
             assert_eq!(looked.get(), 1);
             b.set_exit_ip("".into());
             s.settle();
@@ -1497,6 +1978,33 @@ mod tests {
             b.on_logs_copy(|| "一行\n两行".into());
             s.enter();
             assert_eq!(*s.clipboard.borrow(), "一行\n两行");
+        });
+    }
+
+    /// 还没读到状态时不说不确定的话：订阅、模式两张卡片只有标题
+    #[test]
+    fn home_claims_nothing_before_the_status_arrives() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let got = Rc::new(RefCell::new(Vec::new()));
+            let log = got.clone();
+            b.on_set_mode(move |m| log.borrow_mut().push(m.to_string()));
+            s.open(0);
+            let bare = s.shot();
+            // 两张卡片标题下面（左, 上），取 240×70
+            for (left, top) in [(208, 112), (486, 252)] {
+                let row = |y: usize| &bare[(y * 760 + left) * 4..][..240 * 4];
+                let blank = row(top)[..4].repeat(240);
+                assert!((top..top + 70).all(|y| row(y) == blank), "{left},{top}");
+            }
+            b.set_mode("global".into());
+            s.settle();
+            assert!(s.shot() == bare, "模式变了画面也变了");
+            // 分段控件本来在的地方
+            for x in [531., 607., 683.] {
+                s.click(x, 268.);
+            }
+            assert!(got.borrow().is_empty(), "{:?}", got.borrow());
         });
     }
 
@@ -1578,6 +2086,68 @@ mod tests {
         });
     }
 
+    /// 侧栏底部说流量现在靠什么接管、走什么模式；没接管时用警告色，内核没跑、连不上托盘时不说
+    #[test]
+    fn the_side_bar_says_who_carries_the_traffic() {
+        use crate::TrayState::{Off, Tun};
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_mode("rule".into());
+            // 侧栏最下面那几行
+            let bottom = || {
+                s.settle();
+                let shot = s.shot();
+                let rows = (400..520).flat_map(|y| shot[y * 760 * 4..][..176 * 4].to_vec());
+                rows.collect::<Vec<u8>>()
+            };
+            // `Theme.warn` 的像素。状态点的绿也是绿比蓝多得多，再要求红比绿多才是黄的
+            let warned = |part: &[u8]| {
+                let mut pixels = part.chunks(4);
+                pixels.any(|p| p[0] > p[1] && p[1] > p[2].saturating_add(50))
+            };
+            let proxy = bottom();
+            assert!(!warned(&proxy), "系统代理");
+            b.set_way(Tun);
+            let tun = bottom();
+            assert!(tun != proxy && !warned(&tun), "TUN");
+            b.set_way(Off);
+            let off = bottom();
+            assert!(off != proxy && warned(&off), "没接管");
+            b.set_mode("global".into());
+            assert!(bottom() != off, "模式没跟着换");
+            b.set_offline(true);
+            assert!(!warned(&bottom()), "连不上托盘");
+            b.set_offline(false);
+            b.set_running(false);
+            assert!(!warned(&bottom()), "内核没跑");
+        });
+    }
+
+    /// 最矮的窗口里底下几行都在：导航点得到最后一项，版本号那一行也还在原处、点得开
+    #[test]
+    fn the_side_bar_fits_the_smallest_window() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_compat("naive 1".into());
+            b.set_app_newer("9.9.9".into());
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                s.open(0);
+                let (x, y) = nav(7);
+                s.click(x, y);
+                assert_eq!(s.w.get_page(), 7, "{lang}：点不到设置");
+                s.settle();
+                s.click(60., 496.);
+                s.settle();
+                assert!(b.get_update_open(), "{lang}：版本号那一行点不开");
+                b.set_update_open(false);
+                s.settle();
+            }
+        });
+    }
+
     /// 节点名有多宽的地方就写多长：放得下的不截断
     #[test]
     fn a_long_node_name_uses_the_room() {
@@ -1595,9 +2165,9 @@ mod tests {
         });
     }
 
-    /// 全局模式却走直连：用警告色在当前节点那张卡片里说，放得下；卡片外面一个像素都不动，有横幅时也一样
+    /// 全局模式却走直连：用警告色在“模式”那张卡片里说，放得下；卡片外面一个像素都不动，有横幅时也一样
     #[test]
-    fn global_direct_is_said_inside_the_node_card() {
+    fn global_direct_is_said_inside_the_mode_card() {
         on_screen(|s| {
             let b = s.w.global::<crate::Bridge>();
             full_home(&b);
@@ -1621,17 +2191,25 @@ mod tests {
                 let (xs, ys): (Vec<_>, Vec<_>) = changed.map(|i| (i % 760, i / 760)).unzip();
                 let span = |v: &[usize]| (*v.iter().min().unwrap(), *v.iter().max().unwrap());
                 let ((left, right), (top, bottom)) = (span(&xs), span(&ys));
-                // 卡片左半边从 197 到 510；高 120，字的上下各留一点空，动到外面就不止这么高
-                assert!(left > 200 && right < 505, "横幅“{banner}”：{left}..{right}");
+                // “模式”卡片占页面右半边（475 到 739）。上下两条边框在靠右、没有字、还没拐进圆角的那一列上找
+                let pixel = |y: usize| &said[(y * 760 + 726) * 4..][..4];
+                let edge = |y: &usize| pixel(*y) != pixel(top);
+                let (above, below) = ((0..top).rfind(edge), (bottom..520).find(edge));
+                assert_eq!(
+                    below.unwrap() - above.unwrap(),
+                    139,
+                    "横幅“{banner}”：字不在“模式”卡片里"
+                );
+                assert!(left > 475 && right < 739, "横幅“{banner}”：{left}..{right}");
                 assert!(
-                    bottom - top < 120 - 2 * 8,
-                    "横幅“{banner}”：{top}..{bottom}"
+                    bottom - top < 24,
+                    "横幅“{banner}”：不止一行，{top}..{bottom}"
                 );
             }
         });
     }
 
-    /// 横幅里的原因最多两行，再长也不把最下面那张卡片挤出去
+    /// 横幅里的原因最多两行，再长、窗口多高，四张卡片都完整；矮窗口带横幅时不画流量卡片
     #[test]
     fn a_long_reason_keeps_the_home_page_whole() {
         on_screen(|s| {
@@ -1641,22 +2219,56 @@ mod tests {
             b.set_banner_retry(true);
             for height in [520, 580, 619, 620, 640] {
                 s.w.window().set_size(slint::PhysicalSize::new(760, height));
-                // 最下面那张卡片：高 50，下面是间隔 10、提示条 20、留白 10
-                let last = |detail: &str| {
+                let height = height as usize;
+                let show = |detail: &str| {
                     let title = if detail.is_empty() { "" } else { "出错了" };
                     b.set_banner_title(title.into());
                     b.set_banner_detail(detail.into());
+                    b.set_mode("rule".into());
                     s.settle();
-                    let end = height as usize - 40;
-                    s.shot()[(end - 50) * 760 * 4..end * 760 * 4].to_vec()
+                    s.shot()
                 };
-                let whole = last("");
+                // 页面里的一行，不算侧栏
+                let row =
+                    |shot: &[u8], y: usize| shot[(y * 760 + 177) * 4..(y * 760 + 760) * 4].to_vec();
+                // 切模式时变的是右下那张卡片里的分段控件：(从第几行, 到第几行)
+                let switched = |before: &[u8]| {
+                    b.set_mode("global".into());
+                    s.settle();
+                    let after = s.shot();
+                    let moved = |y: &usize| row(before, *y) != row(&after, *y);
+                    let top = (0..height).find(moved).expect("分段控件不在");
+                    (top, (0..height).rfind(moved).unwrap())
+                };
+                let pixel =
+                    |shot: &[u8], x: usize, y: usize| shot[(y * 760 + x) * 4..][..4].to_vec();
+                let plain = show("");
+                let (top, bottom) = switched(&plain);
+                // 卡片下边框：分段控件往下，第一个和卡片底色不一样的像素（726 在直边上，右边分段控件之外）
+                let card = pixel(&plain, 726, top);
+                let edge = (bottom..height).find(|y| pixel(&plain, 726, *y) != card);
+                let edge = edge.unwrap();
                 for times in [1, 2, 9] {
                     let reason = "proxy group[2]: 自动选择: '香港 01' not found ".repeat(times);
-                    assert!(
-                        last(&reason) == whole,
-                        "窗口高 {height}，原因重复 {times} 遍"
+                    let what = format!("窗口高 {height}，原因重复 {times} 遍");
+                    let shot = show(&reason);
+                    let (moved_top, moved_bottom) = switched(&shot);
+                    assert_eq!(
+                        moved_bottom - moved_top,
+                        bottom - top,
+                        "{what}：分段控件被切了"
                     );
+                    let lower = edge + moved_top - top;
+                    assert!(lower < height - 40, "{what}：卡片伸出去了");
+                    assert_eq!(
+                        pixel(&shot, 726, lower),
+                        pixel(&plain, 726, edge),
+                        "{what}：看不到卡片下边框"
+                    );
+                    let bg = pixel(&shot, 190, lower);
+                    let blank =
+                        (lower + 1..height - 40).all(|y| row(&shot, y).chunks(4).all(|p| p == bg));
+                    assert_eq!(blank, height < 620, "{what}：流量卡片");
                 }
             }
         });
@@ -2034,8 +2646,8 @@ mod tests {
                 // 页、设置页的页签、从最后往回数第几个是要点的那个
                 for (what, page, tab, back) in [
                     ("删订阅", 2, 0, 1),
-                    ("断开连接", 3, 0, 5),
-                    ("删规则", 4, 0, 2),
+                    ("断开连接", 3, 0, 11),
+                    ("删规则", 4, 0, 5),
                     ("删脚本", 7, 2, 2),
                     ("删网站", 6, 0, 4),
                     ("卸载服务", 7, 1, 1),
@@ -2074,6 +2686,75 @@ mod tests {
                         assert_eq!(done.take(), [""; 0], "取消 {what} {lang} {part}");
                     }
                 }
+            }
+        });
+    }
+
+    /// 规则页下面选节点不支持的 UDP 怎么办：点哪段发哪个值，点当前的不发。直连用警告色提醒。
+    /// sing-box 订阅用不上，没有这张卡片
+    #[test]
+    fn rules_choose_what_to_do_with_udp() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+            let log = sent.clone();
+            b.on_set_leftover_udp(move |c| log.borrow_mut().push(c.into()));
+            b.set_running(true);
+            b.set_can_add_rules(true);
+            b.set_rules_state(1);
+            // 侧栏的图标里本来就有黄色，只看页面
+            let warned = || {
+                s.settle();
+                let shot = s.shot();
+                let mut page = shot.chunks(4).enumerate().filter(|(i, _)| i % 760 >= 177);
+                page.any(|(_, p)| p[0] > 170 && p[1] > 120 && p[2] < 110)
+            };
+            // 焦点顺序里最后三个是这三段
+            let choose = |back| {
+                s.open(0);
+                s.open(4);
+                s.back_and_enter(back);
+                sent.take()
+            };
+            for (current, want) in [
+                ("reject", ["", "proxy", "direct"]),
+                ("proxy", ["reject", "", "direct"]),
+                ("direct", ["reject", "proxy", ""]),
+            ] {
+                b.set_leftover_udp(current.into());
+                for (back, want) in [3, 2, 1].into_iter().zip(want) {
+                    assert_eq!(choose(back).join(" "), want, "{current} 倒数第 {back}");
+                }
+                assert_eq!(warned(), current == "direct", "{current}");
+            }
+            b.set_can_add_rules(false);
+            for back in 1..=3 {
+                assert_eq!(choose(back), [""; 0], "sing-box 倒数第 {back}");
+            }
+            assert!(!warned(), "sing-box");
+        });
+    }
+
+    /// 旧托盘的应答里没有 `leftover_udp`（读出来是空串），按“拦截”显示
+    #[test]
+    fn leftover_udp_comes_from_the_tray() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            for (got, want) in [("direct", "direct"), ("", "reject")] {
+                let mut status = model::tests::status(false, None, None);
+                status.leftover_udp = got.into();
+                let v = Snapshot {
+                    status,
+                    subs: Vec::new(),
+                    proxies: Value::Null,
+                    read_at: Instant::now(),
+                    sets: Vec::new(),
+                    lan: Default::default(),
+                    nics: Default::default(),
+                    backups: Vec::new(),
+                };
+                apply(&s.w, Ok(v));
+                assert_eq!(b.get_leftover_udp(), want, "{got:?}");
             }
         });
     }
@@ -2117,10 +2798,239 @@ mod tests {
             command('w');
             assert_eq!(closed.get(), 1);
 
+            // 后退：Windows、Linux 是 Alt+←，macOS 是 ⌘[。用编辑订阅页当二级页
+            // 先换页再打开：没改过的编辑页换页时会被关掉
+            let edit = || {
+                s.open(2);
+                b.set_editing(crate::SubRow {
+                    id: "a".into(),
+                    ..Default::default()
+                });
+                s.settle();
+                assert_eq!(b.get_editing().id, "a");
+            };
+            let go_back = |modifier: Key, key: SharedString| {
+                s.key(modifier, true);
+                s.press(key);
+                s.key(modifier, false);
+                s.settle();
+            };
+            let keys: [(bool, Key, SharedString); 2] = [
+                (false, Key::Alt, Key::LeftArrow.into()),
+                (true, Key::Control, "[".into()),
+            ];
+            for (mac, modifier, key) in keys.clone() {
+                b.set_app_menu(mac);
+                edit();
+                go_back(modifier, key);
+                assert_eq!(b.get_editing().id, "", "macOS: {mac}");
+            }
+
+            edit();
+            let page = s.w.get_page();
             b.set_recording("tun".into());
+            for (mac, modifier, key) in keys {
+                b.set_app_menu(mac);
+                s.settle();
+                go_back(modifier, key);
+            }
             command('1');
             command('w');
-            assert_eq!((s.w.get_page(), closed.get()), (5, 1), "录热键时抢了键");
+            assert_eq!((s.w.get_page(), closed.get()), (page, 1), "录热键时抢了键");
+            assert_eq!(b.get_editing().id, "a", "录热键时抢了后退");
+        });
+    }
+
+    /// 设置页的子页（流量隧道、MCP 日志）开着时点应用菜单的“关于”“设置…”：页码本来就是 7，
+    /// 得自己收起子页
+    #[test]
+    fn app_menu_leaves_a_settings_sub_page() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.set_app_menu(true);
+            // 指针挪到空处，不留悬停的底色
+            let shot = || {
+                s.point(1., 300.);
+                s.settle();
+                s.shot()
+            };
+            let fresh = |tab| {
+                s.w.set_settings_tab(tab);
+                s.open(0);
+                s.open(7);
+                shot()
+            };
+            for (what, tab, key, n) in [
+                ("流量隧道", 1, Key::Tab, 21),
+                ("MCP 日志", 5, Key::Backtab, 1),
+            ] {
+                // “窗口”菜单里的第二、三项
+                for (item, y, want) in [("关于", 94., 7), ("设置…", 126., tab)] {
+                    let plain = fresh(want);
+                    let entry = fresh(tab);
+                    (0..n).for_each(|_| s.press(key));
+                    s.enter();
+                    assert!(shot() != entry, "{what}：没打开");
+                    s.click(72., 19.);
+                    s.settle();
+                    s.click(130., y);
+                    s.settle();
+                    assert_eq!(s.w.get_settings_tab(), want, "{what} → {item}");
+                    assert!(shot() == plain, "{what} → {item}：子页还开着");
+                }
+            }
+        });
+    }
+
+    /// 后退只关开着的二级页（节点集、规则集、流量隧道、MCP 日志、编辑订阅），焦点回到入口
+    #[test]
+    fn going_back_closes_only_the_second_level() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.set_running(true);
+            let sets = ModelRc::new(VecModel::from(vec![crate::SetRow {
+                name: "甲".into(),
+                ..Default::default()
+            }]));
+            b.set_node_sets(sets.clone());
+            b.set_rule_sets(sets);
+            let wk = s.w.as_weak();
+            b.on_edit_sub(move |row| {
+                let w = wk.unwrap();
+                let b = w.global::<crate::Bridge>();
+                b.set_edit_name(row.name.clone());
+                b.set_editing(row);
+            });
+            b.set_subs(ModelRc::new(VecModel::from(vec![crate::SubRow {
+                id: "a".into(),
+                name: "a".into(),
+                active: true,
+                ..Default::default()
+            }])));
+            let back = || {
+                s.w.invoke_go_back();
+                s.settle();
+            };
+
+            // 没开二级页：哪一页都不动
+            for page in 0..8 {
+                s.open(page);
+                let moved = s.changed_rows(|| s.w.invoke_go_back());
+                assert_eq!((moved, s.w.get_page()), (None, page), "第 {page} 页");
+            }
+
+            // 把焦点放到入口上：换一页再回来就没有焦点了，再按键走过去
+            let enter_from = |page, tab, key: Key, n| {
+                s.w.set_settings_tab(tab);
+                s.open(0);
+                s.open(page);
+                (0..n).for_each(|_| s.press(key));
+                s.settle();
+            };
+            for (what, page, tab, key, n) in [
+                ("节点集", 1, 0, Key::Tab, 9),
+                ("规则集", 4, 0, Key::Tab, 9),
+                ("流量隧道", 7, 1, Key::Tab, 21),
+                ("MCP 日志", 7, 5, Key::Backtab, 1),
+                ("编辑订阅", 2, 0, Key::Backtab, 3),
+            ] {
+                enter_from(page, tab, key, n);
+                let entry = s.shot();
+                s.enter();
+                let inside = s.shot();
+                assert!(inside != entry, "{what}：没打开");
+                // 更新弹窗开着：不动它下面的页。弹窗一开一关会挪焦点，先空开一次作对照
+                let popup = |during: &dyn Fn()| {
+                    b.set_update_open(true);
+                    s.settle();
+                    during();
+                    b.set_update_open(false);
+                    s.settle();
+                    s.shot()
+                };
+                let untouched = popup(&|| ());
+                assert!(popup(&back) == untouched, "{what}：弹窗开着也退了");
+                back();
+                assert!(s.shot() != untouched, "{what}：没退");
+                assert_eq!(s.w.get_page(), page, "{what}");
+                s.enter();
+                assert!(s.shot() == inside, "{what}：焦点没回到入口");
+                back();
+            }
+
+            // 有改动没保存：先问，问着的时候是继续编辑，同 Esc
+            enter_from(2, 0, Key::Backtab, 3);
+            s.enter();
+            b.set_edit_name("新的".into());
+            s.settle();
+            let draft = || (b.get_editing().id, b.get_edit_name());
+            let kept = (SharedString::from("a"), SharedString::from("新的"));
+            back();
+            assert_eq!(draft(), kept);
+            let asked = s.shot();
+            back();
+            assert!(s.shot() != asked, "问题没收起");
+            assert_eq!(draft(), kept);
+            // 切走之后草稿还在，别的页上后退碰不到它
+            s.open(0);
+            back();
+            assert_eq!(draft(), kept);
+            // 再问一次：焦点在“继续编辑”上，前一个是“放弃改动”
+            s.open(2);
+            back();
+            s.back_and_enter(1);
+            assert_eq!(b.get_editing().id, "", "没问");
+        });
+    }
+
+    /// 连接页“排序、协议、出口”那一行在宽字体下比页面宽时，整页跟着变宽，右边的东西被挤出窗口
+    #[test]
+    fn wide_fonts_do_not_widen_the_connections_page() {
+        on_screen(|s| {
+            s.wide_font();
+            let b = s.w.global::<crate::Bridge>();
+            b.set_running(true);
+            b.set_conns_open_count(3);
+            b.set_conns_closed_count(2);
+            // 760 是窗口最小宽度；600 当作比哪种字体都宽的字体
+            for width in [760, 600] {
+                s.w.window().set_size(slint::PhysicalSize::new(width, 520));
+                for lang in ["", "en"] {
+                    slint::select_bundled_translation(lang).unwrap();
+                    for closed in [false, true] {
+                        b.set_conns_closed_tab(closed);
+                        s.open(3);
+                        // 标题行里最右的按钮：页面四周留 20
+                        assert_eq!(
+                            s.right_edge(20..56),
+                            Some(width as usize - 21),
+                            "“{lang}” 宽 {width}，已关闭页签 {closed}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// 备份的文件名是个断不开的长词，英文的按钮又宽：整个页签比页面宽，冒出横向滚动条
+    #[test]
+    fn backup_names_do_not_widen_the_settings_page() {
+        on_screen(|s| {
+            s.wide_font();
+            // 拉高到不用竖着滚：竖滚动条画在右边的留白里
+            s.w.window().set_size(slint::PhysicalSize::new(760, 1000));
+            let b = s.w.global::<crate::Bridge>();
+            b.set_backups(ModelRc::new(VecModel::from(vec![crate::BackupRow {
+                name: "a".into(),
+                when: "23 h ago".into(),
+                detail: "cantabox-20270101T123456Z.json · 20 KB".into(),
+            }])));
+            s.w.set_settings_tab(3);
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                s.open(7);
+                assert_eq!(s.right_edge(20..980), Some(739), "“{lang}”");
+            }
         });
     }
 
@@ -2215,7 +3125,7 @@ mod tests {
             for lang in ["", "en"] {
                 slint::select_bundled_translation(lang).unwrap();
                 // 从最后往回数第几个是要点的那个
-                for (what, back) in [("geo", 3), ("mihomo", 4)] {
+                for (what, back) in [("geo", 2), ("mihomo", 3)] {
                     for part in [0., 0.5, 1.] {
                         b.set_download_what("".into());
                         b.set_app_status("".into());
@@ -2260,7 +3170,7 @@ mod tests {
             });
             b.set_app_newer("9.9.9".into());
             b.set_can_upgrade(true);
-            b.set_upgrade_note("下载 9.9.9 后 CantaBox 会退出再自动打开".into());
+            b.set_upgrade_note("下载 9.9.9 后自动重启，其间几秒流量直连".into());
             // 侧栏最下面那一行
             let remind = || {
                 s.click(60., 496.);
@@ -2308,7 +3218,7 @@ mod tests {
                 s.open(0);
                 s.w.set_settings_tab(4);
                 s.open(7);
-                // 更新与关于最后一个是“查看更新”
+                // “更新”页最后一个是“查看更新”
                 s.press(Key::Backtab);
                 s.settle();
                 let ((left, right), (top, bottom)) = s.focused_box();
@@ -2371,7 +3281,8 @@ mod tests {
             let count = clicks.clone();
             b.on_update_sub(move |_| count.set(count.get() + 1));
             s.shot();
-            s.key(Key::Backtab, true); // 首页最后一个是订阅的“更新”
+            // 侧栏八个，首页第一个是订阅的“更新”
+            (0..9).for_each(|_| s.press(Key::Tab));
             s.key(Key::Return, true);
             assert_eq!(clicks.get(), 1);
             let mut sub = b.get_active_sub();

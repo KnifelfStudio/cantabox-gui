@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AppButton, Card, Label, ListKeys, Muted, Placeholder, RowTools, SearchBox, Tools } from "widgets.slint";
+import { AppButton, Card, Label, ListKeys, Muted, Placeholder, RowTools, SearchBox, Segment, Segmented, Tools } from "widgets.slint";
 import { Bridge, RuleRow } from "bridge.slint";
 import { CoreDown } from "coredown.slint";
 
@@ -50,6 +50,55 @@ component Columns inherits HorizontalLayout {
         opacity: root.ink;
     }
     @children
+}
+
+/// 节点收不了的 UDP 怎么办。缺省拦截：直连会带着真实 IP 出去
+component LeftoverUdp inherits Card {
+    height: 56px;
+    accessible-role: radio-group;
+    accessible-label: title.text;
+    HorizontalLayout {
+        padding-left: Theme.inset;
+        padding-right: Theme.inset;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            // 名称已经在卡片上
+            title := Label { accessible-role: none; text: @tr("节点不支持的 UDP"); overflow: elide; }
+            Muted {
+                text: Bridge.leftover-udp == "proxy" ? @tr("给节点强制打开 UDP，打不开的拦截")
+                    : Bridge.leftover-udp == "direct" ? @tr("会暴露真实 IP")
+                    : @tr("程序多半会改用 TCP");
+                color: Bridge.leftover-udp == "direct" ? Theme.warn : Theme.muted;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Segmented {
+                Segment {
+                    compact: true;
+                    text: @tr("拦截");
+                    current: Bridge.leftover-udp == "reject";
+                    picked => { if (!self.current) { Bridge.set-leftover-udp("reject"); } }
+                }
+                Segment {
+                    compact: true;
+                    text: @tr("udp" => "代理");
+                    current: Bridge.leftover-udp == "proxy";
+                    picked => { if (!self.current) { Bridge.set-leftover-udp("proxy"); } }
+                }
+                Segment {
+                    compact: true;
+                    text: @tr("直连");
+                    current: Bridge.leftover-udp == "direct";
+                    picked => { if (!self.current) { Bridge.set-leftover-udp("direct"); } }
+                }
+            }
+        }
+    }
 }
 
 export component RulesPage inherits VerticalLayout {
@@ -171,4 +220,7 @@ export component RulesPage inherits VerticalLayout {
             }
         }
     }
+
+    // sing-box 订阅不过我们的改写，用不上
+    if Bridge.running && Bridge.can-add-rules: LeftoverUdp { vertical-stretch: 0; }
 }

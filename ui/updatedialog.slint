@@ -36,8 +36,9 @@ component Pulse inherits Rectangle {
 /// 侧栏最下面：当前版本号；有新版本时换成能点的提醒
 export component VersionLine inherits Rectangle {
     height: 24px;
+    // 字和上面几行对齐
     if Bridge.app-newer == "": Muted {
-        x: 10px;
+        x: 26px;
         height: 100%;
         vertical-alignment: center;
         text: "v" + Bridge.app-version;
@@ -50,8 +51,9 @@ export component VersionLine inherits Rectangle {
         accessible-action-default => { Bridge.update-open = true; }
         activated => { Bridge.update-open = true; }
         HorizontalLayout {
+            // 灯的中心对着上面的状态点，字和上面几行对齐
             padding-left: 6px;
-            spacing: 6px;
+            spacing: 4px;
             alignment: start;
             VerticalLayout {
                 alignment: center;
@@ -64,6 +66,8 @@ export component VersionLine inherits Rectangle {
                 color: Theme.primary;
                 font-size: 12px;
                 vertical-alignment: center;
+                // 版本号再长也不画出侧栏
+                overflow: elide;
             }
         }
     }
@@ -98,7 +102,7 @@ export component UpdateDialog inherits Rectangle {
                     VerticalLayout {
                         alignment: start;
                         spacing: 6px;
-                        if Bridge.app-notes.length == 0: Muted { text: @tr("没有拿到发布说明，可以到下载页查看"); wrap: word-wrap; }
+                        if Bridge.app-notes.length == 0: Muted { text: @tr("没拿到发布说明，请看下载页"); wrap: word-wrap; }
                         for line in Bridge.app-notes: Label {
                             text: line.text;
                             wrap: word-wrap;
@@ -107,7 +111,7 @@ export component UpdateDialog inherits Rectangle {
                     }
                 }
                 Muted {
-                    text: Bridge.can-upgrade ? Bridge.upgrade-note : @tr("这种安装方式不能在应用里升级，请到下载页下载");
+                    text: Bridge.can-upgrade ? Bridge.upgrade-note : @tr("请到下载页升级");
                     wrap: word-wrap;
                 }
                 if Bridge.app-error != "": Text { text: Bridge.app-error; color: Theme.bad; wrap: word-wrap; }

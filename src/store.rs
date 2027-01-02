@@ -85,6 +85,8 @@ pub struct Settings {
     pub auto_check: bool,
     /// 流量隧道（`check_tunnels`）
     pub tunnels: Vec<Tunnel>,
+    /// 节点不收的 UDP 怎么办，取值见 `LEFTOVER_UDP`
+    pub leftover_udp: String,
 }
 
 impl Settings {
@@ -235,6 +237,8 @@ pub const THEMES: [&str; 3] = ["dark", "light", "system"];
 /// 界面语言。`system` = 中文系统用中文，其他用英文
 pub const LANGS: [&str; 3] = ["system", "zh", "en"];
 pub const NODE_SORTS: [&str; 4] = ["default", "delay", "name", "speed"];
+/// 拒绝；打开节点的 UDP 让它走节点（打不开的照样拒绝）；放它直连
+pub const LEFTOVER_UDP: [&str; 3] = ["reject", "proxy", "direct"];
 pub const AUTO_TESTS: [u32; 5] = [0, 5, 15, 30, 60];
 pub const BACKUP_EVERY: [u32; 6] = [0, 6, 12, 24, 72, 168];
 
@@ -270,6 +274,7 @@ impl Default for Settings {
             backup_every_h: 0,
             auto_check: false,
             tunnels: Vec::new(),
+            leftover_udp: "reject".into(),
         }
     }
 }
@@ -938,6 +943,7 @@ mod tests {
         assert!(old.close_on_switch, "缺省是开的，不能跟着 bool 的缺省值");
         assert!(!old.allow_lan && !old.proxy_guard && old.proxy_bypass.is_empty());
         assert!(!old.tray_speed);
+        assert_eq!(old.leftover_udp, "reject");
         assert!(!old.tray_inline_modes && !old.tray_inline_groups);
         assert_eq!(old.ports(), [7001, 0, 0]);
         std::fs::write(d.path().join("settings.json"), "{broken").unwrap();

@@ -45,7 +45,7 @@ export component McpTab inherits VerticalLayout {
             padding: 1px;
             SettingRow {
                 title: @tr("MCP 服务");
-                note: @tr("让 Claude Code、Codex 这类 AI 工具经本机端口查看和操作 CantaBox");
+                note: @tr("让 AI 工具查看和操作 CantaBox");
                 error: Bridge.mcp-error;
                 focused: server.focused;
                 reveal(y, h) => { root.reveal(y, h); }
@@ -64,7 +64,7 @@ export component McpTab inherits VerticalLayout {
                 // 输入过的框不再跟着绑定变，应用成了要自己换成记下的写法
                 changed applied => { port.text = self.applied; }
                 title: @tr("端口");
-                note: @tr("只有这台电脑连得上");
+                note: @tr("仅本机可连");
                 error: Bridge.mcp-port-error;
                 focused: port.focused || apply.focused;
                 reveal(y, h) => { root.reveal(y, h); }
@@ -86,7 +86,7 @@ export component McpTab inherits VerticalLayout {
             Divider { }
             prompt-row := SettingRow {
                 title: @tr("接入提示词");
-                note: Bridge.mcp-on ? @tr("复制后粘给 AI 工具，它会自己接上。里面有令牌，别发到公开的地方") : @tr("打开 MCP 服务后可以复制");
+                note: Bridge.mcp-on ? @tr("粘给 AI 工具即可接入；含令牌，勿公开") : @tr("打开 MCP 服务后可以复制");
                 reveal(y, h) => { root.reveal(y, h); }
                 if Bridge.mcp-on: CopyButton {
                     label: @tr("复制接入提示词");
@@ -98,7 +98,7 @@ export component McpTab inherits VerticalLayout {
             Divider { }
             token-row := SettingRow {
                 title: @tr("令牌");
-                note: root.confirming ? @tr("旧令牌马上失效") : @tr("重置后，接过的工具要用新的提示词重新接");
+                note: root.confirming ? @tr("旧令牌马上失效") : @tr("重置后要重新接入");
                 armed: root.confirming;
                 escaped => { self.cancel(); }
                 function cancel() { root.refocus = true; root.confirming = false; }
@@ -139,7 +139,7 @@ export component McpTab inherits VerticalLayout {
             padding: 1px;
             SettingRow {
                 title: @tr("配置脱敏");
-                note: @tr("隐藏密码、密钥，订阅地址只留域名；脚本里写死的密码认不出来");
+                note: @tr("隐藏密码和密钥，订阅地址只留域名；认不出脚本里写死的");
                 focused: redact.focused;
                 reveal(y, h) => { root.reveal(y, h); }
                 VerticalLayout {
@@ -154,7 +154,7 @@ export component McpTab inherits VerticalLayout {
         }
     }
     Heading { text: @tr("功能权限"); }
-    Muted { text: @tr("改了权限后，要让 AI 工具重新连接才看得到新的工具"); wrap: word-wrap; }
+    Muted { text: @tr("改权限后，AI 工具要重新连接"); wrap: word-wrap; }
     PermCard { rows: Bridge.mcp-basic; reveal(y, h) => { root.reveal(y, h); } }
     Heading { text: @tr("敏感权限"); }
     PermCard { rows: Bridge.mcp-sensitive; reveal(y, h) => { root.reveal(y, h); } }
@@ -166,7 +166,7 @@ export component McpTab inherits VerticalLayout {
             padding: 1px;
             log-row := SettingRow {
                 title: @tr("MCP 日志");
-                note: @tr("每次调用都记在这台电脑上");
+                note: @tr("调用记录只存本机");
                 reveal(y, h) => { root.reveal(y, h); }
                 VerticalLayout {
                     alignment: center;

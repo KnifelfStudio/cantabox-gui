@@ -61,23 +61,23 @@ impl Touch {
             Touch::Autostart => (
                 tr!("开机启动", "Start at login"),
                 tr!(
-                    "将在注册表中添加启动项，更换位置或设备需重新开启。",
-                    "This will add a startup entry to the registry. If you move the folder or use another device, turn it on again."
+                    "会添加开机启动项，换位置或设备要重开。",
+                    "Adds a startup entry to the system; turn it on again after moving it or on another device."
                 ),
             ),
             Touch::Links => (
                 tr!("关联链接", "Link association"),
                 tr!(
-                    "将在注册表中登记链接，更换位置或设备需重新关联。",
-                    "This will register the link in the registry. If you move the folder or use another device, link it again."
+                    "会在注册表登记链接，换位置或设备要重新关联。",
+                    "Registers the link in the registry; link it again after moving it or on another device."
                 ),
             ),
             // 服务用的是复制过去的那份程序，挪文件夹不影响它
             Touch::Tun => (
                 tr!("开启 TUN", "Turn on TUN"),
                 tr!(
-                    "将在系统目录中安装服务，更换设备需重新安装。",
-                    "This will install a service in a system folder. On another device, install it again."
+                    "会在系统目录装服务，换设备要重装。",
+                    "Installs a service in a system folder; install it again on another device."
                 ),
             ),
         }

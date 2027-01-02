@@ -1,0 +1,320 @@
+// 不接滚轮的下拉框。自带的 `ComboBox` 有焦点时，在它上面滚一格就换一项并当作用户选了，没有属性关得掉；
+// 盖一层会连点击一起挡掉。选了就存的设置用这里的
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Icons, Input, Label, Pressable } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 关着时的那个框。不处理滚轮，事件照常给页面
+export component PickFrame inherits Rectangle {
+    /// 读屏名称
+    in property <string> label;
+    in property <string> text;
+    /// 右边的小字和它的颜色等级（`Theme.level`），空 = 没有
+    in property <string> note;
+    in property <int> level;
+    in property <bool> bold;
+    in property <bool> enabled: true;
+    /// 列表开着没有，给读屏
+    in property <bool> open;
+    out property <bool> focused: press.focused;
+    callback activated();
+    height: 32px;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-description: root.note;
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.activate(); }
+    accessible-action-expand => { root.activate(); }
+    forward-focus: press;
+
+    function activate() {
+        if (root.enabled) {
+            // 鼠标点开的也要拿焦点：列表关掉时焦点回到打开前的地方
+            press.focus();
+            root.activated();
+        }
+    }
+
+    // 只接里面送出来的向下键，自己不要焦点
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.DownArrow) {
+                root.activate();
+                return accept;
+            }
+            return reject;
+        }
+
+        press := Pressable {
+            enabled: root.enabled;
+            activated => { root.activate(); }
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.input;
+            background: Theme.fg.with-alpha(0.03 + 0.03 * self.hover);
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 6px;
+                opacity: root.enabled ? 1 : 0.5;
+                Label {
+                    accessible-role: none;
+                    text: root.text;
+                    horizontal-stretch: 1;
+                    font-weight: root.bold ? 700 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.note != "": Text {
+                    accessible-role: none;
+                    text: root.note;
+                    color: Theme.level(root.level);
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Icon { commands: Icons.chevron; }
+                }
+            }
+        }
+    }
+}
+
+/// 几项写死的选项。打开后上下键只挪高亮，回车、空格、点击才选中；Esc、点外面关掉不改。
+export component Choice inherits PickFrame {
+    in property <[string]> options;
+    /// 和 `options` 一一对应
+    in property <[int]> values;
+    /// 存着的值。这里不改它：选了只往外报。不在 `values` 里的（手改的设置文件）框里空着
+    in property <int> value;
+    callback picked(int);
+    /// 列表最低能画到哪（窗口里的纵坐标），下面放不下就整个开在框上方。不能留给 Slint 往上挪：
+    /// 挪完盖住了框，双击的第二下会选中一项并存下。缺省是最矮窗口的高度，六项时上下总有一边放得下
+    in property <length> floor: 520px;
+    property <length> list-height: self.options.length * 30px + 8px;
+    property <bool> above;
+    // ponytail: 最多 6 项。按值找下标要数组的 `index-of`，Slint 1.19.1 里还是实验功能，转正了换成它
+    pure function holds(i: int) -> bool { return i < root.values.length && root.values[i] == root.value; }
+    property <int> now: self.holds(0) ? 0 : self.holds(1) ? 1 : self.holds(2) ? 2
+        : self.holds(3) ? 3 : self.holds(4) ? 4 : self.holds(5) ? 5 : -1;
+    text: root.now < 0 ? "" : root.options[root.now];
+    open: popup.is-open;
+    activated => {
+        root.above = root.absolute-position.y + root.height + 4px + root.list-height > root.floor;
+        popup.show();
+    }
+
+    popup := PopupWindow {
+        y: root.above ? -self.height - 4px : root.height + 4px;
+        width: root.width;
+        height: root.list-height;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+
+        keys := FocusScope {
+            // 焦点在整个列表上
+            accessible-role: list;
+            accessible-label: root.label;
+            /// 高亮的那一项。弹窗每次打开都是新的，从现在这一项起
+            property <int> at: root.now;
+            function pick(i: int) {
+                if (i >= 0 && i != root.now) { root.picked(root.values[i]); }
+                popup.close();
+            }
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    self.at = max(0, self.at - 1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    self.at = min(root.options.length - 1, self.at + 1);
+                    return accept;
+                }
+                if (event.text == Key.Return || event.text == " ") {
+                    self.pick(self.at);
+                    return accept;
+                }
+                // 不接的话会往外冒，外面正等确认的行会把它当成自己的“取消”
+                if (event.text == Key.Escape) {
+                    popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.input;
+                border-radius: Theme.radius;
+            }
+            VerticalLayout {
+                padding: 4px;
+                for option[i] in root.options: Rectangle {
+                    height: 30px;
+                    border-radius: Theme.radius-chip;
+                    background: i == keys.at ? Theme.raised : transparent;
+                    accessible-role: list-item;
+                    accessible-label: option;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: i == root.now;
+                    accessible-item-index: i;
+                    accessible-action-default => { keys.pick(i); }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => { if (self.has-hover) { keys.at = i; } }
+                        clicked => { keys.pick(i); }
+                    }
+                    Label {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        accessible-role: none;
+                        text: option;
+                        font-weight: i == root.now ? 700 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 带搜索的下拉。节点可能几千个：自带的 `ComboBox` 打开时一次建全部行，太慢，也不能搜。
+/// 打开时向 Rust 要表（`Bridge.pick-items`，见 `src/ui/pick.rs`），开着时只按输入的字筛
+export component PickBox inherits PickFrame {
+    /// 向 Rust 要哪张表
+    in property <string> kind;
+    /// 选了别的一项，参数是它的 `id`
+    callback picked(string);
+    /// 打开时定下的行数。弹窗只在打开时定位，筛过之后不跟着缩
+    property <int> rows;
+    open: popup.is-open;
+    activated => {
+        Bridge.open-pick(root.kind);
+        root.rows = min(8, Bridge.pick-items.length);
+        popup.show();
+    }
+
+    popup := PopupWindow {
+        x: root.width - self.width;
+        y: root.height + 4px;
+        width: max(root.width, 200px);
+        // 边距 6、搜索框 32、间隔 6、每行 30、边距 6
+        height: root.rows * 30px + 50px;
+        close-policy: close-on-click-outside;
+        forward-focus: search;
+
+        keys := FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            accessible-role: list;
+            accessible-label: root.label;
+            /// 高亮的那一行
+            property <int> at: Bridge.pick-at;
+            /// 高亮的行滚进视野
+            function reveal() {
+                scroll.content-y = max(min(scroll.content-y, (root.rows - self.at - 1) * 30px), -self.at * 30px);
+            }
+            function pick(i: int) {
+                // 一项都没筛出来时回车什么也不做，接着改字
+                if (i >= 0 && i < Bridge.pick-items.length) {
+                    if (!Bridge.pick-items[i].on) { root.picked(Bridge.pick-items[i].id); }
+                    popup.close();
+                }
+            }
+            // 抢在输入框前面接
+            capture-key-pressed(event) => {
+                if (event.text == Key.UpArrow) {
+                    self.at = max(0, self.at - 1);
+                    self.reveal();
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    self.at = max(0, min(Bridge.pick-items.length - 1, self.at + 1));
+                    self.reveal();
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    self.pick(self.at);
+                    return accept;
+                }
+                // 不接的话会往外冒，外面正等确认的行会把它当成自己的“取消”
+                if (event.text == Key.Escape) {
+                    popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.input;
+                border-radius: Theme.radius;
+            }
+            VerticalLayout {
+                padding: 6px;
+                spacing: 6px;
+                search := Input {
+                    label: @tr("搜索");
+                    placeholder: @tr("搜索");
+                    text <=> Bridge.pick-filter;
+                    edited => {
+                        Bridge.filter-pick();
+                        keys.at = 0;
+                        scroll.content-y = 0px;
+                    }
+                }
+                scroll := ListView {
+                    // 现在选的那项要看得见
+                    init => { keys.reveal(); }
+                    for item[i] in Bridge.pick-items: Rectangle {
+                        height: 30px;
+                        border-radius: Theme.radius-chip;
+                        background: i == keys.at ? Theme.raised : transparent;
+                        accessible-role: list-item;
+                        accessible-label: item.note == "" ? item.text : item.text + " " + item.note;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: item.on;
+                        accessible-item-index: i;
+                        accessible-action-default => { keys.pick(i); }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => { if (self.has-hover) { keys.at = i; } }
+                            clicked => { keys.pick(i); }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Label {
+                                accessible-role: none;
+                                text: item.text;
+                                horizontal-stretch: 1;
+                                font-weight: item.on ? 700 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if item.note != "": Text {
+                                accessible-role: none;
+                                text: item.note;
+                                color: Theme.level(item.level);
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
