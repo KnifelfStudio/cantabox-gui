@@ -312,6 +312,30 @@ mod tests {
         });
     }
 
+    /// 权限的名称和说明是这边拼的：换了语言要重取，不然停在旧语言
+    #[test]
+    fn perm_rows_are_retaken_after_a_language_change() {
+        on_screen(|s| {
+            let tray = Tray::new();
+            let b = s.w.global::<crate::Bridge>();
+            let link = tray.link();
+            notice::wire(&s.w, &link);
+            wire(&s.w, &link);
+            crate::ui::settings::wire(&s.w, &link);
+            load(&s.w.as_weak(), &link);
+            let title = || b.get_mcp_basic().row_data(0).map(|r| r.title.to_string());
+            s.until(|| title().is_some());
+            // 换语言前留下的旧文字
+            let rows = b.get_mcp_basic();
+            let mut row = rows.row_data(0).unwrap();
+            row.title = "stale".into();
+            rows.set_row_data(0, row);
+            // 测试不能真的换成英文：别的测试在并行断言中文
+            b.invoke_set_lang("zh".into());
+            s.until(|| title().as_deref() == Some(Perm::Read.title()));
+        });
+    }
+
     /// 从页签进日志页：新的在前，开着时自己刷新，清空要点两下
     #[test]
     fn the_log_page_lists_and_clears() {

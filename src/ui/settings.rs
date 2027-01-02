@@ -642,11 +642,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             crate::i18n::select_ui();
             drop_errors(&b);
         }
-        // 内核那几行里有托盘拼好的文字：等它也换了语言再重取。只取这个，不重开设置页：
-        // 等应答的几秒里用户可能已经在填密码、录热键
+        // 内核那几行里有托盘拼好的文字，MCP 的权限名称是进设置页时拼的：等托盘也换了语言再重取。
+        // 只取这两样，不重开设置页：等应答的几秒里用户可能已经在填密码、录热键
         let (w, link) = (wk.clone(), l.clone());
         act_then(&wk, &l, Req::SetLang(lang.into()), "", "", move |_| {
             load_kernels(&w, &link);
+            super::mcp::load(&w, &link);
         });
     });
     hook!(on_set_port, |wk, l, row, text| set_port(
