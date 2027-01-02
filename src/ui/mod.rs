@@ -1,15 +1,16 @@
 mod addrule;
 mod backups;
-mod conns;
-mod exitip;
+pub(crate) mod conns;
+pub(crate) mod exitip;
 mod icons;
 pub(crate) mod live;
 mod logs;
+mod mcp;
 // 托盘的菜单和图标复用 `headline`、`icon_state`
 pub(crate) mod model;
 mod notice;
 mod place;
-mod probe;
+pub(crate) mod probe;
 mod proxies;
 mod rules;
 mod scripts;
@@ -703,6 +704,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     subs::wire(&w, &link);
     testpage::wire(&w, &link);
     tunnels::wire(&w, &link);
+    mcp::wire(&w, &link);
     exitip::wire(&w);
     reload(&wk, &link, |_| ());
     updates::check_app(&wk, &link);
@@ -1970,6 +1972,7 @@ mod tests {
             log!(on_remove_backup(_), "删备份");
             log!(on_remove_webdav(), "移除 WebDAV");
             log!(on_upgrade(), "升级");
+            log!(on_reset_mcp_token(), "重置令牌");
             let (wk, log) = (s.w.as_weak(), done.clone());
             let ask = move |n| wk.unwrap().global::<crate::Bridge>().set_conns_confirm(n);
             let (cancel, confirm) = (ask.clone(), ask.clone());
@@ -2039,6 +2042,7 @@ mod tests {
                     ("移除 WebDAV", 7, 3, 4),
                     ("删备份", 7, 3, 9),
                     ("恢复备份", 7, 3, 10),
+                    ("重置令牌", 7, 5, 3),
                 ] {
                     b.set_running(page == 3 || page == 4);
                     s.w.set_settings_tab(tab);

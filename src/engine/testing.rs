@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub(super) const GOOD: &str = "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a, b]}\nrules:\n  - MATCH,PROXY\n";
+pub(crate) const GOOD: &str = "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a, b]}\nrules:\n  - MATCH,PROXY\n";
 pub(super) const GOOD_BA: &str = "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [b, a]}\nrules:\n  - MATCH,PROXY\n";
 pub(super) const NAIVE: &str = "proxies:\n  - {name: n, type: naive}\n";
 
@@ -43,7 +43,7 @@ impl Added {
 }
 
 /// 本地假订阅服务：内容可随时替换
-pub(super) fn serve(body: &str) -> (String, Arc<Mutex<String>>) {
+pub(crate) fn serve(body: &str) -> (String, Arc<Mutex<String>>) {
     serve_hooked(body, || {})
 }
 
@@ -77,10 +77,10 @@ pub(super) fn serve_hooked(
 
 pub(super) type Calls = Arc<Mutex<Vec<(u16, bool)>>>;
 
-pub(super) struct T {
+pub(crate) struct T {
     _d: tempfile::TempDir,
-    pub(super) store: Store,
-    pub(super) eng: Arc<Engine>,
+    pub(crate) store: Store,
+    pub(crate) eng: Arc<Engine>,
     pub(super) calls: Calls,
     pub(super) bin: PathBuf,
 }
@@ -139,7 +139,7 @@ pub(super) fn engine_at(
     )
 }
 
-pub(super) fn t() -> Option<T> {
+pub(crate) fn t() -> Option<T> {
     let bin = test_bin()?;
     let d = tempfile::tempdir().unwrap();
     let store = Store::new(d.path().to_path_buf()).unwrap();

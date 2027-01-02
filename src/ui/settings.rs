@@ -37,6 +37,8 @@ fn drop_errors(b: &crate::Bridge<'_>) {
     b.set_port_error("".into());
     b.set_url_error("".into());
     b.set_bypass_error("".into());
+    b.set_mcp_error("".into());
+    b.set_mcp_port_error("".into());
     b.set_webdav_bad("".into());
     b.set_rule_error("".into());
     subs::drop_errors(b);
@@ -110,6 +112,9 @@ pub(super) fn open_settings(w: &slint::Weak<crate::MainWindow>, l: &Link) {
     b.set_port_error("".into());
     b.set_url_error("".into());
     b.set_bypass_error("".into());
+    b.set_mcp_error("".into());
+    b.set_mcp_port_error("".into());
+    super::mcp::load(w, l);
     b.set_recording("".into());
     b.set_restore_file("".into());
     b.set_webdav_pass("".into());
@@ -637,11 +642,12 @@ pub(super) fn wire(w: &crate::MainWindow, link: &Link) {
             crate::i18n::select_ui();
             drop_errors(&b);
         }
-        // 内核那几行里有托盘拼好的文字：等它也换了语言再重取。只取这个，不重开设置页：
-        // 等应答的几秒里用户可能已经在填密码、录热键
+        // 内核那几行里有托盘拼好的文字，MCP 的权限名称是进设置页时拼的：等托盘也换了语言再重取。
+        // 只取这两样，不重开设置页：等应答的几秒里用户可能已经在填密码、录热键
         let (w, link) = (wk.clone(), l.clone());
         act_then(&wk, &l, Req::SetLang(lang.into()), "", "", move |_| {
             load_kernels(&w, &link);
+            super::mcp::load(&w, &link);
         });
     });
     hook!(on_set_port, |wk, l, row, text| set_port(
@@ -829,8 +835,8 @@ pub(super) mod tests {
             b.set_lan_address("其他设备填 192.168.1.5:7890".into());
             s.settle();
             let row = s.changed_rows(|| b.set_allow_lan(true)).unwrap();
-            // 键盘拨一下：侧栏八个、页签五个、端口框三个（没改过，“应用”按不动），然后是它
-            for _ in 0..8 + 5 + 3 + 1 {
+            // 键盘拨一下：侧栏八个、页签六个、端口框三个（没改过，“应用”按不动），然后是它
+            for _ in 0..8 + 6 + 3 + 1 {
                 s.press(Key::Tab);
             }
             s.settle();
@@ -855,7 +861,7 @@ pub(super) mod tests {
             b.on_set_allow_lan(move |on| log.borrow_mut().push(on));
             b.set_lan_copy("192.168.1.5:7890".into());
             s.settle();
-            for _ in 0..8 + 5 + 3 + 1 {
+            for _ in 0..8 + 6 + 3 + 1 {
                 s.press(Key::Tab);
             }
             s.enter();
@@ -981,7 +987,7 @@ pub(super) mod tests {
                 got.take()
             };
             // 走到局域网开关（同 `the_lan_address_can_be_copied`），再过一个“管理流量隧道”
-            for _ in 0..8 + 5 + 3 + 1 + 1 {
+            for _ in 0..8 + 6 + 3 + 1 + 1 {
                 s.press(Key::Tab);
             }
             assert_eq!(next(), ["guard"], "不能作旁路由的平台没有这张卡片");
@@ -1033,8 +1039,8 @@ pub(super) mod tests {
             let b = s.w.global::<crate::Bridge>();
             open(s, &nobody(), 4);
             b.on_open_config(|| ());
-            // 侧栏八个、页签五个，然后是“查看”
-            for _ in 0..8 + 5 + 1 {
+            // 侧栏八个、页签六个，然后是“查看”
+            for _ in 0..8 + 6 + 1 {
                 s.press(Key::Tab);
             }
             s.enter();

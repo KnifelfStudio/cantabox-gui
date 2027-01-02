@@ -15,7 +15,7 @@ mod run;
 mod status;
 mod subs;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod tun;
 mod updates;
 
@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subs::ImportSlot;
 use updates::Releases;
 
-pub use custom::ScriptInfo;
+pub use custom::{Doc, ScriptInfo};
 pub use host::{ProxyCtl, ServiceCfg};
 pub use rules::{NewRule, RuleBook};
 pub use status::{ConfigView, KernelInfo, Status, TunnelsView};
@@ -121,6 +121,8 @@ const CHORE_RETRY: Duration = Duration::from_secs(600);
 type LanDevs = Box<dyn Fn() -> Vec<(String, std::net::Ipv4Addr)> + Send + Sync>;
 
 pub struct Engine {
+    /// MCP 服务的开关和监听（`mcp.json`），跟引擎锁无关
+    pub mcp: crate::mcp::Mcp,
     releases: OnceLock<Releases>,
     /// 上一次查到的应用新版本，什么时候查的
     app_check: Mutex<Option<(Instant, crate::update::AppCheck)>>,
@@ -225,6 +227,7 @@ impl Engine {
             ..Default::default()
         };
         Arc::new(Engine {
+            mcp: crate::mcp::Mcp::new(store.dir()),
             releases: OnceLock::new(),
             app_check: Mutex::default(),
             kind: OnceLock::new(),
@@ -249,6 +252,11 @@ impl Engine {
             handed_over: AtomicBool::new(false),
             inner: Mutex::new(inner),
         })
+    }
+
+    /// 存着的设置。不拿引擎锁
+    pub fn settings(&self) -> Settings {
+        self.store.load_settings()
     }
 
     fn g(&self) -> MutexGuard<'_, Inner> {

@@ -1,0 +1,85 @@
+// 设置页各页签共用的行、分隔线、小标题。单独一个文件：页签另立文件时要引它们，放在 `settings.slint` 里会成环
+import { Theme } from "theme.slint";
+import { Escape, Label, Muted } from "widgets.slint";
+import { Bridge } from "bridge.slint";
+
+/// 一行设置：左边名称和说明，右边控件。控件有焦点时把整行报给页面，滚进视野。
+/// 有行内确认的，确认时让它 `armed`，`escaped` 里做“取消”做的事
+export component SettingRow inherits Escape {
+    armed: false;
+    in property <string> title;
+    in property <string> note;
+    /// 非 0 时名称前带一个状态点，颜色等级见 `Theme.level`
+    in property <int> dot: -1;
+    in property <bool> mono-note;
+    /// 字段下面的红字
+    in property <string> error;
+    in property <bool> focused;
+    /// 至少这么高。说明临时换成一句短的时，用它留住原来的高度，下面的内容不跳
+    in property <length> at-least;
+    /// 说明说的是正在进行的事
+    in property <bool> busy;
+    callback reveal(length, length);
+    /// 行内确认时“取消”至少这么宽：盖住刚点的按钮，同一处连点两下才不会点到“确认”
+    out property <length> cover;
+    /// `left` 是刚点的按钮的左边在窗口里的横坐标；控件都靠右，离内边距多远就盖多宽
+    public function cover-from(left: length) {
+        root.cover = root.absolute-position.x + root.width - Theme.inset - left;
+    }
+    public function show-self() { root.reveal(self.absolute-position.y, self.height); }
+    changed focused => { if (self.focused) { self.show-self(); } }
+
+    HorizontalLayout {
+        padding-left: Theme.inset;
+        padding-right: Theme.inset;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 8px;
+                if root.dot >= 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.level(root.dot); }
+                }
+                Label { text: root.title; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+            }
+            if root.note != "": Muted {
+                text: root.note;
+                color: root.busy ? Theme.primary : Theme.muted;
+                wrap: word-wrap;
+                font-family: root.mono-note ? Bridge.mono-font : "";
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                @children
+            }
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.bad;
+                font-size: 12px;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+                max-width: 320px;
+            }
+        }
+    }
+    VerticalLayout { Rectangle { min-height: root.at-least; } }
+}
+
+export component Divider inherits Rectangle { height: 1px; background: Theme.line; }
+
+/// 一组的小标题。各组之间隔 8，它上面再加 12：离上一组远、离自己的卡片近，看得出管的是下面
+export component Heading inherits VerticalLayout {
+    in property <string> text;
+    padding-top: 12px;
+    Muted { text: root.text; font-weight: 700; }
+}

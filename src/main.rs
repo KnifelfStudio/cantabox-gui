@@ -14,6 +14,7 @@ mod hotkey;
 mod ipc;
 mod kernel;
 mod links;
+mod mcp;
 mod platform;
 mod portable;
 mod service;

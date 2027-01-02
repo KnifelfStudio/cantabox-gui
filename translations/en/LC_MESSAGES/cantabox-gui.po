@@ -1250,3 +1250,102 @@ msgstr "Download test {}"
 
 msgid "点一下测下载速度"
 msgstr "Click to test the download speed"
+
+msgid "MCP 服务"
+msgstr "MCP server"
+
+msgid "让 Claude Code、Codex 这类 AI 工具经本机端口查看和操作 CantaBox"
+msgstr "Let AI tools such as Claude Code or Codex view and control CantaBox through a local port"
+
+msgid "端口"
+msgstr "Port"
+
+msgid "只有这台电脑连得上"
+msgstr "Only this computer can connect"
+
+msgid "MCP 端口"
+msgstr "MCP port"
+
+msgid "应用 MCP 端口"
+msgstr "Apply the MCP port"
+
+msgid "接入提示词"
+msgstr "Setup prompt"
+
+msgid "复制后粘给 AI 工具，它会自己接上。里面有令牌，别发到公开的地方"
+msgstr "Paste it into your AI tool and it connects itself. It contains the token, so don’t post it anywhere public"
+
+msgid "打开 MCP 服务后可以复制"
+msgstr "Turn the MCP server on to copy it"
+
+msgid "复制接入提示词"
+msgstr "Copy the setup prompt"
+
+msgid "已复制接入提示词"
+msgstr "Setup prompt copied"
+
+msgid "令牌"
+msgstr "Token"
+
+msgid "旧令牌马上失效"
+msgstr "The old token stops working at once"
+
+msgid "重置后，接过的工具要用新的提示词重新接"
+msgstr "After a reset, connected tools need the new prompt"
+
+msgid "重置"
+msgstr "Reset"
+
+msgid "重置令牌"
+msgstr "Reset the token"
+
+msgid "确认重置"
+msgstr "Reset it"
+
+msgid "取消重置令牌"
+msgstr "Keep the token"
+
+msgid "配置脱敏"
+msgstr "Redaction"
+
+msgid "隐藏密码、密钥，订阅地址只留域名；脚本里写死的密码认不出来"
+msgstr "Hides passwords and keys and shows only the host of subscription addresses. Passwords written inside scripts are not recognised"
+
+msgid "功能权限"
+msgstr "Features"
+
+msgid "改了权限后，要让 AI 工具重新连接才看得到新的工具"
+msgstr "After changing permissions, reconnect the AI tool so it sees the new tools"
+
+msgid "敏感权限"
+msgstr "Sensitive"
+
+msgid "高危权限"
+msgstr "High risk"
+
+msgid "MCP 日志"
+msgstr "MCP log"
+
+msgid "每次调用都记在这台电脑上"
+msgstr "Every call is recorded on this computer"
+
+msgid "查看 MCP 日志"
+msgstr "View the MCP log"
+
+msgid "成功"
+msgstr "OK"
+
+msgid "失败"
+msgstr "Failed"
+
+msgid "清空 MCP 日志"
+msgstr "Clear the MCP log"
+
+msgid "确认清空"
+msgstr "Clear it"
+
+msgid "取消清空日志"
+msgstr "Keep the log"
+
+msgid "还没有调用过"
+msgstr "No calls yet"

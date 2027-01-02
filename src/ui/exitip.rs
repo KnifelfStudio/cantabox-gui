@@ -11,9 +11,9 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 /// 每家最多等这么久
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// 正常的应答不到 1 KB
-const LIMIT: u64 = 64 << 10;
+pub(crate) const LIMIT: u64 = 64 << 10;
 
 /// 出口由什么决定。变了，查过的结果就不一定对
 /// ponytail: 改覆写、改脚本也可能换出口，那两样没算进来；真有人被误导再加

@@ -1,5 +1,4 @@
 //! 自己加的和停用的规则：改的是订阅自己的覆写和停用名单。
-use super::apply::new_config;
 use super::{Engine, Inner};
 use crate::config;
 use crate::config::overlay::{self, Match};
@@ -234,34 +233,13 @@ impl Engine {
 
     /// 把用户自己改的从 `old` 换成 `new`，马上应用；不成就当没动过
     fn change_own(&self, g: &mut Inner, sub: &str, old: &Own, new: &Own) -> Result<(), String> {
-        let seen = g.custom_seen.clone();
-        let errors = (
-            g.error.clone(),
-            g.script_error.clone(),
-            g.override_error.clone(),
-            g.sub_override_error.clone(),
-        );
-        let mut r = match self.write_own(sub, old, new) {
-            Ok(()) => self.apply_locked(g),
-            Err(e) => {
-                // 可能只写了一半
+        self.apply_or_undo(
+            g,
+            || self.write_own(sub, old, new),
+            || {
                 let _ = self.write_own(sub, new, old);
-                return Err(e);
-            }
-        };
-        if let Err(e) = &mut r {
-            *e = Self::blame(g, new_config(), std::mem::take(e));
-            // 文件要是放不回去，`poll_custom` 会发现它和 `seen` 不一样，再应用一次把错误显示出来
-            let _ = self.write_own(sub, new, old);
-            g.custom_seen = seen;
-            (
-                g.error,
-                g.script_error,
-                g.override_error,
-                g.sub_override_error,
-            ) = errors;
-        }
-        r
+            },
+        )
     }
 
     fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool {

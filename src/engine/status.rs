@@ -147,6 +147,11 @@ impl Engine {
 
     /// 当前在用的配置（可用配置文件），口令遮盖后给窗口
     pub fn config(&self) -> Result<ConfigView, String> {
+        self.config_text(true)
+    }
+
+    /// `redact` 关着（MCP 的配置脱敏开关）时口令照给，控制接口和它的密钥还是不给
+    pub fn config_text(&self, redact: bool) -> Result<ConfigView, String> {
         // 持锁读：读的过程中不能换配置
         let mut g = self.g();
         Self::running(&mut g);
@@ -160,18 +165,26 @@ impl Engine {
                 .map_err(|e| trf!("读取配置失败：{e}", "Cannot read the config: {e}"))
         };
         let sdir = self.store.singbox_dir();
+        let shown = |flavor, text: String| match redact {
+            true if flavor == Flavor::Mihomo => mask::mihomo(&text),
+            true => mask::singbox(&text),
+            false => mask::control(flavor, &text),
+        };
         Ok(match flavor {
             Flavor::Mihomo => ConfigView {
                 kernel: "mihomo".into(),
-                main: mask::mihomo(&read(self.store.mihomo_dir().join("good.yaml"))?)?,
+                main: shown(
+                    Flavor::Mihomo,
+                    read(self.store.mihomo_dir().join("good.yaml"))?,
+                )?,
                 relay: match g.relay {
-                    Some(_) => Some(mask::singbox(&read(sdir.join("good.json"))?)?),
+                    Some(_) => Some(shown(Flavor::SingBox, read(sdir.join("good.json"))?)?),
                     None => None,
                 },
             },
             Flavor::SingBox => ConfigView {
                 kernel: "sing-box".into(),
-                main: mask::singbox(&read(sdir.join(SB_GOOD))?)?,
+                main: shown(Flavor::SingBox, read(sdir.join(SB_GOOD))?)?,
                 relay: None,
             },
         })
