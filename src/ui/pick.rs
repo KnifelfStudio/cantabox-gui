@@ -1,5 +1,6 @@
 //! 带搜索的下拉（`ui/pick.slint` 的 `PickBox`）：打开时按 `kind` 现算一张表，开着时只按输入的字筛。
-use super::{STATE, model};
+use super::{STATE, State, model};
+use crate::kernel::groups::{home_group, proxy_groups};
 use crate::{Bridge, PickItem};
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -33,6 +34,49 @@ fn exit_items(proxies: &Value, chosen: &str) -> Vec<PickItem> {
     .collect()
 }
 
+/// 首页的组框：能手动选的组（GLOBAL 是全局模式的，不列），右边是它现在选的
+fn group_items(s: &State) -> Vec<PickItem> {
+    let chosen = home_group(&s.proxies, &s.mode, &s.home_group).unwrap_or_default();
+    proxy_groups(&s.proxies)
+        .into_iter()
+        .filter(|g| g.manual && g.name != "GLOBAL")
+        .map(|g| PickItem {
+            on: g.name == chosen,
+            id: g.name.as_str().into(),
+            text: g.name.into(),
+            note: g.now.into(),
+            level: 0,
+        })
+        .collect()
+}
+
+/// 首页的节点框：首页那个组的成员，右边是延迟（成员是组的话是它现在选的）
+fn node_items(s: &State) -> Vec<PickItem> {
+    let chosen = home_group(&s.proxies, &s.mode, &s.home_group);
+    let groups = proxy_groups(&s.proxies);
+    let Some(group) = groups
+        .into_iter()
+        .find(|g| Some(&g.name) == chosen.as_ref())
+    else {
+        return Vec::new();
+    };
+    group
+        .all
+        .into_iter()
+        .map(|name| {
+            let proxy = &s.proxies["proxies"][name.as_str()];
+            let (note, level) = model::node_detail(proxy, s.delay_of(&name, proxy));
+            PickItem {
+                on: name == group.now,
+                id: name.as_str().into(),
+                text: name.into(),
+                note: note.into(),
+                level,
+            }
+        })
+        .collect()
+}
+
 pub(super) fn wire(w: &crate::MainWindow) {
     let b = w.global::<Bridge>();
     let shown = Rc::new(VecModel::<PickItem>::default());
@@ -45,6 +89,8 @@ pub(super) fn wire(w: &crate::MainWindow) {
         let b = w.global::<Bridge>();
         let items = match kind.as_str() {
             "exit" => STATE.with_borrow(|s| exit_items(&s.proxies, &b.get_conns_exit())),
+            "group" => STATE.with_borrow(group_items),
+            "node" => STATE.with_borrow(node_items),
             _ => Vec::new(),
         };
         let at = items.iter().position(|i| i.on).unwrap_or(0);

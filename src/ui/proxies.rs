@@ -4,7 +4,7 @@ use super::notice::{self, Shown};
 use super::{Link, STATE, State, ask, speed, sync, traffic};
 use crate::config::SPEED_GROUP;
 use crate::ipc::{Req, Resp};
-use crate::kernel::groups::{current_node, proxy_groups, set_of, testable};
+use crate::kernel::groups::{home_group, leaf, proxy_groups, set_of, testable};
 use crate::kernel::{Api, TEST_TIMEOUT_MS, test_url};
 use slint::{ComponentHandle, Model};
 use std::collections::HashMap;
@@ -95,17 +95,34 @@ impl Speeds {
     }
 }
 
+/// 首页节点框里写什么和它的延迟：(组, 节点, 延迟, 颜色等级)。组是空的 = 直连模式或没有可选的组，
+/// 这时节点是说明文字
+fn home_node(s: &State) -> (String, String, String, i32) {
+    let Some(group) = home_group(&s.proxies, &s.mode, &s.home_group) else {
+        let text = match s.mode.as_str() {
+            "direct" => tr!("直连", "Direct"),
+            _ => "—",
+        };
+        return (String::new(), text.into(), String::new(), 0);
+    };
+    let now = s.proxies["proxies"][group.as_str()]["now"]
+        .as_str()
+        .unwrap_or("");
+    let last = leaf(&s.proxies, &group);
+    let proxy = &s.proxies["proxies"][last.as_str()];
+    let (delay, level) = node_detail(proxy, s.delay_of(&last, proxy));
+    // 组里选着的是另一个组：光写叶子的话，点开列表里找不到它
+    let node = match now.is_empty() || now == last {
+        true => last,
+        false => format!("{now} · {last}"),
+    };
+    (group, node, delay, level)
+}
+
 /// 首页的当前节点和代理页整个按 `State` 重算一遍（测速结果回来、换组、定时刷新都走这里）
 pub(super) fn render(b: &crate::Bridge<'_>, s: &mut State) {
     render_proxies(b, s);
-    let (group, node) = current_node(&s.proxies, &s.mode).unwrap_or((String::new(), "—".into()));
-    // 直连模式没有组，也就没有延迟可说
-    let (delay, level) = if group.is_empty() {
-        Default::default()
-    } else {
-        let proxy = &s.proxies["proxies"][node.as_str()];
-        node_detail(proxy, s.delay_of(&node, proxy))
-    };
+    let (group, node, delay, level) = home_node(s);
     b.set_current_group(group.into());
     b.set_current_node(node.into());
     b.set_current_delay(delay.into());
@@ -452,6 +469,66 @@ mod tests {
             s.settle();
             s.enter();
             assert_eq!(picked.take(), "戊");
+        });
+    }
+
+    /// 首页和代理页各记各的组；换订阅两个都清。组里选着自动组时写明它现在走哪个节点
+    #[test]
+    fn home_keeps_its_own_group() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            crate::ui::wire_home(&s.w, &crate::ui::tests::nobody());
+            let proxies = serde_json::json!({"proxies": {
+                "GLOBAL": {"type": "Selector", "now": "PROXY", "all": ["PROXY", "视频", "自动选择"]},
+                "PROXY": {"type": "Selector", "now": "自动选择", "all": ["自动选择", "日本"]},
+                "视频": {"type": "Selector", "now": "日本", "all": ["日本"]},
+                "自动选择": {"type": "URLTest", "now": "香港", "all": ["香港"]},
+                "香港": {"type": "Vless", "history": [{"delay": 88}]},
+                "日本": {"type": "Vless", "history": [{"delay": 99}]},
+            }});
+            STATE.with_borrow_mut(|s| {
+                s.mode = "rule".into();
+                s.proxies = proxies.clone();
+                render(&b, s);
+            });
+            let home = || {
+                let node = b.get_current_node().to_string();
+                (
+                    b.get_current_group().to_string(),
+                    node,
+                    b.get_current_delay().to_string(),
+                )
+            };
+            let shows = |g: &str, n: &str, d: &str| (g.to_string(), n.to_string(), d.to_string());
+            assert_eq!(home(), shows("PROXY", "自动选择 · 香港", "88 ms"));
+            b.invoke_pick_home_group("视频".into());
+            assert_eq!(home(), shows("视频", "日本", "99 ms"));
+            assert_eq!(b.get_group(), "PROXY", "代理页的组跟着换了");
+            b.invoke_pick_home_group("PROXY".into());
+            STATE.with_borrow_mut(|s| {
+                s.group = "视频".into();
+                render(&b, s);
+            });
+            assert_eq!(b.get_group(), "视频");
+            assert_eq!(home().0, "PROXY", "首页的组跟着换了");
+            b.invoke_pick_home_group("视频".into());
+
+            let mut status = crate::ui::subs::tests::Tray::new().status();
+            status.lang = "zh".into();
+            status.active = Some("另一份".into());
+            let snapshot = crate::ui::Snapshot {
+                status,
+                subs: vec![],
+                proxies,
+                read_at: Instant::now(),
+                sets: vec![],
+                lan: Default::default(),
+                nics: Default::default(),
+                backups: vec![],
+            };
+            crate::ui::apply(&s.w, Ok(snapshot));
+            assert_eq!(home().0, "PROXY", "换了订阅，首页还停在挑过的组");
+            assert_eq!(b.get_group(), "PROXY");
         });
     }
 

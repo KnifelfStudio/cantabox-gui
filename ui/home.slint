@@ -1,7 +1,34 @@
 import { Theme } from "theme.slint";
-import { AppButton, Card, CopyButton, Icon, Label, Muted, Segment, Segmented, Switch } from "widgets.slint";
+import { AppButton, Card, Icon, IconButton, Label, Muted, Segment, Segmented, Switch } from "widgets.slint";
+import { PickBox } from "pick.slint";
 import { Bridge } from "bridge.slint";
 import { TrayState } from "tray.slint";
+
+/// 一张卡片：内容从上往下摆，高度由外面定死
+component HomeCard inherits Card {
+    VerticalLayout {
+        padding: 8px;
+        padding-left: Theme.inset;
+        padding-right: Theme.inset;
+        spacing: 4px;
+        alignment: start;
+        @children
+    }
+}
+
+/// 卡片的第一行：图标和标题，子元素摆在右端（动作或提醒）
+component CardHead inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> title;
+    height: 28px;
+    spacing: 10px;
+    VerticalLayout {
+        alignment: center;
+        Icon { commands: root.icon; tint: Theme.primary; }
+    }
+    Label { text: root.title; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+    @children
+}
 
 component SwitchRow inherits HorizontalLayout {
     in property <string> title;
@@ -10,8 +37,7 @@ component SwitchRow inherits HorizontalLayout {
     in property <bool> busy;
     in property <bool> checked;
     callback toggled(bool);
-    padding-left: Theme.inset;
-    padding-right: Theme.inset;
+    height: 38px;
     spacing: 12px;
     VerticalLayout {
         alignment: center;
@@ -30,35 +56,47 @@ component SwitchRow inherits HorizontalLayout {
     }
 }
 
-/// 一个方向：现在多快，下面是内核启动以来一共多少
-component Speed inherits VerticalLayout {
-    in property <string> title;
-    in property <string> value;
-    in property <string> unit;
-    in property <string> total;
-    in property <color> tint;
-    /// 上传用虚线样例，和曲线对应
-    in property <bool> dashed;
-    horizontal-stretch: 0;
+struct Reading {
+    title: string,
+    value: string,
+    unit: string,
+    /// 曲线的样例：0 没有、1 下载、2 上传
+    sample: int,
+}
+
+/// 一项读数：上面小字，下面数值
+component Stat inherits VerticalLayout {
+    in property <Reading> data;
+    spacing: 2px;
     HorizontalLayout {
-        spacing: 8px;
-        VerticalLayout {
+        alignment: start;
+        spacing: 6px;
+        if root.data.sample > 0: VerticalLayout {
             alignment: center;
             Rectangle {
                 width: 16px;
                 height: 2px;
-                Rectangle { x: 0; width: root.dashed ? 6px : 16px; background: root.tint; }
-                if root.dashed: Rectangle { x: 10px; width: 6px; background: root.tint; }
+                // 上传用虚线样例，和曲线对应
+                Rectangle {
+                    x: 0;
+                    width: root.data.sample == 2 ? 6px : 16px;
+                    background: root.data.sample == 2 ? Theme.up : Theme.primary;
+                }
+                if root.data.sample == 2: Rectangle { x: 10px; width: 6px; background: Theme.up; }
             }
         }
-        Muted { text: root.title; vertical-alignment: center; }
-        Label { text: root.value; font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; horizontal-alignment: right; }
-        Muted { text: root.unit; vertical-alignment: center; }
+        Muted { text: root.data.title; }
     }
-    Muted {
-        text: @tr("本次 {}", root.total);
-        accessible-label: @tr("本次{}总量 {}", root.title, root.total);
-        horizontal-alignment: right;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 4px;
+        Label { text: root.data.value; font-size: 16px; font-weight: 700; }
+        if root.data.unit != "": VerticalLayout {
+            alignment: end;
+            // 小字号贴底时基线偏低
+            padding-bottom: 1px;
+            Muted { text: root.data.unit; }
+        }
     }
 }
 
@@ -71,60 +109,74 @@ component Curve inherits Path {
     height: 100%;
 }
 
-component TrafficCard inherits Card {
-    /// 地方小：不要中间的刻度和下面的时间，高度留给曲线
+/// 曲线。刻度写在右端、各自那条线的上面，所以最上面那条线让出一行字
+component Plot inherits Rectangle {
     in property <bool> compact;
+    accessible-role: image;
+    accessible-label: @tr("最近 60 秒的速度曲线：下载 {} {}，上传 {} {}", Bridge.down-value, Bridge.down-unit, Bridge.up-value, Bridge.up-unit);
+    area := Rectangle {
+        y: 14px;
+        height: root.height - 14px;
+        for i in [0.0, 0.5, 1.0]: Rectangle { y: (parent.height - 1px) * i; height: 1px; background: Theme.line; }
+        Curve { commands: Bridge.down-area; fill: Theme.primary.with-alpha(0.14); stroke: transparent; }
+        Curve { commands: Bridge.down-line; fill: transparent; stroke: Theme.primary; }
+        Curve { commands: Bridge.up-line; fill: transparent; stroke: Theme.up; stroke-dash-array: [5px, 4px]; }
+    }
+    Muted { text: Bridge.axis-top; font-size: 11px; x: root.width - self.width; y: 0; }
+    if !root.compact: Muted {
+        text: Bridge.axis-mid;
+        font-size: 11px;
+        x: root.width - self.width;
+        y: area.y + area.height / 2 - self.height;
+    }
+}
+
+component TrafficCard inherits Card {
+    /// 地方小：六项排成一行，不要标题和中间的刻度，高度留给曲线
+    in property <bool> compact;
+    property <[Reading]> readings: [
+        { title: @tr("下载"), value: Bridge.down-value, unit: Bridge.down-unit, sample: 1 },
+        { title: @tr("上传"), value: Bridge.up-value, unit: Bridge.up-unit, sample: 2 },
+        { title: @tr("本次下载"), value: Bridge.total-down },
+        { title: @tr("本次上传"), value: Bridge.total-up },
+        { title: @tr("连接"), value: Bridge.conns-now },
+        { title: @tr("内核内存"), value: Bridge.core-memory },
+    ];
     VerticalLayout {
-        padding: 12px;
+        padding: 8px;
         padding-left: Theme.inset;
         padding-right: Theme.inset;
+        padding-bottom: root.compact ? 8px : 14px;
         spacing: 8px;
-        HorizontalLayout {
-            spacing: 24px;
-            vertical-stretch: 0;
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: start;
-                // 和右边第一行 20px 的字中线对齐
-                padding-top: 4px;
-                Label { text: @tr("流量"); font-weight: 700; }
-            }
-            Speed { title: @tr("下载"); value: Bridge.down-value; unit: Bridge.down-unit; total: Bridge.total-down; tint: Theme.primary; }
-            Speed { title: @tr("上传"); value: Bridge.up-value; unit: Bridge.up-unit; total: Bridge.total-up; tint: Theme.up; dashed: true; }
+        if !root.compact: CardHead {
+            icon: "M4 18L9 11L13 14L20 5";
+            title: @tr("流量");
+            Muted { text: @tr("最近 60 秒"); vertical-alignment: center; }
         }
-        HorizontalLayout {
+        // 个数固定、按下标取：数字每秒都变，不能每次重建这几项
+        if root.compact: HorizontalLayout {
             spacing: 8px;
-            vertical-stretch: 1;
-            VerticalLayout {
-                width: 56px;
-                alignment: space-between;
-                Muted { text: Bridge.axis-top; horizontal-alignment: right; }
-                if !root.compact: Muted { text: Bridge.axis-mid; horizontal-alignment: right; }
-                Muted { text: "0"; horizontal-alignment: right; }
-            }
-            Rectangle {
-                horizontal-stretch: 1;
-                accessible-role: image;
-                accessible-label: @tr("最近 60 秒的速度曲线：下载 {} {}，上传 {} {}", Bridge.down-value, Bridge.down-unit, Bridge.up-value, Bridge.up-unit);
-                for i in [0.0, 0.5, 1.0]: Rectangle { y: (parent.height - 1px) * i; height: 1px; background: Theme.line; }
-                Curve { commands: Bridge.down-area; fill: Theme.primary.with-alpha(0.14); stroke: transparent; }
-                Curve { commands: Bridge.down-line; fill: transparent; stroke: Theme.primary; }
-                Curve { commands: Bridge.up-line; fill: transparent; stroke: Theme.up; stroke-dash-array: [5px, 4px]; }
-            }
-        }
-        if !root.compact: HorizontalLayout {
             vertical-stretch: 0;
-            padding-left: 64px;
-            Muted { text: @tr("60 秒前"); horizontal-stretch: 1; }
-            Muted { text: @tr("现在"); }
+            for i in 6: Stat { data: root.readings[i]; horizontal-stretch: 1; preferred-width: 0px; }
+        }
+        HorizontalLayout {
+            spacing: 20px;
+            vertical-stretch: 1;
+            Plot { compact: root.compact; horizontal-stretch: 1; }
+            if !root.compact: VerticalLayout {
+                width: 250px;
+                alignment: space-between;
+                for row in 3: HorizontalLayout {
+                    for column in 2: Stat { data: root.readings[row * 2 + column]; width: 125px; }
+                }
+            }
         }
     }
 }
 
 export component HomePage inherits VerticalLayout {
-    /// 窗口矮，有横幅时全放会超出去
+    /// 窗口矮，流量卡片要压扁；再有横幅就放不下了
     in property <bool> short;
-    property <bool> tight: root.short && Bridge.banner-title != "";
     callback open-proxies();
     callback open-subs();
     property <bool> empty: Bridge.loaded && Bridge.subs.length == 0;
@@ -132,22 +184,14 @@ export component HomePage inherits VerticalLayout {
     property <bool> loose: Bridge.running && !Bridge.offline && Bridge.way == TrayState.off;
     /// 焦点在出口 IP 的“复制”上
     property <bool> on-copy;
+    /// IPv6：半张卡片里连“出口 IP”几个字都摆不下，地址自己占一整行
+    property <bool> long-ip: Bridge.exit-ip.character-count > 15;
     spacing: 12px;
 
     HorizontalLayout {
-        spacing: 12px;
         height: 36px;
         vertical-stretch: 0;
-        Label { text: @tr("首页"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0; }
-        Muted { text: Bridge.core-info; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-        if Bridge.loaded && Bridge.mode-switch: VerticalLayout {
-            alignment: center;
-            Segmented {
-                Segment { text: @tr("mode" => "规则"); current: Bridge.mode == "rule"; picked => { Bridge.set-mode("rule"); } }
-                Segment { text: @tr("全局"); current: Bridge.mode == "global"; picked => { Bridge.set-mode("global"); } }
-                Segment { text: @tr("直连"); current: Bridge.mode == "direct"; picked => { Bridge.set-mode("direct"); } }
-            }
-        }
+        Label { text: @tr("首页"); font-size: 20px; font-weight: 700; vertical-alignment: center; }
     }
 
     if Bridge.banner-title != "": Card {
@@ -184,7 +228,7 @@ export component HomePage inherits VerticalLayout {
             padding: 24px;
             spacing: 8px;
             Label { text: @tr("还没有订阅"); font-size: 20px; font-weight: 700; }
-            Muted { text: @tr("添加订阅地址、节点链接或本地配置文件，内核随即启动。"); font-size: 13px; wrap: word-wrap; }
+            Muted { text: @tr("添加后内核自动启动"); font-size: 13px; wrap: word-wrap; }
             HorizontalLayout {
                 alignment: start;
                 padding-top: 4px;
@@ -193,161 +237,230 @@ export component HomePage inherits VerticalLayout {
         }
     }
 
-    if !root.empty: Card {
+    // 四张卡片的位置和大小定死：内容怎么变都不推动别的卡片
+    if !root.empty: grid := Rectangle {
+        height: 280px;
         vertical-stretch: 0;
-        height: 120px;
-        HorizontalLayout {
-            VerticalLayout {
-                padding: 8px;
-                padding-left: Theme.inset;
-                padding-right: 12px;
-                // 卡片高度定死，多出一行就挤紧些
-                spacing: root.loose || Bridge.global-direct ? 2px : 6px;
-                alignment: center;
-                horizontal-stretch: 3;
-                preferred-width: 300px;
-                Muted { text: Bridge.current-group == "" ? @tr("当前节点") : @tr("当前节点 · {}", Bridge.current-group); overflow: elide; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-                    Label { text: Bridge.current-node; font-size: 20px; font-weight: 700; overflow: elide; }
-                    // 小字号贴底时基线偏低，垫 2px 对齐节点名
-                    VerticalLayout {
-                        alignment: end;
-                        padding-bottom: 2px;
-                        Text { text: Bridge.current-delay; color: Theme.level(Bridge.current-level); }
-                    }
+        property <length> half: (self.width - 12px) / 2;
+
+        // 复制走看不见的输入框的剪贴板操作（同 `CopyButton`）
+        hidden := TextInput { x: 0; y: 0; width: 0px; height: 0px; visible: false; }
+
+        HomeCard {
+            x: 0;
+            y: 0;
+            width: grid.half;
+            height: 128px;
+            CardHead {
+                icon: "M5 7H19M5 12H19M5 17H14";
+                title: @tr("订阅");
+                // 抵消链接内边距，文字和卡片内容右对齐
+                padding-right: -4px;
+                if Bridge.active-sub.name != "": AppButton {
+                    text: Bridge.active-sub.busy ? @tr("更新中…") : @tr("更新");
+                    label: @tr("更新 {}", Bridge.active-sub.name);
+                    enabled: !Bridge.active-sub.busy && !Bridge.updating-all;
+                    link: true;
+                    height: 28px;
+                    clicked => { Bridge.update-sub(Bridge.active-sub.id); }
                 }
-                // 只放得下一句：根本没经过我们的话，走不走直连就不用说了
-                if root.loose || Bridge.global-direct: Muted {
-                    text: root.loose ? @tr("系统流量没有走代理") : @tr("全局模式现在走直连");
-                    color: Theme.warn;
-                    overflow: elide;
-                }
-                HorizontalLayout {
-                    alignment: start;
-                    // 抵消链接内边距，文字和节点名左对齐
-                    padding-left: -4px;
-                    AppButton {
-                        text: @tr("切换节点 ›");
-                        label: @tr("切换节点");
-                        link: true;
-                        height: 28px;
-                        clicked => { root.open-proxies(); }
+            }
+            if Bridge.active-sub.name == "": Muted { text: @tr("还没选订阅"); }
+            if Bridge.active-sub.name != "": HorizontalLayout {
+                spacing: 8px;
+                Label { text: Bridge.active-sub.name; font-weight: 700; overflow: elide; horizontal-stretch: 1; }
+                Muted { text: Bridge.active-sub.updated; vertical-alignment: center; }
+            }
+            // 没有用量就不画，位置留着
+            if Bridge.active-sub.name != "": VerticalLayout {
+                padding-top: 6px;
+                padding-bottom: 4px;
+                Rectangle {
+                    height: 4px;
+                    if Bridge.active-sub.ratio >= 0: Rectangle {
+                        border-radius: 2px;
+                        background: Theme.raised;
+                        Rectangle {
+                            property <float> used: Bridge.active-sub.ratio;
+                            animate used { duration: Theme.slide; easing: ease-out; }
+                            x: 0;
+                            width: parent.width * self.used;
+                            border-radius: 2px;
+                            background: Bridge.active-sub.bar == 0 ? Theme.primary : Theme.level(Bridge.active-sub.bar);
+                        }
                     }
                 }
             }
-            Rectangle { width: 1px; background: Theme.line; }
-            VerticalLayout {
-                horizontal-stretch: 2;
-                // 再窄就看不全 127.0.0.1 后面的端口了
-                min-width: 192px;
-                SwitchRow {
-                    vertical-stretch: 1;
-                    title: @tr("系统代理");
-                    note: "127.0.0.1:" + Bridge.mixed-port;
-                    checked: Bridge.system-proxy;
-                    toggled(on) => { Bridge.set-system-proxy(on); }
+            if Bridge.active-sub.name != "": Muted {
+                text: Bridge.active-sub.usage;
+                color: Theme.level(Bridge.active-sub.level);
+                overflow: elide;
+            }
+        }
+
+        HomeCard {
+            x: grid.half + 12px;
+            y: 0;
+            width: grid.half;
+            height: 128px;
+            CardHead {
+                icon: "M12 4A8 8 0 1 0 12 20A8 8 0 1 0 12 4M4 12H20M12 4C14.5 6.5 14.5 17.5 12 20M12 4C9.5 6.5 9.5 17.5 12 20";
+                title: @tr("当前节点");
+                padding-right: -4px;
+                AppButton { text: @tr("代理页"); link: true; height: 28px; clicked => { root.open-proxies(); } }
+            }
+            if Bridge.current-group != "": HorizontalLayout {
+                spacing: 8px;
+                PickBox {
+                    horizontal-stretch: 2;
+                    preferred-width: 0px;
+                    kind: "group";
+                    label: @tr("策略组");
+                    text: Bridge.current-group;
+                    // 全局模式只有 GLOBAL
+                    enabled: Bridge.current-group != "GLOBAL";
+                    picked(id) => { Bridge.pick-home-group(id); }
                 }
-                Rectangle { height: 1px; background: Theme.line; }
-                SwitchRow {
-                    vertical-stretch: 1;
-                    title: @tr("TUN 模式");
-                    note: Bridge.tun-pending != "" ? Bridge.tun-pending : @tr("接管全部流量");
-                    busy: Bridge.tun-pending != "";
-                    checked: Bridge.tun;
-                    toggled(on) => { Bridge.set-tun(on); }
+                PickBox {
+                    horizontal-stretch: 3;
+                    preferred-width: 0px;
+                    kind: "node";
+                    label: @tr("节点");
+                    text: Bridge.current-node;
+                    note: Bridge.current-delay;
+                    level: Bridge.current-level;
+                    bold: true;
+                    picked(id) => { Bridge.select-home-node(id); }
                 }
+            }
+            // 直连模式、没有可选的组
+            if Bridge.current-group == "": Label {
+                height: 32px;
+                text: Bridge.current-node;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            exit := VerticalLayout {
+                // 地址、地点、按钮排不下一行时（半张卡片窄、IPv6、多了“可能已变”），地址单独占一行
+                property <bool> split: Bridge.exit-ip != "" && (root.long-ip || Bridge.exit-stale || grid.half < 320px);
+                if exit.split: HorizontalLayout {
+                    spacing: 6px;
+                    if !root.long-ip: Muted { text: @tr("出口 IP"); vertical-alignment: center; }
+                    Label { text: Bridge.exit-ip; font-size: root.long-ip ? 12px : 13px; overflow: elide; horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    height: exit.split ? 30px : 32px;
+                    spacing: 6px;
+                    // 分两行时标签跟着地址走；IPv6 那行放不下才挪下来，有警告时省掉
+                    if !exit.split || (root.long-ip && !Bridge.exit-stale): Muted { text: @tr("出口 IP"); vertical-alignment: center; }
+                    if !exit.split && Bridge.exit-ip != "": Label { text: Bridge.exit-ip; vertical-alignment: center; }
+                    if Bridge.exit-stale: Muted { text: @tr("可能已变"); color: Theme.warn; vertical-alignment: center; }
+                    Muted {
+                        text: Bridge.exit-note;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
+                        max-lines: 2;
+                    }
+                    if Bridge.exit-ip != "": VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: "M9 9H20V20H9ZM5 15H4V4H15V5";
+                            label: @tr("复制出口 IP");
+                            changed focused => { root.on-copy = self.focused; }
+                            clicked => {
+                                hidden.text = Bridge.exit-ip;
+                                hidden.select-all();
+                                hidden.copy();
+                                hidden.text = "";
+                                Bridge.done(@tr("已复制出口 IP"));
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: "M19 12A7 7 0 1 1 16.9 7M17 3V7.5H12.5";
+                            label: @tr("查询出口 IP");
+                            enabled: Bridge.running && !Bridge.exit-busy;
+                            clicked => {
+                                // 重查时旧结果不留，“复制”会消失：焦点在它上面的话先接过来
+                                if (root.on-copy) { root.on-copy = false; self.focus(); }
+                                Bridge.look-up-exit();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HomeCard {
+            x: 0;
+            y: 140px;
+            width: grid.half;
+            height: 140px;
+            CardHead {
+                icon: "M7 4V16M3 12L7 16L11 12M17 20V8M13 12L17 8L21 12";
+                title: @tr("接管方式");
+                if root.loose: Muted {
+                    text: @tr("系统流量没有走代理");
+                    color: Theme.warn;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            SwitchRow {
+                title: @tr("系统代理");
+                note: "127.0.0.1:" + Bridge.mixed-port;
+                checked: Bridge.system-proxy;
+                toggled(on) => { Bridge.set-system-proxy(on); }
+            }
+            SwitchRow {
+                title: @tr("TUN 模式");
+                note: Bridge.tun-pending != "" ? Bridge.tun-pending : @tr("接管全部流量");
+                busy: Bridge.tun-pending != "";
+                checked: Bridge.tun;
+                toggled(on) => { Bridge.set-tun(on); }
+            }
+        }
+
+        HomeCard {
+            x: grid.half + 12px;
+            y: 140px;
+            width: grid.half;
+            height: 140px;
+            CardHead {
+                icon: "M11 6H20M11 12H20M11 18H20M3 6L4.5 7.5L7 4.5M3 12L4.5 13.5L7 10.5M3 18L4.5 19.5L7 16.5";
+                title: @tr("模式");
+            }
+            if Bridge.mode-switch: VerticalLayout {
+                padding-top: 4px;
+                padding-bottom: 6px;
+                Segmented {
+                    Segment { text: @tr("mode" => "规则"); compact: true; current: Bridge.mode == "rule"; picked => { Bridge.set-mode("rule"); } }
+                    Segment { text: @tr("全局"); compact: true; current: Bridge.mode == "global"; picked => { Bridge.set-mode("global"); } }
+                    Segment { text: @tr("直连"); compact: true; current: Bridge.mode == "direct"; picked => { Bridge.set-mode("direct"); } }
+                }
+            }
+            Muted {
+                text: !Bridge.mode-switch ? @tr("这份订阅不能切换模式")
+                    : Bridge.global-direct ? @tr("全局模式现在走直连")
+                    : Bridge.mode == "global" ? @tr("全部流量走同一个节点")
+                    : Bridge.mode == "direct" ? @tr("全部流量不走代理")
+                    : @tr("按订阅的规则分流");
+                color: Bridge.global-direct ? Theme.warn : Theme.muted;
+                wrap: word-wrap;
             }
         }
     }
 
     // 窗口最矮时放不下它和横幅：出了错先看错误
-    if !root.empty && !root.tight: Card {
-        vertical-stretch: 0;
-        // 定死：查到之后多一行，不能让下面的卡片跟着动
-        height: 54px;
-        HorizontalLayout {
-            padding-left: Theme.inset;
-            padding-right: Theme.inset;
-            spacing: 16px;
-            Label { text: @tr("出口 IP"); font-weight: 700; vertical-alignment: center; }
-            // 上下两行：IPv6 很长，放一行的话最小宽度下看不到地点
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                if Bridge.exit-ip != "": Label { text: Bridge.exit-ip; overflow: elide; }
-                HorizontalLayout {
-                    spacing: 6px;
-                    if Bridge.exit-stale: Muted { text: @tr("可能已变"); color: Theme.warn; horizontal-stretch: 0; }
-                    Muted { text: Bridge.exit-note; overflow: elide; horizontal-stretch: 1; }
-                }
-            }
-            if Bridge.exit-ip != "": VerticalLayout {
-                alignment: center;
-                CopyButton {
-                    label: @tr("复制出口 IP");
-                    changed focused => { root.on-copy = self.focused; }
-                    take => { Bridge.exit-ip }
-                    copied => { Bridge.done(@tr("已复制出口 IP")); }
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                AppButton {
-                    text: @tr("查询");
-                    label: @tr("查询出口 IP");
-                    enabled: Bridge.running && !Bridge.exit-busy;
-                    clicked => {
-                        // 重查时旧结果不留，“复制”会消失：焦点在它上面的话先接过来
-                        if (root.on-copy) { root.on-copy = false; self.focus(); }
-                        Bridge.look-up-exit();
-                    }
-                }
-            }
-        }
-    }
-
-    if !root.empty: TrafficCard {
+    if !root.empty && !(root.short && Bridge.banner-title != ""): TrafficCard {
         vertical-stretch: 1;
-        compact: root.tight;
-        // 窗口最矮、横幅里有两行原因时，行高 1.5 倍的字体（微软雅黑、Noto 都不到）还剩 110
-        min-height: root.tight ? 100px : 120px;
+        compact: root.short || Bridge.banner-title != "";
+        min-height: 100px;
     }
-    if root.empty: Rectangle { vertical-stretch: 1; }
-
-    if !root.empty && Bridge.active-sub.name != "": Card {
-        vertical-stretch: 0;
-        HorizontalLayout {
-            padding: 10px;
-            padding-left: Theme.inset;
-            padding-right: Theme.inset;
-            spacing: 16px;
-            Label { text: Bridge.active-sub.name; font-weight: 700; vertical-alignment: center; overflow: elide; max-width: 180px; }
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                if Bridge.active-sub.ratio >= 0: Rectangle {
-                    height: 4px;
-                    border-radius: 2px;
-                    background: Theme.raised;
-                    Rectangle {
-                        property <float> used: Bridge.active-sub.ratio;
-                        animate used { duration: Theme.slide; easing: ease-out; }
-                        x: 0;
-                        width: parent.width * self.used;
-                        border-radius: 2px;
-                        background: Bridge.active-sub.bar == 0 ? Theme.primary : Theme.level(Bridge.active-sub.bar);
-                    }
-                }
-            }
-            Muted { text: Bridge.active-sub.usage; color: Theme.level(Bridge.active-sub.level); vertical-alignment: center; }
-            AppButton {
-                text: Bridge.active-sub.busy ? @tr("更新中…") : @tr("更新");
-                label: @tr("更新 {}", Bridge.active-sub.name);
-                enabled: !Bridge.active-sub.busy && !Bridge.updating-all;
-                clicked => { Bridge.update-sub(Bridge.active-sub.id); }
-            }
-        }
-    }
+    if root.empty || (root.short && Bridge.banner-title != ""): Rectangle { vertical-stretch: 1; }
 }

@@ -164,17 +164,11 @@ msgstr "Exit IP"
 msgid "可能已变"
 msgstr "May have changed"
 
-msgid "查询"
-msgstr "Look up"
-
 msgid "查询出口 IP"
 msgstr "Look up the exit IP"
 
-msgid "60 秒前"
-msgstr "60 s ago"
-
-msgid "现在"
-msgstr "Now"
+msgid "最近 60 秒"
+msgstr "Last 60 seconds"
 
 msgid "首页"
 msgstr "Home"
@@ -191,8 +185,8 @@ msgstr "Direct"
 msgid "还没有订阅"
 msgstr "No subscriptions yet"
 
-msgid "添加订阅地址、节点链接或本地配置文件，内核随即启动。"
-msgstr "Add a subscription address, node links or a local config file and the core starts."
+msgid "添加后内核自动启动"
+msgstr "The core starts once you add one"
 
 msgid "添加订阅"
 msgstr "Add subscription"
@@ -200,14 +194,29 @@ msgstr "Add subscription"
 msgid "当前节点"
 msgstr "Current node"
 
-msgid "当前节点 · {}"
-msgstr "Current node · {}"
+msgid "还没选订阅"
+msgstr "No subscription selected"
 
-msgid "切换节点 ›"
-msgstr "Change node ›"
+msgid "代理页"
+msgstr "Proxies page"
 
-msgid "切换节点"
-msgstr "Change node"
+msgid "策略组"
+msgstr "Group"
+
+msgid "接管方式"
+msgstr "Capture"
+
+msgid "这份订阅不能切换模式"
+msgstr "This subscription can't switch modes"
+
+msgid "全部流量走同一个节点"
+msgstr "All traffic goes through one node"
+
+msgid "全部流量不走代理"
+msgstr "All traffic goes direct"
+
+msgid "按订阅的规则分流"
+msgstr "Traffic follows the subscription's rules"
 
 msgid "系统代理"
 msgstr "System proxy"
@@ -1153,11 +1162,14 @@ msgstr "Not proxied"
 msgid "系统流量没有走代理"
 msgstr "System traffic is not proxied"
 
-msgid "本次 {}"
-msgstr "Session {}"
+msgid "本次下载"
+msgstr "Session down"
 
-msgid "本次{}总量 {}"
-msgstr "{} this session {}"
+msgid "本次上传"
+msgstr "Session up"
+
+msgid "内核内存"
+msgstr "Core memory"
 
 msgid "从网页导入"
 msgstr "Import from web pages"

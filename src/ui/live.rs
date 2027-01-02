@@ -105,19 +105,21 @@ pub fn memory(line: &str) -> Option<u64> {
     v["inuse"].as_u64().filter(|b| *b > 0)
 }
 
-fn core_info(used: Option<u64>, conns: usize) -> String {
-    let conns = trf!("连接 {conns}", "Connections {conns}");
-    match used.map(conns::size) {
-        Some(used) => trf!("内核内存 {used} · {conns}", "Core memory {used} · {conns}"),
-        None => conns,
-    }
+/// 首页流量卡片里的（连接数, 内核内存），没有的是“—”。内核没跑时连接数给 `None`，内存也不作数
+fn core_info(conns: Option<usize>, used: Option<u64>) -> (String, String) {
+    let none = || "—".to_string();
+    let used = used.filter(|_| conns.is_some());
+    (
+        conns.map_or_else(none, |n| n.to_string()),
+        used.map_or_else(none, conns::size),
+    )
 }
 
 fn home_seen(page: i32, minimized: Option<bool>, visible: Option<bool>) -> bool {
     page == HOME_PAGE && minimized != Some(true) && visible != Some(false)
 }
 
-/// 首页标题旁的内核内存与连接数，和本次总流量。后两样用连接页本来就在读的那份，不另外问
+/// 首页的连接数、内核内存和本次总流量。后两样用连接页本来就在读的那份，不另外问
 fn show_core(w: &crate::MainWindow, v: &mut View) {
     use slint::winit_030::WinitWindowAccessor;
     let ask = |f: fn(&slint::winit_030::winit::window::Window) -> Option<bool>| {
@@ -147,9 +149,10 @@ fn show_core(w: &crate::MainWindow, v: &mut View) {
     }
     let running = v.shared.main.lock().unwrap().is_some();
     let conns = v.shared.conns.lock().unwrap().0.active.len();
-    let info = running.then(|| core_info(v.used, conns));
+    let (conns, memory) = core_info(running.then_some(conns), v.used);
     let b = w.global::<crate::Bridge>();
-    b.set_core_info(info.unwrap_or_default().into());
+    b.set_conns_now(conns.into());
+    b.set_core_memory(memory.into());
     let totals = *v.shared.totals.lock().unwrap();
     let size = |b: Option<u64>| b.map_or("—".into(), |b| conns::size(b).into());
     b.set_total_up(size(totals.map(|t| t.0)));
@@ -858,8 +861,14 @@ mod tests {
         ] {
             assert_eq!(memory(line), want, "{line}");
         }
-        assert_eq!(core_info(Some(38797312), 12), "内核内存 37 MB · 连接 12");
-        assert_eq!(core_info(None, 0), "连接 0");
+        let shown = |conns, used| {
+            let (conns, memory) = core_info(conns, used);
+            format!("{conns}/{memory}")
+        };
+        assert_eq!(shown(Some(12), Some(38797312)), "12/37 MB");
+        assert_eq!(shown(Some(0), None), "0/—");
+        // 内核没跑：刚读到的内存也不作数
+        assert_eq!(shown(None, Some(38797312)), "—/—");
     }
 
     /// 假的内核：`/rules` 给 `rules`，别的都是空的

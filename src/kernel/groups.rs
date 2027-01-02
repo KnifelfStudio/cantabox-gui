@@ -53,29 +53,42 @@ pub fn proxy_groups(v: &Value) -> Vec<Group> {
     out
 }
 
-/// (组名, 节点名)。规则模式取第一个手动组，全局模式走 GLOBAL，沿 `now` 走到叶子（限 16 层防环）。
-/// sing-box 的 GLOBAL 是合成的，全局模式实际走哪由 clash_mode 规则定，这种按规则模式显示
-pub fn current_node(v: &Value, mode: &str) -> Option<(String, String)> {
-    let groups = proxy_groups(v);
-    let start = match mode {
-        "direct" => return Some((String::new(), tr!("直连", "Direct").into())),
+/// 首页显示、切换的是哪个组。全局模式固定是 GLOBAL；直连模式没有；规则模式是用户在首页挑的那个，
+/// 没挑过、挑的已经没了或不能手动选，就是第一个能手动选的（同 `current_node`）。
+/// sing-box 的 GLOBAL 是合成的，全局模式实际走哪由 clash_mode 规则定，这种按规则模式算
+pub fn home_group(v: &Value, mode: &str, pick: &str) -> Option<String> {
+    let mut groups = proxy_groups(v);
+    match mode {
+        "direct" => return None,
         // GLOBAL 只有能手动选时才在列表里
-        "global" if groups.iter().any(|g| g.name == "GLOBAL") => "GLOBAL".to_string(),
-        _ => {
-            groups
-                .into_iter()
-                .find(|g| g.manual && g.name != "GLOBAL")?
-                .name
-        }
-    };
-    let mut cur = start.clone();
+        "global" if groups.iter().any(|g| g.name == "GLOBAL") => return Some("GLOBAL".into()),
+        _ => {}
+    }
+    groups.retain(|g| g.manual && g.name != "GLOBAL");
+    let at = groups.iter().position(|g| g.name == pick).unwrap_or(0);
+    groups.into_iter().nth(at).map(|g| g.name)
+}
+
+/// 沿 `now` 走到叶子（限 16 层防环）
+pub fn leaf(v: &Value, start: &str) -> String {
+    let mut cur = start.to_string();
     for _ in 0..16 {
         match v["proxies"][cur.as_str()]["now"].as_str() {
             Some(n) if !n.is_empty() => cur = n.into(),
             _ => break,
         }
     }
-    Some((start, cur))
+    cur
+}
+
+/// (组名, 节点名)。规则模式取第一个手动组，全局模式走 GLOBAL，见 `home_group`、`leaf`
+pub fn current_node(v: &Value, mode: &str) -> Option<(String, String)> {
+    if mode == "direct" {
+        return Some((String::new(), tr!("直连", "Direct").into()));
+    }
+    let start = home_group(v, mode, "")?;
+    let node = leaf(v, &start);
+    Some((start, node))
 }
 
 /// 能单独测速的节点，也就是界面上显示延迟的那些（`ui::model::node_detail`）
@@ -159,6 +172,42 @@ mod tests {
         ] {
             assert_eq!(testable(&v(json)), want, "{json}");
         }
+    }
+
+    /// 首页的组：规则模式用挑的那个，挑不了就是第一个能手动选的；全局固定 GLOBAL，直连没有
+    #[test]
+    fn home_group_cases() {
+        let m = v(r#"{"proxies":{
+          "P":{"type":"Selector","now":"a","all":["a"]},
+          "Q":{"type":"Selector","now":"a","all":["a"]},
+          "自动":{"type":"URLTest","now":"a","all":["a"]},
+          "a":{"type":"Socks5"},
+          "GLOBAL":{"type":"Selector","now":"P","all":["P","Q","自动","a"]}}}"#);
+        // sing-box 的 GLOBAL 是合成的
+        let sb = v(r#"{"proxies":{
+          "P":{"type":"Selector","now":"d","all":["d"]},
+          "Q":{"type":"Selector","now":"d","all":["d"]},
+          "GLOBAL":{"type":"Fallback","now":"P","all":["P","Q"]}}}"#);
+        let auto_only = v(r#"{"proxies":{
+          "自动":{"type":"URLTest","now":"a","all":["a"]},
+          "GLOBAL":{"type":"Fallback","now":"自动","all":["自动"]}}}"#);
+        for (v, mode, pick, want) in [
+            (&m, "rule", "", Some("P")),
+            (&m, "rule", "Q", Some("Q")),
+            (&m, "rule", "没了", Some("P")),
+            (&m, "rule", "自动", Some("P")),
+            (&m, "rule", "GLOBAL", Some("P")),
+            (&m, "global", "Q", Some("GLOBAL")),
+            (&m, "direct", "Q", None),
+            (&sb, "global", "", Some("P")),
+            (&sb, "global", "Q", Some("Q")),
+            (&auto_only, "rule", "", None),
+            (&auto_only, "global", "自动", None),
+        ] {
+            let got = home_group(v, mode, pick);
+            assert_eq!(got.as_deref(), want, "{mode} {pick}");
+        }
+        assert_eq!(home_group(&Value::Null, "global", ""), None);
     }
 
     #[test]

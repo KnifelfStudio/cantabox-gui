@@ -29,6 +29,7 @@ mod updates;
 use crate::engine::Status;
 use crate::ipc::{Req, Resp, call};
 use crate::kernel::Api;
+use crate::kernel::groups::home_group;
 use crate::portable::{self, Touch};
 use crate::service::ServiceState;
 use model::{
@@ -69,6 +70,8 @@ struct State {
     proxies: Value,
     /// 代理页选中的组
     group: String,
+    /// 首页挑的组（见 `kernel::groups::home_group`），和代理页的各记各的
+    home_group: String,
     delays: Tested,
     testing: bool,
     /// 正在单独测速的节点
@@ -313,6 +316,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
             s.speeds.clear();
             sets::reset();
             s.group.clear();
+            s.home_group.clear();
             // 刚做完的事在这之后才给提示（见 `reload`），清不到它
             notice::sub_changed(w);
         }
@@ -518,6 +522,29 @@ fn ask(
     });
 }
 
+/// 首页的两个下拉。组只换首页看的那个；节点切到首页显示的组上
+fn wire_home(w: &crate::MainWindow, l: &Link) {
+    let b = w.global::<crate::Bridge>();
+    let wk = w.as_weak();
+    b.on_pick_home_group(move |name| {
+        let Some(w) = wk.upgrade() else { return };
+        STATE.with_borrow_mut(|s| {
+            s.home_group = name.to_string();
+            render(&w.global::<crate::Bridge>(), s);
+        });
+    });
+    let (wk, l) = (w.as_weak(), l.clone());
+    b.on_select_home_node(move |name| {
+        let group = STATE.with_borrow(|s| home_group(&s.proxies, &s.mode, &s.home_group));
+        let Some(group) = group else { return };
+        let req = Req::Select {
+            group,
+            name: name.to_string(),
+        };
+        act(&wk, &l, req, "", tr!("已切换节点", "Node switched"));
+    });
+}
+
 /// 窗口已经开着时又要开窗：托盘往标准输入写一行（见 `tray::WindowHandle`），我们到前台并马上刷新
 fn come_forward_when_told(w: slint::Weak<crate::MainWindow>, l: Link) {
     use slint::winit_030::WinitWindowAccessor;
@@ -655,6 +682,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             act(&wk, &l, req, "", tr!("已切换节点", "Node switched"));
         });
     }
+    wire_home(&w, &link);
     {
         let wk = wk.clone();
         bridge.on_test_group(move || test_group(&wk));
@@ -1484,7 +1512,8 @@ mod tests {
                 check("开关", PAGE, &|| b.set_system_proxy(true));
                 check("分段控件", PAGE, &|| b.set_mode("global".into()));
                 check("流量条", PAGE, &|| ratio(0.8));
-                check("按钮悬停", PAGE, &|| s.point(692., 443.));
+                // 订阅卡片的“更新”
+                check("按钮悬停", PAGE, &|| s.point(433., 90.));
                 check("导航悬停", SIDE, &|| {
                     let (x, y) = nav(3);
                     s.point(x, y);
@@ -1556,8 +1585,8 @@ mod tests {
             b.set_mode("rule".into());
             b.set_system_proxy(true);
             s.open(0);
-            // 停在按钮上：悬停的底色也要一起换
-            s.point(692., 443.);
+            // 停在按钮上（查询出口 IP）：悬停的底色也要一起换
+            s.point(709., 160.);
             for theme in ["light", "dark"] {
                 let all = ((0, 760), (0, 520));
                 assert!(!eases(s, all, || b.set_theme(theme.into())), "{theme}");
@@ -1670,6 +1699,62 @@ mod tests {
         });
     }
 
+    /// 首页的两个下拉：选组只换首页看的组，选节点发给托盘，组是首页的那个
+    #[test]
+    fn home_switches_group_and_node() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let log = sent.clone();
+            let dir = tempfile::tempdir().unwrap();
+            crate::ipc::fake(dir.path(), move |req| match req {
+                Req::Select { group, name } => {
+                    log.lock().unwrap().push((group, name));
+                    Resp::Ok
+                }
+                _ => Resp::Err("假的".into()),
+            });
+            let link = Link {
+                dir: dir.path().into(),
+                token: String::new(),
+            };
+            pick::wire(&s.w);
+            wire_home(&s.w, &link);
+            full_home(&b);
+            auto_group(&b);
+            s.open(0);
+            // 从最后往回：直连、全局、规则、TUN、系统代理、查询、节点框
+            s.back_and_enter(7);
+            s.press(Key::DownArrow);
+            s.enter();
+            s.until(|| sent.lock().unwrap().len() == 1);
+            assert_eq!(sent.lock().unwrap()[0], ("PROXY".into(), "香港".into()));
+
+            STATE.with_borrow_mut(|s| {
+                let group =
+                    serde_json::json!({"type": "Selector", "now": "日本", "all": ["日本", "香港"]});
+                s.proxies["proxies"]["备用"] = group;
+                s.proxies["proxies"]["GLOBAL"]["all"] = serde_json::json!(["PROXY", "备用"]);
+                render(&b, s);
+            });
+            s.settle();
+            // 焦点还在节点框上，左边是组框
+            s.press(Key::Backtab);
+            s.enter();
+            s.press(Key::DownArrow);
+            s.enter();
+            assert_eq!(b.get_current_group(), "备用");
+            assert_eq!(b.get_current_node(), "日本");
+            assert_eq!(sent.lock().unwrap().len(), 1, "选组不是选节点");
+            s.press(Key::Tab);
+            s.enter();
+            s.press(Key::DownArrow);
+            s.enter();
+            s.until(|| sent.lock().unwrap().len() == 2);
+            assert_eq!(sent.lock().unwrap()[1], ("备用".into(), "香港".into()));
+        });
+    }
+
     /// 鼠标停半秒出说明，移开就没；出不出都不动别的内容，也不挡点击。最边上的按钮也看得见整句
     #[test]
     fn a_tooltip_waits_and_stays_inside() {
@@ -1757,10 +1842,10 @@ mod tests {
             let count = looked.clone();
             b.on_look_up_exit(move || count.set(count.get() + 1));
             s.open(0);
-            // 从最后往回：订阅的“更新”、“查询”、“复制”
+            // 从最后往回：三个模式、TUN、系统代理、“查询”、“复制”
             b.set_exit_ip("203.0.113.7".into());
             s.settle();
-            s.back_and_enter(3);
+            s.back_and_enter(7);
             assert_eq!(*s.clipboard.borrow(), "203.0.113.7");
             // 是用户真实的地址，提示里不再写一遍
             assert_eq!(
@@ -1771,7 +1856,7 @@ mod tests {
             let (top, bottom) = s.changed_rows(|| b.set_exit_busy(true)).unwrap();
             b.set_exit_busy(false);
             s.settle();
-            s.click(700., (top + bottom) as f32 / 2.);
+            s.click(709., (top + bottom) as f32 / 2.);
             assert_eq!(looked.get(), 1);
             b.set_exit_ip("".into());
             s.settle();
@@ -1973,9 +2058,9 @@ mod tests {
         });
     }
 
-    /// 全局模式却走直连：用警告色在当前节点那张卡片里说，放得下；卡片外面一个像素都不动，有横幅时也一样
+    /// 全局模式却走直连：用警告色在“模式”那张卡片里说，放得下；卡片外面一个像素都不动，有横幅时也一样
     #[test]
-    fn global_direct_is_said_inside_the_node_card() {
+    fn global_direct_is_said_inside_the_mode_card() {
         on_screen(|s| {
             let b = s.w.global::<crate::Bridge>();
             full_home(&b);
@@ -1999,17 +2084,25 @@ mod tests {
                 let (xs, ys): (Vec<_>, Vec<_>) = changed.map(|i| (i % 760, i / 760)).unzip();
                 let span = |v: &[usize]| (*v.iter().min().unwrap(), *v.iter().max().unwrap());
                 let ((left, right), (top, bottom)) = (span(&xs), span(&ys));
-                // 卡片左半边从 197 到 510；高 120，字的上下各留一点空，动到外面就不止这么高
-                assert!(left > 200 && right < 505, "横幅“{banner}”：{left}..{right}");
+                // “模式”卡片占页面右半边（475 到 739）。上下两条边框在靠右、没有字、还没拐进圆角的那一列上找
+                let pixel = |y: usize| &said[(y * 760 + 726) * 4..][..4];
+                let edge = |y: &usize| pixel(*y) != pixel(top);
+                let (above, below) = ((0..top).rfind(edge), (bottom..520).find(edge));
+                assert_eq!(
+                    below.unwrap() - above.unwrap(),
+                    139,
+                    "横幅“{banner}”：字不在“模式”卡片里"
+                );
+                assert!(left > 475 && right < 739, "横幅“{banner}”：{left}..{right}");
                 assert!(
-                    bottom - top < 120 - 2 * 8,
-                    "横幅“{banner}”：{top}..{bottom}"
+                    bottom - top < 24,
+                    "横幅“{banner}”：不止一行，{top}..{bottom}"
                 );
             }
         });
     }
 
-    /// 横幅里的原因最多两行，再长也不把最下面那张卡片挤出去
+    /// 横幅里的原因最多两行，再长、窗口多高，四张卡片都完整；矮窗口带横幅时不画流量卡片
     #[test]
     fn a_long_reason_keeps_the_home_page_whole() {
         on_screen(|s| {
@@ -2019,22 +2112,56 @@ mod tests {
             b.set_banner_retry(true);
             for height in [520, 580, 619, 620, 640] {
                 s.w.window().set_size(slint::PhysicalSize::new(760, height));
-                // 最下面那张卡片：高 50，下面是间隔 10、提示条 20、留白 10
-                let last = |detail: &str| {
+                let height = height as usize;
+                let show = |detail: &str| {
                     let title = if detail.is_empty() { "" } else { "出错了" };
                     b.set_banner_title(title.into());
                     b.set_banner_detail(detail.into());
+                    b.set_mode("rule".into());
                     s.settle();
-                    let end = height as usize - 40;
-                    s.shot()[(end - 50) * 760 * 4..end * 760 * 4].to_vec()
+                    s.shot()
                 };
-                let whole = last("");
+                // 页面里的一行，不算侧栏
+                let row =
+                    |shot: &[u8], y: usize| shot[(y * 760 + 177) * 4..(y * 760 + 760) * 4].to_vec();
+                // 切模式时变的是右下那张卡片里的分段控件：(从第几行, 到第几行)
+                let switched = |before: &[u8]| {
+                    b.set_mode("global".into());
+                    s.settle();
+                    let after = s.shot();
+                    let moved = |y: &usize| row(before, *y) != row(&after, *y);
+                    let top = (0..height).find(moved).expect("分段控件不在");
+                    (top, (0..height).rfind(moved).unwrap())
+                };
+                let pixel =
+                    |shot: &[u8], x: usize, y: usize| shot[(y * 760 + x) * 4..][..4].to_vec();
+                let plain = show("");
+                let (top, bottom) = switched(&plain);
+                // 卡片下边框：分段控件往下，第一个和卡片底色不一样的像素（726 在直边上，右边分段控件之外）
+                let card = pixel(&plain, 726, top);
+                let edge = (bottom..height).find(|y| pixel(&plain, 726, *y) != card);
+                let edge = edge.unwrap();
                 for times in [1, 2, 9] {
                     let reason = "proxy group[2]: 自动选择: '香港 01' not found ".repeat(times);
-                    assert!(
-                        last(&reason) == whole,
-                        "窗口高 {height}，原因重复 {times} 遍"
+                    let what = format!("窗口高 {height}，原因重复 {times} 遍");
+                    let shot = show(&reason);
+                    let (moved_top, moved_bottom) = switched(&shot);
+                    assert_eq!(
+                        moved_bottom - moved_top,
+                        bottom - top,
+                        "{what}：分段控件被切了"
                     );
+                    let lower = edge + moved_top - top;
+                    assert!(lower < height - 40, "{what}：卡片伸出去了");
+                    assert_eq!(
+                        pixel(&shot, 726, lower),
+                        pixel(&plain, 726, edge),
+                        "{what}：看不到卡片下边框"
+                    );
+                    let bg = pixel(&shot, 190, lower);
+                    let blank =
+                        (lower + 1..height - 40).all(|y| row(&shot, y).chunks(4).all(|p| p == bg));
+                    assert_eq!(blank, height < 620, "{what}：流量卡片");
                 }
             }
         });
@@ -2886,7 +3013,8 @@ mod tests {
             let count = clicks.clone();
             b.on_update_sub(move |_| count.set(count.get() + 1));
             s.shot();
-            s.key(Key::Backtab, true); // 首页最后一个是订阅的“更新”
+            // 侧栏八个，首页第一个是订阅的“更新”
+            (0..9).for_each(|_| s.press(Key::Tab));
             s.key(Key::Return, true);
             assert_eq!(clicks.get(), 1);
             let mut sub = b.get_active_sub();
