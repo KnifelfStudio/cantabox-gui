@@ -276,71 +276,84 @@ export component ConnsPage inherits VerticalLayout {
         }
     }
 
-    if Bridge.running: HorizontalLayout {
+    // 字体再宽也不许这一行把整页撑宽（右边的东西会被挤出窗口）：里面自己定 x、宽度，它的最小宽度就不算进页面
+    if Bridge.running: Rectangle {
+        height: 32px;
         vertical-stretch: 0;
-        spacing: 12px;
-        // 已关闭的都没有速度，排不了
-        if !Bridge.conns-closed-tab: HorizontalLayout {
-            horizontal-stretch: 0;
-            spacing: 6px;
-            Muted { text: @tr("排序"); vertical-alignment: center; }
-            Segmented {
-                Segment {
-                    compact: true;
-                    text: @tr("最新");
-                    current: Bridge.conns-sort == "new";
-                    picked => { Bridge.conns-sort = "new"; Bridge.conns-changed(); }
-                }
-                Segment {
-                    compact: true;
-                    text: @tr("下行");
-                    current: Bridge.conns-sort == "down";
-                    picked => { Bridge.conns-sort = "down"; Bridge.conns-changed(); }
-                }
-                Segment {
-                    compact: true;
-                    text: @tr("上行");
-                    current: Bridge.conns-sort == "up";
-                    picked => { Bridge.conns-sort = "up"; Bridge.conns-changed(); }
-                }
-            }
-        }
-        HorizontalLayout {
-            horizontal-stretch: 0;
-            spacing: 6px;
-            Muted { text: @tr("协议"); vertical-alignment: center; }
-            Segmented {
-                Segment {
-                    compact: true;
-                    text: @tr("全部");
-                    current: Bridge.conns-net == "";
-                    picked => { Bridge.conns-net = ""; Bridge.conns-changed(); }
-                }
-                Segment {
-                    compact: true;
-                    text: "TCP";
-                    current: Bridge.conns-net == "tcp";
-                    picked => { Bridge.conns-net = "tcp"; Bridge.conns-changed(); }
-                }
-                Segment {
-                    compact: true;
-                    text: "UDP";
-                    current: Bridge.conns-net == "udp";
-                    picked => { Bridge.conns-net = "udp"; Bridge.conns-changed(); }
+        row := HorizontalLayout {
+            x: 0;
+            width: parent.width;
+            spacing: 12px;
+            /// 放不下“排序”“协议”两个标签：窗口默认大小时这一行宽 703，最小时 543
+            property <bool> narrow: self.width < 600px;
+            // 已关闭的都没有速度，排不了
+            if !Bridge.conns-closed-tab: HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 6px;
+                if !row.narrow: Muted { text: @tr("排序"); vertical-alignment: center; }
+                Segmented {
+                    // 标签收起时读屏靠它分清是哪一组
+                    accessible-role: radio-group;
+                    accessible-label: @tr("排序");
+                    Segment {
+                        compact: true;
+                        text: @tr("最新");
+                        current: Bridge.conns-sort == "new";
+                        picked => { Bridge.conns-sort = "new"; Bridge.conns-changed(); }
+                    }
+                    Segment {
+                        compact: true;
+                        text: @tr("下行");
+                        current: Bridge.conns-sort == "down";
+                        picked => { Bridge.conns-sort = "down"; Bridge.conns-changed(); }
+                    }
+                    Segment {
+                        compact: true;
+                        text: @tr("上行");
+                        current: Bridge.conns-sort == "up";
+                        picked => { Bridge.conns-sort = "up"; Bridge.conns-changed(); }
+                    }
                 }
             }
-        }
-        // 出口菜单靠右
-        Rectangle { horizontal-stretch: 1; }
-        PickBox {
-            kind: "exit";
-            label: @tr("按出口筛选");
-            text: Bridge.conns-exit == "" ? @tr("全部出口") : Bridge.conns-exit == "DIRECT" ? @tr("直连") : Bridge.conns-exit;
-            // 窗口窄时缩
-            min-width: 120px;
-            preferred-width: 200px;
-            max-width: 200px;
-            picked(id) => { Bridge.conns-exit = id; Bridge.conns-changed(); }
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 6px;
+                if !row.narrow: Muted { text: @tr("协议"); vertical-alignment: center; }
+                Segmented {
+                    accessible-role: radio-group;
+                    accessible-label: @tr("协议");
+                    Segment {
+                        compact: true;
+                        text: @tr("全部");
+                        current: Bridge.conns-net == "";
+                        picked => { Bridge.conns-net = ""; Bridge.conns-changed(); }
+                    }
+                    Segment {
+                        compact: true;
+                        text: "TCP";
+                        current: Bridge.conns-net == "tcp";
+                        picked => { Bridge.conns-net = "tcp"; Bridge.conns-changed(); }
+                    }
+                    Segment {
+                        compact: true;
+                        text: "UDP";
+                        current: Bridge.conns-net == "udp";
+                        picked => { Bridge.conns-net = "udp"; Bridge.conns-changed(); }
+                    }
+                }
+            }
+            // 出口菜单靠右
+            Rectangle { horizontal-stretch: 1; }
+            PickBox {
+                kind: "exit";
+                label: @tr("按出口筛选");
+                text: Bridge.conns-exit == "" ? @tr("全部出口") : Bridge.conns-exit == "DIRECT" ? @tr("直连") : Bridge.conns-exit;
+                // 窗口窄时缩
+                min-width: 90px;
+                preferred-width: 200px;
+                max-width: 200px;
+                picked(id) => { Bridge.conns-exit = id; Bridge.conns-changed(); }
+            }
         }
     }
 

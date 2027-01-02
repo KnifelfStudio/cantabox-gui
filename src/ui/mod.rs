@@ -887,6 +887,27 @@ mod tests {
             self.w.window().take_snapshot().unwrap().as_bytes().to_vec()
         }
 
+        /// 这几行里画到最右边的那一列。底色取第一行最右那个点
+        pub fn right_edge(&self, rows: std::ops::Range<usize>) -> Option<usize> {
+            let (shot, width) = (self.shot(), self.w.window().size().width as usize);
+            let px = |x: usize, y: usize| &shot[(y * width + x) * 4..][..4];
+            let right = |y| (0..width).rfind(|&x| px(x, y) != px(width - 1, 0));
+            rows.filter_map(right).max()
+        }
+
+        /// 换一种宽得多的字体，代替 Linux 上的缺省字体：Verdana（macOS、Windows 自带）和 DejaVu Sans（Linux）差不多宽。
+        /// 只改这个线程的这一个窗口，要在画第一帧之前调
+        pub fn wide_font(&self) {
+            use slint::fontique_012::{fontique::GenericFamily, shared_collection};
+            let mut fonts = shared_collection();
+            let mut names = ["Verdana", "DejaVu Sans"].into_iter();
+            let id = names.find_map(|name| fonts.family_id(name));
+            let id = id.expect("没有宽字体");
+            for generic in [GenericFamily::SystemUi, GenericFamily::SansSerif] {
+                fonts.set_generic_families(generic, [id].into_iter());
+            }
+        }
+
         /// 时钟是假的，不真的等
         pub fn pass(&self, time: Duration) {
             self.clock.set(self.clock.get() + time);
@@ -2959,6 +2980,57 @@ mod tests {
             back();
             s.back_and_enter(1);
             assert_eq!(b.get_editing().id, "", "没问");
+        });
+    }
+
+    /// 连接页“排序、协议、出口”那一行在宽字体下比页面宽时，整页跟着变宽，右边的东西被挤出窗口
+    #[test]
+    fn wide_fonts_do_not_widen_the_connections_page() {
+        on_screen(|s| {
+            s.wide_font();
+            let b = s.w.global::<crate::Bridge>();
+            b.set_running(true);
+            b.set_conns_open_count(3);
+            b.set_conns_closed_count(2);
+            // 760 是窗口最小宽度；600 当作比哪种字体都宽的字体
+            for width in [760, 600] {
+                s.w.window().set_size(slint::PhysicalSize::new(width, 520));
+                for lang in ["", "en"] {
+                    slint::select_bundled_translation(lang).unwrap();
+                    for closed in [false, true] {
+                        b.set_conns_closed_tab(closed);
+                        s.open(3);
+                        // 标题行里最右的按钮：页面四周留 20
+                        assert_eq!(
+                            s.right_edge(20..56),
+                            Some(width as usize - 21),
+                            "“{lang}” 宽 {width}，已关闭页签 {closed}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// 备份的文件名是个断不开的长词，英文的按钮又宽：整个页签比页面宽，冒出横向滚动条
+    #[test]
+    fn backup_names_do_not_widen_the_settings_page() {
+        on_screen(|s| {
+            s.wide_font();
+            // 拉高到不用竖着滚：竖滚动条画在右边的留白里
+            s.w.window().set_size(slint::PhysicalSize::new(760, 1000));
+            let b = s.w.global::<crate::Bridge>();
+            b.set_backups(ModelRc::new(VecModel::from(vec![crate::BackupRow {
+                name: "a".into(),
+                when: "23 h ago".into(),
+                detail: "cantabox-20270101T123456Z.json · 20 KB".into(),
+            }])));
+            s.w.set_settings_tab(3);
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                s.open(7);
+                assert_eq!(s.right_edge(20..980), Some(739), "“{lang}”");
+            }
         });
     }
 
