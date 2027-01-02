@@ -368,8 +368,14 @@ impl Api {
         let req = self.agent_with(Some(time)).get(&url);
         let r = match req.header("Authorization", self.auth()).call() {
             Ok(r) => r,
-            // mihomo 要到有第一行可给时才回响应头：这段时间没有日志
-            Err(ureq::Error::Timeout(_)) => return Ok(Vec::new()),
+            // mihomo 要到有第一行可给时才回响应头：这段时间没有日志。但 Windows 上端口没人听要约
+            // 2 秒才报拒绝，时间短的话也是超时，所以再连一下分清楚
+            Err(ureq::Error::Timeout(_)) => {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+                return Ok(Vec::new());
+            }
             Err(e) => return Err(e.to_string()),
         };
         let mut last = std::collections::VecDeque::new();
@@ -491,6 +497,8 @@ mod tests {
             secret: "s".into(),
         };
         assert!(gone.logs_for("info", Duration::from_millis(500)).is_err());
+        // Windows 上连没人听的端口要约 2 秒才被拒绝，时间先到：别的系统上用极短的时间走到同一条路
+        assert!(gone.logs_for("info", Duration::from_nanos(1)).is_err());
     }
 
     #[test]
