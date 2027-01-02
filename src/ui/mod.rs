@@ -1,4 +1,5 @@
 mod addrule;
+mod back;
 mod backups;
 pub(crate) mod conns;
 pub(crate) mod exitip;
@@ -2410,10 +2411,147 @@ mod tests {
             command('w');
             assert_eq!(closed.get(), 1);
 
+            // 后退：Windows、Linux 是 Alt+←，macOS 是 ⌘[。用编辑订阅页当二级页
+            // 先换页再打开：没改过的编辑页换页时会被关掉
+            let edit = || {
+                s.open(2);
+                b.set_editing(crate::SubRow {
+                    id: "a".into(),
+                    ..Default::default()
+                });
+                s.settle();
+                assert_eq!(b.get_editing().id, "a");
+            };
+            let go_back = |modifier: Key, key: SharedString| {
+                s.key(modifier, true);
+                s.press(key);
+                s.key(modifier, false);
+                s.settle();
+            };
+            let keys: [(bool, Key, SharedString); 2] = [
+                (false, Key::Alt, Key::LeftArrow.into()),
+                (true, Key::Control, "[".into()),
+            ];
+            for (mac, modifier, key) in keys.clone() {
+                b.set_app_menu(mac);
+                edit();
+                go_back(modifier, key);
+                assert_eq!(b.get_editing().id, "", "macOS: {mac}");
+            }
+
+            edit();
+            let page = s.w.get_page();
             b.set_recording("tun".into());
+            for (mac, modifier, key) in keys {
+                b.set_app_menu(mac);
+                s.settle();
+                go_back(modifier, key);
+            }
             command('1');
             command('w');
-            assert_eq!((s.w.get_page(), closed.get()), (5, 1), "录热键时抢了键");
+            assert_eq!((s.w.get_page(), closed.get()), (page, 1), "录热键时抢了键");
+            assert_eq!(b.get_editing().id, "a", "录热键时抢了后退");
+        });
+    }
+
+    /// 后退只关开着的二级页（节点集、规则集、流量隧道、MCP 日志、编辑订阅），焦点回到入口
+    #[test]
+    fn going_back_closes_only_the_second_level() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.set_running(true);
+            let sets = ModelRc::new(VecModel::from(vec![crate::SetRow {
+                name: "甲".into(),
+                ..Default::default()
+            }]));
+            b.set_node_sets(sets.clone());
+            b.set_rule_sets(sets);
+            let wk = s.w.as_weak();
+            b.on_edit_sub(move |row| {
+                let w = wk.unwrap();
+                let b = w.global::<crate::Bridge>();
+                b.set_edit_name(row.name.clone());
+                b.set_editing(row);
+            });
+            b.set_subs(ModelRc::new(VecModel::from(vec![crate::SubRow {
+                id: "a".into(),
+                name: "a".into(),
+                active: true,
+                ..Default::default()
+            }])));
+            let back = || {
+                s.w.invoke_go_back();
+                s.settle();
+            };
+
+            // 没开二级页：哪一页都不动
+            for page in 0..8 {
+                s.open(page);
+                let moved = s.changed_rows(|| s.w.invoke_go_back());
+                assert_eq!((moved, s.w.get_page()), (None, page), "第 {page} 页");
+            }
+
+            // 把焦点放到入口上：换一页再回来就没有焦点了，再按键走过去
+            let enter_from = |page, tab, key: Key, n| {
+                s.w.set_settings_tab(tab);
+                s.open(0);
+                s.open(page);
+                (0..n).for_each(|_| s.press(key));
+                s.settle();
+            };
+            for (what, page, tab, key, n) in [
+                ("节点集", 1, 0, Key::Tab, 9),
+                ("规则集", 4, 0, Key::Tab, 9),
+                ("流量隧道", 7, 1, Key::Tab, 21),
+                ("MCP 日志", 7, 5, Key::Backtab, 1),
+                ("编辑订阅", 2, 0, Key::Backtab, 3),
+            ] {
+                enter_from(page, tab, key, n);
+                let entry = s.shot();
+                s.enter();
+                let inside = s.shot();
+                assert!(inside != entry, "{what}：没打开");
+                // 更新弹窗开着：不动它下面的页。弹窗一开一关会挪焦点，先空开一次作对照
+                let popup = |during: &dyn Fn()| {
+                    b.set_update_open(true);
+                    s.settle();
+                    during();
+                    b.set_update_open(false);
+                    s.settle();
+                    s.shot()
+                };
+                let untouched = popup(&|| ());
+                assert!(popup(&back) == untouched, "{what}：弹窗开着也退了");
+                back();
+                assert!(s.shot() != untouched, "{what}：没退");
+                assert_eq!(s.w.get_page(), page, "{what}");
+                s.enter();
+                assert!(s.shot() == inside, "{what}：焦点没回到入口");
+                back();
+            }
+
+            // 有改动没保存：先问，问着的时候是继续编辑，同 Esc
+            enter_from(2, 0, Key::Backtab, 3);
+            s.enter();
+            b.set_edit_name("新的".into());
+            s.settle();
+            let draft = || (b.get_editing().id, b.get_edit_name());
+            let kept = (SharedString::from("a"), SharedString::from("新的"));
+            back();
+            assert_eq!(draft(), kept);
+            let asked = s.shot();
+            back();
+            assert!(s.shot() != asked, "问题没收起");
+            assert_eq!(draft(), kept);
+            // 切走之后草稿还在，别的页上后退碰不到它
+            s.open(0);
+            back();
+            assert_eq!(draft(), kept);
+            // 再问一次：焦点在“继续编辑”上，前一个是“放弃改动”
+            s.open(2);
+            back();
+            s.back_and_enter(1);
+            assert_eq!(b.get_editing().id, "", "没问");
         });
     }
 

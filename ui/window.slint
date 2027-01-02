@@ -45,6 +45,22 @@ export component MainWindow inherits Window {
     property <bool> from-sets;
     /// 设置页停在哪个页签
     in-out property <int> settings-tab;
+    /// 开着二级页：节点集、规则集、流量隧道、MCP 日志、编辑订阅
+    property <bool> second-level: root.show-sets || root.show-tunnels || root.show-mcp-log
+        || (root.page == 2 && Bridge.editing.id != "");
+    // 二级页的“返回”：按钮和后退走同一处，焦点放回入口
+    function leave-sets() { root.from-sets = true; root.show-sets = false; }
+    function leave-tunnels() { root.from-tunnels = true; root.show-tunnels = false; }
+    function leave-mcp-log() { root.from-mcp-log = true; root.show-mcp-log = false; }
+    /// 鼠标侧键、触控板右滑、菜单和快捷键的“后退”
+    public function go-back() {
+        if (Bridge.update-open) { return; }
+        if (root.show-sets) { root.leave-sets(); }
+        else if (root.show-tunnels) { root.leave-tunnels(); }
+        else if (root.show-mcp-log) { root.leave-mcp-log(); }
+        // 编辑页在订阅页里面，够不着：请它当作按了一次 Esc。没开着就没人听
+        else { Bridge.back += 1; }
+    }
     changed page => {
         // 最终配置在设置页的一个页签里：离开设置页就丢掉
         if (root.page != 7) { Bridge.close-config(); }
@@ -70,6 +86,13 @@ export component MainWindow inherits Window {
         visible: Bridge.app-menu;
         Menu {
             title: @tr("前往");
+            MenuItem {
+                title: @tr("后退");
+                shortcut: !root.keyed ? @keys() : Bridge.app-menu ? @keys(Control + "[") : @keys(Alt + LeftArrow);
+                enabled: root.second-level;
+                activated => { root.go-back(); }
+            }
+            MenuSeparator { }
             MenuItem { title: @tr("首页"); shortcut: root.keyed ? @keys(Control + "1") : @keys(); activated => { root.page = 0; } }
             MenuItem { title: @tr("代理"); shortcut: root.keyed ? @keys(Control + "2") : @keys(); activated => { root.page = 1; } }
             MenuItem { title: @tr("订阅"); shortcut: root.keyed ? @keys(Control + "3") : @keys(); activated => { root.page = 2; } }
@@ -278,7 +301,7 @@ export component MainWindow inherits Window {
                 back-text: @tr("返回代理");
                 sets: Bridge.node-sets;
                 all-busy: Bridge.node-sets-busy;
-                back => { root.from-sets = true; root.show-sets = false; }
+                back => { root.leave-sets(); }
             }
             if root.page == 2: SubsPage { vertical-stretch: 1; }
             if root.page == 3: ConnsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
@@ -295,7 +318,7 @@ export component MainWindow inherits Window {
                 back-text: @tr("返回规则");
                 sets: Bridge.rule-sets;
                 all-busy: Bridge.rule-sets-busy;
-                back => { root.from-sets = true; root.show-sets = false; }
+                back => { root.leave-sets(); }
             }
             if root.page == 5: LogsPage { vertical-stretch: 1; open-subs => { root.page = 2; } }
             if root.page == 6: TestPage { vertical-stretch: 1; }
@@ -309,17 +332,11 @@ export component MainWindow inherits Window {
             }
             if root.page == 7 && root.show-mcp-log: McpLogPage {
                 vertical-stretch: 1;
-                back => {
-                    root.from-mcp-log = true;
-                    root.show-mcp-log = false;
-                }
+                back => { root.leave-mcp-log(); }
             }
             if root.page == 7 && root.show-tunnels: TunnelsPage {
                 vertical-stretch: 1;
-                back => {
-                    root.from-tunnels = true;
-                    root.show-tunnels = false;
-                }
+                back => { root.leave-tunnels(); }
             }
             NoticeBar { }
         }

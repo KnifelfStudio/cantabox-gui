@@ -408,6 +408,8 @@ export component SubsPage inherits VerticalLayout {
 
     if Bridge.editing.id != "": Escape {
         vertical-stretch: 1;
+        property <int> back: Bridge.back;
+        changed back => { editor.escape(); }
         escaped => { editor.escape(); }
         editor := SubEditor { edited <=> root.edited; }
     }

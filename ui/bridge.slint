@@ -332,6 +332,8 @@ export global Bridge {
     callback page-changed(int);
     /// 每加一，当前页的筛选框就要焦点（⌘F）
     in-out property <int> find;
+    /// 每加一，编辑订阅页当作按了一次 Esc（后退）
+    in-out property <int> back;
     /// 关掉窗口，也就是退出窗口进程；托盘和代理照常
     callback close-window();
     /// 应用的菜单在屏幕顶上，不占窗口的地方（macOS）。别的平台不显示菜单，只用它的快捷键

@@ -1153,6 +1153,9 @@ msgstr "Hide the add form"
 msgid "前往"
 msgstr "Go"
 
+msgid "后退"
+msgstr "Back"
+
 msgid "筛选当前页"
 msgstr "Filter This Page"
 

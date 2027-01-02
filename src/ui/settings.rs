@@ -4,7 +4,7 @@ use super::updates::{
     KERNELS, cancel_download, check_updates, load_kernels, open_download, render_kernels,
     update_geo, update_kernel, upgrade,
 };
-use super::{Link, STATE, act, act_then, ask, model, reload, subs, sync};
+use super::{Link, STATE, act, act_then, ask, back, model, reload, subs, sync};
 use crate::engine::ConfigView;
 use crate::hotkey::{self, Recorded};
 use crate::ipc::{Req, Resp};
@@ -12,11 +12,12 @@ use crate::portable::{self, Touch};
 use crate::service::ServiceState;
 use crate::store::{PortKind, Store};
 use model::headline;
-use slint::winit_030::winit::event::{ElementState, WindowEvent};
+use slint::winit_030::winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use slint::winit_030::winit::keyboard::{ModifiersState, PhysicalKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::time::Instant;
 
 thread_local! {
     /// 取回来的配置，切换“主内核 / 中转”时不用再问托盘
@@ -536,10 +537,12 @@ fn set_hotkey(w: &slint::Weak<crate::MainWindow>, l: &Link, action: &str, keys: 
     act(w, l, Req::SetHotkey { action, keys }, "", "");
 }
 
-/// 录热键时接管键盘。认物理键位（`KeyP`）：Slint 给界面的是逻辑字符，macOS 上 Option+A 是 `å`
+/// 录热键时接管键盘。认物理键位（`KeyP`）：Slint 给界面的是逻辑字符，macOS 上 Option+A 是 `å`。
+/// 平时认“后退”的鼠标侧键和右滑（一个窗口只能挂一个这样的钩子）
 fn watch_keys(w: &crate::MainWindow, link: &Link) {
     let (wk, link) = (w.as_weak(), link.clone());
     let mut mods = ModifiersState::empty();
+    let mut swipe = back::Swipe::default();
     w.window().on_winit_window_event(move |_, event| {
         if let WindowEvent::ModifiersChanged(m) = event {
             mods = m.state();
@@ -550,6 +553,27 @@ fn watch_keys(w: &crate::MainWindow, link: &Link) {
         let b = w.global::<crate::Bridge>();
         let action = b.get_recording();
         if action.is_empty() {
+            match event {
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Back,
+                    ..
+                } => {
+                    w.invoke_go_back();
+                    return EventResult::PreventDefault;
+                }
+                // 事件照样往下传：页面该滚还滚
+                WindowEvent::MouseWheel {
+                    delta: MouseScrollDelta::PixelDelta(d),
+                    ..
+                } if cfg!(target_os = "macos") => {
+                    let d = d.to_logical::<f64>(w.window().scale_factor().into());
+                    if swipe.feed((d.x, d.y), Instant::now()) {
+                        w.invoke_go_back();
+                    }
+                }
+                _ => {}
+            }
             return EventResult::Propagate;
         }
         let stop = || {
