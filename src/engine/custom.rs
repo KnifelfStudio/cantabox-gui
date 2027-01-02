@@ -2,7 +2,7 @@
 use super::apply::new_config;
 use super::{Engine, Inner};
 use crate::config::script::Script;
-use crate::config::{self, Part};
+use crate::config::{self, Part, overlay};
 use crate::store::{ScriptMeta, Settings, SubMeta, random_hex};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +28,146 @@ pub(super) struct Custom {
     own_script: Text,
 }
 
+/// 覆写和脚本里的某一份，经 MCP 读写的单位。里面是订阅或脚本的编号
+#[derive(Debug, Clone)]
+pub enum Doc {
+    /// None = 全局覆写
+    Override(Option<String>),
+    /// 全局脚本
+    Script(String),
+    /// 订阅自己的脚本
+    SubScript(String),
+}
+
 impl Engine {
+    /// 编号从外面来、会拼进路径，先认过。返回这一份现在是不是正用着
+    fn doc_in_use(&self, s: &Settings, doc: &Doc) -> Result<bool, String> {
+        let active = self.customizable(s);
+        let sub = |id: &str| {
+            let sub = self
+                .find_sub(id)
+                .ok_or(tr!("订阅不存在", "The subscription no longer exists"))?;
+            if sub.kind == "singbox" {
+                return Err(tr!(
+                    "sing-box 订阅不过覆写和脚本",
+                    "sing-box subscriptions do not use overrides or scripts"
+                )
+                .into());
+            }
+            Ok(active.as_ref().is_some_and(|a| a.id == sub.id))
+        };
+        match doc {
+            Doc::Override(None) => Ok(active.is_some()),
+            Doc::Override(Some(id)) | Doc::SubScript(id) => sub(id),
+            Doc::Script(id) => {
+                let list = self.store.scripts(s);
+                let script = list.iter().find(|m| m.id == *id);
+                let script = script.ok_or(tr!("脚本不存在", "The script no longer exists"))?;
+                Ok(script.on && active.is_some())
+            }
+        }
+    }
+
+    /// 没有这个文件是 None
+    fn doc_text(&self, doc: &Doc) -> Result<Option<String>, String> {
+        let text = match doc {
+            Doc::Override(id) => self.store.read_override(id.as_deref()),
+            Doc::SubScript(id) => self.store.read_sub_script(id),
+            Doc::Script(id) => match self.store.script_file(id).map(std::fs::read_to_string) {
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                r => r.transpose(),
+            },
+        };
+        text.map_err(|e| trf!("读不了：{e}", "cannot read it: {e}"))
+    }
+
+    /// `text` 为 None = 删掉
+    fn set_doc(&self, doc: &Doc, text: Option<&str>) -> std::io::Result<()> {
+        match doc {
+            Doc::Override(id) => self.store.write_override(id.as_deref(), text),
+            Doc::SubScript(id) => self.store.write_sub_script(id, text),
+            Doc::Script(id) => {
+                let path = self.store.script_file(id);
+                let path = path.ok_or(std::io::ErrorKind::InvalidInput)?;
+                crate::store::write_or_remove(&path, text)
+            }
+        }
+    }
+
+    pub fn read_doc(&self, doc: &Doc) -> Result<Option<String>, String> {
+        self.doc_in_use(&self.store.load_settings(), doc)?;
+        self.doc_text(doc)
+    }
+
+    pub fn write_doc(&self, doc: &Doc, text: &str) -> Result<bool, String> {
+        self.edit_doc(doc, |_| Ok(text.into()))
+    }
+
+    /// 锁里读出原来的交给 `change`，写回它给的：两处同时改不会盖掉一处。
+    /// 正用着的马上应用，不成就当没写过（同 `change_own`）。返回 true = 已经用上了，false = 只是存下
+    pub fn edit_doc(
+        &self,
+        doc: &Doc,
+        change: impl FnOnce(Option<&str>) -> Result<String, String>,
+    ) -> Result<bool, String> {
+        let mut g = self.g();
+        let in_use = self.doc_in_use(&self.store.load_settings(), doc)?;
+        let old = self.doc_text(doc)?;
+        let new = change(old.as_deref())?;
+        // 不用的那份没有内核帮着查，覆写至少要读得懂
+        if let Doc::Override(_) = doc {
+            config::check_size(&new)?;
+            overlay::parse(&new)?;
+        }
+        let write = || {
+            let failed = |e| trf!("写文件失败：{e}", "Cannot write the file: {e}");
+            self.set_doc(doc, Some(&new)).map_err(failed)
+        };
+        if !in_use {
+            write()?;
+            return Ok(false);
+        }
+        self.apply_or_undo(&mut g, write, || {
+            let _ = self.set_doc(doc, old.as_deref());
+        })?;
+        Ok(true)
+    }
+
+    /// 改了用户自己的文件马上应用；不成就改回去，当没动过
+    pub(super) fn apply_or_undo(
+        &self,
+        g: &mut Inner,
+        write: impl FnOnce() -> Result<(), String>,
+        undo: impl Fn(),
+    ) -> Result<(), String> {
+        let seen = g.custom_seen.clone();
+        let errors = (
+            g.error.clone(),
+            g.script_error.clone(),
+            g.override_error.clone(),
+            g.sub_override_error.clone(),
+        );
+        if let Err(e) = write() {
+            // 可能只写了一半
+            undo();
+            return Err(e);
+        }
+        let mut r = self.apply_locked(g);
+        if let Err(e) = &mut r {
+            *e = Self::blame(g, new_config(), std::mem::take(e));
+            // 文件要是放不回去，`poll_custom` 会发现它和 `seen` 不一样，再应用一次把错误显示出来
+            undo();
+            g.custom_seen = seen;
+            (
+                g.error,
+                g.script_error,
+                g.override_error,
+                g.sub_override_error,
+            ) = errors;
+        }
+        r
+    }
+
     fn read_custom(&self, s: &Settings, sub: &SubMeta) -> Custom {
         let text = |read: std::io::Result<Option<String>>| -> Text {
             let text = read.transpose()?;
@@ -223,7 +362,9 @@ mod tests {
     use super::*;
     use crate::config::overlay::Match;
     use crate::engine::NewRule;
-    use crate::engine::testing::{GOOD, SB, T, engine_on, rules_of, serve, t, t2};
+    use crate::engine::testing::{
+        GOOD, GOOD_BA, SB, T, bare, engine_on, no_service, rules_of, serve, t, t2,
+    };
 
     fn has_proxy(e: &Engine, name: &str) -> bool {
         let g = e.inner.lock().unwrap();
@@ -580,5 +721,118 @@ mod tests {
         let st = t.eng.status();
         assert!(st.running);
         assert_eq!((st.override_error, st.sub_override_error), (None, None));
+    }
+
+    type Errors = (Option<String>, Option<String>, Option<String>);
+
+    fn errors(e: &Engine) -> Errors {
+        let s = e.status();
+        let script = s.scripts.iter().find_map(|m| m.error.clone());
+        (s.error, s.override_error.or(s.sub_override_error), script)
+    }
+
+    /// 经 MCP 写覆写、脚本：写好的马上生效，写坏的就当没写过
+    #[test]
+    fn write_doc_applies_or_rolls_back() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        let id = t.eng.add_sub("x", &url, "mihomo", None).unwrap().id();
+        let global = Doc::Override(None);
+        assert_eq!(t.eng.read_doc(&global), Ok(None));
+        let text = "prepend-rules:\n  - DOMAIN,a.example,DIRECT\n";
+        assert_eq!(t.eng.write_doc(&global, text), Ok(true));
+        assert_eq!(rules_of(&t.eng), ["a.example>DIRECT", ">PROXY"]);
+        assert_eq!(t.eng.read_doc(&global), Ok(Some(text.into())));
+        assert!(!t.eng.poll_custom(), "写的时候已经应用过");
+
+        let script = Doc::Script(t.eng.add_script("s").unwrap());
+        t.eng.poll_custom();
+        let rules = rules_of(&t.eng);
+        let good_errors = errors(&t.eng);
+        assert_eq!(good_errors, (None, None, None));
+        for (doc, bad) in [
+            (Doc::Override(None), "prepend-rules: ["),
+            (
+                Doc::Override(None),
+                "prepend-rules:\n  - DOMAIN,b.example,NOWHERE\n",
+            ),
+            (Doc::Override(Some(id.clone())), "oops: 1\n"),
+            (script.clone(), "function main(c) { oops() }"),
+            (Doc::SubScript(id.clone()), "function main(c) { throw 'x' }"),
+        ] {
+            let old = t.eng.read_doc(&doc).unwrap();
+            let e = t.eng.write_doc(&doc, bad).unwrap_err();
+            assert_eq!(t.eng.read_doc(&doc).unwrap(), old, "{bad}: {e}");
+            assert_eq!(rules_of(&t.eng), rules, "{bad}");
+            assert_eq!(errors(&t.eng), good_errors, "{bad}");
+            assert!(!t.eng.poll_custom(), "{bad}: 没有残留");
+        }
+    }
+
+    /// 不是正用着的只存下来，覆写至少要解析得了
+    #[test]
+    fn write_doc_for_an_inactive_sub_only_saves() {
+        let Some(t) = t() else { return };
+        let (url, _) = serve(GOOD);
+        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
+        let (other, body) = serve(GOOD_BA);
+        let other = t.eng.add_sub("y", &other, "mihomo", None).unwrap().id();
+        *body.lock().unwrap() = SB.into();
+        let (sb, _) = serve(SB);
+        let sb = t.eng.add_sub("z", &sb, "singbox", None).unwrap().id();
+        let rules = rules_of(&t.eng);
+
+        let doc = Doc::Override(Some(other.clone()));
+        let text = "prepend-rules:\n  - DOMAIN,a.example,DIRECT\n";
+        assert_eq!(t.eng.write_doc(&doc, text), Ok(false));
+        assert_eq!(t.eng.read_doc(&doc), Ok(Some(text.into())));
+        assert!(t.eng.write_doc(&doc, "prepend-rules: [").is_err());
+        assert_eq!(t.eng.read_doc(&doc), Ok(Some(text.into())));
+        let script = Doc::SubScript(other);
+        assert_eq!(
+            t.eng.write_doc(&script, "nonsense("),
+            Ok(false),
+            "脚本存着，切过去才跑"
+        );
+        // 关着的全局脚本
+        let id = t.eng.add_script("off").unwrap();
+        t.eng.set_script(&id, false).unwrap();
+        assert_eq!(t.eng.write_doc(&Doc::Script(id), "nonsense("), Ok(false));
+        // sing-box 订阅不过覆写和脚本
+        for doc in [Doc::Override(Some(sb.clone())), Doc::SubScript(sb)] {
+            assert!(t.eng.write_doc(&doc, "").is_err(), "{doc:?}");
+        }
+        assert_eq!(rules_of(&t.eng), rules);
+    }
+
+    /// 编号从外面来，会拼进路径
+    #[test]
+    fn write_doc_rejects_unknown_ids() {
+        let (d, eng) = bare(no_service());
+        let files = || {
+            let mut all = Vec::new();
+            for dir in [
+                d.path().to_path_buf(),
+                d.path().join("subs"),
+                d.path().join("scripts"),
+            ] {
+                all.extend(std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()));
+            }
+            all.sort();
+            all
+        };
+        let before = files();
+        for doc in [
+            Doc::Override(Some("../x".into())),
+            Doc::Override(Some("nope".into())),
+            Doc::SubScript("../x".into()),
+            Doc::Script("../x".into()),
+            Doc::Script("0a1b2c3d".into()),
+            Doc::Script("script".into()),
+        ] {
+            assert!(eng.write_doc(&doc, "").is_err(), "{doc:?}");
+            assert!(eng.read_doc(&doc).is_err(), "{doc:?}");
+        }
+        assert_eq!(files(), before);
     }
 }

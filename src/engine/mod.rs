@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subs::ImportSlot;
 use updates::Releases;
 
-pub use custom::ScriptInfo;
+pub use custom::{Doc, ScriptInfo};
 pub use host::{ProxyCtl, ServiceCfg};
 pub use rules::{NewRule, RuleBook};
 pub use status::{ConfigView, KernelInfo, Status, TunnelsView};

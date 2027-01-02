@@ -43,6 +43,11 @@ impl Engine {
         self.store.dir().join("backups")
     }
 
+    /// 现在就存一份（MCP 的“新建备份”），和定时的那份一样处理
+    pub fn backup_now(&self) -> Result<(), String> {
+        self.back_up()
+    }
+
     /// 定时存下来的备份，新的在前
     pub fn backups(&self) -> Vec<backup::File> {
         backup::list(&self.backups_dir())
@@ -867,6 +872,17 @@ mod tests {
                 assert!(now == before, "{}", String::from_utf8_lossy(&now));
             }
         }
+    }
+
+    /// 用户（经 MCP）点了立即备份：和定时的走同一条路，内容没变不多存
+    #[test]
+    fn backup_now_makes_a_file() {
+        let (_d, eng) = bare(no_service());
+        assert!(eng.backups().is_empty());
+        eng.backup_now().unwrap();
+        assert_eq!(eng.backups().len(), 1);
+        eng.backup_now().unwrap();
+        assert_eq!(eng.backups().len(), 1);
     }
 
     /// 名字从窗口来，会拼进路径

@@ -23,6 +23,8 @@ pub struct Api {
     pub secret: String,
 }
 
+/// `logs_for` 最多给这么多行
+const LOG_LINES: usize = 1000;
 /// 测速的缺省地址与超时（4a 设计 §4）
 const TEST_URL: &str = "https://www.gstatic.com/generate_204";
 pub const TEST_TIMEOUT_MS: u32 = 5000;
@@ -359,6 +361,28 @@ impl Api {
         self.stream(&format!("/logs?level={level}"))
     }
 
+    /// 收 `time` 这么久的 `/logs`。整个调用（含读正文）限时，到时间把读到的给出来；只留最后 `LOG_LINES` 行
+    pub fn logs_for(&self, level: &str, time: Duration) -> Result<Vec<String>, String> {
+        use std::io::BufRead;
+        let url = self.url(&format!("/logs?level={}", escape(level)));
+        let req = self.agent_with(Some(time)).get(&url);
+        let r = match req.header("Authorization", self.auth()).call() {
+            Ok(r) => r,
+            // mihomo 要到有第一行可给时才回响应头：这段时间没有日志
+            Err(ureq::Error::Timeout(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut last = std::collections::VecDeque::new();
+        let lines = std::io::BufReader::new(r.into_body().into_reader()).lines();
+        for line in lines.map_while(Result::ok) {
+            if last.len() == LOG_LINES {
+                last.pop_front();
+            }
+            last.push_back(line);
+        }
+        Ok(last.into())
+    }
+
     pub fn select(&self, group: &str, name: &str) -> Result<(), String> {
         self.send(
             self.agent()
@@ -432,6 +456,41 @@ mod tests {
         assert!(has("G3") && !has("G2"));
         first.join().unwrap().unwrap();
         assert!(has("G3") && !has("G2"));
+    }
+
+    /// 收下请求，应答 `head`（可以什么都不给）之后一直挂着
+    fn hanging_api(head: &'static str) -> Api {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let _ = c.read(&mut [0; 4096]);
+            c.write_all(head.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        Api {
+            port,
+            secret: "s".into(),
+        }
+    }
+
+    /// `/logs` 是不结束的流：到时间就停，读到多少给多少。mihomo 没有日志可给时连响应头都不发
+    #[test]
+    fn logs_for_stops_in_time() {
+        let two = "HTTP/1.1 200 X\r\nConnection: close\r\n\r\n{\"a\":1}\n{\"a\":2}\n";
+        for (head, want) in [("", vec![]), (two, vec![r#"{"a":1}"#, r#"{"a":2}"#])] {
+            let started = Instant::now();
+            let got = hanging_api(head).logs_for("info", Duration::from_millis(500));
+            assert_eq!(got.unwrap(), want);
+            assert!(started.elapsed() < Duration::from_secs(3), "{head:?}");
+        }
+        // 内核没在听要报错，别当成“这段时间没有日志”
+        let gone = Api {
+            port: crate::kernel::free_port(),
+            secret: "s".into(),
+        };
+        assert!(gone.logs_for("info", Duration::from_millis(500)).is_err());
     }
 
     #[test]

@@ -545,7 +545,7 @@ fn read_if_exists(path: &Path) -> io::Result<Option<String>> {
 }
 
 /// `text` 为 None = 删掉，本来就没有不算错
-fn write_or_remove(path: &Path, text: Option<&str>) -> io::Result<()> {
+pub(crate) fn write_or_remove(path: &Path, text: Option<&str>) -> io::Result<()> {
     match text {
         Some(text) => write_private(path, text.as_bytes()),
         None => match std::fs::remove_file(path) {
