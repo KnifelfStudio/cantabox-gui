@@ -640,7 +640,9 @@ mod tests {
         homeless.retain(|(n, _)| *n != "Host");
         let bearer = format!("Bearer {token}x");
         let host = format!("localhost:{port}");
-        let cases: Vec<(&str, &str, &str, Vec<(&str, String)>, u16)> = vec![
+        // (说明, 方法, 路径, 请求头, 应得的状态码)
+        type Case<'a> = (&'a str, &'a str, &'a str, Vec<(&'a str, String)>, u16);
+        let cases: Vec<Case> = vec![
             ("正常", "POST", "/mcp", good(), 200),
             ("localhost", "POST", "/mcp", with("Host", &host), 200),
             ("没令牌", "POST", "/mcp", unsigned.clone(), 401),

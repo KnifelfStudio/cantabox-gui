@@ -56,11 +56,11 @@ fn append_to(dir: &Path, e: &Entry, limit: u64) -> io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let mut f = o.open(&path)?;
     // 上次写到一半就没了的话，先换行，别和那半行连在一起
-    let mut last = [b'\n'];
+    let mut last = *b"\n";
     if f.seek(SeekFrom::End(-1)).is_ok() {
         f.read_exact(&mut last)?;
     }
-    if last != [b'\n'] {
+    if last != *b"\n" {
         line.insert(0, b'\n');
     }
     f.write_all(&line)
