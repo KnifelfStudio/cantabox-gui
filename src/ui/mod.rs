@@ -10,6 +10,7 @@ mod mcp;
 // 托盘的菜单和图标复用 `headline`、`icon_state`
 pub(crate) mod model;
 mod notice;
+mod pick;
 mod place;
 pub(crate) mod probe;
 mod proxies;
@@ -239,6 +240,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
         return;
     };
     let st = v.status;
+    let (nodes, direct) = model::exits(&v.proxies);
     b.set_loaded(true);
     b.set_running(st.running);
     b.set_way(model::icon_state(&st));
@@ -340,6 +342,7 @@ fn apply(w: &crate::MainWindow, v: Result<Snapshot, String>) {
     testpage::status(w, &st);
     let relay = st.relay.clone().map(|(port, secret)| Api { port, secret });
     live::status(w, api_of(&st), relay);
+    live::exits(w, &nodes, direct);
     live::applied(w, st.applied);
     b.set_applied(i32::try_from(st.applied).unwrap_or(i32::MAX));
 }
@@ -707,6 +710,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     tunnels::wire(&w, &link);
     mcp::wire(&w, &link);
     exitip::wire(&w);
+    pick::wire(&w);
     reload(&wk, &link, |_| ());
     updates::check_app(&wk, &link);
     watch_traffic(wk.clone(), link.clone());
@@ -1288,6 +1292,86 @@ mod tests {
             slint::select_bundled_translation("en").unwrap();
             s.settle();
             assert_eq!(got.take(), [0; 0], "换语言把“关”写回去了");
+        });
+    }
+
+    /// 全是节点的 `/proxies`，先后照给的
+    fn global_nodes(names: &[String]) -> Value {
+        let node = |n: &String| (n.clone(), serde_json::json!({"type": "Vmess"}));
+        let mut all: serde_json::Map<_, _> = names.iter().map(node).collect();
+        let global = serde_json::json!({"type": "Selector", "all": names});
+        all.insert("GLOBAL".into(), global);
+        serde_json::json!({ "proxies": all })
+    }
+
+    /// 连接页的出口菜单：带搜索，键盘和鼠标都能选，节点多也打得开
+    #[test]
+    fn a_pick_list_searches_and_picks() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            pick::wire(&s.w);
+            let names = ["香港 01", "香港 02", "日本 01"].map(String::from);
+            STATE.with_borrow_mut(|s| s.proxies = global_nodes(&names));
+            b.set_loaded(true);
+            b.set_running(true);
+            s.open(3);
+            let items = || {
+                let rows = b.get_pick_items();
+                rows.iter().map(|i| i.text.to_string()).collect::<Vec<_>>()
+            };
+            let full = ["全部出口", "直连", "香港 01", "香港 02", "日本 01"];
+            // 没有连接行：从最后往回头一个就是出口框
+            s.press(Key::Backtab);
+            s.settle();
+            let ((left, right), (top, bottom)) = s.focused_box();
+            let all = s.shot();
+            s.enter();
+            assert_eq!(items(), full);
+            // 开着时后台换了节点，表不跟着换
+            STATE.with_borrow_mut(|s| s.proxies = Value::Null);
+            s.press("香");
+            s.press("港");
+            s.settle();
+            assert_eq!(items(), ["香港 01", "香港 02"]);
+            STATE.with_borrow_mut(|s| s.proxies = global_nodes(&names));
+            s.press(Key::DownArrow);
+            s.enter();
+            assert_eq!(b.get_conns_exit(), "香港 02");
+            let chosen = s.shot();
+            assert!(chosen != all, "框里没写选的节点");
+            // 焦点回来了：回车又打开，表是完整的
+            s.enter();
+            assert_eq!(items(), full);
+            assert!(s.shot() != chosen, "没打开");
+            // Esc 关掉，挪过高亮也不算选
+            s.press(Key::UpArrow);
+            s.press(Key::Escape);
+            s.settle();
+            assert_eq!(b.get_conns_exit(), "香港 02");
+            assert!(s.shot() == chosen, "没关上，或焦点没回来");
+            // 打开时高亮在现在选的那项上：向上一格是“香港 01”
+            s.enter();
+            s.press(Key::UpArrow);
+            s.enter();
+            assert_eq!(b.get_conns_exit(), "香港 01");
+            // 鼠标：点框打开，点一行选中
+            let x = (left + right) / 2.;
+            let chosen = s.shot();
+            s.click(x, (top + bottom) / 2.);
+            s.settle();
+            assert!(s.shot() != chosen, "没打开");
+            // 框下 4，边距 6，搜索框 32，间隔 6，每行 30：第四行是“香港 02”
+            s.click(x, bottom + 5. + 44. + 105.);
+            s.settle();
+            assert_eq!(b.get_conns_exit(), "香港 02");
+            // 600 个节点
+            let many: Vec<String> = (0..600).map(|i| format!("节点 {i:03}")).collect();
+            STATE.with_borrow_mut(|s| s.proxies = global_nodes(&many));
+            s.enter();
+            assert_eq!(items().len(), 602);
+            (0..10).for_each(|_| s.press(Key::DownArrow));
+            s.enter();
+            assert_eq!(b.get_conns_exit(), "节点 008");
         });
     }
 
@@ -2328,7 +2412,7 @@ mod tests {
                 // 页、设置页的页签、从最后往回数第几个是要点的那个
                 for (what, page, tab, back) in [
                     ("删订阅", 2, 0, 1),
-                    ("断开连接", 3, 0, 5),
+                    ("断开连接", 3, 0, 11),
                     ("删规则", 4, 0, 2),
                     ("删脚本", 7, 2, 2),
                     ("删网站", 6, 0, 4),

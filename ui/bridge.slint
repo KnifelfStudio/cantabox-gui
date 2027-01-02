@@ -60,6 +60,14 @@ export struct ConnRow {
     /// 写得出能命中它的规则
     can-rule: bool,
 }
+/// 带搜索的下拉里的一项。`id` 是选中时报回来的值；`note` 是右边的小字，`level` 是它的颜色等级；`on` = 现在选的
+export struct PickItem {
+    id: string,
+    text: string,
+    note: string,
+    level: int,
+    on: bool,
+}
 export struct LogRow {
     time: string,
     /// 0 调试、1 信息、2 警告、3 错误
@@ -345,9 +353,19 @@ export global Bridge {
     in property <int> conns-closed-count;
     in-out property <bool> conns-closed-tab;
     in-out property <string> conns-filter;
-    /// 活动连接按上下行合计速度排，不开按新到旧
-    in-out property <bool> conns-by-speed;
+    /// 活动连接的排法："new" 新到旧、"down"、"up"
+    in-out property <string> conns-sort: "new";
+    /// 按协议筛："" 全部、"tcp"、"udp"
+    in-out property <string> conns-net;
+    /// 按出口节点筛："" 全部、"DIRECT" 直连、其余是节点名
+    in-out property <string> conns-exit;
     in property <bool> conns-paused;
+    /// 带搜索的下拉（`PickBox`）开着的那张表和输入的字，见 `src/ui/pick.rs`。`pick-at` = 打开时高亮第几项
+    in property <[PickItem]> pick-items;
+    in property <int> pick-at;
+    in-out property <string> pick-filter;
+    callback open-pick(string);
+    callback filter-pick();
     /// 暂停或定住顺序之后当前页签里多了几条
     in property <int> conns-added;
     /// 列表里还没关的条数（批量断开作用于它们）
@@ -357,7 +375,7 @@ export global Bridge {
     callback conns-focus(string, bool);
     /// 大于 0 时在等确认断开这么多条
     in property <int> conns-confirm;
-    /// 页签或筛选词变了
+    /// 页签、排法、筛选变了
     callback conns-changed();
     callback conns-pause();
     callback conns-disconnect();

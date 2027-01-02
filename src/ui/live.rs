@@ -9,7 +9,7 @@ use crate::kernel::follow::Follow;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufRead;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,6 +59,8 @@ struct View {
     shared: Arc<Shared>,
     timer: slint::Timer,
     conns: Rc<VecModel<crate::ConnRow>>,
+    /// 当前订阅里算直连的出站，见 `model::exits`
+    direct: HashSet<String>,
     /// 画过的版本号
     conns_drawn: u64,
     /// 屏幕上的这些连接（定住顺序时照它刷新），和排出它时的下一个序号
@@ -251,6 +253,20 @@ pub fn applied(w: &crate::MainWindow, times: u64) {
     let seen = VIEW.with_borrow_mut(|v| std::mem::replace(&mut v.applied, times));
     if seen != times {
         reload_rules(w);
+    }
+}
+
+/// 每次取到状态快照时调用，参数见 `model::exits`。选着的出口节点没了（换了订阅）改回全部；
+/// 一时读不到清单（内核重启中）不动
+pub fn exits(w: &crate::MainWindow, nodes: &[String], direct: HashSet<String>) {
+    VIEW.with_borrow_mut(|v| v.direct = direct);
+    let b = w.global::<crate::Bridge>();
+    let chosen = b.get_conns_exit();
+    let listed =
+        matches!(chosen.as_str(), "" | "DIRECT") || nodes.iter().any(|n| n == chosen.as_str());
+    if !listed && !nodes.is_empty() {
+        b.set_conns_exit("".into());
+        b.invoke_conns_changed();
     }
 }
 
@@ -607,6 +623,20 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
     v.conns_drawn = c.1;
     let closed_tab = b.get_conns_closed_tab();
     let needle = b.get_conns_filter().to_lowercase();
+    let exit = b.get_conns_exit();
+    let filter = conns::Filter {
+        needle: &needle,
+        udp: match b.get_conns_net().as_str() {
+            "tcp" => Some(false),
+            "udp" => Some(true),
+            _ => None,
+        },
+        exit: match exit.as_str() {
+            "" => conns::Exit::Any,
+            "DIRECT" => conns::Exit::Direct(&v.direct),
+            node => conns::Exit::Node(node),
+        },
+    };
     let (active, closed, now) = match &v.frozen {
         Some(f) => (&f.active, &f.closed, f.at),
         None => (&book.active, &book.closed, now_secs()),
@@ -620,16 +650,17 @@ fn render_conns(b: &crate::Bridge<'_>, v: &mut View) {
     if hold {
         conns::refresh(&mut v.shown_conns, active, closed, now);
     } else {
-        let shown = |e: &&conns::Entry| needle.is_empty() || e.conn.matches(&needle);
+        let shown = |e: &&conns::Entry| filter.shows(&e.conn);
         v.shown_conns = if closed_tab {
             closed.iter().filter(shown).cloned().collect()
         } else {
             active.iter().filter(shown).cloned().collect()
         };
         // 稳定排序：一样快的（多半都是 0，已关闭的全是）还是原来的新到旧
-        if b.get_conns_by_speed() {
-            v.shown_conns
-                .sort_by_key(|e| Reverse(e.up_speed.saturating_add(e.down_speed)));
+        match b.get_conns_sort().as_str() {
+            "down" => v.shown_conns.sort_by_key(|e| Reverse(e.down_speed)),
+            "up" => v.shown_conns.sort_by_key(|e| Reverse(e.up_speed)),
+            _ => {}
         }
         v.shown_seq = book.seq();
     }
@@ -812,6 +843,7 @@ mod tests {
     use super::*;
     use crate::ui::tests::on_screen;
     use slint::platform::Key;
+    use std::collections::HashSet;
 
     #[test]
     fn core_info_cases() {
@@ -1106,7 +1138,7 @@ mod tests {
         });
     }
 
-    /// 连接页的“按速度”：上下行合计从高到低，一样快的还是新到旧；指针停着、暂停时行不挪
+    /// 连接页按下行、按上行排：从高到低，一样快的还是新到旧；指针停着、暂停时行不挪
     #[test]
     fn connections_can_be_ordered_by_speed() {
         on_screen(|s| {
@@ -1129,6 +1161,8 @@ mod tests {
                         host: id.into(),
                         chain: String::new(),
                         detail: String::new(),
+                        udp: false,
+                        exit: String::new(),
                         up,
                         down,
                         start: Some(at),
@@ -1143,36 +1177,99 @@ mod tests {
                 let rows = b.get_conns();
                 rows.iter().map(|r| r.id.to_string()).collect::<String>()
             };
-            let by_speed = |on| {
-                b.set_conns_by_speed(on);
+            let sort = |by: &str| {
+                b.set_conns_sort(by.into());
                 b.invoke_conns_changed();
             };
 
             feed(0, [(0, 0); 5]);
-            feed(1, [(0, 300), (200, 200), (0, 0), (0, 0), (300, 0)]);
+            feed(1, [(900, 300), (200, 400), (0, 0), (0, 0), (0, 300)]);
             draw();
             assert_eq!(shown(), "edcba");
-            by_speed(true);
+            sort("up");
+            assert_eq!(shown(), "abedc");
+            sort("down");
             assert_eq!(shown(), "beadc");
 
             // 指针停着：c 最快了也不挪，移开才重排
             b.invoke_conns_hover(true);
-            feed(2, [(0, 300), (200, 200), (0, 9000), (0, 0), (300, 0)]);
+            feed(2, [(900, 300), (200, 400), (0, 9000), (0, 0), (0, 300)]);
             draw();
             assert_eq!(shown(), "beadc");
             b.invoke_conns_hover(false);
             assert_eq!(shown(), "cedba");
 
             // 暂停着断开一条：它的速度归零了，也得留在原位
-            feed(3, [(0, 600), (400, 400), (0, 9000), (0, 0), (600, 0)]);
+            feed(3, [(1800, 600), (400, 800), (0, 9000), (0, 0), (0, 600)]);
             b.invoke_conns_pause();
             assert_eq!(shown(), "beadc");
             b.invoke_conns_close("b".into());
             assert_eq!(shown(), "beadc");
             assert!(b.get_conns().row_data(0).unwrap().closed);
 
-            by_speed(false);
+            sort("new");
             assert_eq!(shown(), "edcba");
+        });
+    }
+
+    /// 选着的出口节点没了（换了订阅）改回全部；一时读不到清单时不动。协议、出口两样筛选照着列
+    #[test]
+    fn a_missing_exit_goes_back_to_all() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            let shared = VIEW.with_borrow(|v| {
+                b.set_conns(ModelRc::from(v.conns.clone()));
+                v.shared.clone()
+            });
+            wire_conns(&s.w);
+            let conn = |id: &str, udp, exit: &str, at| conns::Conn {
+                id: id.into(),
+                host: id.into(),
+                chain: String::new(),
+                detail: String::new(),
+                udp,
+                exit: exit.into(),
+                up: 0,
+                down: 0,
+                start: Some(at),
+                key: conns::Key::default(),
+            };
+            shared.conns.lock().unwrap().0.update(
+                vec![
+                    conn("a", false, "香港", 1),
+                    conn("b", true, "direct", 2),
+                    conn("c", true, "日本", 3),
+                ],
+                Instant::now(),
+                100,
+            );
+            let shown = || {
+                let rows = b.get_conns();
+                rows.iter().map(|r| r.id.to_string()).collect::<String>()
+            };
+            let nodes = ["香港", "日本"].map(String::from);
+            let direct = || HashSet::from(["DIRECT", "direct"].map(String::from));
+            // （选着的出口，读到的清单，之后选着的，之后列出的）
+            for (chosen, list, want, rows) in [
+                ("香港", &nodes[..], "香港", "a"),
+                ("美国", &nodes[..], "", "cba"),
+                // sing-box 的直连叫 `direct`
+                ("DIRECT", &nodes[..], "DIRECT", "b"),
+                ("", &nodes[..], "", "cba"),
+                // 内核重启中读不到：选择留着
+                ("美国", &[], "美国", ""),
+            ] {
+                b.set_conns_exit(chosen.into());
+                b.invoke_conns_changed();
+                exits(&s.w, list, direct());
+                assert_eq!((&*b.get_conns_exit(), &*shown()), (want, rows), "{chosen}");
+            }
+            b.set_conns_exit("".into());
+            for (net, rows) in [("udp", "cb"), ("tcp", "a"), ("", "cba")] {
+                b.set_conns_net(net.into());
+                b.invoke_conns_changed();
+                assert_eq!(shown(), rows, "{net}");
+            }
         });
     }
 

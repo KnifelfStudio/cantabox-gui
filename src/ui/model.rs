@@ -6,7 +6,7 @@ use crate::kernel::groups::{Group, current_node, proxy_groups};
 use crate::service::ServiceState;
 use crate::update::AppCheck;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 fn gb(n: u64) -> String {
@@ -85,6 +85,38 @@ pub fn rule_targets(v: &Value) -> Vec<String> {
         .filter(|n| n != "GLOBAL" && crate::config::overlay::usable_target(n))
         .chain(["DIRECT", "REJECT"].map(String::from))
         .collect()
+}
+
+/// 连接页能按哪些出口筛。前一个是当前订阅的全部节点：先按 `GLOBAL` 里的（配置里的）先后，再补上节点集里的；
+/// 后一个是算直连的出站。`v` 是 `Api::nodes` 的 `proxies`
+pub fn exits(v: &Value) -> (Vec<String>, HashSet<String>) {
+    let mut direct = HashSet::from(["DIRECT".to_string()]);
+    let Some(all) = v["proxies"].as_object() else {
+        return (Vec::new(), direct);
+    };
+    // 组里一个节点都没有时，mihomo 用 `COMPATIBLE` 顶上，也是直连
+    let is_direct = |p: &Value| matches!(p["type"].as_str(), Some("Direct" | "Compatible"));
+    direct.extend(
+        all.iter()
+            .filter(|(_, p)| is_direct(p))
+            .map(|(n, _)| n.clone()),
+    );
+    let node = |p: &Value| {
+        !p["all"].is_array()
+            && !is_direct(p)
+            && !matches!(p["type"].as_str(), Some("Reject" | "RejectDrop" | "Pass"))
+    };
+    let mut seen = HashSet::new();
+    let nodes = v["proxies"]["GLOBAL"]["all"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(all.keys().map(String::as_str))
+        .filter(|name| all.get(*name).is_some_and(node) && seen.insert(*name))
+        .map(String::from)
+        .collect();
+    (nodes, direct)
 }
 
 /// 设置页的热键行：每个动作一行
@@ -857,6 +889,51 @@ mod tests {
         // GLOBAL 是全局模式用的，规则里写它不对
         assert_eq!(rule_targets(&v), ["PROXY", "自动 选择", "DIRECT", "REJECT"]);
         assert_eq!(rule_targets(&Value::Null), ["DIRECT", "REJECT"]);
+    }
+
+    /// 出口清单：节点按配置里的先后、节点集里的补在后面，组和内建的不列；直连的出站另给一份
+    #[test]
+    fn exits_cases() {
+        let group = |all: &[&str]| serde_json::json!({"type": "Selector", "all": all});
+        let node = |kind: &str| serde_json::json!({"type": kind});
+        let mihomo = serde_json::json!({"proxies": {
+            "GLOBAL": group(&["DIRECT", "REJECT", "香港", "日本", "家里直连", "PROXY", "自动", "没有的"]),
+            "PROXY": group(&["自动"]),
+            "自动": {"type": "URLTest", "all": ["香港"]},
+            "CANTABOX-SPEEDTEST": group(&["REJECT", "香港"]),
+            "香港": node("Vmess"),
+            "日本": node("Shadowsocks"),
+            "家里直连": node("Direct"),
+            "DIRECT": node("Direct"),
+            "REJECT": node("Reject"),
+            "REJECT-DROP": node("RejectDrop"),
+            "COMPATIBLE": node("Compatible"),
+            "PASS": node("Pass"),
+            "集里的": node("Trojan"),
+        }});
+        // sing-box 的直连标签是配置里起的名字，`GLOBAL` 是它合成的
+        let singbox = serde_json::json!({"proxies": {
+            "GLOBAL": {"type": "Fallback", "all": ["PROXY", "hk", "jp"]},
+            "PROXY": group(&["hk", "jp"]),
+            "jp": node("VMess"),
+            "hk": node("Shadowsocks"),
+            "direct": node("Direct"),
+            "block": node("Reject"),
+        }});
+        for (v, nodes, direct) in [
+            (
+                mihomo,
+                &["香港", "日本", "集里的"][..],
+                &["DIRECT", "COMPATIBLE", "家里直连"][..],
+            ),
+            (singbox, &["hk", "jp"], &["DIRECT", "direct"]),
+            // 读不到时直连还认 `DIRECT`
+            (Value::Null, &[], &["DIRECT"]),
+        ] {
+            let (got, names) = exits(&v);
+            assert_eq!(got, nodes);
+            assert_eq!(names, direct.iter().map(|s| s.to_string()).collect());
+        }
     }
 
     #[test]
