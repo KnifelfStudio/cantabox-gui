@@ -1,5 +1,5 @@
 //! 自己加的和停用的规则：改的是订阅自己的覆写和停用名单。
-use super::nodes::{close_conns, leftover_direct};
+use super::nodes::{close_conns, direct_to_cut, leftover_direct};
 use super::{Engine, Inner};
 use crate::config;
 use crate::config::overlay::{self, Match};
@@ -143,12 +143,9 @@ impl Engine {
             if prev == choice || self.customizable(&s).is_none() {
                 return Ok(());
             }
-            let was_direct = prev == "direct";
+            let was = prev.clone();
             self.apply_or_revert(&mut g, |s| s.leftover_udp = prev)?;
-            g.kernel
-                .as_ref()
-                .filter(|_| was_direct)
-                .map(|k| k.api.clone())
+            direct_to_cut(&g, &was, choice)
         };
         // 热重载不碰已经建好的会话，不断掉的话改成不直连之后真实 IP 还在往外走。
         // 这是防泄漏，不看 `close_on_switch`（那是换节点时的偏好）

@@ -52,6 +52,13 @@ export component MainWindow inherits Window {
     function leave-sets() { root.from-sets = true; root.show-sets = false; }
     function leave-tunnels() { root.from-tunnels = true; root.show-tunnels = false; }
     function leave-mcp-log() { root.from-mcp-log = true; root.show-mcp-log = false; }
+    /// 应用菜单的“关于”“设置…”。设置页的子页开着时 `page` 本来就是 7，`changed page` 不触发，自己收起
+    function open-settings(tab: int) {
+        root.show-tunnels = false;
+        root.show-mcp-log = false;
+        root.settings-tab = tab;
+        root.page = 7;
+    }
     /// 鼠标侧键、触控板右滑、菜单和快捷键的“后退”
     public function go-back() {
         if (Bridge.update-open) { return; }
@@ -121,9 +128,9 @@ export component MainWindow inherits Window {
             MenuItem {
                 role: about;
                 title: @tr("关于 CantaBox");
-                activated => { root.settings-tab = 7; root.page = 7; }
+                activated => { root.open-settings(7); }
             }
-            MenuItem { role: preferences; title: @tr("设置…"); activated => { root.page = 7; } }
+            MenuItem { role: preferences; title: @tr("设置…"); activated => { root.open-settings(root.settings-tab); } }
             MenuItem { role: services; title: @tr("服务"); }
             MenuItem { role: hide; title: @tr("隐藏 CantaBox"); }
             MenuItem { role: hide-others; title: @tr("隐藏其他"); }

@@ -61,8 +61,8 @@ impl Touch {
             Touch::Autostart => (
                 tr!("开机启动", "Start at login"),
                 tr!(
-                    "会写入注册表启动项，换位置或设备要重开。",
-                    "Adds a startup entry to the registry; turn it on again after moving it or on another device."
+                    "会添加开机启动项，换位置或设备要重开。",
+                    "Adds a startup entry to the system; turn it on again after moving it or on another device."
                 ),
             ),
             Touch::Links => (

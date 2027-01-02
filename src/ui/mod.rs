@@ -2820,6 +2820,47 @@ mod tests {
         });
     }
 
+    /// 设置页的子页（流量隧道、MCP 日志）开着时点应用菜单的“关于”“设置…”：页码本来就是 7，
+    /// 得自己收起子页
+    #[test]
+    fn app_menu_leaves_a_settings_sub_page() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            b.set_app_menu(true);
+            // 指针挪到空处，不留悬停的底色
+            let shot = || {
+                s.point(1., 300.);
+                s.settle();
+                s.shot()
+            };
+            let fresh = |tab| {
+                s.w.set_settings_tab(tab);
+                s.open(0);
+                s.open(7);
+                shot()
+            };
+            for (what, tab, key, n) in [
+                ("流量隧道", 1, Key::Tab, 21),
+                ("MCP 日志", 5, Key::Backtab, 1),
+            ] {
+                // “窗口”菜单里的第二、三项
+                for (item, y, want) in [("关于", 94., 7), ("设置…", 126., tab)] {
+                    let plain = fresh(want);
+                    let entry = fresh(tab);
+                    (0..n).for_each(|_| s.press(key));
+                    s.enter();
+                    assert!(shot() != entry, "{what}：没打开");
+                    s.click(72., 19.);
+                    s.settle();
+                    s.click(130., y);
+                    s.settle();
+                    assert_eq!(s.w.get_settings_tab(), want, "{what} → {item}");
+                    assert!(shot() == plain, "{what} → {item}：子页还开着");
+                }
+            }
+        });
+    }
+
     /// 后退只关开着的二级页（节点集、规则集、流量隧道、MCP 日志、编辑订阅），焦点回到入口
     #[test]
     fn going_back_closes_only_the_second_level() {

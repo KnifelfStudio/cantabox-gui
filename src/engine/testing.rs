@@ -9,7 +9,7 @@ use crate::store::{PortKind, Settings, Store};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::net::Ipv4Addr;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -581,4 +581,55 @@ pub(super) fn restarted(eng: &Engine) -> Arc<Engine> {
         ProxyCtl::fake(|_, _| Ok(())),
         no_service(),
     )
+}
+
+/// 经混合端口发一个去本机 `to` 端口的 SOCKS5 请求（1 是 CONNECT，3 是 UDP ASSOCIATE），
+/// 返回控制连接和应答里的端口
+pub(super) fn socks(mixed: u16, cmd: u8, to: u16) -> (TcpStream, u16) {
+    assert!(crate::kernel::wait_port(mixed));
+    let mut c = TcpStream::connect(("127.0.0.1", mixed)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let [hi, lo] = to.to_be_bytes();
+    c.write_all(&[5, 1, 0]).unwrap();
+    c.read_exact(&mut [0; 2]).unwrap();
+    c.write_all(&[5, cmd, 0, 1, 127, 0, 0, 1, hi, lo]).unwrap();
+    let mut r = [0; 10];
+    c.read_exact(&mut r).unwrap();
+    assert_eq!(r[1], 0, "{r:?}");
+    (c, u16::from_be_bytes([r[8], r[9]]))
+}
+
+/// 交给 UDP ASSOCIATE 那个端口的包：去本机 `to` 端口，内容一个字节
+pub(super) fn datagram(to: u16, body: u8) -> [u8; 11] {
+    let [hi, lo] = to.to_be_bytes();
+    [0, 0, 0, 1, 127, 0, 0, 1, hi, lo, body]
+}
+
+/// 一条正从兜底直连出去的 UDP：选着“直连”，节点是不收 UDP 的 http，目标在本机。
+/// 返回的闭包一直从同一个本机端口发一个字节，看目标收不收得到这一轮的包
+pub(super) fn direct_udp(t: &T) -> impl Fn(u8) -> bool + use<> {
+    let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wait = Some(Duration::from_millis(100));
+    target.set_read_timeout(wait).unwrap();
+    let to = target.local_addr().unwrap().port();
+    let (url, _) = serve(
+        "proxies:\n  - {name: h, type: http, server: 127.0.0.1, port: 1}\n\
+         proxy-groups:\n  - {name: PROXY, type: select, proxies: [h]}\nrules: ['MATCH,PROXY']\n",
+    );
+    t.eng.set_leftover_udp("direct").unwrap();
+    t.eng.add_sub("udp", &url, "mihomo", None).unwrap();
+    // 和切节点时断不断旧连接没关系：那是偏好，这里是防泄漏
+    t.eng.set_close_on_switch(false).unwrap();
+    let (assoc, port) = socks(t.store.load_settings().mixed_port, 3, to);
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    move |body| {
+        let _held = &assoc; // 控制连接一断，内核就收掉这条会话
+        (0..10).any(|_| {
+            udp.send_to(&datagram(to, body), ("127.0.0.1", port))
+                .unwrap();
+            let mut got = [0; 16];
+            std::iter::from_fn(|| target.recv(&mut got).ok().map(|n| got[..n].to_vec()))
+                .any(|p| p == [body])
+        })
+    }
 }

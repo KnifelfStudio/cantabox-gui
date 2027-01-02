@@ -1,5 +1,5 @@
 //! 选节点、切模式、断开连接、自动测速。
-use super::Engine;
+use super::{Engine, Inner};
 use crate::kernel::groups::{Group, current_node, proxy_groups, set_of, testable};
 use crate::kernel::{self, Api, Flavor, Kernel};
 use crate::store::SubMeta;
@@ -56,6 +56,13 @@ fn chains(c: &Value) -> Vec<&str> {
 /// 断掉只是让它重新建一次
 pub(super) fn leftover_direct(c: &Value) -> bool {
     c["metadata"]["network"] == "udp" && c["rule"] == "Match" && chains(c) == ["DIRECT"]
+}
+
+/// “节点不支持的 UDP”原来是直连（`was`）、现在不是了：热重载不碰已经建好的会话，得经返回的接口
+/// 把它们断掉（`leftover_direct`）。放开引擎锁之后再用
+pub(super) fn direct_to_cut(g: &Inner, was: &str, now: &str) -> Option<Api> {
+    let kernel = g.kernel.as_ref()?;
+    (was == "direct" && now != "direct").then(|| kernel.api.clone())
 }
 
 /// `chains` 里组的前一项就是建立连接时它选的那个。只看“经过这个组”的话，
@@ -177,12 +184,13 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::testing::{GOOD, GOOD_BA, SB, mihomo_pid, now_of, serve, t, t2};
+    use crate::engine::testing::{
+        GOOD, GOOD_BA, SB, datagram, direct_udp, mihomo_pid, now_of, serve, socks, t, t2,
+    };
     #[cfg(unix)]
     use crate::engine::testing::{main_in_service, t_svc, tun_setting};
     use crate::kernel::{free_port, kill9};
     use crate::store::PortKind;
-    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
 
     #[test]
@@ -444,28 +452,6 @@ mod tests {
         }
     }
 
-    /// 经混合端口发一个去本机 `to` 端口的 SOCKS5 请求（1 是 CONNECT，3 是 UDP ASSOCIATE），
-    /// 返回控制连接和应答里的端口
-    fn socks(mixed: u16, cmd: u8, to: u16) -> (TcpStream, u16) {
-        assert!(crate::kernel::wait_port(mixed));
-        let mut c = TcpStream::connect(("127.0.0.1", mixed)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let [hi, lo] = to.to_be_bytes();
-        c.write_all(&[5, 1, 0]).unwrap();
-        c.read_exact(&mut [0; 2]).unwrap();
-        c.write_all(&[5, cmd, 0, 1, 127, 0, 0, 1, hi, lo]).unwrap();
-        let mut r = [0; 10];
-        c.read_exact(&mut r).unwrap();
-        assert_eq!(r[1], 0, "{r:?}");
-        (c, u16::from_be_bytes([r[8], r[9]]))
-    }
-
-    /// 交给 UDP ASSOCIATE 那个端口的包：去本机 `to` 端口，内容一个字节
-    fn datagram(to: u16, body: u8) -> [u8; 11] {
-        let [hi, lo] = to.to_be_bytes();
-        [0, 0, 0, 1, 127, 0, 0, 1, hi, lo, body]
-    }
-
     /// 经混合端口开一条 TCP、一条 UDP，都挂着。返回的东西丢掉连接就断
     fn hold_both(mixed: u16, to: u16) -> (TcpStream, TcpStream, UdpSocket) {
         let (tcp, _) = socks(mixed, 1, to);
@@ -480,31 +466,7 @@ mod tests {
     #[test]
     fn udp_already_going_direct_is_cut_when_the_choice_changes() {
         let Some(t) = t() else { return };
-        let target = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let wait = Some(Duration::from_millis(100));
-        target.set_read_timeout(wait).unwrap();
-        let to = target.local_addr().unwrap().port();
-        // http 节点不收 UDP：这类流量落到末尾那条兜底上
-        let (url, _) = serve(
-            "proxies:\n  - {name: h, type: http, server: 127.0.0.1, port: 1}\n\
-             proxy-groups:\n  - {name: PROXY, type: select, proxies: [h]}\nrules: ['MATCH,PROXY']\n",
-        );
-        t.eng.set_leftover_udp("direct").unwrap();
-        t.eng.add_sub("x", &url, "mihomo", None).unwrap();
-        // 和切节点时断不断旧连接没关系：那是偏好，这里是防泄漏
-        t.eng.set_close_on_switch(false).unwrap();
-        let (_assoc, port) = socks(t.store.load_settings().mixed_port, 3, to);
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // 一直从同一个本机端口发，看目标收不收得到这一轮的包
-        let reaches = |body: u8| {
-            (0..10).any(|_| {
-                udp.send_to(&datagram(to, body), ("127.0.0.1", port))
-                    .unwrap();
-                let mut got = [0; 16];
-                std::iter::from_fn(|| target.recv(&mut got).ok().map(|n| got[..n].to_vec()))
-                    .any(|p| p == [body])
-            })
-        };
+        let reaches = direct_udp(&t);
         assert!(reaches(b'1'), "选了直连却没出去");
         t.eng.set_leftover_udp("reject").unwrap();
         assert!(!reaches(b'2'), "改成拦截后还在直连");

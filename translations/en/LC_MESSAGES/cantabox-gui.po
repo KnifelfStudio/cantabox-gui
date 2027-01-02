@@ -713,7 +713,7 @@ msgid "用 {} 覆盖全部订阅、覆写、设置和脚本"
 msgstr "Replace all subscriptions, overrides, settings and scripts with {}"
 
 msgid "覆盖全部订阅、覆写、设置和脚本；不动系统代理和 TUN"
-msgstr "Replaces all subscriptions, overrides, settings and scripts; not proxy or TUN"
+msgstr "Replaces all subscriptions, overrides, settings and scripts; system proxy and TUN stay as they are"
 
 msgid "恢复中…"
 msgstr "Restoring…"
