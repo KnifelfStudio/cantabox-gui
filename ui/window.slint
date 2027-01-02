@@ -136,33 +136,28 @@ export component MainWindow inherits Window {
                 animate y { duration: Theme.slide; easing: ease-out; }
             }
             VerticalLayout {
+                // 图标大小按窗口高度定。定死位置，窗口的尺寸就不从侧栏内容算，免得互相依赖
+                x: 0;
+                y: 0;
                 padding: 12px;
                 spacing: 4px;
-                // 流量有没有被接管，和托盘图标一个样子。中线和右边的页面标题对齐，箱子左边和下面的图标对齐
-                HorizontalLayout {
-                    property <TrayState> way: Bridge.offline ? TrayState.off : Bridge.way;
-                    height: 52px;
-                    padding-left: 10px;
-                    spacing: 10px;
+                // 高度定死：导航的位置不跟着字体动。矮窗口里小一号
+                Rectangle {
+                    property <bool> short: root.height < 620px;
+                    height: short ? 70px : 88px;
                     VerticalLayout {
                         alignment: center;
-                        // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
-                        Image {
-                            source: way == TrayState.tun ? @image-url("../assets/tray-tun.svg")
-                                : way == TrayState.proxy ? @image-url("../assets/tray-proxy.svg")
-                                : @image-url("../assets/tray-off.svg");
-                            width: 32px;
-                            height: 32px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: center;
+                            // 用 SVG：软件渲染器缩放位图是最近邻，会有锯齿
+                            Image {
+                                source: @image-url("../assets/icon.svg");
+                                width: short ? 40px : 52px;
+                                height: self.width;
+                            }
                         }
-                    }
-                    Label {
-                        text: Bridge.offline ? @tr("内核状态未知") : !Bridge.running ? @tr("内核未运行")
-                            : way == TrayState.tun ? @tr("TUN 接管中")
-                            : way == TrayState.proxy ? @tr("系统代理接管中") : @tr("流量未接管");
-                        font-weight: 700;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
+                        Label { text: "CantaBox GUI"; font-size: 14px; font-weight: 700; horizontal-alignment: center; }
                     }
                 }
                 first := NavItem {
@@ -232,8 +227,18 @@ export component MainWindow inherits Window {
                     }
                     Label { text: Bridge.offline ? @tr("内核状态未知") : Bridge.running ? @tr("内核运行中") : @tr("内核未运行"); font-size: 12px; }
                 }
+                // 流量靠什么接管、走什么模式，和上一行的字对齐。内核在跑不等于走了代理，没接管要显眼
+                if Bridge.running && !Bridge.offline: HorizontalLayout {
+                    padding-left: 26px;
+                    Muted {
+                        text: (Bridge.way == TrayState.tun ? "TUN" : Bridge.way == TrayState.proxy ? @tr("系统代理") : @tr("未接管"))
+                            + " · " + (Bridge.mode == "global" ? @tr("全局") : Bridge.mode == "direct" ? @tr("直连") : @tr("mode" => "规则"));
+                        color: Bridge.way == TrayState.off ? Theme.warn : Theme.muted;
+                        overflow: elide;
+                    }
+                }
                 if Bridge.compat != "": HorizontalLayout {
-                    padding-left: 10px;
+                    padding-left: 26px;
                     Muted { text: @tr("兼容模式 · {}", Bridge.compat); overflow: elide; }
                 }
                 VersionLine { }

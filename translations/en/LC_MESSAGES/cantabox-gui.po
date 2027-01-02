@@ -1104,13 +1104,7 @@ msgstr "Enable {}"
 msgid "已停用"
 msgstr "Off"
 
-msgid "TUN 接管中"
-msgstr "TUN active"
-
-msgid "系统代理接管中"
-msgstr "System proxy active"
-
-msgid "流量未接管"
+msgid "未接管"
 msgstr "Not proxied"
 
 msgid "系统流量没有走代理"

@@ -36,8 +36,9 @@ component Pulse inherits Rectangle {
 /// 侧栏最下面：当前版本号；有新版本时换成能点的提醒
 export component VersionLine inherits Rectangle {
     height: 24px;
+    // 字和上面几行对齐
     if Bridge.app-newer == "": Muted {
-        x: 10px;
+        x: 26px;
         height: 100%;
         vertical-alignment: center;
         text: "v" + Bridge.app-version;
@@ -50,8 +51,9 @@ export component VersionLine inherits Rectangle {
         accessible-action-default => { Bridge.update-open = true; }
         activated => { Bridge.update-open = true; }
         HorizontalLayout {
+            // 灯的中心对着上面的状态点，字和上面几行对齐
             padding-left: 6px;
-            spacing: 6px;
+            spacing: 4px;
             alignment: start;
             VerticalLayout {
                 alignment: center;

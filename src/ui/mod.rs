@@ -1327,9 +1327,9 @@ mod tests {
         });
     }
 
-    /// 侧栏第几项的中间
+    /// 侧栏第几项的中间。上面是内边距 12、图标和名称 70（窗口不到 620 高时）、间隔 4
     pub(super) fn nav(page: usize) -> (f32, f32) {
-        (88., 86. + 40. * page as f32)
+        (88., 104. + 40. * page as f32)
     }
 
     /// 提示条右边的关闭按钮
@@ -1574,6 +1574,68 @@ mod tests {
                 s.settle();
                 let what = format!("{way:?}，在跑 {running}，连不上 {offline}");
                 assert_eq!(yellow(&s.shot()) > 0, said, "{what}");
+            }
+        });
+    }
+
+    /// 侧栏底部说流量现在靠什么接管、走什么模式；没接管时用警告色，内核没跑、连不上托盘时不说
+    #[test]
+    fn the_side_bar_says_who_carries_the_traffic() {
+        use crate::TrayState::{Off, Tun};
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_mode("rule".into());
+            // 侧栏最下面那几行
+            let bottom = || {
+                s.settle();
+                let shot = s.shot();
+                let rows = (400..520).flat_map(|y| shot[y * 760 * 4..][..176 * 4].to_vec());
+                rows.collect::<Vec<u8>>()
+            };
+            // `Theme.warn` 的像素。状态点的绿也是绿比蓝多得多，再要求红比绿多才是黄的
+            let warned = |part: &[u8]| {
+                let mut pixels = part.chunks(4);
+                pixels.any(|p| p[0] > p[1] && p[1] > p[2].saturating_add(50))
+            };
+            let proxy = bottom();
+            assert!(!warned(&proxy), "系统代理");
+            b.set_way(Tun);
+            let tun = bottom();
+            assert!(tun != proxy && !warned(&tun), "TUN");
+            b.set_way(Off);
+            let off = bottom();
+            assert!(off != proxy && warned(&off), "没接管");
+            b.set_mode("global".into());
+            assert!(bottom() != off, "模式没跟着换");
+            b.set_offline(true);
+            assert!(!warned(&bottom()), "连不上托盘");
+            b.set_offline(false);
+            b.set_running(false);
+            assert!(!warned(&bottom()), "内核没跑");
+        });
+    }
+
+    /// 最矮的窗口里底下几行都在：导航点得到最后一项，版本号那一行也还在原处、点得开
+    #[test]
+    fn the_side_bar_fits_the_smallest_window() {
+        on_screen(|s| {
+            let b = s.w.global::<crate::Bridge>();
+            full_home(&b);
+            b.set_compat("naive 1".into());
+            b.set_app_newer("9.9.9".into());
+            for lang in ["", "en"] {
+                slint::select_bundled_translation(lang).unwrap();
+                s.open(0);
+                let (x, y) = nav(7);
+                s.click(x, y);
+                assert_eq!(s.w.get_page(), 7, "{lang}：点不到设置");
+                s.settle();
+                s.click(60., 496.);
+                s.settle();
+                assert!(b.get_update_open(), "{lang}：版本号那一行点不开");
+                b.set_update_open(false);
+                s.settle();
             }
         });
     }
