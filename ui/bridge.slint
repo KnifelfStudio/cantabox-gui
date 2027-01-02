@@ -142,6 +142,8 @@ export struct HotkeyRow { action: string, title: string, keys: string, error: st
 export struct BackupRow { name: string, when: string, detail: string }
 /// MCP 的一项权限
 export struct McpPermRow { id: string, title: string, note: string, on: bool }
+/// MCP 日志的一行。`args` 是一行 JSON，没有参数时是空的
+export struct McpLogRow { time: string, tool: string, client: string, ok: bool, args: string, note: string }
 
 /// 界面数据的唯一入口：页面直接读它，Rust 用 `window.global::<crate::Bridge>()` 写
 export global Bridge {
@@ -686,4 +688,7 @@ export global Bridge {
     callback set-mcp-perm(string, bool);
     /// 接入提示词；还没有令牌时是空的
     callback mcp-prompt() -> string;
+    in property <[McpLogRow]> mcp-log;
+    callback load-mcp-log();
+    callback clear-mcp-log();
 }

@@ -1331,3 +1331,21 @@ msgstr "Every call is recorded on this computer"
 
 msgid "查看 MCP 日志"
 msgstr "View the MCP log"
+
+msgid "成功"
+msgstr "OK"
+
+msgid "失败"
+msgstr "Failed"
+
+msgid "清空 MCP 日志"
+msgstr "Clear the MCP log"
+
+msgid "确认清空"
+msgstr "Clear it"
+
+msgid "取消清空日志"
+msgstr "Keep the log"
+
+msgid "还没有调用过"
+msgstr "No calls yet"

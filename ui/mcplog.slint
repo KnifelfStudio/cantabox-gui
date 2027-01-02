@@ -1,0 +1,116 @@
+// 设置里的“MCP 日志”子页：一次调用一行，新的在前
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton, Card, Escape, Label, ListKeys, Muted, Placeholder } from "widgets.slint";
+import { Bridge, McpLogRow } from "bridge.slint";
+
+component McpLogItem inherits VerticalLayout {
+    in property <McpLogRow> entry;
+    accessible-role: list-item;
+    accessible-label: root.entry.time + " " + root.entry.tool + " " + root.entry.client + " " + root.result + " " + root.entry.args + " " + root.entry.note;
+    property <string> result: root.entry.ok ? @tr("成功") : @tr("失败");
+
+    VerticalLayout {
+        padding-left: Theme.inset;
+        padding-right: Theme.inset;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 10px;
+            Muted { accessible-role: none; text: root.entry.time; }
+            Text { accessible-role: none; text: root.entry.tool; color: Theme.fg; font-size: 12px; font-weight: 700; }
+            Muted { accessible-role: none; horizontal-stretch: 1; text: root.entry.client; overflow: elide; }
+            Text { accessible-role: none; text: root.result; color: root.entry.ok ? Theme.ok : Theme.bad; font-size: 12px; }
+        }
+        if root.entry.args != "": Muted { accessible-role: none; text: root.entry.args; font-family: Bridge.mono-font; overflow: elide; }
+        if root.entry.note != "": Text { accessible-role: none; text: root.entry.note; color: Theme.bad; font-size: 12px; wrap: word-wrap; }
+    }
+    Rectangle { height: 1px; background: Theme.line; }
+}
+
+export component McpLogPage inherits VerticalLayout {
+    callback back();
+    spacing: 12px;
+    /// 正在等清空的确认
+    property <bool> confirming;
+    /// 取消之后焦点放回“清空”
+    property <bool> refocus;
+    /// “取消”至少这么宽：盖住刚点的“清空”
+    property <length> cover;
+    init => { Bridge.load-mcp-log(); }
+
+    // 离开页面就跟着没了
+    Timer {
+        interval: 2s;
+        triggered => { Bridge.load-mcp-log(); }
+    }
+
+    Escape {
+        armed: root.confirming;
+        escaped => { root.refocus = true; root.confirming = false; }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            Label { text: @tr("MCP 日志"); font-size: 20px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("返回设置");
+                    init => { self.focus(); }
+                    clicked => { root.back(); }
+                }
+            }
+            if !root.confirming: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("清空");
+                    label: @tr("清空 MCP 日志");
+                    init => { if (root.refocus) { root.refocus = false; self.focus(); } }
+                    clicked => { root.cover = self.width; root.confirming = true; }
+                }
+            }
+            if root.confirming: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("确认清空");
+                    danger: true;
+                    clicked => {
+                        root.refocus = true;
+                        root.confirming = false;
+                        Bridge.clear-mcp-log();
+                    }
+                }
+            }
+            if root.confirming: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: @tr("取消");
+                    label: @tr("取消清空日志");
+                    min-width: root.cover;
+                    init => { self.focus(); }
+                    clicked => { root.refocus = true; root.confirming = false; }
+                }
+            }
+        }
+    }
+
+    Card {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 1px;
+            if Bridge.mcp-log.length > 0: ListKeys {
+                offset-y <=> rows.content-y;
+                view-height: rows.visible-height;
+                content-height: rows.content-height;
+                rows := ListView {
+                    for r in Bridge.mcp-log: McpLogItem { entry: r; }
+                }
+            }
+            if Bridge.mcp-log.length == 0: Placeholder {
+                vertical-stretch: 1;
+                text: @tr("还没有调用过");
+            }
+        }
+    }
+}

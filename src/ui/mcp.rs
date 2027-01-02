@@ -3,13 +3,14 @@
 
 use super::{Link, ask, model::headline, notice, sync};
 use crate::ipc::{Req, Resp};
-use crate::mcp::{Config, Group, McpView, Perm};
+use crate::mcp::{Config, Group, McpView, Perm, log, tools};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::rc::Rc;
 
 thread_local! {
     /// 三组权限行（功能、敏感、高危）。原地换数据：整个换模型的话键盘焦点会丢
     static PERMS: [Rc<VecModel<crate::McpPermRow>>; 3] = Default::default();
+    static LOG: Rc<VecModel<crate::McpLogRow>> = Default::default();
 }
 
 const GROUPS: [Group; 3] = [Group::Basic, Group::Sensitive, Group::Risky];
@@ -128,8 +129,47 @@ If http_proxy is set in the environment, add 127.0.0.1 to no_proxy. Then reconne
     }
 }
 
+/// 认不出的工具（记下了的未知调用）写原名
+fn log_row(e: log::Entry) -> crate::McpLogRow {
+    let title = tools::find(&e.tool).map(|t| (t.title)().to_string());
+    let args = e.args.to_string();
+    let none = matches!(args.as_str(), "{}" | "null");
+    crate::McpLogRow {
+        time: e.time.into(),
+        tool: title.unwrap_or(e.tool).into(),
+        client: e.client.into(),
+        ok: e.ok,
+        args: if none { "".into() } else { args.into() },
+        note: e.note.into(),
+    }
+}
+
+fn load_log(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    ask(w, l, Req::McpLog, |_, resp| {
+        if let Ok(Resp::McpLog(all)) = resp {
+            LOG.with(|m| sync(m, all.into_iter().map(log_row).collect()));
+        }
+    });
+}
+
+fn clear_log(w: &slint::Weak<crate::MainWindow>, l: &Link) {
+    let Some(ui) = w.upgrade() else { return };
+    let job = notice::begin(&ui, "");
+    let (wk, link) = (w.clone(), l.clone());
+    ask(w, l, Req::ClearMcpLog, move |w, resp| {
+        let error = resp.err().map(|e| notice::Shown::error(headline(&e)));
+        notice::end(w, job, error);
+        load_log(&wk, &link);
+    });
+}
+
 pub(super) fn wire(w: &crate::MainWindow, l: &Link) {
     let b = w.global::<crate::Bridge>();
+    LOG.with(|m| b.set_mcp_log(ModelRc::from(m.clone())));
+    let (wk, link) = (w.as_weak(), l.clone());
+    b.on_load_mcp_log(move || load_log(&wk, &link));
+    let (wk, link) = (w.as_weak(), l.clone());
+    b.on_clear_mcp_log(move || clear_log(&wk, &link));
     PERMS.with(|[basic, sensitive, risky]| {
         b.set_mcp_basic(ModelRc::from(basic.clone()));
         b.set_mcp_sensitive(ModelRc::from(sensitive.clone()));
@@ -180,6 +220,8 @@ mod tests {
     use crate::ui::subs::tests::Tray;
     use crate::ui::tests::on_screen;
     use slint::Model;
+    use slint::platform::Key;
+    use std::time::Duration;
 
     #[test]
     fn the_prompt_has_what_the_tool_needs() {
@@ -267,6 +309,72 @@ mod tests {
             b.invoke_set_mcp(false);
             idle();
             assert!(!b.get_mcp_on() && !saved().on);
+        });
+    }
+
+    /// 从页签进日志页：新的在前，开着时自己刷新，清空要点两下
+    #[test]
+    fn the_log_page_lists_and_clears() {
+        use crate::mcp::log::{self, Entry};
+        on_screen(|s| {
+            let tray = Tray::new();
+            let b = s.w.global::<crate::Bridge>();
+            let link = tray.link();
+            notice::wire(&s.w, &link);
+            wire(&s.w, &link);
+            let dir = tray.link().dir;
+            let add = |tool: &str, args: serde_json::Value, note: &str| {
+                let entry = Entry {
+                    time: "2027-01-02 03:04:05".into(),
+                    client: "agent".into(),
+                    tool: tool.into(),
+                    args,
+                    ok: note.is_empty(),
+                    note: note.into(),
+                    ms: 1,
+                };
+                log::append(&dir, &entry).unwrap();
+            };
+            add("get_status", serde_json::json!({}), "");
+            add("no_such_tool", serde_json::json!({"a": 1}), "坏了");
+
+            s.w.set_settings_tab(5);
+            s.open(7);
+            // 最后一个是“查看”
+            s.back_and_enter(1);
+            let rows = || b.get_mcp_log().row_count();
+            s.until(|| rows() == 2);
+            let row = |i| {
+                let r = b.get_mcp_log().row_data(i).unwrap();
+                (
+                    r.tool.to_string(),
+                    r.ok,
+                    r.args.to_string(),
+                    r.note.to_string(),
+                )
+            };
+            let unknown = (
+                "no_such_tool".into(),
+                false,
+                "{\"a\":1}".into(),
+                "坏了".into(),
+            );
+            assert_eq!(row(0), unknown);
+            assert_eq!(row(1), ("查看状态".into(), true, "".into(), "".into()));
+            add("list_nodes", serde_json::json!({}), "");
+            s.pass(Duration::from_secs(2));
+            s.until(|| rows() == 3);
+
+            // 焦点在“返回设置”，后一个是“清空”
+            s.settle();
+            s.press(Key::Tab);
+            s.settle();
+            s.double_click();
+            assert_eq!(rows(), 3, "连点两下清掉了");
+            s.enter();
+            s.back_and_enter(1);
+            s.until(|| rows() == 0);
+            assert!(!dir.join("mcp-log.jsonl").exists());
         });
     }
 }
